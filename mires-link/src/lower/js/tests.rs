@@ -5271,7 +5271,8 @@ fn i64_pair_pack_8_bytes_masks_dynamic_inputs_with_255() {
         jsast::id("b5"),
         jsast::id("b6"),
         jsast::id("b7"),
-    ]);
+    ])
+    .into_pair();
     assert_eq!(
         jsast::expr_to_string(&lo),
         "b0 & 255 | 255 << 8 | ((b2 & 255) << 16 | b3 << 24)"
@@ -5371,11 +5372,10 @@ fn flat_abi_i64_pair_param_with_param_cell_declares_box_instead_of_rebinding_mis
 
 #[test]
 fn i64_pair_to_f32_uses_sticky_helpers_without_double_rounding() {
-    let u32_expr =
-        super::i64_pair::i64_pair_to_float(false, 32, (jsast::id("lo"), jsast::id("hi")));
-    let i32_expr = super::i64_pair::i64_pair_to_float(true, 32, (jsast::id("lo"), jsast::id("hi")));
-    let u64_expr =
-        super::i64_pair::i64_pair_to_float(false, 64, (jsast::id("lo"), jsast::id("hi")));
+    let pair = super::i64_pair::I64PairExpr::from_names("lo", "hi");
+    let u32_expr = super::i64_pair::i64_pair_to_float(false, 32, pair.clone());
+    let i32_expr = super::i64_pair::i64_pair_to_float(true, 32, pair.clone());
+    let u64_expr = super::i64_pair::i64_pair_to_float(false, 64, pair);
     assert_eq!(jsast::expr_to_string(&u32_expr), "$__mires_u64_f32(lo, hi)");
     assert_eq!(jsast::expr_to_string(&i32_expr), "$__mires_i64_f32(lo, hi)");
     assert_eq!(
@@ -7185,7 +7185,10 @@ fn transmute_signed_isize_to_thin_pointer_masks_unsigned() {
     let plan = plan_of(&func, &[(0, "x")]);
     let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
-    assert_eq!(js, "function f(x) {\n  return x >>> 0;\n}\n");
+    assert_eq!(
+        js,
+        "function f(x) {\n  return __rt.resolve_addr(x >>> 0, 4);\n}\n"
+    );
 }
 
 #[test]
@@ -13755,7 +13758,8 @@ fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
         ),
     ]);
     let mut stmts = Vec::new();
-    let (lo, hi) = super::i64_pair::bytes_expr_to_i64_pair(&mut cx, &mut stmts, seq_arr);
+    let (lo, hi) =
+        super::i64_pair::bytes_expr_to_i64_pair(&mut cx, &mut stmts, seq_arr).into_pair();
     let stmts_js = jsast::program_to_string(&stmts);
     let lo_js = jsast::expr_to_string(&lo);
     let hi_js = jsast::expr_to_string(&hi);
@@ -13858,6 +13862,810 @@ fn parallel_switch_edges_to_same_target_preserve_distinct_args() {
         js2.contains("if (") && js2.contains("= $v1;") && js2.contains("= $v2;"),
         "bool switch with parallel distinct-arg edges must keep both arms:\n{js2}"
     );
+}
+
+#[test]
+fn same_width_ptr_to_ptr_scalar_ptr_bool_sign_and_fnptr_transmutes_execute_in_node() {
+    use mires_object::jir::types::{Niche, SigDescriptor};
+
+    let mut interns = world();
+    let e = FuncBuilder::ENTRY;
+
+    let t_i8 = TypeId(600);
+    let t_u16 = TypeId(601);
+    let t_i16 = TypeId(602);
+    let t_u64 = TypeId(603);
+    let t_u128 = TypeId(604);
+    let t_i128 = TypeId(605);
+    let t_raw_u8 = TypeId(606);
+    let t_raw_i8 = TypeId(607);
+    let t_raw_bool = TypeId(608);
+    let t_raw_u16 = TypeId(609);
+    let t_raw_i16 = TypeId(610);
+    let t_raw_u32 = TypeId(611);
+    let t_raw_usize = TypeId(612);
+    let t_raw_u64 = TypeId(613);
+    let t_raw_i64 = TypeId(614);
+    let t_raw_u128 = TypeId(615);
+    let t_raw_i128 = TypeId(616);
+    let t_raw_char = TypeId(617);
+    let t_raw_unit = TypeId(618);
+    let t_fn_sig = interns.intern_sig(SigDescriptor {
+        inputs: vec![I32],
+        output: I32,
+        abi: mires_object::jir::types::SigAbi::Rust,
+        track_caller: false,
+        unwind: true,
+    });
+    let t_fnptr = TypeId(619);
+    let t_raw_fnptr = TypeId(620);
+    let t_raw_raw_i32 = TypeId(621);
+    let t_raw_raw_u32 = TypeId(622);
+    let t_raw_ref_point = TypeId(623);
+    let t_raw_raw_point = TypeId(624);
+    let t_raw_ref_i32 = TypeId(625);
+    let t_slice_u32 = TypeId(626);
+    let t_slice_i32 = TypeId(627);
+    let t_raw_slice_u32 = TypeId(628);
+    let t_raw_slice_i32 = TypeId(629);
+    let t_slice_fnptr = TypeId(630);
+    let t_slice_usize = TypeId(631);
+    let t_raw_slice_fnptr = TypeId(632);
+    let t_raw_slice_usize = TypeId(633);
+    let t_slice_bool = TypeId(634);
+    let t_slice_u8 = TypeId(635);
+    let t_raw_slice_bool = TypeId(636);
+    let t_raw_slice_u8 = TypeId(637);
+    let t_slice_f32 = TypeId(638);
+    let t_raw_slice_f32 = TypeId(639);
+    let t_enum_i16 = TypeId(640);
+    let t_raw_enum_i16 = TypeId(641);
+    let t_enum_u8 = TypeId(642);
+    let t_raw_enum_u8 = TypeId(643);
+    let t_opt_raw_i32 = TypeId(644);
+    let t_raw_opt_raw_i32 = TypeId(645);
+    let t_arr_u8_4 = TypeId(646);
+    let t_arr_usize_2 = TypeId(647);
+    let t_arr_fnptr_2 = TypeId(648);
+    let t_raw_raw_unit = TypeId(649);
+    let t_opt_fnptr = TypeId(650);
+    let t_raw_opt_fnptr = TypeId(651);
+
+    interns.intern_type(int(t_i8, true, 8));
+    interns.intern_type(int(t_u16, false, 16));
+    interns.intern_type(int(t_i16, true, 16));
+    interns.intern_type(int(t_u64, false, 64));
+    interns.intern_type(int(t_u128, false, 128));
+    interns.intern_type(int(t_i128, true, 128));
+    interns.intern_type(descriptor(t_fnptr, TypeKind::FnPtr { sig: t_fn_sig }, 4));
+
+    let v_none = interns.intern_str("None");
+    let v_some = interns.intern_str("Some");
+    let v_neg = interns.intern_str("Neg");
+    let v_pos = interns.intern_str("Pos");
+    let v_zero = interns.intern_str("Zero");
+    let v_one = interns.intern_str("One");
+
+    let mut d_enum_i16 = descriptor(
+        t_enum_i16,
+        TypeKind::Adt {
+            def: def(640),
+            args: vec![],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    variant(v_neg, vec![], -1, Some(0xffff)),
+                    variant(v_pos, vec![], 1, Some(1)),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W16),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        2,
+    );
+    d_enum_i16.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Number {
+        width: IntWidth::W16,
+        signed: true,
+    });
+    interns.intern_type(d_enum_i16);
+
+    let mut d_enum_u8 = descriptor(
+        t_enum_u8,
+        TypeKind::Adt {
+            def: def(642),
+            args: vec![],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    variant(v_zero, vec![], 0, Some(0)),
+                    variant(v_one, vec![], 1, Some(1)),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        1,
+    );
+    d_enum_u8.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Number {
+        width: IntWidth::W8,
+        signed: false,
+    });
+    interns.intern_type(d_enum_u8);
+
+    let mut d_opt_raw = descriptor(
+        t_opt_raw_i32,
+        TypeKind::Adt {
+            def: def(644),
+            args: vec![],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    variant(v_none, vec![], 0, None),
+                    variant(v_some, vec![field(FieldKey::Index(0), RAW_I32)], 1, None),
+                ],
+                tag_layout: EnumTagLayout::Niche(Niche {
+                    untagged_variant: 1,
+                    niche_field: vec![0],
+                    niche_start: 0,
+                    valid_range: (1, u32::MAX as u128),
+                }),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+    );
+    d_opt_raw.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.intern_type(d_opt_raw);
+    interns.types.set_specialized_enum_repr(
+        t_opt_raw_i32,
+        mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+
+    let mut d_opt_fn = descriptor(
+        t_opt_fnptr,
+        TypeKind::Adt {
+            def: def(650),
+            args: vec![],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    variant(v_none, vec![], 0, None),
+                    variant(v_some, vec![field(FieldKey::Index(0), t_fnptr)], 1, None),
+                ],
+                tag_layout: EnumTagLayout::Niche(Niche {
+                    untagged_variant: 1,
+                    niche_field: vec![0],
+                    niche_start: 0,
+                    valid_range: (1, u32::MAX as u128),
+                }),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+    );
+    d_opt_fn.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.intern_type(d_opt_fn);
+    interns.types.set_specialized_enum_repr(
+        t_opt_fnptr,
+        mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+
+    let mk_slice = |id: TypeId, elem: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Slice(elem),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    let mk_arr = |id: TypeId, elem: TypeId, len: u64, elem_sz: u64| {
+        let mut d = descriptor(
+            id,
+            TypeKind::Array {
+                element: elem,
+                length: len,
+            },
+            len * elem_sz,
+        );
+        d.js.is_indirect = true;
+        d
+    };
+    interns.intern_type(mk_slice(t_slice_u32, U32));
+    interns.intern_type(mk_slice(t_slice_i32, I32));
+    interns.intern_type(mk_slice(t_slice_fnptr, t_fnptr));
+    interns.intern_type(mk_slice(t_slice_usize, USIZE));
+    interns.intern_type(mk_slice(t_slice_bool, BOOL));
+    interns.intern_type(mk_slice(t_slice_u8, U8));
+    interns.intern_type(mk_slice(t_slice_f32, F32));
+    interns.intern_type(mk_arr(t_arr_u8_4, U8, 4, 1));
+    interns.intern_type(mk_arr(t_arr_usize_2, USIZE, 2, 4));
+    interns.intern_type(mk_arr(t_arr_fnptr_2, t_fnptr, 2, 4));
+
+    for (id, pt, form) in [
+        (t_raw_u8, U8, PointerForm::Slot),
+        (t_raw_i8, t_i8, PointerForm::Slot),
+        (t_raw_bool, BOOL, PointerForm::Slot),
+        (t_raw_u16, t_u16, PointerForm::Slot),
+        (t_raw_i16, t_i16, PointerForm::Slot),
+        (t_raw_u32, U32, PointerForm::Slot),
+        (t_raw_usize, USIZE, PointerForm::Slot),
+        (t_raw_u64, t_u64, PointerForm::Slot),
+        (t_raw_i64, I64, PointerForm::Slot),
+        (t_raw_u128, t_u128, PointerForm::Slot),
+        (t_raw_i128, t_i128, PointerForm::Slot),
+        (t_raw_char, CHAR, PointerForm::Slot),
+        (t_raw_unit, UNIT, PointerForm::Thin),
+        (t_raw_fnptr, t_fnptr, PointerForm::Slot),
+        (t_raw_raw_i32, RAW_I32, PointerForm::Slot),
+        (t_raw_raw_u32, t_raw_u32, PointerForm::Slot),
+        (t_raw_ref_point, REF_POINT, PointerForm::Slot),
+        (t_raw_raw_point, RAW_POINT, PointerForm::Slot),
+        (t_raw_ref_i32, REF_I32, PointerForm::Slot),
+        (t_raw_slice_u32, t_slice_u32, PointerForm::FatSlice),
+        (t_raw_slice_i32, t_slice_i32, PointerForm::FatSlice),
+        (t_raw_slice_fnptr, t_slice_fnptr, PointerForm::FatSlice),
+        (t_raw_slice_usize, t_slice_usize, PointerForm::FatSlice),
+        (t_raw_slice_bool, t_slice_bool, PointerForm::FatSlice),
+        (t_raw_slice_u8, t_slice_u8, PointerForm::FatSlice),
+        (t_raw_slice_f32, t_slice_f32, PointerForm::FatSlice),
+        (t_raw_enum_i16, t_enum_i16, PointerForm::Slot),
+        (t_raw_enum_u8, t_enum_u8, PointerForm::Slot),
+        (t_raw_opt_raw_i32, t_opt_raw_i32, PointerForm::Slot),
+        (t_raw_raw_unit, t_raw_unit, PointerForm::Slot),
+        (t_raw_opt_fnptr, t_opt_fnptr, PointerForm::Slot),
+    ] {
+        interns.intern_type(pointer(id, pt, form, true));
+    }
+
+    let mut next_item = 100u64;
+    let mut emit_cast_fn = |name: &str, kind: CastKind, from: TypeId, to: TypeId| -> String {
+        next_item += 1;
+        let mut b = FuncBuilder::new(item(next_item), signature(vec![from], to));
+        let p = b.param(from, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Cast {
+                kind,
+                v: p,
+                from,
+                to,
+            },
+            to,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let func = b.finish();
+        let plan = plan_of(&func, &[(0, "p")]);
+        let body = body_of(fn_body_kind(), func.sig.clone());
+        lower(&interns, name, &[], &body, &func, &plan, straight(&func))
+    };
+
+    let mut js_defs = String::new();
+    for (name, kind, from, to) in [
+        ("u16_to_i16", CastKind::PtrToPtr, t_raw_u16, t_raw_i16),
+        ("i16_to_u16", CastKind::PtrToPtr, t_raw_i16, t_raw_u16),
+        ("u32_to_i32", CastKind::PtrToPtr, t_raw_u32, RAW_I32),
+        ("i32_to_u32", CastKind::PtrToPtr, RAW_I32, t_raw_u32),
+        ("u64_to_i64", CastKind::PtrToPtr, t_raw_u64, t_raw_i64),
+        ("i64_to_u64", CastKind::PtrToPtr, t_raw_i64, t_raw_u64),
+        ("u128_to_i128", CastKind::PtrToPtr, t_raw_u128, t_raw_i128),
+        ("i128_to_u128", CastKind::PtrToPtr, t_raw_i128, t_raw_u128),
+        ("u8_to_i8", CastKind::PtrToPtr, t_raw_u8, t_raw_i8),
+        ("char_to_i32", CastKind::PtrToPtr, t_raw_char, RAW_I32),
+        (
+            "enum_i16_to_u16",
+            CastKind::PtrToPtr,
+            t_raw_enum_i16,
+            t_raw_u16,
+        ),
+        (
+            "u16_to_enum_i16",
+            CastKind::PtrToPtr,
+            t_raw_u16,
+            t_raw_enum_i16,
+        ),
+        ("bool_to_u8", CastKind::PtrToPtr, t_raw_bool, t_raw_u8),
+        ("u8_to_bool", CastKind::PtrToPtr, t_raw_u8, t_raw_bool),
+        ("i8_to_bool", CastKind::PtrToPtr, t_raw_i8, t_raw_bool),
+        ("bool_to_i8", CastKind::PtrToPtr, t_raw_bool, t_raw_i8),
+        (
+            "bool_to_enum_u8",
+            CastKind::PtrToPtr,
+            t_raw_bool,
+            t_raw_enum_u8,
+        ),
+        (
+            "enum_u8_to_bool",
+            CastKind::PtrToPtr,
+            t_raw_enum_u8,
+            t_raw_bool,
+        ),
+        ("fn_to_usize", CastKind::PtrToPtr, t_raw_fnptr, t_raw_usize),
+        ("usize_to_fn", CastKind::PtrToPtr, t_raw_usize, t_raw_fnptr),
+        (
+            "raw_i32_to_usize",
+            CastKind::PtrToPtr,
+            t_raw_raw_i32,
+            t_raw_usize,
+        ),
+        (
+            "usize_to_raw_i32",
+            CastKind::PtrToPtr,
+            t_raw_usize,
+            t_raw_raw_i32,
+        ),
+        (
+            "ref_point_to_usize",
+            CastKind::PtrToPtr,
+            t_raw_ref_point,
+            t_raw_usize,
+        ),
+        (
+            "usize_to_ref_point",
+            CastKind::PtrToPtr,
+            t_raw_usize,
+            t_raw_ref_point,
+        ),
+        (
+            "ref_i32_to_usize",
+            CastKind::PtrToPtr,
+            t_raw_ref_i32,
+            t_raw_usize,
+        ),
+        (
+            "ref_point_to_raw_point",
+            CastKind::PtrToPtr,
+            t_raw_ref_point,
+            t_raw_raw_point,
+        ),
+        (
+            "raw_point_to_ref_point",
+            CastKind::PtrToPtr,
+            t_raw_raw_point,
+            t_raw_ref_point,
+        ),
+        (
+            "ref_point_to_raw_unit",
+            CastKind::PtrToPtr,
+            t_raw_ref_point,
+            t_raw_raw_unit,
+        ),
+        (
+            "nested_u32_to_i32",
+            CastKind::PtrToPtr,
+            t_raw_raw_u32,
+            t_raw_raw_i32,
+        ),
+        (
+            "slice_u32_to_i32",
+            CastKind::PtrToPtr,
+            t_raw_slice_u32,
+            t_raw_slice_i32,
+        ),
+        (
+            "slice_fn_to_usize",
+            CastKind::PtrToPtr,
+            t_raw_slice_fnptr,
+            t_raw_slice_usize,
+        ),
+        (
+            "slice_usize_to_fn",
+            CastKind::PtrToPtr,
+            t_raw_slice_usize,
+            t_raw_slice_fnptr,
+        ),
+        (
+            "slice_bool_to_u8",
+            CastKind::PtrToPtr,
+            t_raw_slice_bool,
+            t_raw_slice_u8,
+        ),
+        (
+            "slice_u8_to_bool",
+            CastKind::PtrToPtr,
+            t_raw_slice_u8,
+            t_raw_slice_bool,
+        ),
+        (
+            "slice_f32_to_u32",
+            CastKind::PtrToPtr,
+            t_raw_slice_f32,
+            t_raw_slice_u32,
+        ),
+        (
+            "opt_raw_to_raw",
+            CastKind::PtrToPtr,
+            t_raw_opt_raw_i32,
+            t_raw_raw_i32,
+        ),
+        (
+            "raw_to_opt_raw",
+            CastKind::PtrToPtr,
+            t_raw_raw_i32,
+            t_raw_opt_raw_i32,
+        ),
+        (
+            "opt_fn_to_usize",
+            CastKind::PtrToPtr,
+            t_raw_opt_fnptr,
+            t_raw_usize,
+        ),
+        (
+            "usize_to_opt_fn",
+            CastKind::PtrToPtr,
+            t_raw_usize,
+            t_raw_opt_fnptr,
+        ),
+        ("tm_usize_to_fn", CastKind::Transmute, USIZE, t_fnptr),
+        ("tm_isize_to_fn", CastKind::Transmute, ISIZE, t_fnptr),
+        ("tm_fn_to_usize", CastKind::Transmute, t_fnptr, USIZE),
+        (
+            "tm_unit_ptr_to_fn",
+            CastKind::Transmute,
+            t_raw_unit,
+            t_fnptr,
+        ),
+        ("tm_bytes4_to_fn", CastKind::Transmute, t_arr_u8_4, t_fnptr),
+        (
+            "tm_arr_usize_to_fn",
+            CastKind::Transmute,
+            t_arr_usize_2,
+            t_arr_fnptr_2,
+        ),
+    ] {
+        js_defs.push_str(&emit_cast_fn(name, kind, from, to));
+    }
+
+    // Also test `RCallee::Indirect` with `has_int_to_ptr = true` vs `false`.
+    let build_indirect_call = |item_id: u64, has_int_to_ptr: bool, fn_name: &str| -> String {
+        let mut b = FuncBuilder::new(item(item_id), signature(vec![t_fnptr, I32], I32));
+        let f = b.param(t_fnptr, NO_ORIGIN);
+        let x = b.param(I32, NO_ORIGIN);
+        let res = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: f,
+                    signature: t_fnptr,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(res)));
+        let func = b.finish();
+        let plan = plan_of(&func, &[(0, "f"), (1, "x")]);
+        let body = body_of(fn_body_kind(), func.sig.clone());
+        let opts = Opts::default();
+        let js_name = JsName::new(fn_name.to_owned());
+        let sum = summary(&[]);
+        let input = LowerInput {
+            name: &js_name,
+            summary: &sum,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: super::host::EMPTY_ITEMS,
+            drop_glue: super::host::EMPTY_DROP_GLUE,
+            vtables: &super::unsize::EMPTY_VTABLES,
+            phase: crate::lower::LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: None,
+            nested_clone: crate::lower::NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let out = function::lower_with_pass_plans(
+            &input,
+            &func,
+            &plan,
+            straight(&func),
+            crate::lower::LowerPassPlans {
+                has_int_to_ptr,
+                ..crate::lower::LowerPassPlans::default()
+            },
+        )
+        .expect("lower indirect call");
+        jsast::stmt_to_string(&out.decl)
+    };
+    let indirect_with_i2p = build_indirect_call(901, true, "call_indirect_i2p");
+    let indirect_no_i2p = build_indirect_call(902, false, "call_indirect_clean");
+    assert!(
+        indirect_with_i2p.contains("__rt.resolve_addr(f, 1)(x)"),
+        "expected resolve_addr guard when has_int_to_ptr=true:\n{indirect_with_i2p}"
+    );
+    assert!(
+        !indirect_no_i2p.contains("resolve_addr"),
+        "must not emit resolve_addr on indirect call when has_int_to_ptr=false:\n{indirect_no_i2p}"
+    );
+    js_defs.push_str(&indirect_with_i2p);
+
+    let script = format!(
+        "{shim}\n{js_defs}\n{driver}",
+        shim = crate::runtime_shim::SHIM,
+        driver = r#"
+const assertEq = (a, b, msg) => {
+  if (a !== b) throw new Error(`${msg}: expected ${String(b)} (${typeof b}), got ${String(a)} (${typeof a})`);
+};
+
+// 1. Integer signedness (u16/i16, u32/i32, u64/i64, u128/i128, u8/i8, char/i32, #[repr(i16)] enum).
+{
+  const b16 = __rt.box(0xffff);
+  const p = u16_to_i16(b16);
+  assertEq(p.$b[p.$o], -1, 'u16::MAX -> i16');
+  p.$b[p.$o] = -2;
+  assertEq(b16.$b[0], 0xfffe, 'write i16(-2) -> u16');
+  const back = i16_to_u16(p);
+  assertEq(back.$b, b16.$b, 'u16->i16->u16 unwrap');
+
+  const s16 = __rt.box(-1);
+  const pu16 = i16_to_u16(s16);
+  assertEq(pu16.$b[pu16.$o], 65535, 'i16(-1) -> u16');
+  pu16.$b[pu16.$o] = 65530;
+  assertEq(s16.$b[0], -6, 'write u16 -> i16');
+
+  const b32 = __rt.box(0xffffffff);
+  const pi32 = u32_to_i32(b32);
+  assertEq(pi32.$b[pi32.$o], -1, 'u32::MAX -> i32');
+  pi32.$b[pi32.$o] = -7;
+  assertEq(b32.$b[0], 0xfffffff9, 'write i32 -> u32');
+
+  const ch = __rt.box(0xffffffff);
+  assertEq(char_to_i32(ch).$b[0], -1, 'char -> i32');
+
+  const e16 = __rt.box(-1);
+  assertEq(enum_i16_to_u16(e16).$b[0], 65535, '#[repr(i16)] -> u16');
+  const u16e = __rt.box(65535);
+  assertEq(u16_to_enum_i16(u16e).$b[0], -1, 'u16 -> #[repr(i16)]');
+
+  const b64 = __rt.box(18446744073709551615n);
+  const pi64 = u64_to_i64(b64);
+  assertEq(pi64.$b[pi64.$o], -1n, 'u64::MAX -> i64');
+  pi64.$b[pi64.$o] = -5n;
+  assertEq(b64.$b[0], 18446744073709551611n, 'write i64 -> u64');
+
+  const s64 = __rt.box(-1n);
+  assertEq(i64_to_u64(s64).$b[0], 18446744073709551615n, 'i64(-1n) -> u64');
+
+  const max128 = (1n << 128n) - 1n;
+  const b128 = __rt.box(max128);
+  const pi128 = u128_to_i128(b128);
+  assertEq(pi128.$b[pi128.$o], -1n, 'u128::MAX -> i128');
+  pi128.$b[pi128.$o] = -3n;
+  assertEq(b128.$b[0], max128 - 2n, 'write i128 -> u128');
+  assertEq(i128_to_u128(__rt.box(-1n)).$b[0], max128, 'i128(-1n) -> u128');
+
+  const fldObj = { a: 255 };
+  const p8 = u8_to_i8({ $b: fldObj, $o: 'a' });
+  assertEq(p8.$b[p8.$o], -1, 'field u8 -> i8');
+  p8.$b[p8.$o] = -2;
+  assertEq(fldObj.a, 254, 'field write i8 -> u8');
+}
+
+// 2. bool <-> u8 and 1-byte #[repr(u8)] enum.
+{
+  const bb = __rt.box(true);
+  const pb = bool_to_u8(bb);
+  assertEq(pb.$b[pb.$o], 1, 'true -> u8');
+  pb.$b[pb.$o] = 0;
+  assertEq(bb.$b[0], false, 'write 0 -> bool');
+
+  const bu = __rt.box(1);
+  const pbool = u8_to_bool(bu);
+  assertEq(pbool.$b[pbool.$o], true, '1u8 -> bool');
+  pbool.$b[pbool.$o] = false;
+  assertEq(bu.$b[0], 0, 'write false -> u8');
+
+  const be = __rt.box(true);
+  assertEq(bool_to_enum_u8(be).$b[0], 1, 'bool -> #[repr(u8)]');
+  const eb = __rt.box(1);
+  assertEq(enum_u8_to_bool(eb).$b[0], true, '#[repr(u8)] -> bool');
+}
+
+// 3. FnPtr <-> usize (PtrToPtr & Transmute & Indirect call).
+{
+  function inc10(x) { return x + 10; }
+  function mul3(x) { return x * 3; }
+
+  const fSlot = __rt.box(inc10);
+  const fAsUsize = fn_to_usize(fSlot);
+  const a1 = fAsUsize.$b[fAsUsize.$o];
+  assertEq(typeof a1, 'number', 'FnPtr read via *const usize must be number');
+  assertEq(a1, __rt.addr(inc10, 1) >>> 0, 'FnPtr read via *const usize matches addr');
+
+  // Read back through *const FnPtr.
+  const aSlot = __rt.box(a1);
+  const aAsFn = usize_to_fn(aSlot);
+  const recovered = aAsFn.$b[aAsFn.$o];
+  assertEq(recovered, inc10, 'usize read via *const FnPtr must recover JS function');
+  assertEq(recovered(32), 42, 'recovered FnPtr call');
+
+  // Write through *mut usize into FnPtr slot.
+  const aMul3 = __rt.addr(mul3, 1) >>> 0;
+  fAsUsize.$b[fAsUsize.$o] = aMul3;
+  assertEq(fSlot.$b[0], mul3, 'write exposed fn addr via *mut usize updates FnPtr slot');
+  assertEq(fSlot.$b[0](7), 21, 'updated FnPtr call');
+
+  // Write FnPtr through *mut FnPtr into usize slot.
+  aAsFn.$b[aAsFn.$o] = mul3;
+  assertEq(aSlot.$b[0], aMul3, 'write FnPtr via *mut FnPtr stores numeric addr');
+
+  // Direct transmutes & indirect call resolution.
+  const tmAddr = tm_fn_to_usize(inc10);
+  assertEq(tmAddr, a1, 'transmute fn->usize matches addr');
+  const tmFn = tm_usize_to_fn(tmAddr);
+  assertEq(tmFn, inc10, 'transmute usize->fn resolves');
+  assertEq(tmFn(5), 15, 'transmute usize->fn call');
+  assertEq(tm_isize_to_fn(tmAddr | 0), inc10, 'transmute isize->fn resolves');
+  assertEq(tm_unit_ptr_to_fn(tmAddr), inc10, 'transmute *const ()(num)->fn resolves');
+  assertEq(tm_unit_ptr_to_fn(inc10), inc10, 'transmute *const ()(fn)->fn passes through');
+  const bytes4 = [a1 & 255, (a1 >>> 8) & 255, (a1 >>> 16) & 255, (a1 >>> 24) & 255];
+  assertEq(tm_bytes4_to_fn(bytes4), inc10, 'transmute [u8; 4]->fn resolves');
+  const fnArr = tm_arr_usize_to_fn([a1, aMul3]);
+  assertEq(fnArr[0], inc10, '[usize; 2]->[fn; 2] elem 0');
+  assertEq(fnArr[1], mul3, '[usize; 2]->[fn; 2] elem 1');
+  assertEq(call_indirect_i2p(a1, 11), 21, 'RCallee::Indirect resolves numeric fn addr');
+  assertEq(call_indirect_i2p(mul3, 9), 27, 'RCallee::Indirect calls JS function directly');
+}
+
+// 4. Thin RawPointer / Reference <-> usize, &Point <-> *const Point, nested *const *const u32 -> *const *const i32.
+{
+  const x = __rt.box(42);
+  const y = __rt.box(99);
+  const pBox = __rt.box(x);
+  const pAsU = raw_i32_to_usize(pBox);
+  const ax = __rt.addr(x, 4) >>> 0;
+  const ay = __rt.addr(y, 4) >>> 0;
+  assertEq(pAsU.$b[pAsU.$o], ax, '*const i32 read via *const usize');
+  pAsU.$b[pAsU.$o] = ay;
+  assertEq(pBox.$b[0].$b[pBox.$b[0].$o], 99, 'write ay via *mut usize updates *const i32');
+  assertEq(x.$b[0], 42, 'aliasing x must NOT be overwritten');
+
+  const aBox = __rt.box(ax);
+  const uAsP = usize_to_raw_i32(aBox);
+  const loadedP = uAsP.$b[uAsP.$o];
+  assertEq(loadedP.$b[loadedP.$o], 42, 'usize read via *const *const i32 derefs to 42');
+  uAsP.$b[uAsP.$o] = y;
+  assertEq(aBox.$b[0], ay, 'write *const i32 via *mut *const i32 stores numeric addr');
+
+  // Indirect aggregate reference &Point <-> usize and *const Point.
+  const pt = { x: 10, y: 20 };
+  const refBox = __rt.box(pt);
+  const refAsU = ref_point_to_usize(refBox);
+  const apt = __rt.addr(__rt.box(pt), 8) >>> 0;
+  assertEq(refAsU.$b[refAsU.$o], apt, '&Point read via *const usize yields numeric addr');
+
+  const ptAddrBox = __rt.box(apt);
+  const uAsRefPt = usize_to_ref_point(ptAddrBox);
+  assertEq(uAsRefPt.$b[uAsRefPt.$o], pt, 'usize read via *const &Point recovers bare Point object');
+
+  const refAsRaw = ref_point_to_raw_point(refBox);
+  const rawPt = refAsRaw.$b[refAsRaw.$o];
+  assertEq(rawPt.$b[rawPt.$o], pt, '*const &Point -> *const *const Point boxes to slot');
+  const rawBox = __rt.box(rawPt);
+  const rawAsRef = raw_point_to_ref_point(rawBox);
+  assertEq(rawAsRef.$b[rawAsRef.$o], pt, '*const *const Point -> *const &Point unboxes to bare Point');
+
+  // Direct slot ref &i32 -> usize.
+  const ri32Box = __rt.box(x);
+  assertEq(ref_i32_to_usize(ri32Box).$b[0], ax, '&i32 read via *const usize');
+
+  // Nested *const (*const u32) -> *const (*const i32).
+  const u32Val = __rt.box(0xffffffff);
+  const ptrToU32 = __rt.box(u32Val);
+  const ptrToI32 = nested_u32_to_i32(ptrToU32);
+  const innerI32 = ptrToI32.$b[ptrToI32.$o];
+  assertEq(innerI32.$b[innerI32.$o], -1, 'nested *const *const u32 -> *const *const i32 derefs to -1');
+}
+
+// 5. Fat slices: [u32]->[i32], [fn]->[usize]->[fn], [bool]<->[u8], [f32]->[u32].
+{
+  const sU32 = { $b: new Uint32Array([0xffffffff, 7]), $o: 0, $l: 2 };
+  const sI32 = slice_u32_to_i32(sU32);
+  assertEq(sI32.$l, 2, 'slice [u32]->[i32] len');
+  assertEq(sI32.$b[0], -1, 'slice [u32]->[i32] elem 0');
+  sI32.$b[1] = -3;
+  assertEq(sU32.$b[1], 0xfffffffd, 'slice [u32]->[i32] write');
+
+  function f1(x) { return x + 1; }
+  function f2(x) { return x + 2; }
+  const sFn = { $b: [f1, f2], $o: 0, $l: 2 };
+  const sUs = slice_fn_to_usize(sFn);
+  assertEq(sUs.$l, 2, 'slice [fn]->[usize] len');
+  assertEq(sUs.$b[0], __rt.addr(f1, 1) >>> 0, 'slice [fn]->[usize] elem 0');
+  const sFn2 = slice_usize_to_fn({ $b: [sUs.$b[0], sUs.$b[1]], $o: 0, $l: 2 });
+  assertEq(sFn2.$l, 2, 'slice [usize]->[fn] len');
+  assertEq(sFn2.$b[1](40), 42, 'slice [usize]->[fn] elem 1 call');
+
+  const sBool = { $b: [true, false], $o: 0, $l: 2 };
+  const sByte = slice_bool_to_u8(sBool);
+  assertEq(sByte.$l, 2, 'slice [bool]->[u8] len');
+  assertEq(sByte.$b[0], 1, 'slice [bool]->[u8] elem 0');
+  assertEq(sByte.$b[1], 0, 'slice [bool]->[u8] elem 1');
+  const sBool2 = slice_u8_to_bool({ $b: new Uint8Array([0, 1]), $o: 0, $l: 2 });
+  assertEq(sBool2.$l, 2, 'slice [u8]->[bool] len');
+  assertEq(sBool2.$b[0], false, 'slice [u8]->[bool] elem 0');
+  assertEq(sBool2.$b[1], true, 'slice [u8]->[bool] elem 1');
+
+  const sF32 = { $b: new Float32Array([1.0, -2.0]), $o: 0, $l: 2 };
+  const sBits = slice_f32_to_u32(sF32);
+  assertEq(sBits.$l, 2, 'slice [f32]->[u32] len');
+  assertEq(sBits.$b[0], 0x3f800000, 'slice [f32]->[u32] 1.0 bits');
+  assertEq(sBits.$b[1], 0xc0000000, 'slice [f32]->[u32] -2.0 bits');
+}
+
+// 6. NullNiche Option<*const i32> <-> *const i32, Option<fn()> <-> usize, &Point -> *const (), i8 -> bool -> u8.
+{
+  const live = __rt.box(77);
+  const optNone = __rt.box(null);
+  assertEq(opt_raw_to_raw(optNone).$b[0], 0, 'Option::None -> *const i32 (0)');
+  const optSome = __rt.box(live);
+  assertEq(opt_raw_to_raw(optSome).$b[0], live, 'Option::Some(p) -> *const i32 preserves slot');
+  const rawNull = __rt.box(0);
+  assertEq(raw_to_opt_raw(rawNull).$b[0], null, '*const i32(0) -> Option::None (null)');
+  const rawLive = __rt.box(live);
+  assertEq(raw_to_opt_raw(rawLive).$b[0], live, '*const i32(p) -> Option::Some preserves slot');
+
+  function fnOpt(x) { return x + 99; }
+  const optFnNone = __rt.box(null);
+  assertEq(opt_fn_to_usize(optFnNone).$b[0], 0, 'Option<fn()>::None -> usize (0)');
+  const optFnSome = __rt.box(fnOpt);
+  const optFnAddr = opt_fn_to_usize(optFnSome).$b[0];
+  assertEq(optFnAddr, __rt.addr(fnOpt, 1) >>> 0, 'Option<fn()>::Some -> usize');
+  assertEq(usize_to_opt_fn(__rt.box(0)).$b[0], null, 'usize(0) -> Option<fn()>::None');
+  assertEq(usize_to_opt_fn(__rt.box(optFnAddr)).$b[0](1), 100, 'usize(addr) -> Option<fn()>::Some calls fn');
+
+  const pt = { x: 5, y: 6 };
+  const refPtBox = __rt.box(pt);
+  const rawUnit = ref_point_to_raw_unit(refPtBox).$b[0];
+  assertEq(rawUnit, pt, '&Point -> *const () produces canonical erased pointer');
+  const restoredPt = __rt.thin(rawUnit, 8);
+  assertEq(restoredPt.$b[restoredPt.$o], pt, 'erased *const () restores to *const Point via __rt.thin');
+
+  const negI8 = __rt.box(-1);
+  const viaBool = bool_to_u8(i8_to_bool(negI8));
+  assertEq(viaBool.$b[0], 1, 'i8(-1) -> bool -> u8 does not unwrap negative i8');
+  assertEq(bool_to_i8(__rt.box(true)).$b[0], 1, 'bool(true) -> i8');
+}
+
+console.log('ALL_OK');
+"#
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("run node");
+    assert!(
+        out.status.success(),
+        "node test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ALL_OK");
 }
 
 mod invoke;

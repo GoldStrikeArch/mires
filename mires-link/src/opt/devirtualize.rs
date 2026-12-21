@@ -16,14 +16,13 @@
 //!   making the last arm unconditional in closed worlds (`complete == true`) and retaining the
 //!   original virtual/dynamic dispatch in `default` when open (`complete == false`).
 //!
-//! Every CHA/PIC rewrite records [`Witness::VtablePicGuard`] entries verified against `Body::Vtable`
+//! Every CHA/PIC rewrite records [`VtablePicGuard`] entries verified against `Body::Vtable`
 //! when `MIRES_WITNESS_CHECK` is active, and applies transactionally via [`try_rewrite_func`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
@@ -38,10 +37,11 @@ use crate::jir::semantic::{
 };
 use crate::jir::types::{AdtKind, TypeKind, TypeTable};
 use crate::lower::js::unsize::VtableIndex;
+use crate::ptr_key::{InternsKey, TypeTableKey};
 
 use super::cfg::{Cfg, DefUse};
-use super::tx::{try_rewrite_func, TxOutcome};
-use super::witness::{self, Witness};
+use super::tx::{try_rewrite_func, Evidence, TxOutcome};
+use super::witness::VtablePicGuard;
 
 /// Maximum number of distinct live vtables emitted as guarded PIC arms at one call/drop site.
 pub(crate) const MAX_PIC_TARGETS: usize = 4;
@@ -73,7 +73,7 @@ pub struct DevirtStats {
     pub applied: u32,
     /// The functions that changed.
     pub items: BTreeSet<JsName>,
-    /// Number of [`Witness::VtablePicGuard`] entries recorded across candidate rewrites.
+    /// Number of [`VtablePicGuard`] entries recorded across candidate rewrites.
     pub witnesses_recorded: u32,
     /// Number of candidate callers rolled back by witness failure.
     pub witnesses_failed: u32,
@@ -98,16 +98,6 @@ enum ReceiverRewrite {
     DerefDyn { fat: ValueId, dyn_ty: TypeId },
 }
 
-/// Opaque pointer-backed key identifying one shared `Interns` universe.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct InternsKey(usize);
-
-impl InternsKey {
-    fn of(interns: &Interns) -> Self {
-        Self(std::ptr::from_ref(interns) as usize)
-    }
-}
-
 /// One grouped dispatch arm in a virtual-call SSA PIC.
 struct PicVirtualArm<N> {
     vtables: Vec<N>,
@@ -130,12 +120,12 @@ enum DevirtRewrite<N> {
         item: ItemId,
         target: N,
         receiver: ReceiverRewrite,
-        witnesses: Vec<Witness>,
+        witnesses: Vec<VtablePicGuard>,
     },
     NoopDynamicDrop {
         block: RBlockId,
         op: usize,
-        witnesses: Vec<Witness>,
+        witnesses: Vec<VtablePicGuard>,
     },
     DirectDynamicDrop {
         block: RBlockId,
@@ -144,7 +134,7 @@ enum DevirtRewrite<N> {
         dyn_ty: TypeId,
         item: ItemId,
         target: N,
-        witnesses: Vec<Witness>,
+        witnesses: Vec<VtablePicGuard>,
     },
     PicVirtual {
         block: RBlockId,
@@ -154,7 +144,7 @@ enum DevirtRewrite<N> {
         bool_ty: TypeId,
         arms: Vec<PicVirtualArm<N>>,
         exhaustive: bool,
-        witnesses: Vec<Witness>,
+        witnesses: Vec<VtablePicGuard>,
     },
     PicDynamicDrop {
         block: RBlockId,
@@ -164,7 +154,7 @@ enum DevirtRewrite<N> {
         bool_ty: TypeId,
         arms: Vec<PicDropArm<N>>,
         exhaustive: bool,
-        witnesses: Vec<Witness>,
+        witnesses: Vec<VtablePicGuard>,
     },
 }
 
@@ -266,7 +256,7 @@ impl<N> DevirtRewrite<N> {
         }
     }
 
-    fn witnesses(&self) -> &[Witness] {
+    fn witnesses(&self) -> &[VtablePicGuard] {
         match self {
             Self::DirectCall { witnesses, .. }
             | Self::NoopDynamicDrop { witnesses, .. }
@@ -557,13 +547,13 @@ fn record_cha_vtable(
 /// a `TypeId` and its `TypeWalk::ThroughPointers` closure have been traversed in a `TypeTable`,
 /// re-visiting it cannot discover any new `dyn` principal or missing descriptor.
 #[derive(Default)]
-struct ChaDisqualifyMemo {
-    visited_by_table: HashMap<TypeTableKey, HashSet<TypeId>>,
+struct ChaDisqualifyMemo<'a> {
+    visited_by_table: HashMap<TypeTableKey<'a>, HashSet<TypeId>>,
     stack: Vec<TypeId>,
 }
 
-impl ChaDisqualifyMemo {
-    fn table_visited(&mut self, types: &TypeTable) -> (&mut HashSet<TypeId>, &mut Vec<TypeId>) {
+impl<'a> ChaDisqualifyMemo<'a> {
+    fn table_visited(&mut self, types: &'a TypeTable) -> (&mut HashSet<TypeId>, &mut Vec<TypeId>) {
         (
             self.visited_by_table
                 .entry(TypeTableKey::of(types))
@@ -575,7 +565,7 @@ impl ChaDisqualifyMemo {
     fn disqualify_dyn_principals(
         &mut self,
         ty: TypeId,
-        types: &TypeTable,
+        types: &'a TypeTable,
         disqualified: &mut BTreeSet<DefinitionId>,
     ) -> bool {
         let (visited, stack) = self.table_visited(types);
@@ -972,14 +962,14 @@ fn const_tree_dyn_vtables_all_live(
     true
 }
 
-fn scan_live_item_for_cha<S>(
+fn scan_live_item_for_cha<'a, S>(
     name: &JsName,
-    item: &LinkItem,
-    items: &BTreeMap<JsName, LinkItem>,
+    item: &'a LinkItem,
+    items: &'a BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     vtables: &mut BTreeMap<DefinitionId, ChaVtableSet>,
     disqualified: &mut BTreeSet<DefinitionId>,
-    memo: &mut ChaDisqualifyMemo,
+    memo: &mut ChaDisqualifyMemo<'a>,
 ) -> bool {
     match item.kind {
         ItemKind::Vtable => {
@@ -1088,14 +1078,14 @@ fn is_js_boundary_item(item: &LinkItem) -> bool {
         })
 }
 
-fn scan_func_for_cha(
+fn scan_func_for_cha<'a>(
     item: &LinkItem,
     func: &Func,
-    interns: &Interns,
+    interns: &'a Interns,
     live: &BTreeSet<JsName>,
-    items: &BTreeMap<JsName, LinkItem>,
+    items: &'a BTreeMap<JsName, LinkItem>,
     disqualified: &mut BTreeSet<DefinitionId>,
-    memo: &mut ChaDisqualifyMemo,
+    memo: &mut ChaDisqualifyMemo<'a>,
 ) -> bool {
     let types = &interns.types;
     let (visited, stack) = memo.table_visited(types);
@@ -1515,162 +1505,167 @@ pub(crate) fn run_with_world_and_config<S>(
         return stats;
     }
 
-    // 1. Plan rewrites in parallel over candidate callers, preserving exact `BTreeMap` order.
-    let planned_by_caller: Vec<(JsName, InternsKey, Vec<PlannedRewrite>)> =
-        crate::par::map(&candidates, |&(name, func, caller_interns)| {
-            let rewrites = plan(func, caller_interns, funcs, items, vtables, world, config);
-            (!rewrites.is_empty()).then(|| (name.clone(), InternsKey::of(caller_interns), rewrites))
-        })
-        .into_iter()
-        .flatten()
-        .collect();
-    if planned_by_caller.is_empty() {
-        return stats;
-    }
-
-    // 2. Resolve any cross-crate target/vtable symbol names sequentially in canonical caller order
-    //    by cloning each affected `Interns` universe once and appending missing strings.
-    let mut pending_interns: BTreeMap<InternsKey, Interns> = BTreeMap::new();
-    let mut resolved_by_caller: Vec<(JsName, InternsKey, bool, Vec<ResolvedRewrite>)> =
-        Vec::with_capacity(planned_by_caller.len());
-    for (name, universe_key, planned) in planned_by_caller {
-        let mut needed_intern = false;
-        let mut resolved = Vec::with_capacity(planned.len());
-        for rewrite in planned {
-            resolved.push(rewrite.map_syms(|sym| match sym {
-                TargetName::Existing(id) => id,
-                TargetName::Intern(target) => {
-                    needed_intern = true;
-                    let owned = pending_interns.entry(universe_key).or_insert_with(|| {
-                        items
-                            .get(&name)
-                            .and_then(|item| item.jir.interns())
-                            .expect("planned caller carries interns")
-                            .clone()
-                    });
-                    owned.intern_str(&target)
-                }
-            }));
+    // 1–4a. Plan, resolve cross-crate symbols, apply/verify in parallel, and identify which
+    //       `items` positions need updated `Arc<Interns>` handles — all while `items` stays
+    //       immutably borrowed so every `InternsKey<'_>` is dropped before `items` is mutated.
+    let (committed_funcs, universe_updates) = {
+        let planned_by_caller: Vec<(JsName, InternsKey<'_>, Vec<PlannedRewrite>)> =
+            crate::par::map(&candidates, |&(name, func, caller_interns)| {
+                let rewrites = plan(func, caller_interns, funcs, items, vtables, world, config);
+                (!rewrites.is_empty())
+                    .then(|| (name.clone(), InternsKey::of(caller_interns), rewrites))
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+        if planned_by_caller.is_empty() {
+            return stats;
         }
-        resolved_by_caller.push((name, universe_key, needed_intern, resolved));
-    }
 
-    // 3. Apply, verify, and witness-check each caller transactionally in parallel.
-    let check_witnesses = witness::enabled();
-    enum CallerOutcome<S> {
-        Skipped,
-        WitnessFailed {
-            witnesses_recorded: u32,
-        },
-        Committed {
-            name: JsName,
-            universe_key: InternsKey,
-            needed_intern: bool,
-            rewritten: Box<VerifiedFunc<S>>,
-            applied_count: u32,
-            witnesses_recorded: u32,
-        },
-    }
-    let applied: Vec<CallerOutcome<S>> = crate::par::map(
-        &resolved_by_caller,
-        |(name, universe_key, needed_intern, rewrites)| {
-            let Some(func) = funcs.get(name).and_then(|r| r.as_ref().ok()) else {
-                return CallerOutcome::Skipped;
-            };
-            let Some(table) = items
-                .get(name)
-                .and_then(|item| item.jir.interns())
-                .map(|interns| &interns.types)
-            else {
-                return CallerOutcome::Skipped;
-            };
-            let caller_witnesses: Vec<Witness> = rewrites
-                .iter()
-                .flat_map(|rw| rw.witnesses().iter().cloned())
-                .collect();
-            let witnesses_recorded = caller_witnesses.len() as u32;
-            let mut witness_failed = false;
-            match try_rewrite_func::<_, S>(
-                func,
-                table,
-                |rewritten| apply_rewrites(rewritten, rewrites),
-                |_, _| {
-                    if !check_witnesses || caller_witnesses.is_empty() {
-                        return true;
+        // 2. Resolve any cross-crate target/vtable symbol names sequentially in canonical caller
+        //    order by cloning each affected `Interns` universe once and appending missing strings.
+        let mut pending_interns: BTreeMap<InternsKey<'_>, Interns> = BTreeMap::new();
+        let mut resolved_by_caller: Vec<(JsName, InternsKey<'_>, bool, Vec<ResolvedRewrite>)> =
+            Vec::with_capacity(planned_by_caller.len());
+        for (name, universe_key, planned) in planned_by_caller {
+            let mut needed_intern = false;
+            let mut resolved = Vec::with_capacity(planned.len());
+            for rewrite in planned {
+                resolved.push(rewrite.map_syms(|sym| match sym {
+                    TargetName::Existing(id) => id,
+                    TargetName::Intern(target) => {
+                        needed_intern = true;
+                        let owned = pending_interns.entry(universe_key).or_insert_with(|| {
+                            items
+                                .get(&name)
+                                .and_then(|item| item.jir.interns())
+                                .expect("planned caller carries interns")
+                                .clone()
+                        });
+                        owned.intern_str(&target)
                     }
-                    match witness::check_vtable_pic_witnesses(&caller_witnesses, items) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            if witness::strict_zero_failures() {
-                                eprintln!("[witness] devirt failure ({}): {err}", name.as_str());
-                            }
-                            witness_failed = true;
-                            false
-                        }
-                    }
-                },
-            ) {
-                TxOutcome::Unchanged => CallerOutcome::Skipped,
-                TxOutcome::RolledBack(_) => {
-                    if witness_failed {
+                }));
+            }
+            resolved_by_caller.push((name, universe_key, needed_intern, resolved));
+        }
+
+        // 3. Apply, verify, and witness-check each caller transactionally in parallel.
+        enum CallerOutcome<'a, S> {
+            Skipped,
+            WitnessFailed {
+                witnesses_recorded: u32,
+            },
+            Committed {
+                name: JsName,
+                universe_key: InternsKey<'a>,
+                needed_intern: bool,
+                rewritten: Box<VerifiedFunc<S>>,
+                applied_count: u32,
+                witnesses_recorded: u32,
+            },
+        }
+        let applied: Vec<CallerOutcome<'_, S>> = crate::par::map(
+            &resolved_by_caller,
+            |(name, universe_key, needed_intern, rewrites)| {
+                let Some(func) = funcs.get(name).and_then(|r| r.as_ref().ok()) else {
+                    return CallerOutcome::Skipped;
+                };
+                let Some(table) = items
+                    .get(name)
+                    .and_then(|item| item.jir.interns())
+                    .map(|interns| &interns.types)
+                else {
+                    return CallerOutcome::Skipped;
+                };
+                let caller_witnesses: Vec<VtablePicGuard> = rewrites
+                    .iter()
+                    .flat_map(|rw| rw.witnesses().iter().cloned())
+                    .collect();
+                let witnesses_recorded = caller_witnesses.len() as u32;
+                match try_rewrite_func::<_, S>(func, table, |rewritten| {
+                    let applied_count = apply_rewrites(rewritten, rewrites)?;
+                    Some((
+                        applied_count,
+                        Evidence::vtable_pic_or_structural(
+                            caller_witnesses,
+                            items,
+                            name.as_str(),
+                            "intra-function vtable origin devirtualization",
+                        ),
+                    ))
+                }) {
+                    TxOutcome::Unchanged => CallerOutcome::Skipped,
+                    TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {
                         CallerOutcome::WitnessFailed { witnesses_recorded }
-                    } else {
-                        CallerOutcome::Skipped
                     }
+                    TxOutcome::Committed {
+                        func: rewritten,
+                        payload: applied_count,
+                    } => CallerOutcome::Committed {
+                        name: name.clone(),
+                        universe_key: *universe_key,
+                        needed_intern: *needed_intern,
+                        rewritten: Box::new(rewritten),
+                        applied_count,
+                        witnesses_recorded,
+                    },
                 }
-                TxOutcome::Committed {
-                    func: rewritten,
-                    payload: applied_count,
-                } => CallerOutcome::Committed {
-                    name: name.clone(),
-                    universe_key: *universe_key,
-                    needed_intern: *needed_intern,
-                    rewritten: Box::new(rewritten),
+            },
+        );
+        let mut committed_universes: BTreeSet<InternsKey<'_>> = BTreeSet::new();
+        let mut committed_funcs: Vec<(JsName, VerifiedFunc<S>, u32)> = Vec::new();
+        for outcome in applied {
+            match outcome {
+                CallerOutcome::Skipped => {}
+                CallerOutcome::WitnessFailed { witnesses_recorded } => {
+                    stats.witnesses_recorded += witnesses_recorded;
+                    stats.witnesses_failed += 1;
+                }
+                CallerOutcome::Committed {
+                    name,
+                    universe_key,
+                    needed_intern,
+                    rewritten,
                     applied_count,
                     witnesses_recorded,
-                },
-            }
-        },
-    );
-    let mut committed_universes: BTreeSet<InternsKey> = BTreeSet::new();
-    let mut committed_funcs: Vec<(JsName, VerifiedFunc<S>, u32)> = Vec::new();
-    for outcome in applied {
-        match outcome {
-            CallerOutcome::Skipped => {}
-            CallerOutcome::WitnessFailed { witnesses_recorded } => {
-                stats.witnesses_recorded += witnesses_recorded;
-                stats.witnesses_failed += 1;
-            }
-            CallerOutcome::Committed {
-                name,
-                universe_key,
-                needed_intern,
-                rewritten,
-                applied_count,
-                witnesses_recorded,
-            } => {
-                stats.witnesses_recorded += witnesses_recorded;
-                if needed_intern {
-                    committed_universes.insert(universe_key);
+                } => {
+                    stats.witnesses_recorded += witnesses_recorded;
+                    if needed_intern {
+                        committed_universes.insert(universe_key);
+                    }
+                    committed_funcs.push((name, *rewritten, applied_count));
                 }
-                committed_funcs.push((name, *rewritten, applied_count));
             }
         }
-    }
 
-    // 4. Commit updated `Arc<Interns>` universes for committed cross-crate rewrites, then install
-    //    the verified `Func`s.
-    if !committed_universes.is_empty() {
-        let shared: BTreeMap<InternsKey, Arc<Interns>> = committed_universes
-            .into_iter()
-            .filter_map(|uk| Some((uk, Arc::new(pending_interns.remove(&uk)?))))
-            .collect();
-        for item in items.values_mut() {
-            let Some(uk) = item.jir.interns().map(InternsKey::of) else {
-                continue;
-            };
-            if let Some(updated) = shared.get(&uk) {
-                item.jir.use_shared_interns(Arc::clone(updated));
+        let universe_updates = if !committed_universes.is_empty() {
+            let shared: BTreeMap<InternsKey<'_>, Arc<Interns>> = committed_universes
+                .into_iter()
+                .filter_map(|uk| Some((uk, Arc::new(pending_interns.remove(&uk)?))))
+                .collect();
+            items
+                .values()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let uk = InternsKey::of(item.jir.interns()?);
+                    shared.get(&uk).map(|updated| (idx, Arc::clone(updated)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (committed_funcs, universe_updates)
+    };
+
+    // 4b. Commit updated `Arc<Interns>` universes now that every `InternsKey<'_>` and immutable
+    //     borrow of `items` has ended (preventing pointer-key ABA reuse at compile time), then
+    //     install the verified `Func`s.
+    if !universe_updates.is_empty() {
+        let mut next = universe_updates.into_iter().peekable();
+        for (idx, item) in items.values_mut().enumerate() {
+            if next.peek().is_some_and(|&(target, _)| target == idx) {
+                let (_, updated) = next.next().expect("peeked universe update exists");
+                item.jir.use_shared_interns(updated);
             }
         }
     }
@@ -2852,7 +2847,7 @@ impl<'a, S> PlanCx<'a, S> {
 
         // Validate each candidate vtable and group vtables resolving to the same target method.
         let mut grouped: Vec<(Vec<&JsName>, ItemId, &'a str)> = Vec::new();
-        let mut witnesses: Vec<Witness> = Vec::new();
+        let mut witnesses: Vec<VtablePicGuard> = Vec::new();
         let mut all_matched = true;
         let mut matched_vtables = 0usize;
         for vt_name in vtables {
@@ -2867,7 +2862,7 @@ impl<'a, S> PlanCx<'a, S> {
                 continue;
             };
             matched_vtables += 1;
-            witnesses.push(Witness::VtablePicGuard {
+            witnesses.push(VtablePicGuard {
                 vtable: vt_name.clone(),
                 slot,
                 target: Some(JsName::new(target_str.to_owned())),
@@ -3015,7 +3010,7 @@ impl<'a, S> PlanCx<'a, S> {
                     all_noop = false;
                     break;
                 }
-                noop_witnesses.push(Witness::VtablePicGuard {
+                noop_witnesses.push(VtablePicGuard {
                     vtable: vt_name.clone(),
                     slot: 0,
                     target: None,
@@ -3046,7 +3041,7 @@ impl<'a, S> PlanCx<'a, S> {
 
         type DropArmGroup<'g> = (Vec<&'g JsName>, Option<(ItemId, &'g str)>);
         let mut grouped: Vec<DropArmGroup<'a>> = Vec::new();
-        let mut witnesses: Vec<Witness> = Vec::new();
+        let mut witnesses: Vec<VtablePicGuard> = Vec::new();
         let mut all_matched = true;
         let mut matched_vtables = 0usize;
         for vt_name in vtables {
@@ -3059,7 +3054,7 @@ impl<'a, S> PlanCx<'a, S> {
                 continue;
             };
             matched_vtables += 1;
-            witnesses.push(Witness::VtablePicGuard {
+            witnesses.push(VtablePicGuard {
                 vtable: vt_name.clone(),
                 slot: 0,
                 target: drop_target.map(|(_, s)| JsName::new(s.to_owned())),

@@ -50,25 +50,32 @@
 
 mod block;
 mod builder;
+mod loc;
 mod ops;
 #[cfg(test)]
 mod tests;
+mod verified;
 mod verify;
 
-pub use block::{BlockOps, BlockOpsMut, BlockTarget, OpMut, RBlock, RTerm, SwitchCase};
+pub use block::{BlockOps, BlockOpsMut, BlockTarget, OpMut, OpRef, RBlock, RTerm, SwitchCase};
 pub use builder::{Dominators, FuncBuilder};
+pub use loc::{DefSite, Defs, OpLoc, OpSlot, OpSlotKind};
 pub use ops::{
     InvokeOp, NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapKind, NativeMapMeta,
     NativeMapOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root, ThrowingOpKind, ThrowingOpMut,
     ThrowingOpRef, Tier1ArrayField,
 };
+pub use verified::{
+    AbiRewritten, AnyStage, CarrierCommit, Decision, FuncMut, FuncStage, InitialStage, PassResult,
+    PreAbi, RBlockMut, VerifiedFunc,
+};
 
 use std::num::NonZeroU32;
 
 use mires_object::index_vec::{Idx, IndexVec};
-use mires_object::jir::interns::{Interns, StrId};
+use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::OriginId;
-use mires_object::jir::semantic::{CallSemantic, DropGlue, ItemId, Signature, TypeId};
+use mires_object::jir::semantic::{ItemId, Signature, TypeId};
 use mires_object::jir::types::{SigTable, TypeTable};
 use mires_object::jir::verify::VerifyError;
 /// An SSA value: an index into [`Func::values`].
@@ -179,361 +186,6 @@ impl AsRef<Func> for Func {
     }
 }
 
-mod private {
-    pub trait Sealed {}
-    impl Sealed for super::AnyStage {}
-    impl Sealed for super::PreAbi {}
-    impl Sealed for super::AbiRewritten {}
-}
-
-/// Sealed marker trait for valid [`VerifiedFunc`] compiler lifecycle stages.
-pub trait FuncStage: private::Sealed {}
-
-impl FuncStage for AnyStage {}
-impl FuncStage for PreAbi {}
-impl FuncStage for AbiRewritten {}
-
-/// Sealed marker trait for initial [`VerifiedFunc`] stages that may be entered directly from a
-/// freshly verified [`Func`] ([`AnyStage`] or [`PreAbi`]).
-///
-/// [`AbiRewritten`] intentionally does **not** implement `InitialStage`: a raw [`Func`] cannot
-/// construct `VerifiedFunc<AbiRewritten>` directly and must transition through
-/// [`VerifiedFunc<PreAbi>`](VerifiedFunc).
-pub trait InitialStage: FuncStage {}
-
-impl InitialStage for AnyStage {}
-impl InitialStage for PreAbi {}
-
-/// Default stage marker when a consumer accepts any verified [`Func`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AnyStage;
-
-/// Stage marker for a verified JIR-R function before physical ABI rewriting (`AbiPlan::rewrite`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PreAbi;
-
-/// Stage marker for a verified JIR-R function after physical ABI rewriting, ready for Phase C
-/// lowering.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AbiRewritten;
-
-/// Outcome returned by an in-place pass closure run through [`VerifiedFunc::try_pass`] or
-/// [`VerifiedFunc::try_pass_with_interns`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PassResult<T, E> {
-    /// The pass left the function unmodified; the existing verification witness stays valid.
-    Unchanged(T),
-    /// The pass modified the function and requires re-verification before committing.
-    Changed(T),
-    /// The pass declined or aborted with `E`; the function is discarded without re-verification.
-    Abort(E),
-}
-
-/// Compile-time capability witness that the wrapped [`Func`] passed IR verification under the
-/// recorded [`CarrierPolicy`] and sits at phantom compiler lifecycle stage `S`.
-///
-/// All fields are private so outside code can never construct a `VerifiedFunc` without going
-/// through one of the verifying constructors on [`Func`] (which require `S:` [`InitialStage`]) or
-/// a valid stage transition method.
-///
-/// # Compile-time invariants
-///
-/// Direct construction from outside [`crate::repr`] is rejected:
-///
-/// ```compile_fail,E0451
-/// use std::marker::PhantomData;
-/// use mires_jir_ssa::repr::{AnyStage, CarrierPolicy, Func, VerifiedFunc};
-///
-/// fn forge(func: Func) -> VerifiedFunc<AnyStage> {
-///     VerifiedFunc {
-///         func,
-///         policy: CarrierPolicy::BASELINE,
-///         _stage: PhantomData,
-///     }
-/// }
-/// ```
-///
-/// Passing a [`PreAbi`] function where an [`AbiRewritten`] function is required is rejected:
-///
-/// ```compile_fail,E0308
-/// use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
-///
-/// fn lower_phase_c(_func: &VerifiedFunc<AbiRewritten>) {}
-///
-/// fn bad(func: &VerifiedFunc<PreAbi>) {
-///     lower_phase_c(func);
-/// }
-/// ```
-///
-/// Constructing `VerifiedFunc<AbiRewritten>` directly from a raw [`Func`] is rejected because
-/// [`AbiRewritten`] does not implement [`InitialStage`]:
-///
-/// ```compile_fail,E0277
-/// use mires_jir_ssa::repr::{AbiRewritten, Func, VerifiedFunc};
-/// use mires_object::jir::types::TypeTable;
-///
-/// fn forge_abi_rewritten(func: Func, table: &TypeTable) -> VerifiedFunc<AbiRewritten> {
-///     func.into_verified::<AbiRewritten>(table).unwrap()
-/// }
-/// ```
-///
-/// Stage traits are sealed so outside code cannot forge custom stages:
-///
-/// ```compile_fail,E0277
-/// use mires_jir_ssa::repr::FuncStage;
-///
-/// struct CustomStage;
-/// impl FuncStage for CustomStage {}
-/// ```
-#[derive(Debug)]
-pub struct VerifiedFunc<S = AnyStage> {
-    func: Func,
-    policy: CarrierPolicy,
-    _stage: std::marker::PhantomData<fn(S) -> S>,
-}
-
-impl<S> Clone for VerifiedFunc<S> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self {
-            func: self.func.clone(),
-            policy: self.policy,
-            _stage: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<S> PartialEq for VerifiedFunc<S> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.func == other.func
-    }
-}
-
-impl<S> Eq for VerifiedFunc<S> {}
-
-impl<S> VerifiedFunc<S> {
-    /// Borrows the verified [`Func`].
-    #[inline]
-    pub fn as_func(&self) -> &Func {
-        &self.func
-    }
-
-    /// Returns the [`CarrierPolicy`] under which this function was last verified.
-    #[inline]
-    pub fn carrier_policy(&self) -> CarrierPolicy {
-        self.policy
-    }
-
-    /// Unwraps the inner [`Func`] so a pass can mutate and re-verify it.
-    #[inline]
-    pub fn into_inner(self) -> Func {
-        self.func
-    }
-
-    /// Erases the phantom stage marker into [`AnyStage`] while preserving the verification witness
-    /// and [`CarrierPolicy`].
-    #[inline]
-    pub fn erase_stage(self) -> VerifiedFunc<AnyStage> {
-        VerifiedFunc {
-            func: self.func,
-            policy: self.policy,
-            _stage: std::marker::PhantomData,
-        }
-    }
-
-    /// Retags the function's [`ItemId`] metadata without altering any CFG, SSA value, or carrier
-    /// checked by [`Func::verify`].
-    #[inline]
-    #[must_use]
-    pub fn with_item(mut self, item: ItemId) -> Self {
-        self.func.item = item;
-        self
-    }
-
-    /// Retargets direct `Call` and `Drop` [`ItemId`]s in place.
-    ///
-    /// [`Func::verify`] never inspects [`RCallee::Direct`] or [`DropGlue::Direct`] item IDs, so
-    /// updating direct call/drop target item IDs (e.g. for region-scoped clones) preserves every
-    /// verified invariant without re-running the verifier.
-    pub fn retarget_direct_items(
-        &mut self,
-        mut map_call: impl FnMut(ItemId, StrId) -> Option<ItemId>,
-        mut map_drop: impl FnMut(ItemId, StrId) -> Option<ItemId>,
-    ) {
-        for block in &mut self.func.blocks {
-            for mut op in block.all_ops_mut() {
-                match op.as_throwing_mut() {
-                    Some(ThrowingOpMut::Call {
-                        callee: RCallee::Direct { item, link_name },
-                        ..
-                    }) => {
-                        if let Some(new_item) = map_call(*item, *link_name) {
-                            *item = new_item;
-                        }
-                    }
-                    Some(ThrowingOpMut::Drop {
-                        glue: DropGlue::Direct(target),
-                        ..
-                    }) => {
-                        if let Some(new_item) = map_drop(target.item, target.link_name) {
-                            target.item = new_item;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// Rewrites [`CallSemantic`] tags on `OpKind::Call` operations in place.
-    ///
-    /// [`Func::verify`] never inspects [`CallSemantic`], so updating call semantic annotations
-    /// preserves every verified invariant without re-running the verifier.
-    pub fn map_call_semantics(&mut self, mut map: impl FnMut(&mut CallSemantic)) {
-        for block in &mut self.func.blocks {
-            for mut op in block.all_ops_mut() {
-                if let Some(ThrowingOpMut::Call { semantic, .. }) = op.as_throwing_mut() {
-                    map(semantic);
-                }
-            }
-        }
-    }
-
-    /// Runs an in-place pass over the verified [`Func`], re-verifying against `table` iff `mutate`
-    /// reports [`PassResult::Changed`].
-    ///
-    /// In debug builds, [`PassResult::Unchanged`] also `debug_assert!`s that the function still
-    /// passes verification so a pass that mutates while claiming no change is caught immediately.
-    pub fn try_pass<T, E>(
-        mut self,
-        table: &TypeTable,
-        carriers: impl FnOnce(&Func) -> CarrierPolicy,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, E>,
-        map_verify_err: impl FnOnce(VerifyError) -> E,
-    ) -> Result<(Self, T), E> {
-        match mutate(&mut self.func) {
-            PassResult::Unchanged(out) => {
-                debug_assert!(
-                    self.func
-                        .verify_carriers(table, carriers(&self.func))
-                        .is_ok(),
-                    "pass reported PassResult::Unchanged after leaving Func invalid",
-                );
-                Ok((self, out))
-            }
-            PassResult::Changed(out) => {
-                let policy = carriers(&self.func);
-                self.func
-                    .verify_carriers(table, policy)
-                    .map_err(map_verify_err)?;
-                self.policy = policy;
-                Ok((self, out))
-            }
-            PassResult::Abort(err) => Err(err),
-        }
-    }
-
-    /// Runs an in-place pass over the verified [`Func`], re-verifying against `interns` iff
-    /// `mutate` reports [`PassResult::Changed`].
-    ///
-    /// In debug builds, [`PassResult::Unchanged`] also `debug_assert!`s that the function still
-    /// passes verification so a pass that mutates while claiming no change is caught immediately.
-    pub fn try_pass_with_interns<T, E>(
-        mut self,
-        interns: &Interns,
-        carriers: impl FnOnce(&Func) -> CarrierPolicy,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, E>,
-        map_verify_err: impl FnOnce(VerifyError) -> E,
-    ) -> Result<(Self, T), E> {
-        match mutate(&mut self.func) {
-            PassResult::Unchanged(out) => {
-                debug_assert!(
-                    self.func
-                        .verify_carriers_with_interns(interns, carriers(&self.func))
-                        .is_ok(),
-                    "pass reported PassResult::Unchanged after leaving Func invalid",
-                );
-                Ok((self, out))
-            }
-            PassResult::Changed(out) => {
-                let policy = carriers(&self.func);
-                self.func
-                    .verify_carriers_with_interns(interns, policy)
-                    .map_err(map_verify_err)?;
-                self.policy = policy;
-                Ok((self, out))
-            }
-            PassResult::Abort(err) => Err(err),
-        }
-    }
-}
-
-impl VerifiedFunc<PreAbi> {
-    /// Advances an unmodified [`PreAbi`] function to [`AbiRewritten`] without re-running the
-    /// verifier, preserving its verified [`CarrierPolicy`].
-    ///
-    /// Callers may only use this when physical ABI rewriting was a no-op for this function.
-    /// Modified functions must instead transition through [`Self::try_rewrite_to_abi`].
-    #[inline]
-    pub fn into_abi_rewritten_unchanged(self) -> VerifiedFunc<AbiRewritten> {
-        VerifiedFunc {
-            func: self.func,
-            policy: self.policy,
-            _stage: std::marker::PhantomData,
-        }
-    }
-
-    /// Mutates a [`PreAbi`] function into physical ABI form, verifies it against `table` under
-    /// `carriers`, and advances its capability token to [`AbiRewritten`].
-    ///
-    /// This is the sole verifying transition into `VerifiedFunc<AbiRewritten>`; raw [`Func`]s
-    /// cannot enter [`AbiRewritten`] directly because [`AbiRewritten`] does not implement
-    /// [`InitialStage`].
-    pub fn try_rewrite_to_abi<T>(
-        mut self,
-        table: &TypeTable,
-        carriers: CarrierPolicy,
-        mutate: impl FnOnce(&mut Func) -> T,
-    ) -> Result<(VerifiedFunc<AbiRewritten>, T), Box<VerifyError>> {
-        let out = mutate(&mut self.func);
-        self.func
-            .verify_carriers(table, carriers)
-            .map_err(Box::new)?;
-        Ok((
-            VerifiedFunc {
-                func: self.func,
-                policy: carriers,
-                _stage: std::marker::PhantomData,
-            },
-            out,
-        ))
-    }
-}
-
-impl<S> std::ops::Deref for VerifiedFunc<S> {
-    type Target = Func;
-
-    #[inline]
-    fn deref(&self) -> &Func {
-        &self.func
-    }
-}
-
-impl<S> AsRef<Func> for VerifiedFunc<S> {
-    #[inline]
-    fn as_ref(&self) -> &Func {
-        &self.func
-    }
-}
-
-impl<S> std::borrow::Borrow<Func> for VerifiedFunc<S> {
-    #[inline]
-    fn borrow(&self) -> &Func {
-        &self.func
-    }
-}
-
 /// The definition-site facts of one SSA value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ValueDef {
@@ -637,14 +289,32 @@ impl CarrierPolicy {
 
     /// Whether a value may carry `carrier`.
     #[must_use]
-    pub fn allows(self, carrier: Carrier) -> bool {
+    pub const fn allows(self, carrier: Carrier) -> bool {
         self.0 & carrier.bit() != 0
+    }
+
+    /// Alias for [`Self::allows`]: whether `self` permits values to carry `carrier`.
+    #[must_use]
+    pub const fn contains(self, carrier: Carrier) -> bool {
+        self.allows(carrier)
     }
 
     /// This policy widened by `carrier`.
     #[must_use]
-    pub fn with(self, carrier: Carrier) -> CarrierPolicy {
+    pub const fn with(self, carrier: Carrier) -> CarrierPolicy {
         CarrierPolicy(self.0 | carrier.bit())
+    }
+
+    /// The union of two policies: allows every carrier allowed by either `self` or `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        CarrierPolicy(self.0 | other.0)
+    }
+
+    /// Whether `self` allows every carrier allowed by `other` (`other ⊆ self`).
+    #[must_use]
+    pub const fn is_superset_of(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
     }
 }
 
@@ -695,7 +365,7 @@ impl Func {
         interns: &Interns,
         carriers: CarrierPolicy,
     ) -> Result<(), VerifyError> {
-        self.verify_inner(&interns.types, Some(&interns.sigs), carriers)
+        self.verify_inner(&interns.types, Some(&interns.sigs), carriers, true)
     }
 
     /// [`Func::verify`], with the carriers a committed representation plan allows.
@@ -708,90 +378,17 @@ impl Func {
         table: &TypeTable,
         carriers: CarrierPolicy,
     ) -> Result<(), VerifyError> {
-        self.verify_inner(table, None, carriers)
+        self.verify_inner(table, None, carriers, true)
     }
 
-    /// Verifies this function under [`CarrierPolicy::BASELINE`] and returns a [`VerifiedFunc`]
-    /// capability token at initial stage `S`.
-    pub fn into_verified<S: InitialStage>(
-        self,
-        table: &TypeTable,
-    ) -> Result<VerifiedFunc<S>, VerifyError> {
-        self.verify(table)?;
-        Ok(VerifiedFunc {
-            func: self,
-            policy: CarrierPolicy::BASELINE,
-            _stage: std::marker::PhantomData,
-        })
-    }
-
-    /// Verifies this function against `interns` under [`CarrierPolicy::BASELINE`] and returns a
-    /// [`VerifiedFunc`] capability token at initial stage `S`.
-    pub fn into_verified_with_interns<S: InitialStage>(
-        self,
-        interns: &Interns,
-    ) -> Result<VerifiedFunc<S>, VerifyError> {
-        self.verify_with_interns(interns)?;
-        Ok(VerifiedFunc {
-            func: self,
-            policy: CarrierPolicy::BASELINE,
-            _stage: std::marker::PhantomData,
-        })
-    }
-
-    /// Like [`Self::into_verified_with_interns`], returning `self` alongside the error on failure
-    /// so callers such as SSA construction can inspect the unverified IR before retrying.
-    pub fn try_into_verified_with_interns<S: InitialStage>(
-        self,
-        interns: &Interns,
-    ) -> Result<VerifiedFunc<S>, Box<(Self, VerifyError)>> {
-        match self.verify_with_interns(interns) {
-            Ok(()) => Ok(VerifiedFunc {
-                func: self,
-                policy: CarrierPolicy::BASELINE,
-                _stage: std::marker::PhantomData,
-            }),
-            Err(err) => Err(Box::new((self, err))),
-        }
-    }
-
-    /// Verifies this function under `carriers` and returns a [`VerifiedFunc`] capability token at
-    /// initial stage `S`.
-    pub fn into_verified_carriers<S: InitialStage>(
-        self,
-        table: &TypeTable,
-        carriers: CarrierPolicy,
-    ) -> Result<VerifiedFunc<S>, VerifyError> {
-        self.verify_carriers(table, carriers)?;
-        Ok(VerifiedFunc {
-            func: self,
-            policy: carriers,
-            _stage: std::marker::PhantomData,
-        })
-    }
-
-    /// Verifies this function against `interns` under `carriers` and returns a [`VerifiedFunc`]
-    /// capability token at initial stage `S`.
-    pub fn into_verified_carriers_with_interns<S: InitialStage>(
-        self,
-        interns: &Interns,
-        carriers: CarrierPolicy,
-    ) -> Result<VerifiedFunc<S>, VerifyError> {
-        self.verify_carriers_with_interns(interns, carriers)?;
-        Ok(VerifiedFunc {
-            func: self,
-            policy: carriers,
-            _stage: std::marker::PhantomData,
-        })
-    }
-
-    fn verify_inner(
+    pub(super) fn verify_inner(
         &self,
         table: &TypeTable,
         sigs: Option<&SigTable>,
         carriers: CarrierPolicy,
+        allows_spills: bool,
     ) -> Result<(), VerifyError> {
-        verify::verify_func(self, table, sigs, carriers)
+        verify::verify_func(self, table, sigs, carriers, allows_spills)
     }
 
     /// The function's entry parameters in JavaScript ABI order (`blocks[ENTRY].params`).
@@ -847,6 +444,35 @@ impl Func {
     #[inline]
     pub fn block_mut(&mut self, id: RBlockId) -> &mut RBlock {
         &mut self.blocks[id]
+    }
+
+    /// Returns the operation at `loc` (plain op or [`RTerm::Invoke`] op), or `None` if `loc.block`
+    /// is out of range or has no op at `loc.slot`.
+    #[inline]
+    pub fn op(&self, loc: OpLoc) -> Option<OpRef<'_>> {
+        self.blocks.get(loc.block)?.op_at(loc.slot)
+    }
+
+    /// Returns a mutable handle to the operation at `loc`, or `None` if `loc.block` is out of
+    /// range or has no op at `loc.slot`.
+    #[inline]
+    pub fn op_mut(&mut self, loc: OpLoc) -> Option<OpMut<'_>> {
+        self.blocks.get_mut(loc.block)?.op_at_mut(loc.slot)
+    }
+
+    /// Returns the plain operation at `loc`, or `None` if `loc` refers to an invoke slot, is out
+    /// of range for `plain_ops`, or `loc.block` is out of range.
+    #[inline]
+    pub fn plain_op(&self, loc: OpLoc) -> Option<&Op> {
+        self.blocks.get(loc.block)?.plain_op(loc.slot)
+    }
+
+    /// Iterates over every operation in every block in block-id, execution order, paired with its
+    /// typed [`OpLoc`].
+    pub fn ops_with_loc(&self) -> impl DoubleEndedIterator<Item = (OpLoc, OpRef<'_>)> + '_ {
+        self.blocks
+            .iter_enumerated()
+            .flat_map(|(block_id, block)| block.ops_with_loc(block_id))
     }
 
     /// Allocates and appends a new SSA value definition, returning its [`ValueId`].

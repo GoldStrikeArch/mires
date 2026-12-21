@@ -27,7 +27,8 @@ use std::time::Instant;
 /// Whether `MIRES_COST_PROFILE=1` is set. Read once per process.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("MIRES_COST_PROFILE").is_ok_and(|value| value == "1"))
+    *ENABLED
+        .get_or_init(|| crate::env::read_bool_knob(crate::env::EnvKnob::CostProfile) == Some(true))
 }
 
 macro_rules! counters {

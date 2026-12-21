@@ -2269,11 +2269,96 @@ globalThis.__rt.byte_sign = (p, signed) => {
       }
       return wrap(view);
     }
-    if (Array.isArray(p.$b)) {
+    if (
+      p.$s === undefined &&
+      p.$b !== null &&
+      typeof p.$b === "object" &&
+      !(p.$b instanceof Uint8Array) &&
+      !(p.$b instanceof Int8Array)
+    ) {
       const wantSigned = !!signed;
+      if (typeof p.$o === "string" || p.$f === 1) {
+        const keyStr = String(p.$o);
+        const wrapField = (view) => {
+          const out = { $b: view, $o: p.$o };
+          if (p.$l !== undefined) out.$l = p.$l;
+          if (p.$bo !== undefined) out.$bo = p.$bo;
+          if (p.$f !== undefined) out.$f = p.$f;
+          if (p.$ps !== undefined) out.$ps = p.$ps;
+          if (p.$pr !== undefined) out.$pr = p.$pr;
+          return out;
+        };
+        if (globalThis.__rt._sign_view_of !== null) {
+          const orig = globalThis.__rt._sign_view_of.get(p.$b);
+          if (orig !== undefined) {
+            const cached = globalThis.__rt._sign_views.get(orig);
+            if (cached !== undefined && cached.f !== undefined) {
+              const fEntry = cached.f.get(keyStr);
+              if (fEntry !== undefined && ((wantSigned && fEntry.u === p.$b) || (!wantSigned && fEntry.s === p.$b))) {
+                return wrapField(orig);
+              }
+            }
+          }
+        }
+        if (globalThis.__rt._sign_views === null) globalThis.__rt._sign_views = new WeakMap();
+        if (globalThis.__rt._sign_view_of === null) globalThis.__rt._sign_view_of = new WeakMap();
+        let entry = globalThis.__rt._sign_views.get(p.$b);
+        if (entry === undefined) {
+          entry = { s: undefined, u: undefined, f: undefined };
+          globalThis.__rt._sign_views.set(p.$b, entry);
+        }
+        if (entry.f === undefined) entry.f = new Map();
+        let fEntry = entry.f.get(keyStr);
+        if (fEntry === undefined) {
+          fEntry = { s: undefined, u: undefined };
+          entry.f.set(keyStr, fEntry);
+        }
+        const slotKey = wantSigned ? "s" : "u";
+        let view = fEntry[slotKey];
+        if (view === undefined) {
+          const target = p.$b;
+          const vs = globalThis.__rt._view_sym;
+          _has_views = true;
+          view = new Proxy(target, {
+            get(t, prop, receiver) {
+              if (prop === vs) return 1;
+              if (prop === keyStr) {
+                const v = Object.prototype.hasOwnProperty.call(t, prop) ? t[prop] : undefined;
+                return typeof v === "number" ? (wantSigned ? (v << 24) >> 24 : (v & 255)) : v;
+              }
+              return Reflect.get(t, prop, t);
+            },
+            set(t, prop, value, receiver) {
+              if (prop === keyStr && typeof value === "number") {
+                value = wantSigned ? (value & 255) : ((value << 24) >> 24);
+                globalThis.__rt._set_prop(t, prop, value);
+                return true;
+              }
+              return Reflect.set(t, prop, value, t);
+            },
+            defineProperty(t, prop, desc) {
+              if (
+                prop === keyStr &&
+                desc !== null &&
+                typeof desc === "object" &&
+                Object.prototype.hasOwnProperty.call(desc, "value") &&
+                typeof desc.value === "number"
+              ) {
+                const next = Object.assign(Object.create(null), desc);
+                next.value = wantSigned ? (desc.value & 255) : ((desc.value << 24) >> 24);
+                return Reflect.defineProperty(t, prop, next);
+              }
+              return Reflect.defineProperty(t, prop, desc);
+            },
+          });
+          fEntry[slotKey] = view;
+          globalThis.__rt._sign_view_of.set(view, target);
+        }
+        return wrapField(view);
+      }
       if (globalThis.__rt._sign_view_of !== null) {
         const orig = globalThis.__rt._sign_view_of.get(p.$b);
-        if (orig !== undefined && Array.isArray(orig)) {
+        if (orig !== undefined) {
           const cached = globalThis.__rt._sign_views.get(orig);
           if (cached !== undefined && ((wantSigned && cached.u === p.$b) || (!wantSigned && cached.s === p.$b))) {
             return wrap(orig);
@@ -2284,7 +2369,7 @@ globalThis.__rt.byte_sign = (p, signed) => {
       if (globalThis.__rt._sign_view_of === null) globalThis.__rt._sign_view_of = new WeakMap();
       let entry = globalThis.__rt._sign_views.get(p.$b);
       if (entry === undefined) {
-        entry = { s: undefined, u: undefined };
+        entry = { s: undefined, u: undefined, f: undefined };
         globalThis.__rt._sign_views.set(p.$b, entry);
       }
       const slotKey = wantSigned ? "s" : "u";
@@ -2296,7 +2381,7 @@ globalThis.__rt.byte_sign = (p, signed) => {
         view = new Proxy(target, {
           get(t, prop, receiver) {
             if (prop === vs) return 1;
-            const v = Reflect.get(t, prop, receiver);
+            const v = Reflect.get(t, prop, t);
             if (typeof prop === "string" && typeof v === "number" && (prop === "0" || /^[1-9]\d*$/.test(prop))) {
               return wantSigned ? (v << 24) >> 24 : (v & 255);
             }
@@ -2306,7 +2391,7 @@ globalThis.__rt.byte_sign = (p, signed) => {
             if (typeof prop === "string" && typeof value === "number" && (prop === "0" || /^[1-9]\d*$/.test(prop))) {
               value = wantSigned ? (value & 255) : ((value << 24) >> 24);
             }
-            return Reflect.set(t, prop, value, receiver);
+            return Reflect.set(t, prop, value, t);
           },
         });
         entry[slotKey] = view;

@@ -10,6 +10,7 @@ use crate::jir::origin::OriginId;
 use crate::jir::repr::{Func, Op, OpKind, PreAbi, RBlockId, RTerm, ValueId, VerifiedFunc};
 use crate::jir::semantic::{BinaryOp, ConstTree};
 use crate::jir::TypeTable;
+use crate::ptr_key::InternsKey;
 
 use super::super::cfg::Cfg;
 use super::super::copy_elide::FreshOwnedTypeCache;
@@ -32,7 +33,7 @@ use super::eligibility::{
     try_import_assert_panic_dep, unused_caller_location, virtualizable, Criterion,
     SENTINEL_ASSERT_ORIGIN,
 };
-use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, UniverseKey, WorkMeta};
+use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, WorkMeta};
 use super::sites::{is_conditional_loop_block, SiteCollector};
 use super::splice::{splice, splice_boundary_compatible, splice_owned};
 
@@ -45,14 +46,13 @@ fn run_pre_clean_splice_verify() -> bool {
     cfg!(debug_assertions) || crate::opt::witness::enabled()
 }
 use super::{
-    debug_func_filter, is_repr_unlocking_sole_leaf, is_speed_tiny_exempt, InlineConfig,
-    InlineDecline, InlineStats, Measurement, SameCalleeBatchCx, Site, SiteCapQuery,
-    SpeedBatchOutcome, MIN_SITE_CHARGE, SHARED_CALLEE_FOOTPRINT, SIZE_CALLER_CAP, SPEED_CALLER_CAP,
-    SPEED_COLD_DIVERGING_CALLER_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_INLINE_ALWAYS_FOOTPRINT,
-    SPEED_INLINE_HINT_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLEE_FOOTPRINT,
-    SPEED_REPR_SOLE_CALLER_CAP, SPEED_SHARED_CALLEE_FOOTPRINT, SPEED_SMALL_SOLE_CALLER_CAP,
-    SPEED_STR_BYTE_COPY_FOOTPRINT, SPEED_TRACK_CALLER_SHARED_FOOTPRINT,
-    TRACK_CALLER_SHARED_FOOTPRINT,
+    is_repr_unlocking_sole_leaf, is_speed_tiny_exempt, InlineConfig, InlineDecline, InlineStats,
+    Measurement, SameCalleeBatchCx, Site, SiteCapQuery, SpeedBatchOutcome, MIN_SITE_CHARGE,
+    SHARED_CALLEE_FOOTPRINT, SIZE_CALLER_CAP, SPEED_CALLER_CAP, SPEED_COLD_DIVERGING_CALLER_CAP,
+    SPEED_HOT_LOOP_CALLER_CAP, SPEED_INLINE_ALWAYS_FOOTPRINT, SPEED_INLINE_HINT_FOOTPRINT,
+    SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP,
+    SPEED_SHARED_CALLEE_FOOTPRINT, SPEED_SMALL_SOLE_CALLER_CAP, SPEED_STR_BYTE_COPY_FOOTPRINT,
+    SPEED_TRACK_CALLER_SHARED_FOOTPRINT, TRACK_CALLER_SHARED_FOOTPRINT,
 };
 
 /// Lazy check for whether a loop-nested call site to `callee_func` lies in a conditional branch of
@@ -474,14 +474,14 @@ pub(super) fn try_inline_leaf_in_place(
 }
 
 /// Per-caller execution context shared by sequential runs and parallel wavefront workers.
-pub(super) struct CallerWorker<'a, 'w, 'p> {
+pub(super) struct CallerWorker<'a, 'w, 'p, 'm> {
     pub(super) config: &'a InlineConfig<'a>,
     pub(super) sizes: &'a BTreeMap<JsName, u64>,
-    pub(super) committed_universes: &'a BTreeSet<UniverseKey>,
+    pub(super) committed_universes: &'a BTreeSet<InternsKey<'m>>,
     pub(super) recursive: &'a HashSet<JsName>,
     pub(super) base_mutual_callees: &'a BTreeSet<JsName>,
     pub(super) cost: CostModel,
-    pub(super) backend: ImportBackend<'a, 'w, 'p>,
+    pub(super) backend: ImportBackend<'a, 'w, 'p, 'm>,
     pub(super) stats: InlineStats,
     pub(super) mutual_inlined: Vec<JsName>,
     /// Pre-imported callee templates cached across multiple call sites and bisection retries of
@@ -493,7 +493,10 @@ pub(super) struct CallerWorker<'a, 'w, 'p> {
     pub(super) dce_workspace: &'p mut crate::opt::dce::DceWorkspace,
 }
 
-impl CallerWorker<'_, '_, '_> {
+impl<'a, 'w, 'p, 'm> CallerWorker<'a, 'w, 'p, 'm>
+where
+    'm: 'w,
+{
     #[inline]
     fn size_of(&self, lookup: SiteLookup<'_, '_>, name: &JsName) -> Option<u64> {
         lookup.size(self.sizes, name)
@@ -662,7 +665,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_lines,
         reason = "orchestrates caller pre-analysis, size/speed batching tiers, per-site fallback, and sole-caller batching"
     )]
-    pub(super) fn process_caller<'m>(
+    pub(super) fn process_caller(
         &mut self,
         caller: &JsName,
         func: &VerifiedFunc<PreAbi>,
@@ -955,7 +958,7 @@ impl CallerWorker<'_, '_, '_> {
     /// Multi-site sole-caller batching: when a callee has `K > 1` sites in its sole referrer and
     /// intermediate sites left `removed == 0` with `net > 0`, tries splicing all remaining sites to
     /// that callee as one atomic transaction.
-    pub(super) fn try_sole_caller_batches<'m>(
+    pub(super) fn try_sole_caller_batches(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         dce: &mut ProbeDceState,
@@ -1080,7 +1083,7 @@ impl CallerWorker<'_, '_, '_> {
     /// trivial pure leaves and small sole-caller helpers into one strictly net-non-growing probe so
     /// callers with many tiny distinct helpers avoid N serial `clean_candidate` runs. Falls through
     /// cleanly to per-site evaluation if the combined batch does not satisfy `net <= 0`.
-    fn try_size_trivial_batch<'m>(
+    fn try_size_trivial_batch(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1190,6 +1193,7 @@ impl CallerWorker<'_, '_, '_> {
                         &mut trial_meta,
                         &site.callee,
                         provider,
+                        lookup.universe_key(&site.callee),
                         lookup.delta(&site.callee),
                         callee_func,
                         origin,
@@ -1343,7 +1347,7 @@ impl CallerWorker<'_, '_, '_> {
     /// Under `ReleaseSpeed`, commits all cap- and budget-exempt `speed_tiny_exempt` sites in
     /// `slice_order` in one shot (bisecting only on rare verification failures), respecting
     /// same-block descending `op` ordering. Returns the blocks deferred by bisection.
-    fn try_speed_exempt_batch<'m>(
+    fn try_speed_exempt_batch(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1424,7 +1428,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_arguments,
         reason = "hot-loop batching threads caller state, analysis, sites, processed mask, and deferred blocks"
     )]
-    fn try_speed_hot_loop_leaf_batches<'m>(
+    fn try_speed_hot_loop_leaf_batches(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1527,7 +1531,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_arguments,
         reason = "recursive bisection threads caller state, analysis, sites, processed mask, and deferred blocks"
     )]
-    fn apply_speed_hot_leaf_bisect<'m>(
+    fn apply_speed_hot_leaf_bisect(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1585,7 +1589,7 @@ impl CallerWorker<'_, '_, '_> {
     /// all cap-exempt tiny leaf sites in one shot (bisecting only on rare verification failures),
     /// then packs non-exempt cold sites into headroom-bounded chunks and stops re-lowering once
     /// the caller's hard size cap is saturated.
-    fn try_speed_cold_batches<'m>(
+    fn try_speed_cold_batches(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1786,7 +1790,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_arguments,
         reason = "recursive bisection threads caller state, analysis, sites, processed mask, and deferred blocks"
     )]
-    fn apply_speed_exempt_bisect<'m>(
+    fn apply_speed_exempt_bisect(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1844,7 +1848,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_arguments,
         reason = "recursive bisection shares mutable caller state, analysis, processed mask, and cap saturation flag"
     )]
-    fn apply_speed_capped_bisect<'m>(
+    fn apply_speed_capped_bisect(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -1926,7 +1930,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_lines,
         reason = "atomic speed batch splice, clean, measure, and commit"
     )]
-    fn try_commit_speed_slice<'m>(
+    fn try_commit_speed_slice(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -2035,6 +2039,7 @@ impl CallerWorker<'_, '_, '_> {
                         &mut trial_meta,
                         &site.callee,
                         provider,
+                        lookup.universe_key(&site.callee),
                         lookup.delta(&site.callee),
                         callee_func,
                         origin,
@@ -2246,7 +2251,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_lines,
         reason = "atomic batch collect, pre-check, splice, clean, measure, cost-check, and fast-decline"
     )]
-    fn try_same_callee_batch_at<'m>(
+    fn try_same_callee_batch_at(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -2441,6 +2446,7 @@ impl CallerWorker<'_, '_, '_> {
                         &mut trial_meta,
                         callee,
                         provider,
+                        lookup.universe_key(callee),
                         lookup.delta(callee),
                         callee_func,
                         origin,
@@ -2894,7 +2900,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_lines,
         reason = "single-site pre-screen, import, in-place/splice fast path, measure, and commit"
     )]
-    fn try_inline_site<'m>(
+    fn try_inline_site(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         probe: &mut CallerProbeCx,
@@ -3047,6 +3053,7 @@ impl CallerWorker<'_, '_, '_> {
                     &mut imported,
                     &site.callee,
                     provider,
+                    lookup.universe_key(&site.callee),
                     lookup.delta(&site.callee),
                     callee_func,
                     origin,
@@ -3285,7 +3292,7 @@ impl CallerWorker<'_, '_, '_> {
         clippy::too_many_arguments,
         reason = "atomic sole-caller batch splice, scoped DCE cleanup, measure, and cost check"
     )]
-    pub(super) fn try_inline_sole_caller_batch<'m>(
+    pub(super) fn try_inline_sole_caller_batch(
         &mut self,
         state: &mut CallerState<'_, 'm>,
         dce: &mut ProbeDceState,
@@ -3341,6 +3348,7 @@ impl CallerWorker<'_, '_, '_> {
                 &mut trial_meta,
                 callee,
                 provider,
+                lookup.universe_key(callee),
                 lookup.delta(callee),
                 callee_func,
                 origin,
@@ -3415,7 +3423,12 @@ impl CallerWorker<'_, '_, '_> {
         };
         let net = delta.saturating_sub(removed.min(i64::MAX as u64) as i64);
         let size_limit = CostModel::shrink_caller_limit(state.limit, current_bytes, true);
-        if debug_func_filter().is_some_and(|filter| state.caller.as_str().contains(filter)) {
+        if self
+            .cost
+            .debug_func_filter
+            .as_deref()
+            .is_some_and(|filter| state.caller.as_str().contains(filter))
+        {
             eprintln!(
                 "inline-batch {:?} <- {callee:?} ({} sites): before={current_bytes}, after={after}, callee={callee_bytes}, delta={delta}, removed={removed}, net={net}, limit={size_limit}",
                 state.caller,
@@ -3462,9 +3475,10 @@ impl CallerWorker<'_, '_, '_> {
     )]
     pub(super) fn prepare_callee_for_site(
         &mut self,
-        imported: &mut WorkMeta<'_>,
+        imported: &mut WorkMeta<'m>,
         callee: &JsName,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         provider_delta: Option<&InternsDelta>,
         callee_func: &Func,
         origin: OriginId,
@@ -3483,6 +3497,7 @@ impl CallerWorker<'_, '_, '_> {
                 let mut tpl = self.backend.import_template(
                     imported,
                     provider,
+                    provider_uk,
                     provider_delta,
                     callee_func,
                 )?;
@@ -3513,6 +3528,7 @@ impl CallerWorker<'_, '_, '_> {
         let (mut callee_func, cross_universe) = self.backend.import_in_place(
             imported,
             provider,
+            provider_uk,
             provider_delta,
             callee_func,
             origin,

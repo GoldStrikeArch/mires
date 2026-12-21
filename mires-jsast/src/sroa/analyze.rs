@@ -7,170 +7,7 @@ use crate::jsast::{
     Expr, ImportSpecifiers, Stmt, UnOp, Visit,
 };
 
-#[inline]
-fn hash_str(s: &str) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (h ^ (h >> 32) ^ (h >> 16)) as usize
-}
-
-/// Deterministic O(1) borrowed `&str -> u32` table backed by a sorted `Vec<&'a str>`.
-///
-/// Indices `0..len()` are in strict lexicographical order (matching `BTreeMap`/`BTreeSet`
-/// iteration order). Small tables (`<= 8`) scan linearly with zero extra heap allocation; larger
-/// tables build one flat open-addressed lookup table with fixed-key FNV-1a hashing.
-pub(super) struct LocalIndex<'a> {
-    names: Vec<&'a str>,
-    slots: Vec<u32>,
-    mask: usize,
-}
-
-impl<'a> LocalIndex<'a> {
-    pub(super) fn from_unsorted(mut names: Vec<&'a str>) -> Self {
-        names.sort_unstable();
-        names.dedup();
-        Self::from_sorted_deduped(names)
-    }
-
-    pub(super) fn from_sorted_deduped(names: Vec<&'a str>) -> Self {
-        if names.len() <= 8 {
-            return Self {
-                names,
-                slots: Vec::new(),
-                mask: 0,
-            };
-        }
-        let cap = (names.len() * 2).next_power_of_two();
-        let mask = cap - 1;
-        let mut slots = vec![0u32; cap];
-        for (idx, &name) in names.iter().enumerate() {
-            let mut pos = hash_str(name) & mask;
-            while slots[pos] != 0 {
-                pos = (pos + 1) & mask;
-            }
-            slots[pos] = (idx as u32) + 1;
-        }
-        Self { names, slots, mask }
-    }
-
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.names.len()
-    }
-
-    #[inline]
-    pub(super) fn name(&self, id: u32) -> &'a str {
-        self.names[id as usize]
-    }
-
-    #[inline]
-    pub(super) fn names(&self) -> &[&'a str] {
-        &self.names
-    }
-
-    #[inline]
-    pub(super) fn contains(&self, s: &str) -> bool {
-        self.get(s).is_some()
-    }
-
-    #[inline]
-    pub(super) fn get(&self, s: &str) -> Option<u32> {
-        if self.slots.is_empty() {
-            for (i, &name) in self.names.iter().enumerate() {
-                if name == s {
-                    return Some(i as u32);
-                }
-            }
-            return None;
-        }
-        let mut pos = hash_str(s) & self.mask;
-        loop {
-            let entry = self.slots[pos];
-            if entry == 0 {
-                return None;
-            }
-            let idx = entry - 1;
-            if self.names[idx as usize] == s {
-                return Some(idx);
-            }
-            pos = (pos + 1) & self.mask;
-        }
-    }
-}
-
-/// Deterministic O(1) owned `String -> V` lookup map for AST rewrite passes.
-///
-/// Small maps (`<= 8`) scan linearly; larger maps use one flat open-addressed index table so
-/// AST rewriting never chases `BTreeMap` pointers on every identifier.
-pub(super) struct OwnedStrMap<V> {
-    entries: Vec<(String, V)>,
-    slots: Vec<u32>,
-    mask: usize,
-}
-
-impl<V> OwnedStrMap<V> {
-    pub(super) fn from_entries(entries: Vec<(String, V)>) -> Self {
-        if entries.len() <= 8 {
-            return Self {
-                entries,
-                slots: Vec::new(),
-                mask: 0,
-            };
-        }
-        let cap = (entries.len() * 2).next_power_of_two();
-        let mask = cap - 1;
-        let mut slots = vec![0u32; cap];
-        for (idx, (key, _)) in entries.iter().enumerate() {
-            let mut pos = hash_str(key) & mask;
-            while slots[pos] != 0 {
-                pos = (pos + 1) & mask;
-            }
-            slots[pos] = (idx as u32) + 1;
-        }
-        Self {
-            entries,
-            slots,
-            mask,
-        }
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub(super) fn get(&self, key: &str) -> Option<&V> {
-        if self.slots.is_empty() {
-            for (k, v) in &self.entries {
-                if k == key {
-                    return Some(v);
-                }
-            }
-            return None;
-        }
-        let mut pos = hash_str(key) & self.mask;
-        loop {
-            let entry = self.slots[pos];
-            if entry == 0 {
-                return None;
-            }
-            let idx = (entry - 1) as usize;
-            if self.entries[idx].0 == key {
-                return Some(&self.entries[idx].1);
-            }
-            pos = (pos + 1) & self.mask;
-        }
-    }
-
-    #[inline]
-    pub(super) fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
-    }
-}
+pub(super) use crate::str_table::{OwnedStrMap, SortedStrIndex as LocalIndex};
 
 /// Maximum fixed array literal length eligible for JS-AST SROA (`[T; 1..=10]`).
 pub(super) const MAX_ARRAY_LEN: usize = 10;
@@ -617,6 +454,40 @@ impl<'a> ObjectLocalUse<'a> {
     }
 }
 
+/// Observed backing-array representation across literal writes to an array local or component.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ArrayElemBacking {
+    /// No whole-value array or TypedArray literal write observed yet.
+    #[default]
+    Unseen,
+    /// Plain JavaScript array literal (`[...]`).
+    PlainArray,
+    /// JavaScript TypedArray literal (`new <TypedArray>(...)`).
+    Typed(TypedArrayElem),
+}
+
+impl ArrayElemBacking {
+    /// Unifies `self` with `other`, returning `false` on a conflicting backing kind
+    /// (`PlainArray` vs `Typed(_)` or two distinct [`TypedArrayElem`] kinds).
+    fn merge(&mut self, other: Self) -> bool {
+        match (*self, other) {
+            (_, Self::Unseen) => true,
+            (Self::Unseen, next) => {
+                *self = next;
+                true
+            }
+            (a, b) => a == b,
+        }
+    }
+
+    const fn typed_elem(self) -> Option<TypedArrayElem> {
+        match self {
+            Self::Typed(elem) => Some(elem),
+            Self::Unseen | Self::PlainArray => None,
+        }
+    }
+}
+
 /// Usage facts for a local classified as a fixed-length array (or TypedArray) aggregate.
 #[derive(Default)]
 struct ArrayLocalUse {
@@ -628,8 +499,8 @@ struct ArrayLocalUse {
     self_update: bool,
     /// Whether an element of the local is assigned in place (`local[k] = ...`).
     stores_elem: bool,
-    /// `None` = no literal writes yet, `Some(None)` = plain JS array, `Some(Some(e))` = TypedArray.
-    typed_elem: Option<Option<TypedArrayElem>>,
+    /// Backing array kind observed across whole-value literal writes to this local.
+    backing: ArrayElemBacking,
     /// Whether a compound assignment (`local[k] += ...`) targets an element of this local.
     has_compound_store: bool,
 }
@@ -788,7 +659,6 @@ pub(super) fn split_shapes<'a>(
     if !uses.iter().any(LocalUse::has_literal_writes) {
         return out;
     }
-    let mut buf_writes: Option<BufWriteSummary<'a>> = None;
     let mut aliased = vec![false; n];
     let mut has_edges = false;
     for (id, use_) in uses.iter().enumerate() {
@@ -828,7 +698,15 @@ pub(super) fn split_shapes<'a>(
     };
     let mut component: Vec<u32> = Vec::new();
     let mut work: Vec<u32> = Vec::new();
-    let mut fields: Vec<&'a str> = Vec::new();
+    let mut classifier = ComponentClassifier {
+        index,
+        uses,
+        aliased: &aliased,
+        allow_extended,
+        body,
+        buf_writes: None,
+        fields: Vec::new(),
+    };
 
     for root in 0..n {
         if has_edges {
@@ -863,16 +741,7 @@ pub(super) fn split_shapes<'a>(
             component.push(root as u32);
         }
 
-        if let Some(shape) = classify_component(
-            &component,
-            index,
-            uses,
-            &aliased,
-            allow_extended,
-            body,
-            &mut buf_writes,
-            &mut fields,
-        ) {
+        if let Some(shape) = classifier.classify(&component) {
             for &id in &component {
                 out[id as usize] = Some(shape.clone());
             }
@@ -882,49 +751,51 @@ pub(super) fn split_shapes<'a>(
     out
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper sharing reusable scratch buffers across component iterations"
-)]
-fn classify_component<'a>(
-    component: &[u32],
-    index: &LocalIndex<'a>,
-    uses: &[LocalUse<'a>],
-    aliased: &[bool],
+/// Reusable context and scratch buffers for classifying connected components in [`split_shapes`].
+struct ComponentClassifier<'a, 'b> {
+    index: &'b LocalIndex<'a>,
+    uses: &'b [LocalUse<'a>],
+    aliased: &'b [bool],
     allow_extended: bool,
     body: &'a [Stmt],
-    buf_writes: &mut Option<BufWriteSummary<'a>>,
-    fields: &mut Vec<&'a str>,
-) -> Option<RawShape<'a>> {
-    if component.iter().any(|&id| {
-        uses[id as usize].is_opaque() || (uses[id as usize].stores_lane() && aliased[id as usize])
-    }) {
-        return None;
+    buf_writes: Option<BufWriteSummary<'a>>,
+    fields: Vec<&'a str>,
+}
+
+impl<'a> ComponentClassifier<'a, '_> {
+    fn classify(&mut self, component: &[u32]) -> Option<RawShape<'a>> {
+        if component.iter().any(|&id| {
+            self.uses[id as usize].is_opaque()
+                || (self.uses[id as usize].stores_lane() && self.aliased[id as usize])
+        }) {
+            return None;
+        }
+        let has_object = component
+            .iter()
+            .any(|&id| self.uses[id as usize].as_object().is_some());
+        let has_array = component
+            .iter()
+            .any(|&id| self.uses[id as usize].as_array().is_some());
+        if has_object && has_array {
+            return None;
+        }
+        if has_array {
+            return self.classify_array(component);
+        }
+        self.classify_object(component)
     }
-    let has_object = component
-        .iter()
-        .any(|&id| uses[id as usize].as_object().is_some());
-    let has_array = component
-        .iter()
-        .any(|&id| uses[id as usize].as_array().is_some());
-    if has_object && has_array {
-        return None;
-    }
-    if has_array {
+
+    fn classify_array(&self, component: &[u32]) -> Option<RawShape<'a>> {
         let mut agreed_len: Option<usize> = None;
-        let mut agreed_typed: Option<Option<TypedArrayElem>> = None;
+        let mut agreed_backing = ArrayElemBacking::Unseen;
         let mut has_compound = false;
         for &id in component {
-            let Some(arr) = uses[id as usize].as_array() else {
+            let Some(arr) = self.uses[id as usize].as_array() else {
                 continue;
             };
             has_compound |= arr.has_compound_store;
-            if let Some(te) = arr.typed_elem {
-                match agreed_typed {
-                    None => agreed_typed = Some(te),
-                    Some(prev) if prev == te => {}
-                    Some(_) => return None,
-                }
+            if !agreed_backing.merge(arr.backing) {
+                return None;
             }
             for &len in &arr.written_lens {
                 match agreed_len {
@@ -935,7 +806,7 @@ fn classify_component<'a>(
             }
         }
         let len = agreed_len?;
-        let typed_elem = agreed_typed.flatten();
+        let typed_elem = agreed_backing.typed_elem();
         if typed_elem.is_some() && has_compound {
             return None;
         }
@@ -944,61 +815,78 @@ fn classify_component<'a>(
         }
         let valid_mask: u16 = (1u16 << len) - 1;
         if component.iter().any(|&id| {
-            uses[id as usize]
+            self.uses[id as usize]
                 .as_array()
                 .is_some_and(|arr| (arr.indices_mask & !valid_mask) != 0)
         }) {
             return None;
         }
         let historical = component.len() == 1
-            && uses[component[0] as usize].copies.is_empty()
-            && uses[component[0] as usize]
+            && self.uses[component[0] as usize].copies.is_empty()
+            && self.uses[component[0] as usize]
                 .as_array()
                 .is_some_and(|arr| !arr.self_update);
         let extended_ok =
-            allow_extended && (component.len() == 1 || len <= MAX_EXTENDED_ARRAY_COPY_LEN);
+            self.allow_extended && (component.len() == 1 || len <= MAX_EXTENDED_ARRAY_COPY_LEN);
         if !historical && !extended_ok {
             return None;
         }
-        return Some(match typed_elem {
+        Some(match typed_elem {
             Some(elem) => RawShape::TypedArray { elem, len },
             None => RawShape::Array(len),
-        });
+        })
     }
-    if !component.iter().any(|&id| {
-        uses[id as usize]
-            .as_object()
-            .is_some_and(|obj| !obj.written.is_empty())
-    }) {
-        return None;
-    }
-    fields.clear();
-    for &id in component {
-        let Some(obj) = uses[id as usize].as_object() else {
-            continue;
-        };
-        fields.extend_from_slice(&obj.fields);
-        for written in &obj.written {
-            fields.extend_from_slice(written);
+
+    fn classify_object(&mut self, component: &[u32]) -> Option<RawShape<'a>> {
+        if !component.iter().any(|&id| {
+            self.uses[id as usize]
+                .as_object()
+                .is_some_and(|obj| !obj.written.is_empty())
+        }) {
+            return None;
         }
+        self.fields.clear();
+        for &id in component {
+            let Some(obj) = self.uses[id as usize].as_object() else {
+                continue;
+            };
+            self.fields.extend_from_slice(&obj.fields);
+            for written in &obj.written {
+                self.fields.extend_from_slice(written);
+            }
+        }
+        self.fields.sort_unstable();
+        self.fields.dedup();
+        if self.fields.is_empty()
+            || self
+                .fields
+                .iter()
+                .any(|field| !jsast::is_plain_ident(field))
+        {
+            return None;
+        }
+        let historical = component.len() == 1
+            && self.uses[component[0] as usize].copies.is_empty()
+            && self.uses[component[0] as usize]
+                .as_object()
+                .is_some_and(|obj| {
+                    obj.pointer_eq.is_empty() && !obj.self_update && historical_shape(obj).is_some()
+                });
+        if !historical
+            && (!self.allow_extended
+                || !small_extended_shape(
+                    component,
+                    &self.fields,
+                    self.index,
+                    self.uses,
+                    self.body,
+                    &mut self.buf_writes,
+                ))
+        {
+            return None;
+        }
+        Some(RawShape::Object(self.fields.clone()))
     }
-    fields.sort_unstable();
-    fields.dedup();
-    if fields.is_empty() || fields.iter().any(|field| !jsast::is_plain_ident(field)) {
-        return None;
-    }
-    let historical = component.len() == 1
-        && uses[component[0] as usize].copies.is_empty()
-        && uses[component[0] as usize].as_object().is_some_and(|obj| {
-            obj.pointer_eq.is_empty() && !obj.self_update && historical_shape(obj).is_some()
-        });
-    if !historical
-        && (!allow_extended
-            || !small_extended_shape(component, fields, index, uses, body, buf_writes))
-    {
-        return None;
-    }
-    Some(RawShape::Object(fields.clone()))
 }
 
 /// Whether `obj` satisfies the original local-splitting rule.
@@ -2275,10 +2163,9 @@ fn collect_whole_assignment<'a>(
                 {
                     use_.mark_opaque();
                 } else if let Some(arr) = use_.as_array_mut() {
-                    if matches!(arr.typed_elem, Some(Some(_))) {
+                    if !arr.backing.merge(ArrayElemBacking::PlainArray) {
                         use_.mark_opaque();
                     } else {
-                        arr.typed_elem = Some(None);
                         arr.self_update |= mentions_self;
                         arr.written_lens.push(elems.len());
                     }
@@ -2313,15 +2200,9 @@ fn collect_whole_assignment<'a>(
                 if !self_ok {
                     use_.mark_opaque();
                 } else if let Some(arr) = use_.as_array_mut() {
-                    if let Some(prev) = arr.typed_elem {
-                        if prev != Some(elem) {
-                            use_.mark_opaque();
-                        } else {
-                            arr.self_update |= mentions_self;
-                            arr.written_lens.push(len);
-                        }
+                    if !arr.backing.merge(ArrayElemBacking::Typed(elem)) {
+                        use_.mark_opaque();
                     } else {
-                        arr.typed_elem = Some(Some(elem));
                         arr.self_update |= mentions_self;
                         arr.written_lens.push(len);
                     }

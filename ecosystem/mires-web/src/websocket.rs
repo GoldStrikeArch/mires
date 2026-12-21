@@ -46,10 +46,11 @@ impl ReadyState {
 
 js_bindings! {
     /// An opaque browser `WebSocket` handle.
+    #[js(ts = "WebSocket")]
     pub type WebSocket;
 
     /// An opaque browser `MessageEvent` handle (subtype of [`Event`]).
-    #[js(extends = Event)]
+    #[js(ts = "MessageEvent", extends = Event)]
     pub type MessageEvent;
 
     #[js(rename_all = "camelCase")]

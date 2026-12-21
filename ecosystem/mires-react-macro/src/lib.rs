@@ -3,6 +3,7 @@
 
 mod component;
 mod extern_components;
+mod props_common;
 mod rsx;
 mod ssr;
 

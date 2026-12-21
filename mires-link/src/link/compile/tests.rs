@@ -524,22 +524,20 @@ fn the_repr_block_is_the_shape_the_gate_reads() {
             planned: 2,
             applied: 2,
             decisions: vec![
-                ReprDecision {
-                    subject: "a$h1/v3".to_owned(),
-                    family: "string".to_owned(),
-                    chosen: "host-string".to_owned(),
-                    alternatives: vec!["host-string".to_owned(), "string-builder".to_owned()],
-                    decline: None,
-                    items: [JsName::new("a$h1".to_owned())].into_iter().collect(),
-                },
-                ReprDecision {
-                    subject: "b$h2/v1".to_owned(),
-                    family: "carrier".to_owned(),
-                    chosen: "baseline".to_owned(),
-                    alternatives: vec!["baseline".to_owned(), "native-vec".to_owned()],
-                    decline: Some("cost.no-improvement before=120 after=140".to_owned()),
-                    items: [JsName::new("b$h2".to_owned())].into_iter().collect(),
-                },
+                ReprDecision::committed(
+                    "a$h1/v3".to_owned(),
+                    "string",
+                    "host-string",
+                    vec!["host-string".to_owned(), "string-builder".to_owned()],
+                    [JsName::new("a$h1".to_owned())].into_iter().collect(),
+                ),
+                ReprDecision::declined(
+                    "b$h2/v1".to_owned(),
+                    "carrier",
+                    "cost.no-improvement before=120 after=140".to_owned(),
+                    vec!["baseline".to_owned(), "native-vec".to_owned()],
+                    [JsName::new("b$h2".to_owned())].into_iter().collect(),
+                ),
             ],
             bytes_before: 1_000,
             bytes_after: 900,
@@ -563,6 +561,29 @@ fn the_repr_block_is_the_shape_the_gate_reads() {
         ),
         "{rendered}"
     );
+}
+
+#[test]
+fn repr_decision_choice_tracks_commit_and_rollback() {
+    let mut committed = ReprDecision::committed(
+        "f$h1/v0".to_owned(),
+        "carrier",
+        "native-box",
+        vec!["baseline".to_owned(), "native-box".to_owned()],
+        BTreeSet::new(),
+    );
+    assert!(committed.is_committed());
+    assert_eq!(committed.choice().chosen_str(), "native-box");
+    assert_eq!(committed.choice().decline_str(), None);
+
+    committed.rollback_to_baseline("retry.abi");
+    assert!(!committed.is_committed());
+    assert_eq!(committed.choice().chosen_str(), "baseline");
+    assert_eq!(committed.choice().decline_str(), Some("retry.abi"));
+
+    // Rolling back an already-declined decision preserves its original decline reason.
+    committed.rollback_to_baseline("ignored");
+    assert_eq!(committed.choice().decline_str(), Some("retry.abi"));
 }
 
 /// `link_dedup` may retire an item the lane lowered; the sidecar describes what was printed.

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Edition, EntryKind, Modules, Profile, RuntimeMode, Sha256Hex};
+use crate::{ArtifactManifest, Edition, EntryKind, Modules, Profile, RuntimeMode, Sha256Hex};
 
 /// Canonical schema version emitted and expected by `cargo-mires --message-format=json`.
 pub const IPC_JSON_SCHEMA: u32 = 2;
@@ -47,10 +47,10 @@ pub struct JsonChunkInfo {
 
 /// JSON payload emitted by `cargo-mires build --message-format=json` and parsed by `mires-build`.
 ///
-/// Generic over the optional embedded linker manifest payload `M` (typically `serde_json::Value`)
-/// so `mires-config` stays free of a `serde_json` dependency.
+/// Defaults `M = ArtifactManifest` so callers deserialize the canonical linker deployment
+/// manifest directly while remaining free of a `serde_json` dependency in `mires-config`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct BuildJsonOutput<M = ()> {
+pub struct BuildJsonOutput<M = ArtifactManifest> {
     /// Wire schema version (currently [`IPC_JSON_SCHEMA`]).
     pub schema: u32,
     /// Cargo package name that was built.

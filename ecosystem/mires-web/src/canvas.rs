@@ -36,12 +36,15 @@ js_bindings! {
     pub type HtmlCanvasElement;
 
     /// An opaque browser `CanvasRenderingContext2D` handle.
+    #[js(ts = "CanvasRenderingContext2D")]
     pub type CanvasRenderingContext2D;
 
     /// An opaque browser `CanvasGradient` handle.
+    #[js(ts = "CanvasGradient")]
     pub type CanvasGradient;
 
     /// An opaque browser `ImageData` pixel buffer handle.
+    #[js(ts = "ImageData")]
     pub type ImageData;
 
     #[js(rename_all = "camelCase")]

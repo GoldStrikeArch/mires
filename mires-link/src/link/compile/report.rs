@@ -155,24 +155,22 @@ impl ReprChoice {
 /// Emits `{subject, family, chosen, alternatives, decline?}`. A committed region has no
 /// `decline`; a candidate that stayed baseline names the [`Decline`] code (with its numbers,
 /// for `cost.no-improvement`) that stopped it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReprDecision {
     /// The region, named by its representative value: `<item>/v<id>`.
     pub subject: String,
     /// The solve family that decided it: `carrier`, `vec`, or `string`.
     pub family: String,
-    /// The carrier the region ended on.
-    pub chosen: String,
+    /// Canonical algebraic choice: committed native carrier vs baseline with decline reason.
+    pub choice: ReprChoice,
     /// The carriers the family offered it, the chosen one included.
     pub alternatives: Vec<String>,
-    /// Why a not-committed region was stopped, as the decline code plus its numbers.
-    pub decline: Option<String>,
     /// Items containing values in the region. Internal final-reachability accounting only.
     pub items: BTreeSet<JsName>,
 }
 
 impl ReprDecision {
-    /// Constructs a committed native [`ReprDecision`] (`decline: None`).
+    /// Constructs a committed native [`ReprDecision`] (`ReprChoice::Native`).
     pub(crate) fn committed(
         subject: String,
         family: &str,
@@ -189,7 +187,7 @@ impl ReprDecision {
         )
     }
 
-    /// Constructs a declined baseline [`ReprDecision`] (`chosen: "baseline"`, `decline: Some(..)`).
+    /// Constructs a declined baseline [`ReprDecision`] (`ReprChoice::Baseline`).
     pub(crate) fn declined(
         subject: String,
         family: &str,
@@ -215,39 +213,35 @@ impl ReprDecision {
         alternatives: Vec<String>,
         items: BTreeSet<JsName>,
     ) -> Self {
-        let chosen = choice.chosen_str().to_owned();
-        let decline = choice.decline_str().map(str::to_owned);
         Self {
             subject,
             family: family.to_owned(),
-            chosen,
+            choice,
             alternatives,
-            decline,
             items,
         }
     }
 
-    /// Projects this decision's `(chosen, decline)` into its canonical [`ReprChoice`].
-    pub(crate) fn choice(&self) -> ReprChoice {
-        match &self.decline {
-            Some(reason) => ReprChoice::Baseline(reason.clone()),
-            None if self.chosen == "baseline" => ReprChoice::Baseline(String::new()),
-            None => ReprChoice::Native(self.chosen.clone()),
-        }
+    /// Canonical [`ReprChoice`] for this decision.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "typed choice accessor exercised by report tests")
+    )]
+    #[inline]
+    pub(crate) fn choice(&self) -> &ReprChoice {
+        &self.choice
     }
 
     /// Whether this decision committed to a non-baseline native carrier.
     #[inline]
     pub(crate) fn is_committed(&self) -> bool {
-        self.choice().is_native()
+        self.choice.is_native()
     }
 
     /// Demotes a committed native decision back to [`ReprChoice::Baseline`] with `reason`.
     pub(crate) fn rollback_to_baseline(&mut self, reason: &str) {
-        if self.is_committed() {
-            let rolled = ReprChoice::Baseline(reason.to_owned());
-            self.chosen = rolled.chosen_str().to_owned();
-            self.decline = rolled.decline_str().map(str::to_owned);
+        if self.choice.is_native() {
+            self.choice = ReprChoice::Baseline(reason.to_owned());
         }
     }
 }
@@ -301,7 +295,7 @@ impl ReprBlock {
             out.push_str(",\"family\":");
             push_string(out, &decision.family);
             out.push_str(",\"chosen\":");
-            push_string(out, &decision.chosen);
+            push_string(out, decision.choice.chosen_str());
             out.push_str(",\"alternatives\":[");
             for (position, alternative) in decision.alternatives.iter().enumerate() {
                 if position > 0 {
@@ -310,7 +304,7 @@ impl ReprBlock {
                 push_string(out, alternative);
             }
             out.push_str("],\"decline\":");
-            match &decision.decline {
+            match decision.choice.decline_str() {
                 Some(decline) => push_string(out, decline),
                 None => out.push_str("null"),
             }

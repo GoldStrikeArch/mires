@@ -21,7 +21,7 @@ use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::{mask, mask_bits};
-use super::super::witness::{CmpOp, ConstArithOp, IntBytes, ScalarBits, Witness};
+use super::super::witness::{ClosedWitness, CmpOp, ConstArithOp, IntBytes, ScalarBits};
 use super::{
     is_direct_non_cloned, peeled_desc, ptr_info_fast, reset_index_vec, signed_value, CfgCache,
     CfgMutation, DceScratch, OpPresence, RoundCache,
@@ -1899,7 +1899,7 @@ fn rewrite_folded_binary(
     kind: &mut OpKind,
     ty: TypeId,
     folded: FoldedBinary,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> (u128, u8) {
     match folded {
         FoldedBinary::Comparison {
@@ -1908,7 +1908,7 @@ fn rewrite_folded_binary(
             l,
             r,
         } => {
-            witnesses.push(Witness::ConstFold {
+            witnesses.push(ClosedWitness::ConstFold {
                 op: witness_op,
                 ty,
                 l,
@@ -1925,7 +1925,7 @@ fn rewrite_folded_binary(
             l,
             r,
         } => {
-            witnesses.push(Witness::ConstArithFold {
+            witnesses.push(ClosedWitness::ConstArithFold {
                 op: witness_op,
                 ty,
                 l,
@@ -1948,7 +1948,7 @@ fn apply_folded_binaries(
     slots: &IndexVec<ValueId, u32>,
     const_pool: &[(u128, u8)],
     binary_ops: &[(RBlockId, usize)],
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
     let mut changed = false;
     let Func { values, blocks, .. } = func;
@@ -1985,7 +1985,7 @@ fn apply_folded_binaries(
 pub(super) fn fold_constant_comparisons(
     func: &mut Func,
     table: &TypeTable,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     try_unsize_ptr_meta: bool,
 ) -> bool {
     let mut changed = if try_unsize_ptr_meta {
@@ -2008,7 +2008,7 @@ pub(super) fn fold_constant_comparisons(
 pub(super) fn fold_constant_comparisons_with(
     func: &mut Func,
     table: &TypeTable,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     has_type_id_const: bool,
     scratch: &mut DceScratch,
 ) -> bool {
@@ -2693,7 +2693,7 @@ pub(super) fn remove_settled_asserts(func: &mut Func, scratch: &mut DceScratch) 
 pub(super) fn fold_constant_switches(
     func: &mut Func,
     table: &TypeTable,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     cache: &mut RoundCache,
     scratch: &mut DceScratch,
 ) -> CfgMutation {
@@ -2834,7 +2834,7 @@ pub(super) fn fold_constant_switches(
             .find(|case| mask(case.value, bytes.as_u8()) == value)
             .map(|case| case.target.clone())
             .unwrap_or_else(|| default.clone());
-        witnesses.push(Witness::BranchFold {
+        witnesses.push(ClosedWitness::BranchFold {
             scrut: bits,
             bytes,
             cases: cases
@@ -5355,7 +5355,7 @@ mod tests {
             false
         ));
         func.verify(&table).expect("folded func verifies");
-        crate::opt::witness::check_all(&witnesses, &func, &table)
+        crate::opt::witness::check_closed(&witnesses, &table)
             .expect("all ConstArithFold and ConstFold witnesses check");
 
         assert!(matches!(
@@ -5451,7 +5451,7 @@ mod tests {
             false
         ));
         func.verify(&table).expect("folded func verifies");
-        crate::opt::witness::check_all(&witnesses, &func, &table).expect("witness checks");
+        crate::opt::witness::check_closed(&witnesses, &table).expect("witness checks");
 
         assert!(matches!(
             func.blocks[e].plain_ops[4].kind,

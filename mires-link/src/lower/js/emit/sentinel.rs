@@ -277,9 +277,9 @@ impl<'a> JsCx<'a> {
                     self.bind_tagged_expr(result, value);
                     return Ok(Some(Vec::new()));
                 }
-                Some(super::super::SpecialValueRepr::I64Overflow { lo, hi, ovf }) => {
-                    let (lo, hi, ovf) = (lo.clone(), hi.clone(), ovf.clone());
-                    self.state.bind_i64_overflow(result, lo, hi, ovf);
+                Some(super::super::SpecialValueRepr::I64Overflow { pair, ovf }) => {
+                    let (pair, ovf) = (pair.clone(), ovf.clone());
+                    self.state.bind_i64_overflow(result, pair, ovf);
                     return Ok(Some(Vec::new()));
                 }
                 Some(super::super::SpecialValueRepr::I128Overflow(boxed)) => {
@@ -299,14 +299,14 @@ impl<'a> JsCx<'a> {
             },
         ) = (op.result, &op.kind)
         {
-            if let Some((lo, hi, ovf)) = self
+            if let Some((pair, ovf)) = self
                 .state
                 .i64_overflow(*base)
-                .map(|(lo, hi, ovf)| (lo.clone(), hi.clone(), ovf.clone()))
+                .map(|(pair, ovf)| (pair.clone(), ovf.clone()))
             {
                 return match field {
                     0 => self
-                        .bind_i64_pair_result(result, Vec::new(), (lo, hi))
+                        .bind_i64_pair_result(result, Vec::new(), pair)
                         .map(Some),
                     1 => self
                         .bind_scalar_result(result, Vec::new(), ovf, false)

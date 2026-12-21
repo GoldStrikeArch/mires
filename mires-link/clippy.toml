@@ -1,0 +1,19 @@
+# Keep production functions focused and decomposed; enforced workspace-wide
+# via `clippy::too_many_lines` in Cargo.toml.
+too-many-lines-threshold = 250
+
+# Cap parameter counts and boolean flags so multi-state options become sum
+# types or context structs instead of long positional lists.
+too-many-arguments-threshold = 7
+max-fn-params-bools = 3
+
+# Keep digests deterministic across Rust releases and platforms.
+disallowed-types = [
+    { path = "std::collections::hash_map::DefaultHasher", reason = "use fixed-key Hash128 (or a deterministic local hasher) so digests never depend on std version or platform" },
+]
+
+# Route every linker environment read through `crate::env` and `mires_config::EnvKnob`.
+disallowed-methods = [
+    { path = "std::env::var", reason = "Route linker env reads through crate::env and mires_config::EnvKnob" },
+    { path = "std::env::var_os", reason = "Route linker env reads through crate::env and mires_config::EnvKnob" },
+]

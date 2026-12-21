@@ -6,7 +6,8 @@ use mires_object::jir::origin::OriginId;
 use mires_object::jir::semantic::TypeId;
 
 use super::{
-    CellId, InvokeOp, Op, OpKind, RBlockId, ThrowingOpKind, ThrowingOpMut, ThrowingOpRef, ValueId,
+    CellId, InvokeOp, Op, OpKind, OpLoc, OpSlot, OpSlotKind, RBlockId, ThrowingOpKind,
+    ThrowingOpMut, ThrowingOpRef, ValueId,
 };
 
 /// One block: parameters, straight-line plain ops, and one terminator.
@@ -61,6 +62,147 @@ impl ExactSizeIterator for BlockOps<'_> {
 }
 
 impl std::iter::FusedIterator for BlockOps<'_> {}
+
+/// Read-only handle to an operation in an [`RBlock`], distinguishing plain ops in
+/// [`RBlock::plain_ops`] from an unwind-protected [`InvokeOp`] in [`RTerm::Invoke`].
+///
+/// Implements [`Deref<Target = Op>`] so callers inspecting plain and invoke ops uniformly can
+/// access `result`, `origin`, and `kind` directly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpRef<'a> {
+    Plain(&'a Op),
+    Invoke(&'a InvokeOp),
+}
+
+impl<'a> OpRef<'a> {
+    /// Zero-cost read-only view of the underlying [`Op`].
+    #[inline]
+    pub fn as_op(self) -> &'a Op {
+        match self {
+            Self::Plain(op) => op,
+            Self::Invoke(invoke) => invoke.as_op(),
+        }
+    }
+
+    /// The defined SSA value, if any.
+    #[inline]
+    pub fn result(self) -> Option<ValueId> {
+        self.as_op().result
+    }
+
+    /// The diagnostic origin of this operation.
+    #[inline]
+    pub fn origin(self) -> OriginId {
+        self.as_op().origin
+    }
+
+    /// The kind of this operation.
+    #[inline]
+    pub fn kind(self) -> &'a OpKind {
+        &self.as_op().kind
+    }
+
+    /// Borrows this operation as a throwing op if its kind is one of the 5 throwing kinds.
+    #[inline]
+    pub fn as_throwing(self) -> Option<ThrowingOpRef<'a>> {
+        match self {
+            Self::Plain(op) => op.kind.as_throwing(),
+            Self::Invoke(invoke) => Some(invoke.as_throwing()),
+        }
+    }
+
+    /// Whether this handle refers to an [`RTerm::Invoke`] op.
+    #[inline]
+    pub const fn is_invoke(self) -> bool {
+        matches!(self, Self::Invoke(_))
+    }
+
+    /// Returns the plain [`Op`] reference if this handle refers to a plain op.
+    #[inline]
+    pub const fn as_plain(self) -> Option<&'a Op> {
+        match self {
+            Self::Plain(op) => Some(op),
+            Self::Invoke(_) => None,
+        }
+    }
+
+    /// Returns the [`InvokeOp`] reference if this handle refers to an invoke op.
+    #[inline]
+    pub const fn as_invoke(self) -> Option<&'a InvokeOp> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Invoke(invoke) => Some(invoke),
+        }
+    }
+}
+
+impl Deref for OpRef<'_> {
+    type Target = Op;
+
+    #[inline]
+    fn deref(&self) -> &Op {
+        self.as_op()
+    }
+}
+
+impl AsRef<Op> for OpRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Op {
+        self.as_op()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BlockOpsWithLoc<'a> {
+    block: RBlockId,
+    plain: std::iter::Enumerate<std::slice::Iter<'a, Op>>,
+    invoke: Option<&'a InvokeOp>,
+}
+
+impl<'a> Iterator for BlockOpsWithLoc<'a> {
+    type Item = (OpLoc, OpRef<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.plain
+            .next()
+            .map(|(idx, op)| (OpLoc::plain(self.block, idx), OpRef::Plain(op)))
+            .or_else(|| {
+                self.invoke
+                    .take()
+                    .map(|op| (OpLoc::invoke(self.block), OpRef::Invoke(op)))
+            })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for BlockOpsWithLoc<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.invoke
+            .take()
+            .map(|op| (OpLoc::invoke(self.block), OpRef::Invoke(op)))
+            .or_else(|| {
+                self.plain
+                    .next_back()
+                    .map(|(idx, op)| (OpLoc::plain(self.block, idx), OpRef::Plain(op)))
+            })
+    }
+}
+
+impl ExactSizeIterator for BlockOpsWithLoc<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.plain.len() + usize::from(self.invoke.is_some())
+    }
+}
+
+impl std::iter::FusedIterator for BlockOpsWithLoc<'_> {}
 
 /// Mutable handle to an operation in an [`RBlock`], preserving the invariant that an
 /// [`RTerm::Invoke`] op can only be mutated through [`InvokeOp`]'s throwing-only API.
@@ -280,6 +422,46 @@ impl RBlock {
             plain: self.plain_ops.iter_mut(),
             invoke: self.term.invoke_op_mut(),
         }
+    }
+
+    /// Iterates over every op executed by this block together with its typed [`OpLoc`]
+    /// (`plain_ops`, then `invoke_op` if any).
+    #[inline]
+    pub fn ops_with_loc(
+        &self,
+        block: RBlockId,
+    ) -> impl DoubleEndedIterator<Item = (OpLoc, OpRef<'_>)> + ExactSizeIterator + '_ {
+        BlockOpsWithLoc {
+            block,
+            plain: self.plain_ops.iter().enumerate(),
+            invoke: self.term.invoke_op(),
+        }
+    }
+
+    /// Returns the operation at typed slot `slot`, or `None` if out of range or if `slot` is
+    /// [`OpSlot::invoke`] on a non-`Invoke` block.
+    #[inline]
+    pub fn op_at(&self, slot: OpSlot) -> Option<OpRef<'_>> {
+        match slot.kind() {
+            OpSlotKind::Plain(idx) => self.plain_ops.get(idx).map(OpRef::Plain),
+            OpSlotKind::Invoke => self.term.invoke_op().map(OpRef::Invoke),
+        }
+    }
+
+    /// Returns a mutable handle to the operation at typed slot `slot`, or `None` if out of range
+    /// or if `slot` is [`OpSlot::invoke`] on a non-`Invoke` block.
+    #[inline]
+    pub fn op_at_mut(&mut self, slot: OpSlot) -> Option<OpMut<'_>> {
+        match slot.kind() {
+            OpSlotKind::Plain(idx) => self.plain_ops.get_mut(idx).map(OpMut::Plain),
+            OpSlotKind::Invoke => self.term.invoke_op_mut().map(OpMut::Invoke),
+        }
+    }
+
+    /// Returns the plain operation at `slot`, or `None` for an invoke slot or out-of-range index.
+    #[inline]
+    pub fn plain_op(&self, slot: OpSlot) -> Option<&Op> {
+        slot.plain_index().and_then(|idx| self.plain_ops.get(idx))
     }
 
     /// Total number of ops in this block (`plain_ops.len()` plus 1 if terminated by `Invoke`).

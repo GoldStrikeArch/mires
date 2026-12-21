@@ -6,7 +6,8 @@ use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use mires_object::jir::semantic::{BinaryOp, CastKind, UnaryOp};
 use mires_object::jir::types::{IntRepr, TypeId};
 
-use super::super::value::{self, mask, mask_ty};
+use super::super::i64_pair::{FreshPair, I64PairExpr};
+use super::super::value::{self, mask, mask_ty, OrderingExprs};
 use super::super::{decline, JsCx, Res};
 use super::int32_analysis::{overflow_operator, product_32, CarriedPair, PairCarrier};
 
@@ -70,24 +71,13 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn ordering_variants(&self, ordering_ty: TypeId) -> Res<(Expr, Expr, Expr)> {
-        let table = self.table;
-        let variants = value::enum_variants(table, ordering_ty);
-        let variant = |wanted: &str| -> Option<Expr> {
-            let index = variants
-                .iter()
-                .position(|variant| value::variant_name(self.interns, variant) == wanted)?;
-            value::enum_value(table, self.interns, ordering_ty, index as u32, Vec::new())
-        };
-        let (Some(less), Some(equal), Some(greater)) =
-            (variant("Less"), variant("Equal"), variant("Greater"))
-        else {
-            return Err(decline(
+    fn ordering_variants(&self, ordering_ty: TypeId) -> Res<OrderingExprs> {
+        OrderingExprs::from_type(self.table, self.interns, ordering_ty).ok_or_else(|| {
+            decline(
                 OpClass::Rvalue,
                 "Cmp returned a type that is not `Ordering`",
-            ));
-        };
-        Ok((less, equal, greater))
+            )
+        })
     }
 
     /// `BinOp::Cmp` (`rvalue.rs::codegen_three_way`).
@@ -105,7 +95,11 @@ impl<'a> JsCx<'a> {
         {
             return Err(decline(OpClass::Rvalue, "Cmp on a non-integer operand"));
         }
-        let (less, equal, greater) = self.ordering_variants(ordering_ty)?;
+        let OrderingExprs {
+            less,
+            equal,
+            greater,
+        } = self.ordering_variants(ordering_ty)?;
         Ok(mires_jsast::evaluation::three_way(
             lhs, rhs, less, equal, greater,
         ))
@@ -114,7 +108,7 @@ impl<'a> JsCx<'a> {
     fn i64_shift_amount(&mut self, rhs: ValueId) -> Res<Expr> {
         let rhs_ty = self.ty_of(rhs)?;
         if self.is_i64_ty(rhs_ty) {
-            return Ok(self.pair_of(rhs)?.0);
+            return Ok(self.pair_of(rhs)?.lo.into_expr());
         }
         let expr = self.expr_of(rhs)?;
         if self.table.int_repr(rhs_ty) == IntRepr::BigInt {
@@ -132,7 +126,7 @@ impl<'a> JsCx<'a> {
         ty: TypeId,
         lhs: ValueId,
         rhs: ValueId,
-    ) -> Res<(Expr, Expr)> {
+    ) -> Res<FreshPair> {
         let Some(signed) = super::super::i64_pair::i64_signedness(self.table, ty) else {
             return Err(decline(
                 OpClass::Rvalue,
@@ -143,11 +137,11 @@ impl<'a> JsCx<'a> {
         Ok(match op {
             BinaryOp::Add | BinaryOp::AddUnchecked => {
                 let b = self.pair_of(rhs)?;
-                super::super::i64_pair::add_pair(self, stmts, a, b)
+                FreshPair::settled(super::super::i64_pair::add_pair(self, stmts, a, b))
             }
             BinaryOp::Sub | BinaryOp::SubUnchecked => {
                 let b = self.pair_of(rhs)?;
-                super::super::i64_pair::sub_pair(self, stmts, a, b)
+                FreshPair::settled(super::super::i64_pair::sub_pair(self, stmts, a, b))
             }
             BinaryOp::Mul | BinaryOp::MulUnchecked => {
                 let b = self.pair_of(rhs)?;
@@ -168,15 +162,17 @@ impl<'a> JsCx<'a> {
                     BinaryOp::BitOr => JsBinOp::BitOr,
                     _ => JsBinOp::BitXor,
                 };
-                super::super::i64_pair::bitwise_pair(js_op, a, b)
+                FreshPair::settled(super::super::i64_pair::bitwise_pair(js_op, a, b))
             }
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {
                 let amt = self.i64_shift_amount(rhs)?;
-                super::super::i64_pair::shl_pair(self, stmts, a, amt)
+                FreshPair::settled(super::super::i64_pair::shl_pair(self, stmts, a, amt))
             }
             BinaryOp::Shr | BinaryOp::ShrUnchecked => {
                 let amt = self.i64_shift_amount(rhs)?;
-                super::super::i64_pair::shr_pair(self, stmts, signed, a, amt)
+                FreshPair::settled(super::super::i64_pair::shr_pair(
+                    self, stmts, signed, a, amt,
+                ))
             }
             _ => {
                 return Err(decline(
@@ -208,14 +204,9 @@ impl<'a> JsCx<'a> {
         let b = self.pair_of(rhs)?;
         match op {
             BinaryOp::Cmp => {
-                let (less, equal, greater) = self.ordering_variants(result_ty)?;
+                let ordering = self.ordering_variants(result_ty)?;
                 Ok(super::super::i64_pair::three_way_ordering(
-                    self,
-                    stmts,
-                    signed,
-                    a,
-                    b,
-                    [less, equal, greater],
+                    self, stmts, signed, a, b, ordering,
                 ))
             }
             BinaryOp::Eq
@@ -227,12 +218,12 @@ impl<'a> JsCx<'a> {
                 self, stmts, op, signed, a, b,
             )),
             BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow => {
-                let (lo, hi, ovf) =
+                let fresh =
                     super::super::i64_pair::with_overflow_pair(self, stmts, op, signed, a, b);
-                let lo = super::super::i64_pair::materialize(self, stmts, lo);
-                let hi = super::super::i64_pair::materialize(self, stmts, hi);
+                let (pair, ovf) = fresh.settle(self, stmts);
+                let pair = pair.materialize(self, stmts);
                 Ok(jsast::array(vec![
-                    super::super::i64_pair::pack_bigint(signed, lo, hi),
+                    pair.into_bigint(signed).into_expr(),
                     ovf,
                 ]))
             }
@@ -249,7 +240,7 @@ impl<'a> JsCx<'a> {
         stmts: &mut Vec<Stmt>,
         op: UnaryOp,
         operand: ValueId,
-    ) -> Res<(Expr, Expr)> {
+    ) -> Res<I64PairExpr> {
         let a = self.pair_of(operand)?;
         match op {
             UnaryOp::Not => Ok(super::super::i64_pair::bit_not_pair(a)),

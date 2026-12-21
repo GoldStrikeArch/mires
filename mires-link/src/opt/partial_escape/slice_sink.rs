@@ -21,7 +21,8 @@ use super::super::cfg::{mask, sign_extend, Cfg, DefUse};
 use super::super::slice_forward::{
     propagate_slice_views, slice_pointee_elem, slice_view_parts, SliceViewPropagation,
 };
-use super::{peeled_desc, substitute_dense, FastBuildHasher, FastMap, PeaPresence};
+use super::{peeled_desc, substitute_dense, PeaPresence};
+use crate::fast_hash::LookupMap;
 
 /// Whether slice-view forwarding is running before or after PEA scalarization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,22 +33,13 @@ pub(super) enum SliceForwardPhase {
 
 /// Per-function cache for `TypeTable` descriptor lookups (`find_unsigned_int_ty` and
 /// `find_ref_ty`) so repeated queries avoid re-scanning the entire descriptor table.
+#[derive(Default)]
 struct TypeLookupCache {
-    unsigned_int: FastMap<u32, Option<TypeId>>,
-    refs: FastMap<(TypeId, bool), Option<TypeId>>,
+    unsigned_int: LookupMap<u32, Option<TypeId>>,
+    refs: LookupMap<(TypeId, bool), Option<TypeId>>,
     /// Lazily populated index of all non-transparent `TypeKind::Reference` descriptors once
     /// multiple distinct reference queries miss, preserving first-match `.find()` order.
-    ref_index: Option<FastMap<(TypeId, bool), TypeId>>,
-}
-
-impl Default for TypeLookupCache {
-    fn default() -> Self {
-        Self {
-            unsigned_int: FastMap::with_hasher(FastBuildHasher),
-            refs: FastMap::with_hasher(FastBuildHasher),
-            ref_index: None,
-        }
-    }
+    ref_index: Option<LookupMap<(TypeId, bool), TypeId>>,
 }
 
 impl TypeLookupCache {
@@ -75,7 +67,7 @@ impl TypeLookupCache {
             return idx.get(&key).copied();
         }
         if self.refs.len() >= 2 {
-            let mut idx = FastMap::with_hasher(FastBuildHasher);
+            let mut idx = LookupMap::new();
             for d in table.iter() {
                 if d.js.transparent.is_none() {
                     if let TypeKind::Reference {

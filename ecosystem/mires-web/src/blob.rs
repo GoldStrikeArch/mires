@@ -8,16 +8,19 @@ use crate::dom::HtmlFormElement;
 
 js_bindings! {
     /// An opaque browser `Blob` handle.
+    #[js(ts = "Blob")]
     pub type Blob;
 
     /// An opaque browser `File` handle (subtype of [`Blob`]).
-    #[js(extends = Blob)]
+    #[js(ts = "File", extends = Blob)]
     pub type File;
 
     /// An opaque browser `FileList` handle (`input.files`).
+    #[js(ts = "FileList")]
     pub type FileList;
 
     /// An opaque browser `FormData` handle.
+    #[js(ts = "FormData")]
     pub type FormData;
 
     #[js(rename_all = "camelCase")]

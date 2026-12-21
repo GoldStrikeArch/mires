@@ -26,7 +26,8 @@ use crate::jir::TypeTable;
 use super::cfg::{mask, mask_bits, sign_extend, Cfg, DefUse};
 use super::prune_invoke;
 
-/// Comparison operator carried by [`Witness::ConstFold`] and [`Witness::AlignedPrefix`].
+/// Comparison operator carried by [`ClosedWitness::ConstFold`] and
+/// [`AnchoredWitness::AlignedPrefix`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CmpOp {
     Eq,
@@ -52,7 +53,7 @@ impl CmpOp {
     }
 }
 
-/// Pure wrapping integer arithmetic operator carried by [`Witness::ConstArithFold`].
+/// Pure wrapping integer arithmetic operator carried by [`ClosedWitness::ConstArithFold`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConstArithOp {
     Add,
@@ -136,8 +137,8 @@ pub struct GuardSite {
     pub cond: ValueId,
 }
 
-/// Raw scalar constant bits paired with their byte width for [`Witness::ConstFold`] and
-/// [`Witness::ConstArithFold`].
+/// Raw scalar constant bits paired with their byte width for [`ClosedWitness::ConstFold`] and
+/// [`ClosedWitness::ConstArithFold`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScalarBits {
     pub bits: u128,
@@ -276,9 +277,17 @@ impl fmt::Display for WitnessFailure {
 
 impl std::error::Error for WitnessFailure {}
 
-/// One recorded semantic rewrite whose claim can be checked before committing the pass.
+/// Self-contained, renumber-safe witness whose validity depends only on [`TypeTable`] (and its own
+/// recorded case table), never on surviving [`Func`] block or value IDs.
+///
+/// Passes that renumber or compact blocks/values internally (such as `dce` and `gvn`) may only
+/// emit [`ClosedWitness`] entries, making renumber-unsafe witness recording a compile-time error.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Witness {
+#[expect(
+    clippy::enum_variant_names,
+    reason = "variant names match WitnessFailure and diagnostic spellings for constant/branch folds"
+)]
+pub enum ClosedWitness {
     /// A comparison of two integer/bool constants was folded to a boolean constant.
     ConstFold {
         op: CmpOp,
@@ -304,6 +313,14 @@ pub enum Witness {
         default: RBlockId,
         taken: RBlockId,
     },
+}
+
+/// IR-anchored witness tied to specific surviving [`Func`] blocks, values, or CFG structure.
+///
+/// Must be verified inside a [`WitnessedPass`] epoch *before* any pass that can renumber blocks
+/// or values (such as DCE cleanup or value compaction).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AnchoredWitness {
     /// A bounds-check `Assert` was deleted because a dominating or whole-program fact implies it.
     BoundsRemoved {
         block: RBlockId,
@@ -348,16 +365,196 @@ pub enum Witness {
         cap: ValueId,
         cap_hi: u128,
     },
-    /// A guarded or closed-world devirtualization arm dispatches `vtable`'s `slot` (`0` for
-    /// `drop_in_place`, `>= 3` for trait method slots) directly to `target` (`None` = no-op drop).
-    VtablePicGuard {
-        vtable: JsName,
-        slot: u32,
-        target: Option<JsName>,
-    },
 }
 
-/// The evidence a [`Witness::BoundsRemoved`] carries.
+/// Program-level devirtualization/PIC guard witness verifying that `vtable`'s `slot` (`0` for
+/// `drop_in_place`, `>= 3` for trait method slots) dispatches directly to `target` (`None` =
+/// no-op drop) against the item table's `Body::Vtable`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VtablePicGuard {
+    pub vtable: JsName,
+    pub slot: u32,
+    pub target: Option<JsName>,
+}
+
+/// One recorded semantic rewrite whose claim can be checked before committing the pass.
+///
+/// Categorized explicitly so renumber-unsafe [`AnchoredWitness`] entries cannot be silently
+/// confused with renumber-safe [`ClosedWitness`] entries or item-table [`VtablePicGuard`] entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Witness {
+    /// Renumber-safe, self-contained witness verifiable against [`TypeTable`] alone.
+    Closed(ClosedWitness),
+    /// IR-anchored witness tied to surviving [`Func`] block and value IDs.
+    Anchored(AnchoredWitness),
+    /// Program-level devirtualization/PIC guard verified against `Body::Vtable` in the item table.
+    VtablePic(VtablePicGuard),
+}
+
+impl Witness {
+    /// Whether this witness's validity is unaffected by renumbering [`Func`] blocks or values.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit category predicate exercised by witness classification tests"
+        )
+    )]
+    pub const fn is_renumber_safe(&self) -> bool {
+        matches!(self, Self::Closed(_) | Self::VtablePic(_))
+    }
+
+    /// Whether this witness references surviving [`Func`] block/value IDs and must be verified
+    /// before any renumbering pass.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit category predicate exercised by witness classification tests"
+        )
+    )]
+    pub const fn is_anchored(&self) -> bool {
+        matches!(self, Self::Anchored(_))
+    }
+}
+
+impl From<ClosedWitness> for Witness {
+    fn from(witness: ClosedWitness) -> Self {
+        Self::Closed(witness)
+    }
+}
+
+impl From<AnchoredWitness> for Witness {
+    fn from(witness: AnchoredWitness) -> Self {
+        Self::Anchored(witness)
+    }
+}
+
+impl From<VtablePicGuard> for Witness {
+    fn from(witness: VtablePicGuard) -> Self {
+        Self::VtablePic(witness)
+    }
+}
+
+/// Per-function witness collection partitioning renumber-safe [`ClosedWitness`] entries from
+/// IR-anchored [`AnchoredWitness`] entries.
+///
+/// Program-level [`VtablePicGuard`] entries cannot be placed in a [`WitnessBatch`], eliminating
+/// cross-category runtime mismatches.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WitnessBatch {
+    pub closed: Vec<ClosedWitness>,
+    pub anchored: Vec<AnchoredWitness>,
+}
+
+impl WitnessBatch {
+    /// Creates an empty [`WitnessBatch`].
+    pub const fn new() -> Self {
+        Self {
+            closed: Vec::new(),
+            anchored: Vec::new(),
+        }
+    }
+
+    /// Total number of recorded witnesses (`closed.len() + anchored.len()`).
+    pub fn len(&self) -> usize {
+        self.closed.len() + self.anchored.len()
+    }
+
+    /// Whether neither closed nor anchored witnesses have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.closed.is_empty() && self.anchored.is_empty()
+    }
+
+    /// Whether this batch contains any renumber-unsafe [`AnchoredWitness`] entries.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit anchored-presence query exercised by witness batch tests"
+        )
+    )]
+    pub fn has_anchored(&self) -> bool {
+        !self.anchored.is_empty()
+    }
+
+    /// Removes all recorded witnesses from this batch.
+    pub fn clear(&mut self) {
+        self.closed.clear();
+        self.anchored.clear();
+    }
+
+    /// Records a renumber-safe [`ClosedWitness`].
+    pub fn record_closed(&mut self, witness: ClosedWitness) {
+        self.closed.push(witness);
+    }
+
+    /// Records an IR-anchored [`AnchoredWitness`].
+    pub fn record_anchored(&mut self, witness: AnchoredWitness) {
+        self.anchored.push(witness);
+    }
+
+    /// Appends an iterator of [`ClosedWitness`] entries.
+    pub fn extend_closed(&mut self, iter: impl IntoIterator<Item = ClosedWitness>) {
+        self.closed.extend(iter);
+    }
+
+    /// Appends an iterator of [`AnchoredWitness`] entries.
+    pub fn extend_anchored(&mut self, iter: impl IntoIterator<Item = AnchoredWitness>) {
+        self.anchored.extend(iter);
+    }
+
+    /// Falsifies recorded witnesses matching `target` for transactional fault-injection tests.
+    pub(crate) fn corrupt(&mut self, target: WitnessFaultTarget) {
+        corrupt_closed(&mut self.closed, target);
+        corrupt_anchored(&mut self.anchored, target);
+    }
+
+    /// Verifies every witness in this batch against `func` and `table`.
+    #[cfg(test)]
+    pub fn check(&self, func: &Func, table: &TypeTable) -> Result<(), RecordedWitnessError> {
+        self.check_with_effects(func, table, None, None, None)
+    }
+
+    /// Verifies every witness in this batch with optional whole-program [`ProgramBoundsFacts`].
+    #[cfg(test)]
+    pub fn check_with_context(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        arena_facts: Option<&ProgramBoundsFacts>,
+    ) -> Result<(), RecordedWitnessError> {
+        self.check_with_effects(func, table, None, arena_facts, None)
+    }
+
+    /// Verifies every witness in this batch with optional [`Interns`] and [`ProgramBoundsFacts`].
+    #[cfg(test)]
+    pub fn check_with_interns(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        arena_facts: Option<&ProgramBoundsFacts>,
+    ) -> Result<(), RecordedWitnessError> {
+        self.check_with_effects(func, table, interns, arena_facts, None)
+    }
+
+    /// Verifies every witness in this batch with optional [`Interns`], [`ProgramBoundsFacts`], and
+    /// interprocedural [`EffectsSummaries`].
+    pub fn check_with_effects(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        arena_facts: Option<&ProgramBoundsFacts>,
+        effects: Option<&EffectsSummaries>,
+    ) -> Result<(), RecordedWitnessError> {
+        check_closed(&self.closed, table)?;
+        check_anchored_with_effects(&self.anchored, func, table, interns, arena_facts, effects)
+    }
+}
+
+/// The evidence an [`AnchoredWitness::BoundsRemoved`] carries.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BoundsFact {
     /// Intervals prove `index <= bound.index_hi() < bound.length_lo() <= length`.
@@ -517,64 +714,169 @@ pub(crate) struct InvokePrunedSite {
     pub reason: InvokePruneReason,
 }
 
-/// Holds an exclusive borrow while collecting witnesses. Finish the batch before any
-/// renumbering rewrite, including one performed through [`Self::func_mut`]. Dropping a
-/// nonempty, unfinished batch trips a debug assertion.
-#[must_use = "witnesses must be verified via finish_and_check before any renumbering pass"]
-pub(crate) struct WitnessedPass<'f> {
-    func: &'f mut Func,
-    witnesses: Vec<Witness>,
-    checked: bool,
+/// Move-consumed owning witness epoch pairing a target `T` (a pipeline target, [`VerifiedFunc`],
+/// or `&mut Func`) with the [`WitnessBatch`] recorded while `T` is mutated.
+///
+/// Owning `T` prevents any subsequent pass — in particular a renumbering pass such as DCE — from
+/// accessing `T` until the epoch is explicitly closed by [`Self::finish_and_check`],
+/// [`Self::finish_unchanged`], or [`Self::abort`]. Dropping an unclosed epoch trips a
+/// `debug_assert!`, even when no witnesses were recorded.
+#[must_use = "WitnessedPass must be closed via finish_and_check, finish_unchanged, or abort"]
+pub(crate) struct WitnessedPass<T> {
+    target: Option<T>,
+    witnesses: WitnessBatch,
 }
 
-impl<'f> WitnessedPass<'f> {
-    pub(crate) fn new(func: &'f mut Func) -> Self {
+impl<T> WitnessedPass<T> {
+    /// Starts a new witness epoch owning `target`.
+    pub(crate) fn begin(target: T) -> Self {
         Self {
-            func,
-            witnesses: Vec::new(),
-            checked: false,
+            target: Some(target),
+            witnesses: WitnessBatch::new(),
         }
     }
 
-    pub(crate) fn func_mut(&mut self) -> &mut Func {
-        self.func
+    /// Exclusive reference to the owned target inside this active epoch.
+    pub(crate) fn target_mut(&mut self) -> &mut T {
+        self.target
+            .as_mut()
+            .expect("active WitnessedPass always owns its target")
     }
 
-    pub(crate) fn record(&mut self, witness: Witness) {
-        self.witnesses.push(witness);
+    /// Records a renumber-safe [`ClosedWitness`] into this epoch.
+    pub(crate) fn record_closed(&mut self, witness: ClosedWitness) {
+        self.witnesses.record_closed(witness);
     }
 
-    pub(crate) fn split_mut(&mut self) -> (&mut Func, &mut Vec<Witness>) {
-        (self.func, &mut self.witnesses)
+    /// Records an IR-anchored [`AnchoredWitness`] into this epoch.
+    pub(crate) fn record_anchored(&mut self, witness: AnchoredWitness) {
+        self.witnesses.record_anchored(witness);
     }
 
+    /// Splits exclusive borrows of the owned target and this epoch's [`WitnessBatch`].
+    pub(crate) fn split_mut(&mut self) -> (&mut T, &mut WitnessBatch) {
+        let target = self
+            .target
+            .as_mut()
+            .expect("active WitnessedPass always owns its target");
+        (target, &mut self.witnesses)
+    }
+
+    /// Runs a value-consuming step over the owned target (such as `PipelineTarget::run_step`) and
+    /// transfers ownership into the returned epoch. On `Err`, the epoch is automatically closed so
+    /// the error path does not trip the `Drop` invariant.
+    pub(crate) fn try_step<U, Out, E>(
+        mut self,
+        step: impl FnOnce(T, &mut WitnessBatch) -> Result<(U, Out), E>,
+    ) -> Result<(WitnessedPass<U>, Out), E> {
+        let target = self
+            .target
+            .take()
+            .expect("active WitnessedPass always owns its target");
+        let mut witnesses = std::mem::take(&mut self.witnesses);
+        let (next, out) = step(target, &mut witnesses)?;
+        Ok((
+            WitnessedPass {
+                target: Some(next),
+                witnesses,
+            },
+            out,
+        ))
+    }
+
+    /// Consumes the epoch, checks all recorded witnesses against `&T`, and releases `T` only if
+    /// verification succeeds.
     pub(crate) fn finish_and_check<E>(
         mut self,
-        check: impl FnOnce(&mut [Witness], &Func) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.checked = true;
-        check(&mut self.witnesses, self.func)
+        check: impl FnOnce(&mut WitnessBatch, &T) -> Result<(), E>,
+    ) -> Result<T, E> {
+        let target = self
+            .target
+            .take()
+            .expect("active WitnessedPass always owns its target");
+        check(&mut self.witnesses, &target)?;
+        Ok(target)
+    }
+
+    /// Closes an epoch where no witnesses were recorded (e.g. unchanged pass or disabled witness
+    /// mode) and returns `T`.
+    ///
+    /// Asserts in debug builds that no unchecked witnesses remain in the batch.
+    pub(crate) fn finish_unchanged(mut self) -> T {
+        debug_assert!(
+            self.witnesses.is_empty(),
+            "WitnessedPass::finish_unchanged called with {} closed and {} anchored unchecked witnesses",
+            self.witnesses.closed.len(),
+            self.witnesses.anchored.len(),
+        );
+        self.target
+            .take()
+            .expect("active WitnessedPass always owns its target")
+    }
+
+    /// Explicitly aborts and discards an epoch (for rollback/error paths) without releasing `T`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit abort transition exercised by WitnessedPass lifecycle tests"
+        )
+    )]
+    pub(crate) fn abort(mut self) {
+        let _ = self.target.take();
+        self.witnesses.clear();
     }
 }
 
-impl Drop for WitnessedPass<'_> {
+impl<T> Drop for WitnessedPass<T> {
     fn drop(&mut self) {
         debug_assert!(
-            self.checked || self.witnesses.is_empty() || std::thread::panicking(),
-            "WitnessedPass dropped with {} unchecked witnesses",
-            self.witnesses.len()
+            self.target.is_none() || std::thread::panicking(),
+            "WitnessedPass dropped without calling finish_and_check, finish_unchanged, or abort \
+             ({} closed, {} anchored witnesses)",
+            self.witnesses.closed.len(),
+            self.witnesses.anchored.len(),
         );
     }
 }
 
-impl Witness {
-    /// Checks this witness's claim against `func`.
+impl ClosedWitness {
+    /// Checks this renumber-safe witness's claim against `table` alone (no [`Func`] required).
+    pub fn check(&self, table: &TypeTable) -> Result<(), WitnessFailure> {
+        match self {
+            Self::ConstFold {
+                op,
+                ty,
+                l,
+                r,
+                result,
+            } => check_const_fold(*op, *ty, *l, *r, *result, table),
+            Self::ConstArithFold {
+                op,
+                ty,
+                l,
+                r,
+                result,
+            } => check_const_arith_fold(*op, *ty, *l, *r, *result, table),
+            Self::BranchFold {
+                scrut,
+                bytes,
+                cases,
+                default,
+                taken,
+            } => check_branch_fold(*scrut, *bytes, cases, *default, *taken),
+        }
+    }
+}
+
+impl AnchoredWitness {
+    /// Checks this IR-anchored witness's claim against `func`.
     #[cfg(test)]
     pub fn check(&self, func: &Func, table: &TypeTable) -> Result<(), WitnessFailure> {
         self.check_with_context(func, table, None)
     }
 
-    /// Checks this witness's claim with optional whole-program [`ProgramBoundsFacts`].
+    /// Checks this IR-anchored witness's claim with optional whole-program [`ProgramBoundsFacts`].
     #[cfg(test)]
     pub fn check_with_context(
         &self,
@@ -591,27 +893,6 @@ impl Witness {
         arena_facts: Option<&ProgramBoundsFacts>,
     ) -> Result<(), WitnessFailure> {
         match self {
-            Self::ConstFold {
-                op,
-                ty,
-                l,
-                r,
-                result,
-            } => check_const_fold(*op, *ty, *l, *r, *result, cx.table),
-            Self::ConstArithFold {
-                op,
-                ty,
-                l,
-                r,
-                result,
-            } => check_const_arith_fold(*op, *ty, *l, *r, *result, cx.table),
-            Self::BranchFold {
-                scrut,
-                bytes,
-                cases,
-                default,
-                taken,
-            } => check_branch_fold(*scrut, *bytes, cases, *default, *taken),
             Self::BoundsRemoved {
                 block,
                 index,
@@ -629,81 +910,162 @@ impl Witness {
             Self::HashCapacityCheckElided { block, cap, cap_hi } => {
                 check_hash_capacity_check_elided(cx, arena_facts, *block, *cap, *cap_hi)
             }
-            Self::VtablePicGuard { .. } => Err(WitnessFailure::VtablePicGuard(
-                "VtablePicGuard requires item-table verification".to_owned(),
-            )),
         }
     }
 }
 
-/// Checks every witness; the first failure names the witness and the reason.
-pub fn check_all(
-    witnesses: &[Witness],
+impl VtablePicGuard {
+    /// Verifies this single vtable/PIC guard claim against `items`'s `Body::Vtable`.
+    pub fn check(&self, items: &BTreeMap<JsName, LinkItem>) -> Result<(), WitnessFailure> {
+        check_vtable_pic_guard(&self.vtable, self.slot, self.target.as_ref(), items)
+    }
+}
+
+/// Checks every renumber-safe [`ClosedWitness`] against `table` alone.
+pub fn check_closed(
+    witnesses: &[ClosedWitness],
+    table: &TypeTable,
+) -> Result<(), RecordedWitnessError> {
+    for witness in witnesses {
+        witness.check(table).map_err(|cause| RecordedWitnessError {
+            witness: Box::new(Witness::Closed(witness.clone())),
+            cause,
+        })?;
+    }
+    Ok(())
+}
+
+/// Checks every IR-anchored [`AnchoredWitness`] against `func` and `table`.
+pub fn check_anchored(
+    witnesses: &[AnchoredWitness],
     func: &Func,
     table: &TypeTable,
 ) -> Result<(), RecordedWitnessError> {
-    check_all_with_effects(witnesses, func, table, None, None, None)
+    check_anchored_with_effects(witnesses, func, table, None, None, None)
 }
 
-/// Checks every witness with optional whole-program [`ProgramBoundsFacts`].
+/// Checks every IR-anchored [`AnchoredWitness`] with optional whole-program [`ProgramBoundsFacts`].
 #[cfg(test)]
-pub fn check_all_with_context(
-    witnesses: &[Witness],
+pub fn check_anchored_with_context(
+    witnesses: &[AnchoredWitness],
     func: &Func,
     table: &TypeTable,
     arena_facts: Option<&ProgramBoundsFacts>,
 ) -> Result<(), RecordedWitnessError> {
-    check_all_with_effects(witnesses, func, table, None, arena_facts, None)
+    check_anchored_with_effects(witnesses, func, table, None, arena_facts, None)
 }
 
-/// Checks every witness with optional `Interns` and whole-program [`ProgramBoundsFacts`].
-pub fn check_all_with_interns(
-    witnesses: &[Witness],
-    func: &Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-) -> Result<(), RecordedWitnessError> {
-    check_all_with_effects(witnesses, func, table, interns, arena_facts, None)
-}
-
-/// Checks every witness with optional `Interns`, whole-program [`ProgramBoundsFacts`], and
-/// interprocedural [`EffectsSummaries`].
-pub fn check_all_with_effects(
-    witnesses: &[Witness],
+/// Checks every IR-anchored [`AnchoredWitness`] with optional `Interns`, whole-program
+/// [`ProgramBoundsFacts`], and interprocedural [`EffectsSummaries`].
+pub fn check_anchored_with_effects(
+    witnesses: &[AnchoredWitness],
     func: &Func,
     table: &TypeTable,
     interns: Option<&Interns>,
     arena_facts: Option<&ProgramBoundsFacts>,
     _effects: Option<&EffectsSummaries>,
 ) -> Result<(), RecordedWitnessError> {
+    if witnesses.is_empty() {
+        return Ok(());
+    }
     let cx = WitnessCheckCx::new(func, table, interns);
     for witness in witnesses {
         witness
             .check_with_cx(&cx, arena_facts)
             .map_err(|cause| RecordedWitnessError {
-                witness: Box::new(witness.clone()),
+                witness: Box::new(Witness::Anchored(witness.clone())),
                 cause,
             })?;
     }
     Ok(())
 }
 
-/// Typed encoding of the process-wide strict-zero-witness-failure CLI override.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StrictOverride {
-    Defer = 0,
-    ForceOff = 1,
-    ForceOn = 2,
+/// Falsifies renumber-safe [`ClosedWitness`] entries matching `target` for transactional fallback
+/// tests.
+pub(crate) fn corrupt_closed(witnesses: &mut [ClosedWitness], target: WitnessFaultTarget) {
+    if !target.general {
+        return;
+    }
+    for witness in witnesses.iter_mut() {
+        match witness {
+            ClosedWitness::ConstFold { result, .. } => {
+                *result = !*result;
+            }
+            ClosedWitness::ConstArithFold { result, .. } => {
+                result.bits ^= 1;
+            }
+            ClosedWitness::BranchFold { taken, .. } => {
+                *taken = RBlockId(u32::MAX);
+            }
+        }
+    }
 }
 
-impl StrictOverride {
+/// Falsifies IR-anchored [`AnchoredWitness`] entries matching `target` for transactional fallback
+/// tests.
+pub(crate) fn corrupt_anchored(witnesses: &mut [AnchoredWitness], target: WitnessFaultTarget) {
+    if !target.general && !target.slice_iter {
+        return;
+    }
+    for witness in witnesses.iter_mut() {
+        match witness {
+            AnchoredWitness::SliceCursorLoop { header, .. } => {
+                if target.slice_iter {
+                    *header = RBlockId(u32::MAX);
+                }
+            }
+            AnchoredWitness::BoundsRemoved { block, .. } => {
+                if target.general {
+                    *block = RBlockId(u32::MAX);
+                }
+            }
+            AnchoredWitness::AlignedPrefix { result, .. } => {
+                if target.general {
+                    *result = !*result;
+                }
+            }
+            AnchoredWitness::LoopVersioned { fast_header, .. } => {
+                if target.general {
+                    *fast_header = RBlockId(u32::MAX);
+                }
+            }
+            AnchoredWitness::HashCapacityCheckElided { cap_hi, .. } => {
+                if target.general {
+                    *cap_hi = 0x3000_0000;
+                }
+            }
+        }
+    }
+}
+
+/// Three-state policy for strict zero-witness-failure enforcement.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WitnessStrictness {
+    /// Defer to environment variables (`MIRES_WITNESS_STRICT` / `MIRES_ASSERT_ZERO_WITNESS_FAILURES`).
+    #[default]
+    Inherit = 0,
+    /// Disable strict failure enforcement regardless of environment variables.
+    Relaxed = 1,
+    /// Fail the link on any witness verification failure.
+    Strict = 2,
+}
+
+impl WitnessStrictness {
+    /// Converts a legacy CLI/plan `Option<bool>` override into [`WitnessStrictness`].
+    pub const fn from_override(override_strict: Option<bool>) -> Self {
+        match override_strict {
+            None => Self::Inherit,
+            Some(false) => Self::Relaxed,
+            Some(true) => Self::Strict,
+        }
+    }
+
     const fn from_u8(raw: u8) -> Self {
         match raw {
-            1 => Self::ForceOff,
-            2 => Self::ForceOn,
-            _ => Self::Defer,
+            1 => Self::Relaxed,
+            2 => Self::Strict,
+            _ => Self::Inherit,
         }
     }
 
@@ -721,39 +1083,29 @@ impl StrictOverride {
 }
 
 /// Process-wide override set by `--assert-zero-witness-failures` /
-/// `--no-assert-zero-witness-failures`, encoded as [`StrictOverride`].
-static STRICT_CLI_OVERRIDE: AtomicU8 = AtomicU8::new(StrictOverride::Defer as u8);
-
-fn parse_env_flag(value: &std::ffi::OsStr) -> bool {
-    let s = value.to_string_lossy();
-    let trimmed = s.trim();
-    !(trimmed.is_empty()
-        || trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("no"))
-}
+/// `--no-assert-zero-witness-failures`, encoded as [`WitnessStrictness`].
+static STRICT_CLI_OVERRIDE: AtomicU8 = AtomicU8::new(WitnessStrictness::Inherit as u8);
 
 /// RAII guard that temporarily overrides strict zero-witness-failure mode for the duration of a
 /// link call and restores the prior override on drop.
 pub struct StrictZeroFailuresGuard {
-    previous: Option<StrictOverride>,
+    previous: Option<WitnessStrictness>,
 }
 
 impl StrictZeroFailuresGuard {
+    /// Installs `strictness` when non-[`WitnessStrictness::Inherit`], or returns a no-op guard.
+    pub fn scoped_strictness(strictness: WitnessStrictness) -> Self {
+        if strictness == WitnessStrictness::Inherit {
+            return Self { previous: None };
+        }
+        Self {
+            previous: Some(strictness.swap()),
+        }
+    }
+
     /// Installs `override_strict` when `Some`, or returns a no-op guard when `None`.
     pub fn scoped(override_strict: Option<bool>) -> Self {
-        let Some(strict) = override_strict else {
-            return Self { previous: None };
-        };
-        let next = if strict {
-            StrictOverride::ForceOn
-        } else {
-            StrictOverride::ForceOff
-        };
-        Self {
-            previous: Some(next.swap()),
-        }
+        Self::scoped_strictness(WitnessStrictness::from_override(override_strict))
     }
 }
 
@@ -770,16 +1122,16 @@ pub fn strict_zero_failures() -> bool {
     if env_witness_fault().is_some() {
         return false;
     }
-    match StrictOverride::load() {
-        StrictOverride::ForceOff => return false,
-        StrictOverride::ForceOn => return true,
-        StrictOverride::Defer => {}
+    match WitnessStrictness::load() {
+        WitnessStrictness::Relaxed => return false,
+        WitnessStrictness::Strict => return true,
+        WitnessStrictness::Inherit => {}
     }
     static STRICT_ENV: OnceLock<bool> = OnceLock::new();
     *STRICT_ENV.get_or_init(|| {
-        std::env::var_os("MIRES_WITNESS_STRICT")
-            .or_else(|| std::env::var_os("MIRES_ASSERT_ZERO_WITNESS_FAILURES"))
-            .is_some_and(|v| parse_env_flag(&v))
+        crate::env::read_knob(crate::env::EnvKnob::WitnessStrict)
+            .or_else(|| crate::env::read_knob(crate::env::EnvKnob::AssertZeroWitnessFailures))
+            .is_some_and(|v| crate::env::is_truthy_or_selector(&v))
     })
 }
 
@@ -790,8 +1142,7 @@ pub fn enabled() -> bool {
         return true;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("MIRES_WITNESS_CHECK").is_some_and(|v| parse_env_flag(&v)))
+    *ENABLED.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::WitnessCheck))
 }
 
 /// Once-parsed `MIRES_WITNESS_FAULT` fault-injection selector.
@@ -837,8 +1188,8 @@ impl WitnessFaultTarget {
 pub(crate) fn env_witness_fault() -> Option<WitnessFaultTarget> {
     static FAULT: OnceLock<Option<WitnessFaultTarget>> = OnceLock::new();
     *FAULT.get_or_init(|| {
-        std::env::var_os("MIRES_WITNESS_FAULT")
-            .and_then(|v| WitnessFaultTarget::parse(&v.to_string_lossy()))
+        crate::env::read_knob(crate::env::EnvKnob::WitnessFault)
+            .and_then(|v| WitnessFaultTarget::parse(&v))
     })
 }
 
@@ -1182,7 +1533,7 @@ fn check_branch_fold(
         })
 }
 
-/// Lightweight structural and guard verification for [`Witness::BoundsRemoved`].
+/// Lightweight structural and guard verification for [`AnchoredWitness::BoundsRemoved`].
 fn check_bounds(
     cx: &WitnessCheckCx<'_>,
     arena_facts: Option<&ProgramBoundsFacts>,
@@ -4494,7 +4845,7 @@ fn check_bounds_local_vec(
     Ok(())
 }
 
-/// Checks algebraic polarity and operand validity for [`Witness::AlignedPrefix`].
+/// Checks algebraic polarity and operand validity for [`AnchoredWitness::AlignedPrefix`].
 fn check_aligned_prefix(
     cx: &WitnessCheckCx<'_>,
     left: ValueId,
@@ -4540,12 +4891,12 @@ fn check_aligned_prefix(
     Ok(())
 }
 
-/// Structural verification for [`Witness::SliceCursorLoop`].
+/// Structural verification for [`AnchoredWitness::SliceCursorLoop`].
 fn check_slice_cursor_loop(
     cx: &WitnessCheckCx<'_>,
-    witness: &Witness,
+    witness: &AnchoredWitness,
 ) -> Result<(), WitnessFailure> {
-    let &Witness::SliceCursorLoop {
+    let &AnchoredWitness::SliceCursorLoop {
         preheader,
         header,
         direct,
@@ -4716,13 +5067,16 @@ fn check_slice_cursor_loop(
     )
 }
 
-/// Structural equivalence verification for [`Witness::LoopVersioned`].
+/// Structural equivalence verification for [`AnchoredWitness::LoopVersioned`].
 #[expect(
     clippy::too_many_lines,
     reason = "verifies guard purity, entry trampolines, value/block bijections, and full op/terminator isomorphism"
 )]
-fn check_loop_versioned(cx: &WitnessCheckCx<'_>, witness: &Witness) -> Result<(), WitnessFailure> {
-    let Witness::LoopVersioned {
+fn check_loop_versioned(
+    cx: &WitnessCheckCx<'_>,
+    witness: &AnchoredWitness,
+) -> Result<(), WitnessFailure> {
+    let AnchoredWitness::LoopVersioned {
         guard_blocks,
         fast_entry,
         fast_header,
@@ -5128,6 +5482,28 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> InvokeCheckProgram<'a, F> {
     }
 }
 
+/// Type-erased verifier interface for [`InvokeCheckProgram`] so [`crate::opt::tx::WitnessProof`]
+/// does not need to parameterize over the caller's function container type `F`.
+pub(crate) trait InvokePruneVerifier: Sync {
+    fn verify_pruned(
+        &self,
+        pre_func: &Func,
+        interns: &Interns,
+        pruned_sites: &[InvokePrunedSite],
+    ) -> Result<(), WitnessFailure>;
+}
+
+impl<F: std::borrow::Borrow<Func> + Sync> InvokePruneVerifier for InvokeCheckProgram<'_, F> {
+    fn verify_pruned(
+        &self,
+        pre_func: &Func,
+        interns: &Interns,
+        pruned_sites: &[InvokePrunedSite],
+    ) -> Result<(), WitnessFailure> {
+        check_invoke_pruning_with_program(self, pre_func, interns, pruned_sites)
+    }
+}
+
 /// Verifies `pruned_sites` against `pre_func` using shared [`InvokeCheckProgram`] facts.
 pub(crate) fn check_invoke_pruning_with_program<F: std::borrow::Borrow<Func> + Sync>(
     program: &InvokeCheckProgram<'_, F>,
@@ -5213,7 +5589,7 @@ pub(crate) fn check_invoke_pruning<F: std::borrow::Borrow<Func> + Sync>(
     check_invoke_pruning_with_program(&program, pre_func, interns, pruned_sites)
 }
 
-/// Verifies a single [`Witness::VtablePicGuard`] claim directly against `items`'s `Body::Vtable`.
+/// Verifies a single [`VtablePicGuard`] claim directly against `items`'s `Body::Vtable`.
 pub fn check_vtable_pic_guard(
     vtable: &JsName,
     slot: u32,
@@ -5279,42 +5655,24 @@ pub fn check_vtable_pic_guard(
     }
 }
 
-/// Verifies a batch of [`Witness::VtablePicGuard`] claims against `items`.
+/// Verifies a batch of [`VtablePicGuard`] claims against `items`.
 pub fn check_vtable_pic_witnesses(
-    witnesses: &[Witness],
+    witnesses: &[VtablePicGuard],
     items: &BTreeMap<JsName, LinkItem>,
 ) -> Result<(), RecordedWitnessError> {
     if current_witness_fault().is_some_and(|f| f.general) {
         if let Some(first) = witnesses.first() {
             return Err(RecordedWitnessError {
-                witness: Box::new(first.clone()),
+                witness: Box::new(Witness::VtablePic(first.clone())),
                 cause: WitnessFailure::VtablePicGuard("injected general witness fault".to_owned()),
             });
         }
     }
-    for witness in witnesses {
-        match witness {
-            Witness::VtablePicGuard {
-                vtable,
-                slot,
-                target,
-            } => {
-                check_vtable_pic_guard(vtable, *slot, target.as_ref(), items).map_err(|cause| {
-                    RecordedWitnessError {
-                        witness: Box::new(witness.clone()),
-                        cause,
-                    }
-                })?
-            }
-            other => {
-                return Err(RecordedWitnessError {
-                    witness: Box::new(other.clone()),
-                    cause: WitnessFailure::VtablePicGuard(
-                        "unexpected non-VtablePicGuard witness in devirtualize batch".to_owned(),
-                    ),
-                });
-            }
-        }
+    for guard in witnesses {
+        guard.check(items).map_err(|cause| RecordedWitnessError {
+            witness: Box::new(Witness::VtablePic(guard.clone())),
+            cause,
+        })?;
     }
     Ok(())
 }
@@ -5409,8 +5767,8 @@ mod tests {
 
     #[test]
     fn const_fold_reevaluates_signed_comparisons() {
-        let (func, table) = (empty(), table());
-        let fold = |result| Witness::ConstFold {
+        let table = table();
+        let fold = |result| ClosedWitness::ConstFold {
             op: CmpOp::Lt,
             ty: I32,
             l: ScalarBits {
@@ -5423,13 +5781,14 @@ mod tests {
             },
             result,
         };
-        assert!(fold(true).check(&func, &table).is_ok());
-        assert!(fold(false).check(&func, &table).is_err());
+        assert!(fold(true).check(&table).is_ok());
+        assert!(fold(false).check(&table).is_err());
+        assert!(Witness::from(fold(true)).is_renumber_safe());
+        assert!(!Witness::from(fold(true)).is_anchored());
     }
 
     #[test]
     fn const_arith_fold_reevaluates_wrapping_and_guards_div_overflow() {
-        let func = empty();
         let mut tbl = table();
         let u8_ty = TypeId(10);
         let i8_ty = TypeId(11);
@@ -5438,7 +5797,7 @@ mod tests {
         tbl.insert(mk_int_desc(i8_ty, true, 8));
         tbl.insert(mk_int_desc(i128_ty, true, 128));
 
-        assert!(Witness::ConstArithFold {
+        assert!(ClosedWitness::ConstArithFold {
             op: ConstArithOp::Add,
             ty: u8_ty,
             l: ScalarBits {
@@ -5454,9 +5813,9 @@ mod tests {
                 bytes: IntBytes::B1,
             },
         }
-        .check(&func, &tbl)
+        .check(&tbl)
         .is_ok());
-        assert!(Witness::ConstArithFold {
+        assert!(ClosedWitness::ConstArithFold {
             op: ConstArithOp::Add,
             ty: u8_ty,
             l: ScalarBits {
@@ -5472,10 +5831,10 @@ mod tests {
                 bytes: IntBytes::B1,
             },
         }
-        .check(&func, &tbl)
+        .check(&tbl)
         .is_err());
 
-        assert!(Witness::ConstArithFold {
+        assert!(ClosedWitness::ConstArithFold {
             op: ConstArithOp::Shr,
             ty: i8_ty,
             l: ScalarBits {
@@ -5491,11 +5850,11 @@ mod tests {
                 bytes: IntBytes::B1,
             },
         }
-        .check(&func, &tbl)
+        .check(&tbl)
         .is_ok());
 
         for bad in [
-            Witness::ConstArithFold {
+            ClosedWitness::ConstArithFold {
                 op: ConstArithOp::Div,
                 ty: i128_ty,
                 l: ScalarBits {
@@ -5511,7 +5870,7 @@ mod tests {
                     bytes: IntBytes::B16,
                 },
             },
-            Witness::ConstArithFold {
+            ClosedWitness::ConstArithFold {
                 op: ConstArithOp::Rem,
                 ty: i8_ty,
                 l: ScalarBits {
@@ -5527,7 +5886,7 @@ mod tests {
                     bytes: IntBytes::B1,
                 },
             },
-            Witness::ConstArithFold {
+            ClosedWitness::ConstArithFold {
                 op: ConstArithOp::Div,
                 ty: u8_ty,
                 l: ScalarBits {
@@ -5544,53 +5903,52 @@ mod tests {
                 },
             },
         ] {
-            assert!(bad.check(&func, &tbl).is_err());
+            assert!(bad.check(&tbl).is_err());
         }
     }
 
     #[test]
     fn branch_fold_reselects_the_case() {
-        let (func, table) = (empty(), table());
-        let fold = |taken| Witness::BranchFold {
+        let table = table();
+        let fold = |taken| ClosedWitness::BranchFold {
             scrut: 0x1_0000_0001,
             bytes: IntBytes::B4,
             cases: vec![(1, RBlockId(7)), (2, RBlockId(8))],
             default: RBlockId(9),
             taken: RBlockId(taken),
         };
-        assert!(fold(7).check(&func, &table).is_ok());
-        assert!(fold(9).check(&func, &table).is_err());
+        assert!(fold(7).check(&table).is_ok());
+        assert!(fold(9).check(&table).is_err());
     }
 
     #[test]
     fn parse_env_flag_distinguishes_truthy_and_falsy_values() {
-        use std::ffi::OsStr;
-        assert!(parse_env_flag(OsStr::new("1")));
-        assert!(parse_env_flag(OsStr::new("true")));
-        assert!(parse_env_flag(OsStr::new("ON")));
-        assert!(parse_env_flag(OsStr::new("yes")));
-        assert!(!parse_env_flag(OsStr::new("")));
-        assert!(!parse_env_flag(OsStr::new("0")));
-        assert!(!parse_env_flag(OsStr::new("false")));
-        assert!(!parse_env_flag(OsStr::new("OFF")));
-        assert!(!parse_env_flag(OsStr::new("no")));
+        assert!(crate::env::is_truthy_or_selector("1"));
+        assert!(crate::env::is_truthy_or_selector("true"));
+        assert!(crate::env::is_truthy_or_selector("ON"));
+        assert!(crate::env::is_truthy_or_selector("yes"));
+        assert!(!crate::env::is_truthy_or_selector(""));
+        assert!(!crate::env::is_truthy_or_selector("0"));
+        assert!(!crate::env::is_truthy_or_selector("false"));
+        assert!(!crate::env::is_truthy_or_selector("OFF"));
+        assert!(!crate::env::is_truthy_or_selector("no"));
     }
 
     #[test]
     fn strict_zero_failures_guard_restores_previous_state() {
-        let before = StrictOverride::load();
+        let before = WitnessStrictness::load();
         {
-            let _noop = StrictZeroFailuresGuard::scoped(None);
-            assert_eq!(StrictOverride::load(), before);
+            let _noop = StrictZeroFailuresGuard::scoped_strictness(WitnessStrictness::Inherit);
+            assert_eq!(WitnessStrictness::load(), before);
             let _on = StrictZeroFailuresGuard::scoped(Some(true));
-            assert_eq!(StrictOverride::load(), StrictOverride::ForceOn);
+            assert_eq!(WitnessStrictness::load(), WitnessStrictness::Strict);
             {
-                let _off = StrictZeroFailuresGuard::scoped(Some(false));
-                assert_eq!(StrictOverride::load(), StrictOverride::ForceOff);
+                let _off = StrictZeroFailuresGuard::scoped_strictness(WitnessStrictness::Relaxed);
+                assert_eq!(WitnessStrictness::load(), WitnessStrictness::Relaxed);
             }
-            assert_eq!(StrictOverride::load(), StrictOverride::ForceOn);
+            assert_eq!(WitnessStrictness::load(), WitnessStrictness::Strict);
         }
-        assert_eq!(StrictOverride::load(), before);
+        assert_eq!(WitnessStrictness::load(), before);
     }
 
     #[test]
@@ -5646,7 +6004,7 @@ mod tests {
         let func = b.finish();
 
         let mk = |index, length, index_hi, length_lo| {
-            [Witness::BoundsRemoved {
+            [AnchoredWitness::BoundsRemoved {
                 block: entry,
                 index,
                 length,
@@ -5658,12 +6016,12 @@ mod tests {
 
         assert!(NumericBound::try_new(8, 8).is_none());
         assert!(NumericBound::try_new(9, 8).is_none());
-        assert!(check_all(&mk(c3, c8, 3, 8), &func, &tbl).is_ok());
-        assert!(check_all(&mk(c3, c8, 5, 6), &func, &tbl).is_ok());
-        assert!(check_all(&mk(c10, c8, 3, 8), &func, &tbl).is_err());
-        assert!(check_all(&mk(c10_copy, c8, 3, 8), &func, &tbl).is_err());
-        assert!(check_all(&mk(c3, c4, 3, 8), &func, &tbl).is_err());
-        assert!(check_all(&mk(c3, c4_copy, 3, 8), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(c3, c8, 3, 8), &func, &tbl).is_ok());
+        assert!(check_anchored(&mk(c3, c8, 5, 6), &func, &tbl).is_ok());
+        assert!(check_anchored(&mk(c10, c8, 3, 8), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(c10_copy, c8, 3, 8), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(c3, c4, 3, 8), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(c3, c4_copy, 3, 8), &func, &tbl).is_err());
     }
 
     #[test]
@@ -5757,7 +6115,7 @@ mod tests {
         let func = b.finish();
 
         let witness_at = |site_block, idx, guard_block, cond, offset_index, offset_fact, strict| {
-            [Witness::BoundsRemoved {
+            [AnchoredWitness::BoundsRemoved {
                 block: site_block,
                 index: idx,
                 length: len,
@@ -5773,43 +6131,43 @@ mod tests {
             }]
         };
 
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(target, i, guarded, cond_a, 0, 0, true),
             &func,
             &tbl
         )
         .is_ok());
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(merged, j, other, cond_b, 0, 0, true),
             &func,
             &tbl
         )
         .is_ok());
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(other, i, other, cond_a, 0, 0, true),
             &func,
             &tbl
         )
         .is_err());
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(target, i, guarded, cond_b, 0, 0, true),
             &func,
             &tbl
         )
         .is_err());
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(other, i, entry, cond_a, 0, 0, true),
             &func,
             &tbl
         )
         .is_err());
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(merged, j, merged, cond_b, 0, 0, true),
             &func,
             &tbl
         )
         .is_err());
-        assert!(check_all(
+        assert!(check_anchored(
             &witness_at(target, i, guarded, cond_a, 2, 1, true),
             &func,
             &tbl
@@ -5976,7 +6334,7 @@ mod tests {
         let func = b.finish();
 
         let mk = |index, cond, offset_index, offset_fact, strict| {
-            [Witness::BoundsRemoved {
+            [AnchoredWitness::BoundsRemoved {
                 block: body,
                 index,
                 length: len,
@@ -5990,17 +6348,17 @@ mod tests {
         };
 
         // Valid: `len > i` proves `i < len`, and `i + 2 <= len` proves `i + 1 < len`.
-        assert!(check_all(&mk(i, c_len_gt_i, 0, 0, true), &func, &tbl).is_ok());
-        assert!(check_all(&mk(i_plus_1, c_i_plus_2_le_len, 1, 2, false), &func, &tbl).is_ok());
-        assert!(check_all(&mk(i, c_i_plus_2_le_len, 0, 2, false), &func, &tbl).is_ok());
+        assert!(check_anchored(&mk(i, c_len_gt_i, 0, 0, true), &func, &tbl).is_ok());
+        assert!(check_anchored(&mk(i_plus_1, c_i_plus_2_le_len, 1, 2, false), &func, &tbl).is_ok());
+        assert!(check_anchored(&mk(i, c_i_plus_2_le_len, 0, 2, false), &func, &tbl).is_ok());
 
         // Invalid: reversed (`len < i`), wrong direction (`i > len`), wrong index (`j < len`),
         // wrong length (`i < other_len`), and insufficient offset (`len > i` for `i + 1 < len`).
-        assert!(check_all(&mk(i, c_len_lt_i, 0, 0, true), &func, &tbl).is_err());
-        assert!(check_all(&mk(i, c_i_gt_len, 0, 0, true), &func, &tbl).is_err());
-        assert!(check_all(&mk(i, c_j_lt_len, 0, 0, true), &func, &tbl).is_err());
-        assert!(check_all(&mk(i, c_i_lt_other, 0, 0, true), &func, &tbl).is_err());
-        assert!(check_all(&mk(i_plus_1, c_len_gt_i, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(i, c_len_lt_i, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(i, c_i_gt_len, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(i, c_j_lt_len, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(i, c_i_lt_other, 0, 0, true), &func, &tbl).is_err());
+        assert!(check_anchored(&mk(i_plus_1, c_len_gt_i, 0, 0, true), &func, &tbl).is_err());
     }
 
     #[test]
@@ -6059,7 +6417,7 @@ mod tests {
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(masked)));
         let func = b.finish();
 
-        let bad_bitmask = [Witness::BoundsRemoved {
+        let bad_bitmask = [AnchoredWitness::BoundsRemoved {
             block: FuncBuilder::ENTRY,
             index: masked,
             length: len,
@@ -6070,13 +6428,13 @@ mod tests {
                 nonzero_guard: None,
             },
         }];
-        assert!(check_all_with_context(&bad_bitmask, &func, &tbl, None).is_err());
+        assert!(check_anchored_with_context(&bad_bitmask, &func, &tbl, None).is_err());
 
         let node_def = DefinitionId {
             crate_id: 7,
             local_hash: 99,
         };
-        let arena_w = [Witness::BoundsRemoved {
+        let arena_w = [AnchoredWitness::BoundsRemoved {
             block: FuncBuilder::ENTRY,
             index: x,
             length: len,
@@ -6086,7 +6444,7 @@ mod tests {
                 source: ArenaIndexSource::Field(0),
             },
         }];
-        assert!(check_all_with_context(&arena_w, &func, &tbl, None).is_err());
+        assert!(check_anchored_with_context(&arena_w, &func, &tbl, None).is_err());
 
         let mut facts = ProgramBoundsFacts::default();
         let mut fields = BTreeMap::new();
@@ -6104,9 +6462,9 @@ mod tests {
                 holder_fields: BTreeSet::new(),
             },
         );
-        assert!(check_all_with_context(&arena_w, &func, &tbl, Some(&facts)).is_err());
+        assert!(check_anchored_with_context(&arena_w, &func, &tbl, Some(&facts)).is_err());
 
-        let arena_bogus_guard = [Witness::BoundsRemoved {
+        let arena_bogus_guard = [AnchoredWitness::BoundsRemoved {
             block: FuncBuilder::ENTRY,
             index: x,
             length: len,
@@ -6122,9 +6480,11 @@ mod tests {
                 source: ArenaIndexSource::Field(0),
             },
         }];
-        assert!(check_all_with_context(&arena_bogus_guard, &func, &tbl, Some(&facts)).is_err());
+        assert!(
+            check_anchored_with_context(&arena_bogus_guard, &func, &tbl, Some(&facts)).is_err()
+        );
 
-        let bad_local_vec = [Witness::BoundsRemoved {
+        let bad_local_vec = [AnchoredWitness::BoundsRemoved {
             block: FuncBuilder::ENTRY,
             index: x,
             length: len,
@@ -6140,7 +6500,7 @@ mod tests {
                 },
             },
         }];
-        assert!(check_all_with_context(&bad_local_vec, &func, &tbl, None).is_err());
+        assert!(check_anchored_with_context(&bad_local_vec, &func, &tbl, None).is_err());
     }
 
     #[test]
@@ -6282,7 +6642,7 @@ mod tests {
             b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
             b.terminate(exit, RTerm::Return(Some(len)));
             let func = b.finish();
-            let w = Witness::SliceCursorLoop {
+            let w = AnchoredWitness::SliceCursorLoop {
                 preheader,
                 header,
                 direct,
@@ -6299,13 +6659,29 @@ mod tests {
         };
 
         let (ok_func, ok_w) = build(0, 1);
-        assert!(check_all(&[ok_w], &ok_func, &tbl).is_ok());
+        assert!(Witness::from(ok_w.clone()).is_anchored());
+        assert!(!Witness::from(ok_w.clone()).is_renumber_safe());
+        assert!(ok_w.check(&ok_func, &tbl).is_ok());
+        assert!(ok_w.check_with_context(&ok_func, &tbl, None).is_ok());
+        assert!(check_anchored(std::slice::from_ref(&ok_w), &ok_func, &tbl).is_ok());
+
+        let mut batch = WitnessBatch::new();
+        assert!(!batch.has_anchored());
+        batch.record_anchored(ok_w);
+        assert!(batch.has_anchored());
+        assert!(batch.check(&ok_func, &tbl).is_ok());
+        batch.corrupt(WitnessFaultTarget {
+            general: false,
+            slice_iter: true,
+            prune_invoke: false,
+        });
+        assert!(batch.check(&ok_func, &tbl).is_err());
 
         let (bad_init_func, bad_init_w) = build(1, 1);
-        assert!(check_all(&[bad_init_w], &bad_init_func, &tbl).is_err());
+        assert!(check_anchored(&[bad_init_w], &bad_init_func, &tbl).is_err());
 
         let (bad_step_func, bad_step_w) = build(0, 2);
-        assert!(check_all(&[bad_step_w], &bad_step_func, &tbl).is_err());
+        assert!(check_anchored(&[bad_step_w], &bad_step_func, &tbl).is_err());
     }
 
     #[test]
@@ -6680,27 +7056,29 @@ mod tests {
 
         // Positive: method slot 3, non-empty drop slot 0, and no-op drop slot 0 all pass.
         let valid_batch = [
-            Witness::VtablePicGuard {
+            VtablePicGuard {
                 vtable: vt_drop.clone(),
                 slot: 3,
                 target: Some(JsName::from("fn_a")),
             },
-            Witness::VtablePicGuard {
+            VtablePicGuard {
                 vtable: vt_drop.clone(),
                 slot: 0,
                 target: Some(JsName::from("drop_a")),
             },
-            Witness::VtablePicGuard {
+            VtablePicGuard {
                 vtable: vt_noop.clone(),
                 slot: 0,
                 target: None,
             },
-            Witness::VtablePicGuard {
+            VtablePicGuard {
                 vtable: vt_noop.clone(),
                 slot: 3,
                 target: Some(JsName::from("fn_b")),
             },
         ];
+        assert!(Witness::from(valid_batch[0].clone()).is_renumber_safe());
+        assert!(!Witness::from(valid_batch[0].clone()).is_anchored());
         check_vtable_pic_witnesses(&valid_batch, &items)
             .expect("valid VtablePicGuard batch must pass");
 
@@ -6746,5 +7124,85 @@ mod tests {
         let err = check_vtable_pic_witnesses(&valid_batch, &items)
             .expect_err("general witness fault injection must reject valid VtablePicGuard batch");
         assert!(matches!(err.cause, WitnessFailure::VtablePicGuard(_)));
+    }
+
+    #[test]
+    fn witnessed_pass_lifecycle_transitions_close_cleanly() {
+        let tbl = table();
+        let func = empty();
+
+        // 1. `finish_unchanged` closes cleanly and returns the owned target.
+        let epoch = WitnessedPass::begin(func.clone());
+        let returned = epoch.finish_unchanged();
+        assert_eq!(returned.blocks.len(), func.blocks.len());
+
+        // 2. `finish_and_check` checks recorded closed witnesses and returns target on Ok.
+        let mut epoch = WitnessedPass::begin(func.clone());
+        epoch.record_closed(ClosedWitness::ConstFold {
+            op: CmpOp::Eq,
+            ty: I32,
+            l: ScalarBits {
+                bits: 3,
+                bytes: IntBytes::B4,
+            },
+            r: ScalarBits {
+                bits: 3,
+                bytes: IntBytes::B4,
+            },
+            result: true,
+        });
+        let returned = epoch
+            .finish_and_check(|batch, _| check_closed(&batch.closed, &tbl))
+            .expect("valid closed witness passes");
+        assert_eq!(returned.blocks.len(), func.blocks.len());
+
+        // 3. `abort` discards unchecked witnesses cleanly without panicking.
+        let mut epoch = WitnessedPass::begin(func.clone());
+        epoch.record_closed(ClosedWitness::ConstFold {
+            op: CmpOp::Eq,
+            ty: I32,
+            l: ScalarBits {
+                bits: 3,
+                bytes: IntBytes::B4,
+            },
+            r: ScalarBits {
+                bits: 4,
+                bytes: IntBytes::B4,
+            },
+            result: true,
+        });
+        epoch.abort();
+
+        // 4. `try_step` error path automatically closes the epoch without panicking.
+        let err: Result<(WitnessedPass<Func>, ()), &'static str> =
+            WitnessedPass::begin(func).try_step(|_, _| Err("step failed"));
+        assert_eq!(err.err(), Some("step failed"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "WitnessedPass dropped without calling")]
+    fn witnessed_pass_drop_without_closing_panics_even_when_empty() {
+        let _unclosed = WitnessedPass::begin(empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "WitnessedPass dropped without calling")]
+    fn witnessed_pass_drop_with_unchecked_witnesses_panics() {
+        let mut epoch = WitnessedPass::begin(empty());
+        epoch.record_closed(ClosedWitness::ConstFold {
+            op: CmpOp::Eq,
+            ty: I32,
+            l: ScalarBits {
+                bits: 1,
+                bytes: IntBytes::B4,
+            },
+            r: ScalarBits {
+                bits: 1,
+                bytes: IntBytes::B4,
+            },
+            result: true,
+        });
     }
 }

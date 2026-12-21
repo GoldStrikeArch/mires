@@ -4,9 +4,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-pub use mires_config::{ChunkExt, DiscoverChunks, EcmaTarget, Modules, Profile, RuntimeMode};
+pub use mires_config::{
+    ChunkExt, DiscoverChunks, EcmaTarget, Modules, Profile, RuntimeDelivery, RuntimeMode,
+};
 
 /// Whether whole-program optimizer analyses and rewrites are enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -228,45 +231,6 @@ impl Default for EsmConfig {
             shared_chunk: "shared".to_owned(),
             discover_chunks: DiscoverChunks::Auto,
             chunk_ext: ChunkExt::Js,
-        }
-    }
-}
-
-/// How the runtime shim (`__rt`) is supplied to the linked program.
-///
-/// Only [`RuntimeDelivery::External`] carries a module specifier (`shim_module`); inline and
-/// omitted runtimes cannot carry a dead module specifier.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum RuntimeDelivery {
-    /// External runtime shim; in ES module output `__rt` is imported from `shim_module`.
-    External { shim_module: String },
-    /// Minimal runtime shim inlined directly into the emitted program.
-    Inline,
-    /// No runtime shim emitted or imported.
-    None,
-}
-
-impl Default for RuntimeDelivery {
-    fn default() -> Self {
-        Self::External {
-            shim_module: "./shim.js".to_owned(),
-        }
-    }
-}
-
-impl RuntimeDelivery {
-    pub const fn mode(&self) -> RuntimeMode {
-        match self {
-            Self::External { .. } => RuntimeMode::External,
-            Self::Inline => RuntimeMode::Inline,
-            Self::None => RuntimeMode::None,
-        }
-    }
-
-    pub fn shim_module(&self) -> Option<&str> {
-        match self {
-            Self::External { shim_module } => Some(shim_module.as_str()),
-            Self::Inline | Self::None => None,
         }
     }
 }
@@ -560,10 +524,9 @@ impl Opts {
 
 /// Unvalidated options collected while parsing `-Cllvm-args` or `--link` CLI flags.
 ///
-/// Cross-option invariants (such as forbidding `js-chunk` or `js-discover-chunks=on` in plain
-/// script mode, rejecting chunk name collisions, and clearing comments when minification is
-/// enabled) are checked by [`RawOpts::validate`], which consumes `RawOpts` and produces a
-/// validated [`Opts`].
+/// Cross-option invariants (such as rejecting invalid/duplicate chunks, chunk names colliding
+/// with `shared_chunk`, and clearing comments when minification is enabled) are checked by
+/// [`RawOpts::validate`], which consumes `RawOpts` and produces a validated [`Opts`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawOpts {
     pub roots: Vec<String>,
@@ -680,31 +643,54 @@ impl RawOpts {
     }
 
     /// Validates `self`, reporting any cross-option errors to `dcx` and returning a structurally
-    /// valid [`Opts`] (dropping invalid chunks/discovery settings if errors were reported).
-    pub fn validate_with_diagnostics(self, dcx: &dyn Diagnostics) -> Opts {
+    /// valid [`Opts`] (dropping invalid, duplicate, or colliding chunk entries and resetting an
+    /// invalid `shared_chunk` if errors were reported).
+    pub fn validate_with_diagnostics(mut self, dcx: &dyn Diagnostics) -> Opts {
         let mut errors = Vec::new();
         self.collect_validation_errors(&mut errors);
         for err in &errors {
             dcx.err(err);
         }
+        if !errors.is_empty() {
+            if !is_chunk_name(&self.shared_chunk) {
+                self.shared_chunk = "shared".to_owned();
+            }
+            let shared_chunk = &self.shared_chunk;
+            let mut seen = BTreeSet::new();
+            self.chunks.retain(|(name, entry)| {
+                is_chunk_name(name)
+                    && !entry.is_empty()
+                    && name != shared_chunk
+                    && seen.insert(name.clone())
+            });
+        }
         self.into_validated_unchecked()
     }
 
     fn collect_validation_errors(&self, errors: &mut Vec<String>) {
-        if !self.chunks.is_empty() {
-            for (index, (name, _)) in self.chunks.iter().enumerate() {
-                if name == &self.shared_chunk {
-                    errors.push(format!(
-                        "the chunk `{name}` has the same name as the shared chunk; rename it or \
-                         pass `-Cllvm-args=js-chunk-shared=<other name>`"
-                    ));
-                }
-                if self.chunks[..index]
-                    .iter()
-                    .any(|(earlier, _)| earlier == name)
-                {
-                    errors.push(format!("`-Cllvm-args=js-chunk={name}:..` was given twice"));
-                }
+        if !is_chunk_name(&self.shared_chunk) {
+            errors.push(format!(
+                "`{}` is not a valid `js-chunk-shared` (expected `a chunk name`)",
+                self.shared_chunk
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for (name, entry) in &self.chunks {
+            if !is_chunk_name(name) || entry.is_empty() {
+                errors.push(format!(
+                    "`{name}:{entry}` is not a valid `js-chunk` \
+                     (expected `<chunk name>:<entry point>`)"
+                ));
+                continue;
+            }
+            if name == &self.shared_chunk {
+                errors.push(format!(
+                    "the chunk `{name}` has the same name as the shared chunk; rename it or \
+                     pass `-Cllvm-args=js-chunk-shared=<other name>`"
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                errors.push(format!("`-Cllvm-args=js-chunk={name}:..` was given twice"));
             }
         }
     }
@@ -815,7 +801,7 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
         // Validated against the actual binary by the producer. Rustc tracks this argument;
         // it does not select a linker policy or belong in normalized emit options.
         "js-producer" => match value {
-            Some(value) if is_sha256_hex(value) => {}
+            Some(value) if mires_config::Sha256Hex::parse(value).is_ok() => {}
             other => bad_value(dcx, key, other, "a lowercase SHA-256 digest"),
         },
         "js-root" => match value {
@@ -926,13 +912,6 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
     }
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn set_on_off(dcx: &dyn Diagnostics, key: &str, value: Option<&str>, target: &mut bool) {
     match on_off(value) {
         Some(on) => *target = on,
@@ -957,10 +936,7 @@ fn set_file_path(
 /// The same rule mires-build checks the request against before it is ever passed here, so a name that
 /// gets this far is one both sides agree on.
 pub fn is_chunk_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+    mires_config::is_valid_chunk_name(name)
 }
 
 /// `on`/`off`, with no value at all meaning "not given".
@@ -1613,6 +1589,60 @@ mod tests {
             .push(("app".to_owned(), "entry".to_owned()));
         let opts = valid_esm.validate().expect("valid ESM chunk opts");
         assert_eq!(opts.chunks(), &[("app".to_owned(), "entry".to_owned())]);
+    }
+
+    #[test]
+    fn validate_with_diagnostics_strips_invalid_duplicate_and_colliding_chunks() {
+        let (opts, collected) =
+            parse_line("js-chunk=shared:bad js-chunk=app:first js-chunk=app:dup js-chunk=other:ok");
+        let errors = collected.errors.borrow();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].contains("same name as the shared chunk"),
+            "{errors:?}"
+        );
+        assert!(errors[1].contains("was given twice"), "{errors:?}");
+        assert_eq!(
+            opts.chunks(),
+            &[
+                ("app".to_owned(), "first".to_owned()),
+                ("other".to_owned(), "ok".to_owned()),
+            ]
+        );
+
+        let (opts, collected) =
+            parse_line("js-chunk-shared=common js-chunk=common:bad js-chunk=main:entry");
+        let errors = collected.errors.borrow();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("same name as the shared chunk"),
+            "{errors:?}"
+        );
+        assert_eq!(opts.module.shared_chunk, "common");
+        assert_eq!(opts.chunks(), &[("main".to_owned(), "entry".to_owned())]);
+
+        // Manual `RawOpts` with malformed chunk names, empty entries, and invalid `shared_chunk`:
+        // `validate()` rejects all violations and `validate_with_diagnostics()` sanitizes them.
+        let raw = RawOpts {
+            shared_chunk: "bad/shared".to_owned(),
+            chunks: vec![
+                ("bad/name".to_owned(), "e".to_owned()),
+                ("empty".to_owned(), String::new()),
+                ("shared".to_owned(), "clash".to_owned()),
+                ("ok".to_owned(), "first".to_owned()),
+                ("ok".to_owned(), "second".to_owned()),
+            ],
+            ..RawOpts::default()
+        };
+
+        let errs = raw.clone().validate().unwrap_err();
+        assert_eq!(errs.len(), 4, "{errs:?}");
+
+        let dcx = Collected::default();
+        let sanitized = raw.validate_with_diagnostics(&dcx);
+        assert_eq!(dcx.errors.borrow().as_slice(), errs.as_slice());
+        assert_eq!(sanitized.module.shared_chunk, "shared");
+        assert_eq!(sanitized.chunks(), &[("ok".to_owned(), "first".to_owned())]);
     }
 
     #[test]

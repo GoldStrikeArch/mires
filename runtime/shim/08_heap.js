@@ -861,6 +861,7 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl, align) => {
     zeroed: zeroed,
     sk: sk,
     ind1: !!ind1,
+    nb1: 0,
     cl: cl,
     typed: undefined,
     raw: undefined,
@@ -1193,17 +1194,38 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
 // (`Clone::clone_from`, `Drop::drop`, field stores) update elements in place
 // instead of mutating detached temporary objects returned by a `pod_view` Proxy.
 // Existing byte buffers (`&[u8]`, initialized `Vec<u8>`) fall back to `pod_view`.
-globalThis.__rt.unscale_1_ind = (p, mk, rd, wr) => {
+globalThis.__rt.unscale_1_ind = (p, mk, rd, wr, tag) => {
   if (typeof p === "number") {
     return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
   }
   if (p !== null && typeof p === "object") {
+    const wrap = (b, o) => (p.$l !== undefined ? { $b: b, $o: o, $l: p.$l } : { $b: b, $o: o });
     if (p.$b !== null && typeof p.$b === "object" && globalThis.__rt._pod_view_of !== null) {
       const pv = globalThis.__rt._pod_view_of.get(p.$b);
       if (pv !== undefined) {
+        if (tag === 1 && pv.tag === "b2u") {
+          if (pv.orig !== undefined) {
+            if (p.$o === 0) {
+              const orig = pv.orig;
+              if (p.$l === orig.$l) return orig;
+              const out = { $b: orig.$b, $o: orig.$o };
+              if (p.$l !== undefined) out.$l = p.$l;
+              if (orig.$bo !== undefined) out.$bo = orig.$bo;
+              if (orig.$f !== undefined) out.$f = orig.$f;
+              if (orig.$ps !== undefined) out.$ps = orig.$ps;
+              if (orig.$pr !== undefined) out.$pr = orig.$pr;
+              if (orig.$s !== undefined) out.$s = orig.$s;
+              if (orig.$w !== undefined) out.$w = orig.$w;
+              if (orig.$es !== undefined) out.$es = orig.$es;
+              return out;
+            }
+          } else {
+            return wrap(pv.buf, p.$o);
+          }
+        }
         const pb = globalThis.__rt._blk_get(pv.buf);
-        if (pb !== undefined && pb.ind1) {
-          return { $b: pv.buf, $o: p.$o };
+        if (pb !== undefined && (tag === undefined ? pb.ind1 : pb.nb1 === tag)) {
+          return wrap(pv.buf, p.$o);
         }
       }
     }
@@ -1214,41 +1236,54 @@ globalThis.__rt.unscale_1_ind = (p, mk, rd, wr) => {
       const block = rawBuf !== null && typeof rawBuf === "object"
         ? globalThis.__rt._heap_block(rawBuf)
         : undefined;
-      if (globalThis.__rt._rg !== null && block !== undefined && !block.fresh && typeof p.$o === "number" && (block.regions !== undefined || block.es > 1)) {
+      if (tag === undefined && globalThis.__rt._rg !== null && block !== undefined && !block.fresh && typeof p.$o === "number" && (block.regions !== undefined || block.es > 1)) {
         const byteOff = (block.typed !== undefined && rawBuf !== block.typed) || p.$s !== undefined || rawBuf !== p.$b
           ? p.$o
           : p.$o * block.es;
         const regSlot = globalThis.__rt._region_get_or_create(block, rawBuf, byteOff, 1, undefined, undefined, true);
-        if (regSlot !== undefined) return regSlot;
+        if (regSlot !== undefined) return p.$l !== undefined ? { $b: regSlot.$b, $o: regSlot.$o, $l: p.$l } : regSlot;
       }
-      if (block !== undefined && block.es === 1) {
+      if (block !== undefined && block.es === 1 && (tag === undefined || typeof wr !== "function")) {
         if (globalThis.__rt._fresh_blks !== null && block.fresh) {
           if (block.zeroed) {
             const res = globalThis.__rt._retype(p, block, 1, mk);
-            block.ind1 = true;
-            return res;
+            if (tag === undefined) block.ind1 = true;
+            else block.nb1 = tag;
+            return p.$l !== undefined && res !== null && typeof res === "object" && res.$l === undefined
+              ? { $b: res.$b, $o: res.$o, $l: p.$l }
+              : res;
           }
-          const hasByte =
-            ArrayBuffer.isView(rawBuf) ||
-            (typeof p.$o === "number" && typeof rawBuf[p.$o] === "number") ||
-            typeof rawBuf[0] === "number" ||
-            (rawBuf.length > 0 && typeof rawBuf[rawBuf.length - 1] === "number");
+          let hasByte = ArrayBuffer.isView(rawBuf) ||
+            (typeof p.$o === "number" && typeof rawBuf[p.$o] === "number");
+          if (!hasByte && rawBuf !== null && typeof rawBuf === "object") {
+            const keys = Object.keys(rawBuf);
+            for (let i = 0; i < keys.length; i++) {
+              if (typeof rawBuf[keys[i]] === "number") {
+                hasByte = true;
+                break;
+              }
+            }
+          }
           if (!hasByte) {
             block.fresh = false;
-            block.ind1 = true;
-            return rawBuf === p.$b ? p : { $b: rawBuf, $o: p.$o };
+            if (tag === undefined) block.ind1 = true;
+            else block.nb1 = tag;
+            return rawBuf === p.$b ? p : wrap(rawBuf, p.$o);
           }
-        } else if (block.ind1) {
+        } else if (tag === undefined ? block.ind1 : block.nb1 === tag) {
           const active = block.typed !== undefined ? block.typed : rawBuf;
-          return active === p.$b ? p : { $b: active, $o: p.$o };
-        } else if (block.split !== undefined && block.split.es === 1 && typeof p.$o === "number" && p.$o >= block.split.pad && p.$o <= block.split.end) {
-          return { $b: block.split.buf, $o: p.$o - block.split.pad };
-        } else if (block.split === undefined && typeof p.$o === "number" && p.$o >= 1) {
+          return active === p.$b ? p : wrap(active, p.$o);
+        } else if (tag === undefined && block.split !== undefined && block.split.es === 1 && typeof p.$o === "number" && p.$o >= block.split.pad && p.$o <= block.split.end) {
+          return wrap(block.split.buf, p.$o - block.split.pad);
+        } else if (tag === undefined && block.split === undefined && typeof p.$o === "number" && p.$o >= 1) {
           const sp = globalThis.__rt._split_init(rawBuf, block, p.$o, 1, undefined, 0);
-          if (sp !== undefined) return { $b: sp.buf, $o: p.$o - sp.pad };
+          if (sp !== undefined) return wrap(sp.buf, p.$o - sp.pad);
         }
       }
     }
+  }
+  if (tag !== undefined) {
+    return globalThis.__rt.pod_view(p, rd, wr, true, tag === 1 ? "u2b" : undefined, tag === 1 ? "b2u" : undefined);
   }
   return globalThis.__rt.pod_view(p, rd, wr);
 };

@@ -18,6 +18,7 @@ use mires_object::jir::types::{
 use mires_object::opts::{OptimizerConfig, Opts, Profile};
 
 use super::super::i64_pair::Int32Expr;
+use super::super::value::OrderingExprs;
 use super::super::{function, JsCx};
 use super::*;
 use crate::lower::{fuse, structure, LowerInput};
@@ -263,31 +264,29 @@ const checkInt32Limbs = (arr, label) => {
 #[test]
 fn add_sub_neg_overflow_and_bk_neg1_carry_edge_cases_in_node() {
     let mut fns = Vec::new();
-    let a = || {
-        [
-            jsast::id("a0"),
-            jsast::id("a1"),
-            jsast::id("a2"),
-            jsast::id("a3"),
-        ]
-    };
-    let b = || {
-        [
-            jsast::id("b0"),
-            jsast::id("b1"),
-            jsast::id("b2"),
-            jsast::id("b3"),
-        ]
-    };
+    let a = || I128LimbsExpr::from_names(["a0", "a1", "a2", "a3"]);
+    let b = || I128LimbsExpr::from_names(["b0", "b1", "b2", "b3"]);
     let ab = ["a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3"];
 
     with_speed_cx(|cx, stmts| {
         let r = add_limbs(cx, stmts, a(), b());
-        fns.push(emit_fn("add128", &ab, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "add128",
+            &ab,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     with_speed_cx(|cx, stmts| {
         let r = sub_limbs(cx, stmts, a(), b());
-        fns.push(emit_fn("sub128", &ab, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "sub128",
+            &ab,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     with_speed_cx(|cx, stmts| {
         let r = neg_limbs(cx, stmts, a());
@@ -296,7 +295,7 @@ fn add_sub_neg_overflow_and_bk_neg1_carry_edge_cases_in_node() {
             &["a0", "a1", "a2", "a3"],
             cx,
             stmts,
-            jsast::array(r.to_vec()),
+            jsast::array(r.into_array().to_vec()),
         ));
     });
     for (fname, op, signed) in [
@@ -312,7 +311,7 @@ fn add_sub_neg_overflow_and_bk_neg1_carry_edge_cases_in_node() {
                 &ab,
                 cx,
                 stmts,
-                jsast::array(vec![jsast::array(r.to_vec()), ovf]),
+                jsast::array(vec![jsast::array(r.into_array().to_vec()), ovf]),
             ));
         });
     }
@@ -324,7 +323,13 @@ fn add_sub_neg_overflow_and_bk_neg1_carry_edge_cases_in_node() {
     ] {
         with_speed_cx(|cx, stmts| {
             let r = saturating_limbs(cx, stmts, add, signed, a(), b());
-            fns.push(emit_fn(fname, &ab, cx, stmts, jsast::array(r.to_vec())));
+            fns.push(emit_fn(
+                fname,
+                &ab,
+                cx,
+                stmts,
+                jsast::array(r.into_array().to_vec()),
+            ));
         });
     }
 
@@ -399,22 +404,8 @@ for (const av of vals) {{
 
 #[test]
 fn cmp_and_three_way_ordering_signed_and_unsigned_in_node() {
-    let a = || {
-        [
-            jsast::id("a0"),
-            jsast::id("a1"),
-            jsast::id("a2"),
-            jsast::id("a3"),
-        ]
-    };
-    let b = || {
-        [
-            jsast::id("b0"),
-            jsast::id("b1"),
-            jsast::id("b2"),
-            jsast::id("b3"),
-        ]
-    };
+    let a = || I128LimbsExpr::from_names(["a0", "a1", "a2", "a3"]);
+    let b = || I128LimbsExpr::from_names(["b0", "b1", "b2", "b3"]);
     let ab = ["a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3"];
     let mut fns = Vec::new();
     for (fname, op, signed) in [
@@ -436,14 +427,7 @@ fn cmp_and_three_way_ordering_signed_and_unsigned_in_node() {
     }
     for (fname, signed) in [("ucmp128", false), ("scmp128", true)] {
         with_speed_cx(|cx, stmts| {
-            let e = three_way_ordering_limbs(
-                cx,
-                stmts,
-                signed,
-                a(),
-                b(),
-                [jsast::num(-1.0), jsast::num(0.0), jsast::num(1.0)],
-            );
+            let e = three_way_ordering_limbs(cx, stmts, signed, a(), b(), OrderingExprs::signs());
             fns.push(emit_fn(fname, &ab, cx, stmts, e));
         });
     }
@@ -495,50 +479,40 @@ fn mul_128x128_and_widening_64x64_in_node() {
         let r = mul_limbs(
             cx,
             stmts,
-            [
-                jsast::id("a0"),
-                jsast::id("a1"),
-                jsast::id("a2"),
-                jsast::id("a3"),
-            ],
-            [
-                jsast::id("b0"),
-                jsast::id("b1"),
-                jsast::id("b2"),
-                jsast::id("b3"),
-            ],
+            I128LimbsExpr::from_names(["a0", "a1", "a2", "a3"]),
+            I128LimbsExpr::from_names(["b0", "b1", "b2", "b3"]),
         );
         full_js = emit_fn(
             "mul128",
             &["a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3"],
             cx,
             stmts,
-            jsast::array(r.to_vec()),
+            jsast::array(r.into_array().to_vec()),
         );
     });
     with_speed_cx(|cx, stmts| {
         let r = mul_limbs(
             cx,
             stmts,
-            [
-                jsast::id("a0"),
-                jsast::id("a1"),
-                jsast::num(0.0),
-                jsast::num(0.0),
-            ],
-            [
-                jsast::id("b0"),
-                jsast::id("b1"),
-                jsast::num(0.0),
-                jsast::num(0.0),
-            ],
+            I128LimbsExpr::new([
+                Int32Expr::ident("a0"),
+                Int32Expr::ident("a1"),
+                Int32Expr::zero(),
+                Int32Expr::zero(),
+            ]),
+            I128LimbsExpr::new([
+                Int32Expr::ident("b0"),
+                Int32Expr::ident("b1"),
+                Int32Expr::zero(),
+                Int32Expr::zero(),
+            ]),
         );
         wide64_js = emit_fn(
             "mul64to128",
             &["a0", "a1", "b0", "b1"],
             cx,
             stmts,
-            jsast::array(r.to_vec()),
+            jsast::array(r.into_array().to_vec()),
         );
     });
     assert!(
@@ -598,41 +572,70 @@ for (let i = 0; i < 1000; i++) {{
 
 #[test]
 fn shifts_rotates_and_bit_ops_0_to_127_and_masked_in_node() {
-    let a = || {
-        [
-            jsast::id("a0"),
-            jsast::id("a1"),
-            jsast::id("a2"),
-            jsast::id("a3"),
-        ]
-    };
+    let a = || I128LimbsExpr::from_names(["a0", "a1", "a2", "a3"]);
     let ak = ["a0", "a1", "a2", "a3", "k"];
     let a4 = ["a0", "a1", "a2", "a3"];
     let mut fns = Vec::new();
     with_speed_cx(|cx, stmts| {
         let r = shl_limbs(cx, stmts, a(), jsast::id("k"));
-        fns.push(emit_fn("shl128", &ak, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "shl128",
+            &ak,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     with_speed_cx(|cx, stmts| {
         let r = shr_limbs(cx, stmts, false, a(), jsast::id("k"));
-        fns.push(emit_fn("ushr128", &ak, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "ushr128",
+            &ak,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     with_speed_cx(|cx, stmts| {
         let r = shr_limbs(cx, stmts, true, a(), jsast::id("k"));
-        fns.push(emit_fn("sshr128", &ak, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "sshr128",
+            &ak,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     with_speed_cx(|cx, stmts| {
         let r = rotate_limbs(cx, stmts, true, a(), jsast::id("k"));
-        fns.push(emit_fn("rotl128", &ak, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "rotl128",
+            &ak,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     with_speed_cx(|cx, stmts| {
         let r = rotate_limbs(cx, stmts, false, a(), jsast::id("k"));
-        fns.push(emit_fn("rotr128", &ak, cx, stmts, jsast::array(r.to_vec())));
+        fns.push(emit_fn(
+            "rotr128",
+            &ak,
+            cx,
+            stmts,
+            jsast::array(r.into_array().to_vec()),
+        ));
     });
     for name in ["bswap", "bitreverse"] {
         with_speed_cx(|cx, stmts| {
             let r = bit_permute_limbs(cx, stmts, name, a());
-            fns.push(emit_fn(name, &a4, cx, stmts, jsast::array(r.to_vec())));
+            fns.push(emit_fn(
+                name,
+                &a4,
+                cx,
+                stmts,
+                jsast::array(r.into_array().to_vec()),
+            ));
         });
     }
     for name in ["ctlz", "cttz", "ctpop"] {
@@ -650,7 +653,7 @@ fn shifts_rotates_and_bit_ops_0_to_127_and_masked_in_node() {
                 &a4,
                 cx,
                 stmts,
-                jsast::array(r.to_vec()),
+                jsast::array(r.into_array().to_vec()),
             ));
         });
         with_speed_cx(|cx, stmts| {
@@ -660,7 +663,7 @@ fn shifts_rotates_and_bit_ops_0_to_127_and_masked_in_node() {
                 &a4,
                 cx,
                 stmts,
-                jsast::array(r.to_vec()),
+                jsast::array(r.into_array().to_vec()),
             ));
         });
         with_speed_cx(|cx, stmts| {
@@ -670,7 +673,7 @@ fn shifts_rotates_and_bit_ops_0_to_127_and_masked_in_node() {
                 &a4,
                 cx,
                 stmts,
-                jsast::array(r.to_vec()),
+                jsast::array(r.into_array().to_vec()),
             ));
         });
     }
@@ -755,12 +758,7 @@ fn parallel_4lane_phi_swap_and_cycle_safe_assign_in_node() {
             cx,
             stmts,
             ["x0", "x1", "x2", "x3"],
-            [
-                jsast::id("x1"),
-                jsast::id("x2"),
-                jsast::id("x3"),
-                jsast::id("x0"),
-            ],
+            I128LimbsExpr::from_names(["x1", "x2", "x3", "x0"]),
         );
         rot_js = emit_fn(
             "rot4",
@@ -1620,11 +1618,11 @@ fn carried_overflow_unary_bitwise_and_narrow_casts_in_node() {
     // 3. Direct `bitwise_limbs` unit check.
     let bw = bitwise_limbs(
         JsBinOp::BitAnd,
-        literal_limbs(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
-        literal_limbs(0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff),
+        I128LimbsExpr::literal(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
+        I128LimbsExpr::literal(0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff),
     );
     assert_eq!(
-        I128LimbsExpr::from_array(bw).const_u128(),
+        bw.const_u128(),
         Some(0x0023_0067_00ab_00ef_00dc_0098_0054_0010)
     );
 

@@ -178,9 +178,9 @@ impl Intrinsic<'_, '_> {
     /// "number"`), so direct `dst.$b[dst.$o] = val` can never hit `Object.prototype.__proto__`
     /// even when an unrelated `"__proto__"` string exists in `interns`.
     fn is_numeric_slot_dst(&self, dst: &Expr, dst_val: Option<ValueId>) -> bool {
-        if let Some((_, off)) = super::unwrap_safe_slot(dst) {
+        if let Some(slot) = super::unwrap_safe_slot(dst) {
             if matches!(
-                off,
+                slot.off,
                 Expr::Num(_)
                     | Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::UShr, _, _)
             ) {
@@ -261,8 +261,8 @@ impl Intrinsic<'_, '_> {
             && self.cx.interns.contains_str("__proto__")
             && !self.is_numeric_slot_dst(&dst, dst_val)
         {
-            let (db, doff) = if let Some((b, o)) = super::unwrap_safe_slot(&dst) {
-                (b, o)
+            let (db, doff) = if let Some(slot) = super::unwrap_safe_slot(&dst) {
+                (slot.buf, slot.off)
             } else if matches!(dst, Expr::Ident(_)) {
                 (ptr::slot_buf(dst.clone()), ptr::slot_off(dst))
             } else {
@@ -967,9 +967,8 @@ impl Intrinsic<'_, '_> {
                 .is_some_and(|&v| is_fresh_local_byte_array_val(self.cx, v, c, signed))
         });
         if ssa_fresh_src {
-            if let Some((sb_raw, _)) =
-                super::unwrap_safe_slot(&src).filter(|(_, o)| is_zero_expr(o))
-            {
+            if let Some(slot) = super::unwrap_safe_slot(&src).filter(|s| is_zero_expr(&s.off)) {
+                let sb_raw = slot.buf;
                 let sb = if matches!(sb_raw, Expr::Ident(_)) {
                     sb_raw
                 } else {
@@ -1011,7 +1010,11 @@ impl Intrinsic<'_, '_> {
         expected_len: u32,
         expected_byte_signed: Option<bool>,
     ) -> Option<Vec<Expr>> {
-        let (Expr::Ident(buf_name), off) = super::unwrap_safe_slot(src)? else {
+        let super::super::ptr::SlotParts {
+            buf: Expr::Ident(buf_name),
+            off,
+        } = super::unwrap_safe_slot(src)?
+        else {
             return None;
         };
         if !is_zero_expr(&off)
@@ -1193,9 +1196,9 @@ impl Intrinsic<'_, '_> {
         } else {
             let p_expr = if matches!(&inner_p, Expr::Ident(_))
                 || (!has_trailing
-                    && super::unwrap_safe_slot(&inner_p)
-                        .is_some_and(|(b, o)| matches!(b, Expr::Ident(_)) && is_ta_copy_atom(&o)))
-            {
+                    && super::unwrap_safe_slot(&inner_p).is_some_and(|s| {
+                        matches!(s.buf, Expr::Ident(_)) && is_ta_copy_atom(&s.off)
+                    })) {
                 inner_p
             } else {
                 let (bind, id) = self.cx.temp(inner_p);
@@ -1833,7 +1836,7 @@ fn extract_fresh_array_literal(
     expected_len: u32,
     expected_byte_signed: Option<bool>,
 ) -> Option<Vec<Expr>> {
-    let (buf, off) = super::unwrap_safe_slot(src)?;
+    let super::super::ptr::SlotParts { buf, off } = super::unwrap_safe_slot(src)?;
     if !is_zero_expr(&off) {
         return None;
     }
@@ -2109,7 +2112,11 @@ fn build_guarded_byte_endpoint(
 
     let (buf, off, fallback, slot_prefix) = match input {
         GuardedByteInput::Slot(expr) => {
-            if let Some((b_raw, o_raw)) = super::unwrap_safe_slot(&expr) {
+            if let Some(super::super::ptr::SlotParts {
+                buf: b_raw,
+                off: o_raw,
+            }) = super::unwrap_safe_slot(&expr)
+            {
                 let b = if matches!(b_raw, Expr::Ident(_)) {
                     b_raw
                 } else {
@@ -2776,8 +2783,8 @@ fn is_droppable_fresh_array_buf(buf: &Expr, signed: bool) -> bool {
 
 fn is_droppable_copy_src_expr(src_expr: &Expr, signed: bool) -> bool {
     jsast::is_droppable(src_expr)
-        || super::unwrap_safe_slot(src_expr).is_some_and(|(buf, off)| {
-            is_zero_expr(&off) && is_droppable_fresh_array_buf(&buf, signed)
+        || super::unwrap_safe_slot(src_expr).is_some_and(|slot| {
+            is_zero_expr(&slot.off) && is_droppable_fresh_array_buf(&slot.buf, signed)
         })
 }
 
@@ -2859,7 +2866,7 @@ fn unpack_scalar_int_to_byte_elems(
         if !cx.is_i64_pair_value(src_val) {
             return None;
         }
-        let (lo_raw, hi_raw) = cx.pair_of(src_val).ok()?;
+        let (lo_raw, hi_raw) = cx.pair_of(src_val).ok()?.into_pair();
         if !is_mem_free_pure(&lo_raw) || !is_mem_free_pure(&hi_raw) {
             return None;
         }
@@ -3052,7 +3059,11 @@ fn extract_ta_copy_slot(
             .then(|| unwrap_ident_offset_slot(&expr))
             .flatten()
     });
-    if let Some((b_raw, o_raw)) = unwrapped {
+    if let Some(super::super::ptr::SlotParts {
+        buf: b_raw,
+        off: o_raw,
+    }) = unwrapped
+    {
         let b = if matches!(b_raw, Expr::Ident(_)) {
             b_raw
         } else {
@@ -3252,7 +3263,7 @@ fn build_plain_byte_array_copy_cond(
 
 /// Unwraps an inlined zero-guarded pointer-offset ternary `d === 0 ? k : { $b: k.$b, $o: k.$o + d }`
 /// when the base `k` is already proven to be a plain unscaled slot object.
-fn unwrap_ident_offset_slot(expr: &Expr) -> Option<(Expr, Expr)> {
+fn unwrap_ident_offset_slot(expr: &Expr) -> Option<super::super::ptr::SlotParts> {
     let Expr::Cond(cond, then_expr, else_expr) = expr else {
         return None;
     };
@@ -3290,7 +3301,7 @@ fn unwrap_ident_offset_slot(expr: &Expr) -> Option<(Expr, Expr)> {
     if !buf_matches || !off_matches {
         return None;
     }
-    Some((buf.clone(), off.clone()))
+    Some(super::super::ptr::SlotParts::new(buf.clone(), off.clone()))
 }
 
 fn peel_copy_move(cx: &JsCx<'_>, mut v: ValueId) -> ValueId {
@@ -3957,6 +3968,22 @@ pub(super) fn try_lower_local_scalar_byte_copy(
             };
             jsast::method_call(base.clone(), "charCodeAt", vec![idx])
         };
+        let combine_i32 = |start: u64| {
+            let lo16 = jsast::binary(
+                BinOp::BitOr,
+                read_k(start),
+                jsast::binary(BinOp::Shl, read_k(start + 1), jsast::num(8)),
+            );
+            let lo24 = jsast::binary(
+                BinOp::BitOr,
+                lo16,
+                jsast::binary(BinOp::Shl, read_k(start + 2), jsast::num(16)),
+            );
+            super::super::i64_pair::Int32Expr::bit_or(
+                lo24,
+                jsast::binary(BinOp::Shl, read_k(start + 3), jsast::num(24)),
+            )
+        };
         let combine_32 = |start: u64, bits: u32, signed: bool| match bits {
             16 => {
                 let raw = jsast::binary(
@@ -3975,36 +4002,20 @@ pub(super) fn try_lower_local_scalar_byte_copy(
                 }
             }
             32 => {
-                let lo16 = jsast::binary(
-                    BinOp::BitOr,
-                    read_k(start),
-                    jsast::binary(BinOp::Shl, read_k(start + 1), jsast::num(8)),
-                );
-                let lo24 = jsast::binary(
-                    BinOp::BitOr,
-                    lo16,
-                    jsast::binary(BinOp::Shl, read_k(start + 2), jsast::num(16)),
-                );
-                let raw = jsast::binary(
-                    BinOp::BitOr,
-                    lo24,
-                    jsast::binary(BinOp::Shl, read_k(start + 3), jsast::num(24)),
-                );
+                let raw = combine_i32(start);
                 if signed {
-                    raw
+                    raw.into_expr()
                 } else {
-                    jsast::u32_wrap(raw)
+                    raw.into_u32_expr()
                 }
             }
             _ => unreachable!("handled by caller"),
         };
         let loaded = match copy.bits {
             16 | 32 => combine_32(0, copy.bits, copy.signed),
-            64 => {
-                let lo = combine_32(0, 32, true);
-                let hi = combine_32(4, 32, true);
-                super::super::i64_pair::pack_bigint(copy.signed, lo, hi)
-            }
+            64 => super::super::i64_pair::I64PairExpr::new(combine_i32(0), combine_i32(4))
+                .into_bigint(copy.signed)
+                .into_expr(),
             _ => return Ok(None),
         };
         stmts.push(jsast::assign_stmt(cell_target, loaded));
@@ -4027,8 +4038,8 @@ pub(super) fn try_lower_local_scalar_byte_copy(
 
     // Fast `!raw_byte_derefs` path: `other_expr` is guaranteed to be a flat byte slot `{ $b, $o }`.
     let candidate = super::super::ptr::unwrap_offset_cond(other_expr);
-    let (buf_raw, off_raw) = if let Some((b, o)) = super::unwrap_safe_slot(&candidate) {
-        (b, o)
+    let (buf_raw, off_raw) = if let Some(slot) = super::unwrap_safe_slot(&candidate) {
+        (slot.buf, slot.off)
     } else if matches!(candidate, Expr::Ident(_)) {
         (ptr::slot_buf(candidate.clone()), ptr::slot_off(candidate))
     } else {
@@ -4064,11 +4075,9 @@ pub(super) fn try_lower_local_scalar_byte_copy(
                     other_signed,
                     false,
                 ),
-                64 => {
-                    let (lo, hi) =
-                        super::super::ptr::le_byte_load_64_pair(&buf, &off, other_signed);
-                    super::super::i64_pair::pack_bigint(copy.signed, lo, hi)
-                }
+                64 => super::super::ptr::le_byte_load_64_pair(&buf, &off, other_signed)
+                    .into_bigint(copy.signed)
+                    .into_expr(),
                 _ => return Ok(None),
             };
             stmts.push(jsast::assign_stmt(cell_target, loaded));
@@ -4078,7 +4087,9 @@ pub(super) fn try_lower_local_scalar_byte_copy(
             let (lo_id, hi_id) = if copy.bits == 64 {
                 let (bv, v) = cx.temp(cell_expr);
                 stmts.push(bv);
-                let (lo_e, hi_e) = super::super::i64_pair::unpack_bigint_exprs(v);
+                let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v)
+                    .unpack_to_pair()
+                    .into_pair();
                 let (bl, l) = cx.temp(lo_e);
                 stmts.push(bl);
                 let h = if copy.copy_count > 4 {
@@ -4151,10 +4162,9 @@ fn lower_local_scalar_byte_copy_guarded(
                     true,
                     false,
                 ),
-                64 => {
-                    let (lo, hi) = super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
-                    super::super::i64_pair::pack_bigint(copy.signed, lo, hi)
-                }
+                64 => super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true)
+                    .into_bigint(copy.signed)
+                    .into_expr(),
                 _ => return Ok(None),
             };
             let fast = vec![jsast::assign_stmt(cell_target.clone(), fast_val)];
@@ -4168,6 +4178,22 @@ fn lower_local_scalar_byte_copy_guarded(
                     )
                 };
                 shim_call(ShimHelper::ReadByte, vec![pk])
+            };
+            let combine_i32 = |base: u64| {
+                let lo16 = jsast::binary(
+                    BinOp::BitOr,
+                    read_k(base),
+                    jsast::binary(BinOp::Shl, read_k(base + 1), jsast::num(8)),
+                );
+                let lo24 = jsast::binary(
+                    BinOp::BitOr,
+                    lo16,
+                    jsast::binary(BinOp::Shl, read_k(base + 2), jsast::num(16)),
+                );
+                super::super::i64_pair::Int32Expr::bit_or(
+                    lo24,
+                    jsast::binary(BinOp::Shl, read_k(base + 3), jsast::num(24)),
+                )
             };
             let combine_32 = |base: u64, bits: u32, signed: bool| match bits {
                 16 => {
@@ -4187,36 +4213,20 @@ fn lower_local_scalar_byte_copy_guarded(
                     }
                 }
                 32 => {
-                    let lo16 = jsast::binary(
-                        BinOp::BitOr,
-                        read_k(base),
-                        jsast::binary(BinOp::Shl, read_k(base + 1), jsast::num(8)),
-                    );
-                    let lo24 = jsast::binary(
-                        BinOp::BitOr,
-                        lo16,
-                        jsast::binary(BinOp::Shl, read_k(base + 2), jsast::num(16)),
-                    );
-                    let raw = jsast::binary(
-                        BinOp::BitOr,
-                        lo24,
-                        jsast::binary(BinOp::Shl, read_k(base + 3), jsast::num(24)),
-                    );
+                    let raw = combine_i32(base);
                     if signed {
-                        raw
+                        raw.into_expr()
                     } else {
-                        jsast::u32_wrap(raw)
+                        raw.into_u32_expr()
                     }
                 }
                 _ => unreachable!(),
             };
             let slow_val = match copy.bits {
                 16 | 32 => combine_32(0, copy.bits, copy.signed),
-                64 => {
-                    let lo = combine_32(0, 32, true);
-                    let hi = combine_32(4, 32, true);
-                    super::super::i64_pair::pack_bigint(copy.signed, lo, hi)
-                }
+                64 => super::super::i64_pair::I64PairExpr::new(combine_i32(0), combine_i32(4))
+                    .into_bigint(copy.signed)
+                    .into_expr(),
                 _ => unreachable!(),
             };
             let slow = vec![jsast::assign_stmt(cell_target, slow_val)];
@@ -4226,7 +4236,9 @@ fn lower_local_scalar_byte_copy_guarded(
             let (bind_v, v_id) = cx.temp(cell_target.into_expr());
             stmts.push(bind_v);
             let (lo_id, hi_id) = if copy.bits == 64 {
-                let (lo_e, hi_e) = super::super::i64_pair::unpack_bigint_exprs(v_id);
+                let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v_id)
+                    .unpack_to_pair()
+                    .into_pair();
                 let (bl, l) = cx.temp(lo_e);
                 stmts.push(bl);
                 let h = if copy.copy_count > 4 {

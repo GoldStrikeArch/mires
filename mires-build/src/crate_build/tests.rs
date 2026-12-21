@@ -621,7 +621,7 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
     let entry_sha = format!("{:x}", Sha256::digest(entry_js.as_bytes()));
     let chunk_js = "export function mount_counter() {}\n";
     let chunk_sha = format!("{:x}", Sha256::digest(chunk_js.as_bytes()));
-    let manifest_text = r#"{"schema":3,"entries":{},"artifacts":{}}"#;
+    let manifest_text = r#"{"schema":3,"object_format":1,"jir_schema":1,"semantic_policy":"faithful","syntax_ceiling":"latest","entries":{},"artifacts":{}}"#;
 
     let json_payload = serde_json::json!({
         "schema": 2,
@@ -636,7 +636,15 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
         "runtime_file": out_dir.join("shim.mjs"),
         "package_json": null,
         "manifest_path": out_dir.join("demo_client.artifacts.json"),
-        "manifest": { "schema": 3, "entries": {}, "artifacts": {} },
+        "manifest": {
+            "schema": 3,
+            "object_format": 1,
+            "jir_schema": 1,
+            "semantic_policy": "faithful",
+            "syntax_ceiling": "latest",
+            "entries": {},
+            "artifacts": {}
+        },
         "chunks": [
             {
                 "name": "counter",
@@ -1742,11 +1750,25 @@ fn rust_module_embeds_local_assets_and_dev_parts_and_omits_release_source_maps_b
         "program": program,
         "source_map": map,
         "manifest": {
+            "schema": 3,
+            "object_format": 1,
+            "jir_schema": 1,
+            "semantic_policy": "faithful",
+            "syntax_ceiling": "latest",
+            "entries": {},
             "artifacts": {
                 "app.mjs": {
+                    "kind": "program",
+                    "bytes": 38,
+                    "sha256": "0".repeat(64),
                     "imports": {
                         "./helpers/util.mjs": null
-                    }
+                    },
+                    "source_map": null,
+                    "declarations": null,
+                    "items": [],
+                    "exports": [],
+                    "runtime": null
                 }
             }
         },
@@ -1769,7 +1791,8 @@ fn rust_module_embeds_local_assets_and_dev_parts_and_omits_release_source_maps_b
         .common
         .resolved_embed_source_map(Profile::ReleaseSpeed));
     let rel_mod = validate_relative_module_path("rel_assets.rs").unwrap();
-    let rel_path = write_rust_module_rel(&artifacts, &rel_mod, false).unwrap();
+    let rel_path =
+        write_rust_module_rel(&artifacts.as_rust_module_source(), &rel_mod, false).unwrap();
     let rel_rendered = fs::read_to_string(&rel_path).unwrap();
     assert!(rel_rendered.contains("pub const SOURCE_MAP: Option<&str> = Some(include_str!("));
     let files_section = rel_rendered
@@ -1793,8 +1816,12 @@ fn rust_module_embeds_local_assets_and_dev_parts_and_omits_release_source_maps_b
         .embed_source_map(true)
         .common
         .resolved_embed_source_map(Profile::ReleaseSpeed));
-    let dev_rendered =
-        render_rust_module(&artifacts, &out_dir.join("dev_assets.rs"), true).unwrap();
+    let dev_rendered = render_rust_module(
+        &artifacts.as_rust_module_source(),
+        &out_dir.join("dev_assets.rs"),
+        true,
+    )
+    .unwrap();
     let dev_files = dev_rendered
         .split("pub const FILES:")
         .nth(1)
@@ -1899,4 +1926,99 @@ fn single_file_supports_skip_on_clippy_and_emit_rust_module() {
     let generated = fs::read_to_string(&mod_path).unwrap();
     assert!(generated.contains("pub const ENTRY_NAME: &str = \"app.mjs\";"));
     assert!(generated.contains("pub const ENTRY_JS: &str = include_str!("));
+}
+
+#[test]
+fn build_outcome_distinguishes_built_and_stub_variants() {
+    let built = BuildOutcome::Built(42usize);
+    assert!(built.is_built());
+    assert!(!built.is_stub());
+    assert_eq!(built.artifacts(), &42);
+    assert_eq!(built.clone().map(|v| v + 1), BuildOutcome::Built(43));
+    assert_eq!(built.clone().into_built(), Some(42));
+    assert_eq!(built.into_artifacts(), 42);
+
+    let stub = BuildOutcome::Stub(7usize);
+    assert!(!stub.is_built());
+    assert!(stub.is_stub());
+    assert_eq!(stub.artifacts(), &7);
+    assert_eq!(stub.clone().map(|v| v * 2), BuildOutcome::Stub(14));
+    assert_eq!(stub.clone().into_built(), None);
+    assert_eq!(stub.into_artifacts(), 7);
+
+    // Crate and SingleFile return BuildOutcome::Stub when skipped or missing toolchain under optional mode.
+    let dir = TempDir::new("build-outcome-stubs");
+    let client_dir = dir.path().join("client");
+    fs::create_dir_all(client_dir.join("src")).unwrap();
+    fs::write(
+        client_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let src_rs = dir.path().join("app.rs");
+    fs::write(&src_rs, "pub fn main() {}\n").unwrap();
+
+    let skip_env = SkipEnv {
+        skip_build: Some(OsString::from("1")),
+        ..SkipEnv::default()
+    };
+    let crate_outcome = Crate::new(&client_dir)
+        .out_dir(dir.path().join("out-crate"))
+        .build_outcome_with_env_locator_and_sink(
+            &skip_env,
+            |_| panic!("locator must not run when skipped"),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(crate_outcome.is_stub());
+    assert!(crate_outcome.artifacts().is_stub);
+    assert!(crate_outcome.into_built().is_none());
+
+    let sf_outcome = SingleFile::new(&src_rs)
+        .out_dir(dir.path().join("out-sf"))
+        .optional(true)
+        .build_outcome_with_env_locator_and_sink(
+            &SkipEnv::default(),
+            |_| {
+                Err(BuildError::CargoMiresMissing {
+                    searched: vec![PathBuf::from("cargo-mires")],
+                })
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(sf_outcome.is_stub());
+    assert!(sf_outcome.artifacts().is_stub);
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn optional_recovery_matches_structured_no_toolchain_error_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("structured-no-toolchain-code");
+    let src_rs = dir.path().join("app.rs");
+    fs::write(&src_rs, "pub fn main() {}\n").unwrap();
+
+    let fake_bin = dir.path().join("fake-cargo-mires-code");
+    fs::write(
+        &fake_bin,
+        "#!/usr/bin/env bash\necho 'error[MIRES_NO_TOOLCHAIN]: bundle absent' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut lines = Vec::new();
+    let outcome = SingleFile::new(&src_rs)
+        .out_dir(dir.path().join("out"))
+        .optional(true)
+        .build_outcome_with_env_locator_and_sink(
+            &SkipEnv::default(),
+            |_| Ok(fake_bin.clone()),
+            &mut |line| lines.push(line),
+        )
+        .unwrap();
+    assert!(outcome.is_stub());
+    assert!(lines.iter().any(|l| l.starts_with("cargo:warning=")));
+    assert!(!lines.iter().any(|l| l.starts_with("cargo::error=")));
 }

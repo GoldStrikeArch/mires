@@ -8,6 +8,7 @@ use crate::window::window;
 
 js_bindings! {
     /// An opaque browser `History` handle (`window.history`).
+    #[js(ts = "History")]
     pub type History;
 
     /// Returns `window.history`.

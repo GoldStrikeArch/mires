@@ -20,7 +20,7 @@
 //! that may observe or write memory sits on any fact-free path between the fact and the assert
 //! (`Purity::Effect`, asserts themselves excepted). The pass only removes
 //! `Assert` ops: no value or block is ever renumbered, so the recorded
-//! [`Witness::BoundsRemoved`] evidence stays checkable against the final function.
+//! [`AnchoredWitness::BoundsRemoved`] evidence stays checkable against the final function.
 
 mod arena_origins;
 mod bounds;
@@ -34,8 +34,7 @@ mod signed;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
@@ -50,59 +49,6 @@ use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DefinitionId, ItemId, 
 use crate::jir::types::{IntRepr, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
 
-#[derive(Default)]
-pub(super) struct FastHasher(u64);
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        let mut h = self.0;
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
-        }
-        for &b in rem {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        self.write_u64(i as u64);
-        self.write_u64((i >> 64) as u64);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-pub(super) type FastBuildHasher = BuildHasherDefault<FastHasher>;
-pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-
 #[inline]
 pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
     let desc = table.get(ty)?;
@@ -116,8 +62,8 @@ pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescript
 use super::cfg::Cfg;
 use super::dynamic_witness::{self, BceShadowSite};
 use super::witness::{
-    ArenaIndexSource, BoundsFact, ChainStep, CmpOp, GuardSite, IntBytes, LocalVecRoot, MinBridge,
-    SentinelGuard, SubOffset, SumBaseRel, Witness,
+    AnchoredWitness, ArenaIndexSource, BoundsFact, ChainStep, ClosedWitness, CmpOp, GuardSite,
+    IntBytes, LocalVecRoot, MinBridge, SentinelGuard, SubOffset, SumBaseRel, WitnessBatch,
 };
 use gvn::LenOrigin;
 use iv::{width_max, Iv};
@@ -145,7 +91,7 @@ impl RangeStats {
 /// right shape is trusted. Production uses [`run_with_interns_facts_and_effects`]; this form
 /// serves the unit and corpus tests, whose functions carry no intern table.
 #[cfg(test)]
-pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> RangeStats {
+pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut WitnessBatch) -> RangeStats {
     run_impl(func, table, None, None, None, witnesses, None)
 }
 
@@ -155,7 +101,7 @@ pub fn run_with_facts(
     func: &mut Func,
     table: &TypeTable,
     arena_facts: &ProgramBoundsFacts,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut WitnessBatch,
 ) -> RangeStats {
     run_impl(func, table, None, Some(arena_facts), None, witnesses, None)
 }
@@ -171,7 +117,7 @@ pub fn run_with_interns_and_facts(
     table: &TypeTable,
     interns: &Interns,
     arena_facts: Option<&ProgramBoundsFacts>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut WitnessBatch,
 ) -> RangeStats {
     run_impl(
         func,
@@ -192,7 +138,7 @@ pub fn run_with_interns_facts_and_effects(
     interns: &Interns,
     arena_facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut WitnessBatch,
 ) -> RangeStats {
     run_impl(
         func,
@@ -213,7 +159,7 @@ pub(crate) fn run_with_dynamic_witnesses(
     interns: &Interns,
     arena_facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut WitnessBatch,
     bce_shadows: Option<&mut Vec<BceShadowSite>>,
 ) -> RangeStats {
     run_impl(
@@ -339,7 +285,7 @@ fn run_impl(
     interns: Option<&Interns>,
     arena_facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut WitnessBatch,
     bce_shadows: Option<&mut Vec<BceShadowSite>>,
 ) -> RangeStats {
     let mut any_bounds_assert = false;
@@ -431,9 +377,10 @@ fn run_impl(
     let signed =
         has_signed_cmp_or_switch.then(|| SignedAnalysis::of(func, table, &analysis, &deleted));
     let mut folded_ops: Vec<(RBlockId, usize, bool)> = Vec::new();
-    let mut op_witnesses: Vec<Witness> = Vec::new();
+    let mut op_closed_witnesses: Vec<ClosedWitness> = Vec::new();
+    let mut op_anchored_witnesses: Vec<AnchoredWitness> = Vec::new();
     let mut folded_bools: BTreeMap<ValueId, bool> = BTreeMap::new();
-    let mut folded_switches: Vec<(RBlockId, BlockTarget, Witness, bool)> = Vec::new();
+    let mut folded_switches: Vec<(RBlockId, BlockTarget, ClosedWitness, bool)> = Vec::new();
     let mut elided_hash_caps: Vec<(RBlockId, usize, ValueId, u128)> = Vec::new();
 
     for &block_id in &analysis.doms.rpo {
@@ -471,7 +418,7 @@ fn run_impl(
                     {
                         folded_ops.push((block_id, index, value));
                         folded_bools.insert(result, value);
-                        op_witnesses.push(Witness::AlignedPrefix {
+                        op_anchored_witnesses.push(AnchoredWitness::AlignedPrefix {
                             left,
                             right,
                             op: cmp_op,
@@ -492,7 +439,7 @@ fn run_impl(
                         folded_ops.push((block_id, index, value));
                         folded_bools.insert(result, value);
                         if let Some(w) = maybe_witness {
-                            op_witnesses.push(w);
+                            op_closed_witnesses.push(w);
                         }
                     }
                 } else if let OpKind::Unary {
@@ -580,13 +527,14 @@ fn run_impl(
         });
         stats.comparisons_folded += 1;
     }
-    witnesses.extend(op_witnesses);
+    witnesses.extend_closed(op_closed_witnesses);
+    witnesses.extend_anchored(op_anchored_witnesses);
 
     if !folded_switches.is_empty() {
         if verified_witnesses.is_empty() {
             for (block, taken, witness, from_folded_bool) in folded_switches {
                 func.blocks[block].term = RTerm::Goto(taken);
-                witnesses.push(witness);
+                witnesses.record_closed(witness);
                 if !from_folded_bool {
                     stats.comparisons_folded += 1;
                 }
@@ -600,7 +548,7 @@ fn run_impl(
             }
             if protected.cfg_still_valid(func) {
                 for (_, _, witness, from_folded_bool) in folded_switches {
-                    witnesses.push(witness);
+                    witnesses.record_closed(witness);
                     if !from_folded_bool {
                         stats.comparisons_folded += 1;
                     }
@@ -619,13 +567,17 @@ fn run_impl(
             if !m.meta.kind.is_tier1() {
                 m.action = NativeMapAction::New;
             }
-            witnesses.push(Witness::HashCapacityCheckElided { block, cap, cap_hi });
+            witnesses.record_anchored(AnchoredWitness::HashCapacityCheckElided {
+                block,
+                cap,
+                cap_hi,
+            });
             stats.comparisons_folded += 1;
         }
     }
 
     if !deleted.is_empty() {
-        witnesses.extend(verified_witnesses);
+        witnesses.extend_anchored(verified_witnesses);
         apply_bounds_deletions(func, &deleted, bce_shadows);
         stats.asserts_removed = deleted.len() as u32;
     }
@@ -635,9 +587,9 @@ fn run_impl(
 fn prove_bounds_deletions(
     analysis: &mut Analysis,
     ctx: RangeInputs<'_>,
-) -> (BTreeSet<OpSite>, Vec<Witness>) {
+) -> (BTreeSet<OpSite>, Vec<AnchoredWitness>) {
     let mut deleted: BTreeSet<OpSite> = BTreeSet::new();
-    let mut verified_witnesses: Vec<Witness> = Vec::new();
+    let mut verified_witnesses: Vec<AnchoredWitness> = Vec::new();
     let mut candidates: Vec<(OpSite, ValueId)> = Vec::new();
     for &block in &analysis.doms.rpo {
         for (index, op) in ctx.func.blocks[block].all_ops().enumerate() {
@@ -674,7 +626,7 @@ fn prove_bounds_deletions(
             }
             if let Some((cond_idx, cond_len, fact)) = analysis.prove(ctx, cond, site, &deleted) {
                 kept.insert(site);
-                verified_witnesses.push(Witness::BoundsRemoved {
+                verified_witnesses.push(AnchoredWitness::BoundsRemoved {
                     block: site.block,
                     index: cond_idx,
                     length: cond_len,
@@ -855,7 +807,12 @@ impl ProtectedBoundsInfo {
         }
     }
 
-    fn collect(witnesses: &[Witness], func: &Func, table: &TypeTable, analysis: &Analysis) -> Self {
+    fn collect(
+        witnesses: &[AnchoredWitness],
+        func: &Func,
+        table: &TypeTable,
+        analysis: &Analysis,
+    ) -> Self {
         let mut info = Self {
             values: BTreeSet::new(),
             guard_blocks: BTreeSet::new(),
@@ -864,7 +821,7 @@ impl ProtectedBoundsInfo {
             dominance_pairs: Vec::new(),
         };
         for w in witnesses {
-            let Witness::BoundsRemoved {
+            let AnchoredWitness::BoundsRemoved {
                 block,
                 index,
                 length,
@@ -1362,7 +1319,6 @@ mod guard_tests {
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, InlineHint, Signature};
     use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm};
-    use crate::opt::witness;
 
     const O: OriginId = OriginId(0);
     const U32: TypeId = TypeId(1);
@@ -1611,16 +1567,16 @@ mod guard_tests {
         let mut func = b.finish();
         func.verify(&table).expect("pre-range verifies");
 
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run(&mut func, &table, &mut witnesses);
         assert_eq!(
             stats.asserts_removed, 1,
             "downward-loop bounds check must be proved and removed"
         );
         assert!(
-            witnesses.iter().any(|w| matches!(
+            witnesses.anchored.iter().any(|w| matches!(
                 w,
-                Witness::BoundsRemoved {
+                AnchoredWitness::BoundsRemoved {
                     fact: BoundsFact::DownwardLoop { .. },
                     ..
                 }
@@ -1631,7 +1587,8 @@ mod guard_tests {
             matches!(func.blocks[body].term, RTerm::Switch { .. }),
             "backedge switch fold must be rolled back by ProtectedBoundsInfo::cfg_still_valid"
         );
-        witness::check_all(&witnesses, &func, &table)
+        witnesses
+            .check(&func, &table)
             .expect("all range witnesses must verify after rollback");
     }
 

@@ -58,7 +58,9 @@ pub fn async_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// - Free `fn` declarations carrying `#[js(..)]`.
 /// - Opaque host handle `type Foo;` / `type Signal<T>;` declarations (expanded via `#[js_opaque]`
-///   semantics with automatic `Clone` / `Copy` and `HostValue`).
+///   semantics with automatic `Clone` / `Copy` and `HostValue`; omitted `ts` defaults to a
+///   distinct branded opaque TypeScript type, and explicit `ts = ".."` / `ts_import = ".."` are
+///   supported).
 /// - Type-attached inherent `impl Foo { ... }` blocks declaring constructors, instance methods,
 ///   getters, setters, indexers, and static methods/getters/setters.
 #[proc_macro]
@@ -911,6 +913,7 @@ fn emit_marker(
 ) -> proc_macro2::TokenStream {
     let ident = &signature.ident;
     let mod_ident = quote::format_ident!("__mires_binding_{ident}");
+    let cfg_attrs = attr_common::extract_cfg_attrs(kept_attrs.iter().copied());
     let inner_vis = match visibility {
         Visibility::Inherited => quote! { pub(super) },
         Visibility::Public(_) => quote! { pub },
@@ -931,6 +934,7 @@ fn emit_marker(
         &ident.to_string(),
     );
     quote! {
+        #(#cfg_attrs)*
         #[allow(
             unexpected_cfgs,
             non_snake_case,
@@ -942,6 +946,7 @@ fn emit_marker(
 
             #marker_fn
         }
+        #(#cfg_attrs)*
         #use_allow
         #visibility use #mod_ident::#ident;
     }
@@ -1802,5 +1807,69 @@ mod tests {
                 "`{source}` reported `{error}`"
             );
         }
+    }
+
+    #[test]
+    fn marker_propagates_cfg_and_cfg_attr_gates_to_mod_and_reexport() {
+        let block: syn::ItemForeignMod = syn::parse_str(
+            r#"unsafe extern "C" {
+                #[cfg(feature = "a")]
+                #[cfg_attr(feature = "b", cfg(feature = "c"), allow(dead_code))]
+                #[cfg_attr(feature = "d", allow(unused_variables))]
+                #[doc = "hello"]
+                #[js(call = "foo")]
+                pub fn foo() -> u32;
+            }"#,
+        )
+        .expect("parses");
+        let syn::ForeignItem::Fn(function) = &block.items[0] else {
+            panic!("expected fn");
+        };
+        let tokens =
+            marker(None, &function.attrs, &function.vis, &function.sig).expect("marker expands");
+        let file = syn::parse2::<syn::File>(tokens.clone()).expect("valid Rust file");
+        assert_eq!(file.items.len(), 2, "expected mod + use: {tokens}");
+
+        let syn::Item::Mod(item_mod) = &file.items[0] else {
+            panic!("expected mod item");
+        };
+        let syn::Item::Use(item_use) = &file.items[1] else {
+            panic!("expected use item");
+        };
+        let mod_rendered: Vec<String> = item_mod
+            .attrs
+            .iter()
+            .map(|a| quote!(#a).to_string())
+            .collect();
+        let use_rendered: Vec<String> = item_use
+            .attrs
+            .iter()
+            .map(|a| quote!(#a).to_string())
+            .collect();
+        assert!(
+            mod_rendered
+                .iter()
+                .any(|a| a == r#"# [cfg (feature = "a")]"#),
+            "{mod_rendered:?}"
+        );
+        assert!(
+            mod_rendered
+                .iter()
+                .any(|a| a == r#"# [cfg_attr (feature = "b" , cfg (feature = "c"))]"#),
+            "{mod_rendered:?}"
+        );
+        assert!(
+            !mod_rendered
+                .iter()
+                .any(|a| a.contains("dead_code") || a.contains("unused_variables")),
+            "non-gating cfg_attr must not leak onto mod: {mod_rendered:?}"
+        );
+        assert_eq!(
+            use_rendered,
+            vec![
+                r#"# [cfg (feature = "a")]"#,
+                r#"# [cfg_attr (feature = "b" , cfg (feature = "c"))]"#,
+            ]
+        );
     }
 }

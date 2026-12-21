@@ -43,15 +43,7 @@ pub(super) fn env_var_enabled(value: Option<&OsStr>) -> bool {
 }
 
 pub(super) fn parse_env_bool(value: Option<&OsStr>) -> Option<bool> {
-    let raw = value?.to_str()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
+    mires_config::parse_env_tristate(value.and_then(OsStr::to_str))
 }
 
 pub(super) fn wrapper_matches(wrapper: Option<&OsStr>, needle: &str) -> bool {

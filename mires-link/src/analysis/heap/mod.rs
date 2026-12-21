@@ -103,12 +103,17 @@ use isolation::{
 
 pub(super) fn debug_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("MIRES_HEAP_DEBUG").is_some())
+    *FLAG.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::HeapDebug))
 }
 
 pub(super) fn debug_verbose() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("MIRES_HEAP_DEBUG").is_ok_and(|v| v == "2"))
+    *FLAG.get_or_init(|| {
+        crate::env::read_knob(crate::env::EnvKnob::HeapDebug)
+            .as_deref()
+            .map(str::trim)
+            == Some("2")
+    })
 }
 
 /// Shallow, lifetime-independent structural key for elements of non-ADT indirect aggregates
@@ -297,16 +302,15 @@ pub enum World2Mode {
 
 impl World2Mode {
     pub(crate) fn compute(demand: World2Demand) -> Self {
-        if let Ok(val) = std::env::var("MIRES_WORLD2_RAW") {
+        if let Some(val) = crate::env::read_knob(crate::env::EnvKnob::World2Raw) {
             let trimmed = val.trim();
-            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
-                return Self::Active { all_raw: true };
-            }
-            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-                return Self::Off;
-            }
-            if trimmed.eq_ignore_ascii_case("pod") {
-                return Self::Active { all_raw: false };
+            match crate::env::parse_env_bool(trimmed) {
+                Some(true) => return Self::Active { all_raw: true },
+                Some(false) => return Self::Off,
+                None if trimmed.eq_ignore_ascii_case("pod") => {
+                    return Self::Active { all_raw: false };
+                }
+                None => {}
             }
         }
         if !demand.default_allocator {
@@ -2847,6 +2851,217 @@ fn ty_contains_ptr(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
     }
 }
 
+fn collect_guaranteed_ptr_offsets(
+    table: &TypeTable,
+    ty: TypeId,
+    base_off: u64,
+    out: &mut BTreeSet<u64>,
+    depth: u8,
+) {
+    if depth > 8 {
+        return;
+    }
+    let peeled = table.peeled(ty);
+    if table.is_zst(peeled) {
+        return;
+    }
+    let Some(desc) = table.get(peeled) else {
+        return;
+    };
+    match &desc.kind {
+        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } | TypeKind::FnPtr { .. } => {
+            out.insert(base_off);
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            for f in fields {
+                if !table.is_zst(f.ty) {
+                    if let Some(off) = base_off.checked_add(f.offset) {
+                        collect_guaranteed_ptr_offsets(table, f.ty, off, out, depth + 1);
+                    }
+                }
+            }
+        }
+        TypeKind::Tuple(elems)
+        | TypeKind::Closure { upvars: elems, .. }
+        | TypeKind::CoroutineClosure { upvars: elems, .. }
+            if desc.js.fields.len() == elems.len() =>
+        {
+            for f in &desc.js.fields {
+                if !table.is_zst(f.ty) {
+                    if let Some(off) = base_off.checked_add(f.offset) {
+                        collect_guaranteed_ptr_offsets(table, f.ty, off, out, depth + 1);
+                    }
+                }
+            }
+        }
+        TypeKind::Array { element, length } if *length > 0 && *length <= 64 => {
+            if ty_contains_ptr(table, *element, 0) {
+                if let Some(es) = value::size_of(table, *element).filter(|&s| s > 0) {
+                    for i in 0..*length {
+                        if let Some(off) = i.checked_mul(es).and_then(|d| base_off.checked_add(d)) {
+                            collect_guaranteed_ptr_offsets(table, *element, off, out, depth + 1);
+                        }
+                    }
+                }
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            let mut common: Option<BTreeSet<u64>> = None;
+            for variant in variants {
+                let mut live = variant
+                    .fields
+                    .iter()
+                    .filter(|f| !table.is_zst(f.ty))
+                    .peekable();
+                if live.peek().is_none() {
+                    continue;
+                }
+                let mut vset = BTreeSet::new();
+                for f in live {
+                    if let Some(off) = base_off.checked_add(f.offset) {
+                        collect_guaranteed_ptr_offsets(table, f.ty, off, &mut vset, depth + 1);
+                    }
+                }
+                common = Some(match common {
+                    None => vset,
+                    Some(prev) => prev.intersection(&vset).copied().collect(),
+                });
+            }
+            if let Some(shared) = common {
+                out.extend(shared);
+            }
+        }
+        TypeKind::Pattern(base) => {
+            collect_guaranteed_ptr_offsets(table, *base, base_off, out, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+fn collect_needed_ptr_offsets(
+    table: &TypeTable,
+    ty: TypeId,
+    base_off: u64,
+    out: &mut BTreeSet<u64>,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let peeled = table.peeled(ty);
+    if table.is_zst(peeled) || !ty_contains_ptr(table, peeled, 0) {
+        return true;
+    }
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } | TypeKind::FnPtr { .. } => {
+            out.insert(base_off);
+            true
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+            ..
+        } => {
+            for f in fields {
+                if !table.is_zst(f.ty) {
+                    let Some(off) = base_off.checked_add(f.offset) else {
+                        return false;
+                    };
+                    if !collect_needed_ptr_offsets(table, f.ty, off, out, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            for variant in variants {
+                for f in &variant.fields {
+                    if !table.is_zst(f.ty) {
+                        let Some(off) = base_off.checked_add(f.offset) else {
+                            return false;
+                        };
+                        if !collect_needed_ptr_offsets(table, f.ty, off, out, depth + 1) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        TypeKind::Tuple(elems)
+        | TypeKind::Closure { upvars: elems, .. }
+        | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+            if desc.js.fields.len() != elems.len() {
+                return false;
+            }
+            for f in &desc.js.fields {
+                if !table.is_zst(f.ty) {
+                    let Some(off) = base_off.checked_add(f.offset) else {
+                        return false;
+                    };
+                    if !collect_needed_ptr_offsets(table, f.ty, off, out, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        TypeKind::Array { element, length } => {
+            if *length > 64 {
+                return false;
+            }
+            let Some(es) = value::size_of(table, *element).filter(|&s| s > 0) else {
+                return false;
+            };
+            for i in 0..*length {
+                let Some(off) = i.checked_mul(es).and_then(|d| base_off.checked_add(d)) else {
+                    return false;
+                };
+                if !collect_needed_ptr_offsets(table, *element, off, out, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        TypeKind::Pattern(base) => {
+            collect_needed_ptr_offsets(table, *base, base_off, out, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether reinterpreting `from_ty` as `to_ty` (via `PtrToPtr` or `Transmute`) can place a
+/// non-pointer field (such as an integer or union byte range) into a pointer slot of `to_ty`.
+fn may_reinterp_non_ptr_as_ptr(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> bool {
+    let from = table.peeled(from_ty);
+    let to = table.peeled(to_ty);
+    if from == to || !ty_contains_ptr(table, to, 0) {
+        return false;
+    }
+    if !ty_contains_ptr(table, from, 0) {
+        return true;
+    }
+    let mut needed = BTreeSet::new();
+    if !collect_needed_ptr_offsets(table, to, 0, &mut needed, 0) {
+        return true;
+    }
+    let mut guaranteed = BTreeSet::new();
+    collect_guaranteed_ptr_offsets(table, from, 0, &mut guaranteed, 0);
+    needed.into_iter().any(|off| !guaranteed.contains(&off))
+}
+
 fn union_has_int_and_ptr(table: &TypeTable, ty: TypeId) -> bool {
     let peeled = table.peeled(ty);
     let Some(TypeKind::Adt {
@@ -3204,13 +3419,39 @@ pub(super) fn scan_func_for_int_to_ptr(func: &Func, table: &TypeTable, interns: 
                     }
                 }
                 OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    from,
+                    to,
+                    ..
+                } => {
+                    if let (Some(from_pt), Some(to_pt)) = (
+                        value::pointee_of(table, *from),
+                        value::pointee_of(table, *to),
+                    ) {
+                        let unwrap_elem = |ty: TypeId| {
+                            let p = table.peeled(ty);
+                            match table.get(p).map(|d| &d.kind) {
+                                Some(TypeKind::Slice(el)) => table.peeled(*el),
+                                _ => p,
+                            }
+                        };
+                        let from_el = unwrap_elem(from_pt);
+                        let to_el = unwrap_elem(to_pt);
+                        if !table.is_zst(from_el)
+                            && value::size_of(table, from_el) != Some(1)
+                            && may_reinterp_non_ptr_as_ptr(table, from_el, to_el)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Cast {
                     kind: CastKind::Transmute,
                     v,
                     from,
                     to,
                 } => {
-                    if ty_contains_ptr(table, *to, 0)
-                        && !ty_contains_ptr(table, *from, 0)
+                    if may_reinterp_non_ptr_as_ptr(table, *from, *to)
                         && !is_small_const_addr(func, table, &mut defs_cache, *v)
                     {
                         return true;
@@ -3231,8 +3472,7 @@ pub(super) fn scan_func_for_int_to_ptr(func: &Func, table: &TypeTable, interns: 
                         }
                     } else if matches!(iname, "transmute" | "transmute_unchecked")
                         && types.len() >= 2
-                        && ty_contains_ptr(table, types[1], 0)
-                        && !ty_contains_ptr(table, types[0], 0)
+                        && may_reinterp_non_ptr_as_ptr(table, types[0], types[1])
                         && !args
                             .first()
                             .is_some_and(|a| is_small_const_addr(func, table, &mut defs_cache, *a))

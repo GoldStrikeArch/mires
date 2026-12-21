@@ -19,8 +19,8 @@ pub enum DiagFormat {
 
 impl DiagFormat {
     fn from_env() -> Self {
-        match std::env::var("MIRES_DIAG_FORMAT") {
-            Ok(val) if val.trim().eq_ignore_ascii_case("json") => Self::Json,
+        match crate::env::read_knob(crate::env::EnvKnob::DiagFormat) {
+            Some(val) if val.trim().eq_ignore_ascii_case("json") => Self::Json,
             _ => Self::Plain,
         }
     }

@@ -28,10 +28,7 @@ pub use bitwise::{
     bytes_expr_to_i128_limbs_with, i128_limbs_to_bytes_expr, pack_16_bytes_with, rotate_limbs,
     shl_limbs, shr_limbs,
 };
-pub use carriers::{
-    emit_assign_limbs, limb_names, literal_limbs, materialize_limbs, pack_bigint,
-    unpack_bigint_exprs, unpack_bigint_stmts, I128LimbsExpr,
-};
+pub use carriers::{emit_assign_limbs, limb_names, I128LimbsExpr};
 
 /// Returns `Some(signed)` if `ty` peels to a 128-bit integer (`i128` or `u128`), `None` otherwise.
 pub fn i128_signedness(table: &TypeTable, ty: TypeId) -> Option<bool> {

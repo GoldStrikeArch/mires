@@ -20,6 +20,95 @@ use toolchain::{
     watched_toolchain_binaries, wrapper_contains, wrapper_matches, SkipEnv,
 };
 
+/// Typed outcome of a [`Crate`] or [`SingleFile`] build separating real compiled bundles from
+/// compilable stub artifacts emitted when skipped or when the Mires toolchain is absent under
+/// optional mode.
+///
+/// ```rust,no_run
+/// use mires_build::{BuildOutcome, Crate};
+///
+/// match Crate::new("../client").optional(true).build_outcome().unwrap() {
+///     BuildOutcome::Built(artifacts) => println!("built {}", artifacts.program.display()),
+///     BuildOutcome::Stub(stub) => println!("using stub {}", stub.program.display()),
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildOutcome<A> {
+    /// Artifacts produced by a real `cargo-mires` compilation.
+    Built(A),
+    /// Minimal compilable stub artifacts emitted when builds are skipped (`MIRES_SKIP_BUILD`,
+    /// `skip_on_clippy`, `skip_on_rust_analyzer`) or when the Mires toolchain is absent under
+    /// `.optional(true)` / `.if_toolchain_available()`.
+    Stub(A),
+}
+
+impl<A> BuildOutcome<A> {
+    /// Returns `true` when this outcome is [`BuildOutcome::Built`].
+    #[must_use]
+    pub const fn is_built(&self) -> bool {
+        matches!(self, Self::Built(_))
+    }
+
+    /// Returns `true` when this outcome is [`BuildOutcome::Stub`].
+    #[must_use]
+    pub const fn is_stub(&self) -> bool {
+        matches!(self, Self::Stub(_))
+    }
+
+    /// Borrow the underlying artifacts regardless of whether they were built or stubbed.
+    #[must_use]
+    pub const fn artifacts(&self) -> &A {
+        match self {
+            Self::Built(artifacts) | Self::Stub(artifacts) => artifacts,
+        }
+    }
+
+    /// Consume the outcome and return the underlying artifacts regardless of variant.
+    #[must_use]
+    pub fn into_artifacts(self) -> A {
+        match self {
+            Self::Built(artifacts) | Self::Stub(artifacts) => artifacts,
+        }
+    }
+
+    /// Return `Some(artifacts)` for [`BuildOutcome::Built`] and `None` for [`BuildOutcome::Stub`].
+    #[must_use]
+    pub fn into_built(self) -> Option<A> {
+        match self {
+            Self::Built(artifacts) => Some(artifacts),
+            Self::Stub(_) => None,
+        }
+    }
+
+    /// Transform the contained artifacts while preserving whether the outcome was `Built` or `Stub`.
+    #[must_use]
+    pub fn map<B>(self, f: impl FnOnce(A) -> B) -> BuildOutcome<B> {
+        match self {
+            Self::Built(artifacts) => BuildOutcome::Built(f(artifacts)),
+            Self::Stub(artifacts) => BuildOutcome::Stub(f(artifacts)),
+        }
+    }
+}
+
+/// Structured error code emitted on stderr by `cargo-mires` (`error[MIRES_NO_TOOLCHAIN]: ...`)
+/// when no local checkout or installed toolchain bundle is available.
+pub(super) const NO_TOOLCHAIN_ERROR_CODE: &str = "MIRES_NO_TOOLCHAIN";
+
+/// Context describing an invocation of `cargo-mires` for shared error and optional-stub handling.
+pub(super) struct InvocationContext<'a> {
+    pub(super) toolchain_root: Option<&'a Path>,
+    pub(super) target_label: &'a Path,
+    pub(super) error_context: &'a str,
+}
+
+/// Result of attempting to locate and run `cargo-mires` under optional-fallback policy.
+pub(super) enum CargoMiresRun {
+    /// `cargo-mires` succeeded and produced this stdout JSON payload.
+    Succeeded(String),
+    /// `.optional(true)` recovered from a missing `cargo-mires` binary or uninstalled toolchain.
+    Stubbed(&'static str),
+}
+
 /// Returns `true` if a `cargo-mires` executable can currently be located via the local checkout,
 /// `MIRES_ROOT`, `CARGO_HOME/bin`, or `PATH`.
 #[must_use]
@@ -375,11 +464,67 @@ impl CommonBuildSpec {
         match err {
             BuildError::CargoMiresMissing { .. } => true,
             BuildError::CargoMires { stderr, .. } => {
-                stderr.contains("Mires compiler toolchain not found")
+                stderr.contains(&format!("error[{NO_TOOLCHAIN_ERROR_CODE}]:"))
+                    || stderr.contains("Mires compiler toolchain not found")
                     || stderr.contains("run `cargo mires setup`")
                     || stderr.contains("no Mires toolchain installed")
+                    || stderr.contains("no Mires toolchain found")
             }
             _ => false,
+        }
+    }
+
+    /// Locate and execute `cargo-mires`, applying unified `.optional(true)` stub fallback and
+    /// `cargo:warning` / `cargo::error` emission for both [`Crate`] and [`SingleFile`].
+    pub(super) fn invoke_cargo_mires_or_stub<F, A, E>(
+        &self,
+        ctx: &InvocationContext<'_>,
+        locate: F,
+        build_args: A,
+        emit: &mut E,
+    ) -> Result<CargoMiresRun>
+    where
+        F: FnOnce(Option<&Path>) -> Result<PathBuf>,
+        A: FnOnce() -> Vec<OsString>,
+        E: FnMut(String),
+    {
+        let cargo_mires = match locate(ctx.toolchain_root) {
+            Ok(bin) => bin,
+            Err(BuildError::CargoMiresMissing { .. }) if self.optional => {
+                emit("cargo:rerun-if-env-changed=PATH".to_owned());
+                emit("cargo:rerun-if-env-changed=CARGO_HOME".to_owned());
+                emit(format!(
+                    "cargo:warning=mires-build: cargo-mires not found; emitting stub artifacts for \
+                     {} (install `cargo-mires` or set {SKIP_BUILD_ENV}=1 to silence)",
+                    ctx.target_label.display()
+                ));
+                return Ok(CargoMiresRun::Stubbed("cargo-mires not found"));
+            }
+            Err(err) => return Err(err),
+        };
+
+        let args = build_args();
+        match self.run_cargo_mires(&cargo_mires, &args) {
+            Ok(stdout) => Ok(CargoMiresRun::Succeeded(stdout)),
+            Err(err) if self.optional && Self::is_missing_toolchain_error(&err) => {
+                emit(format!(
+                    "cargo:warning=mires-build: Mires toolchain not set up yet; emitting stub artifacts for \
+                     {} (run `cargo mires setup` or set {SKIP_BUILD_ENV}=1 to silence)",
+                    ctx.target_label.display()
+                ));
+                Ok(CargoMiresRun::Stubbed("Mires toolchain not set up"))
+            }
+            Err(err) => {
+                if let BuildError::CargoMires { stderr, .. } = &err {
+                    eprint!("{stderr}");
+                    emit(format!(
+                        "cargo::error=mires-build: {} {}",
+                        ctx.error_context,
+                        ctx.target_label.display()
+                    ));
+                }
+                Err(err)
+            }
         }
     }
 
@@ -522,7 +667,7 @@ macro_rules! delegate_common_setters {
         /// `cargo clippy` (`CARGO_CFG_CLIPPY` or a `clippy-driver` rustc wrapper is detected).
         /// Defaults to `false`.
         ///
-        /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
+        /// Setting [`SKIP_BUILD_ENV`](crate::SKIP_BUILD_ENV) (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
         /// `1`/`true` always skips, while `0`/`false` forces a full build.
         #[must_use]
         pub fn skip_on_clippy(mut self, on: bool) -> Self {
@@ -535,7 +680,7 @@ macro_rules! delegate_common_setters {
         /// `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` containing `rust-analyzer`).
         /// Defaults to `false`.
         ///
-        /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
+        /// Setting [`SKIP_BUILD_ENV`](crate::SKIP_BUILD_ENV) (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
         /// `1`/`true` always skips, while `0`/`false` forces a full build.
         #[must_use]
         pub fn skip_on_rust_analyzer(mut self, on: bool) -> Self {
@@ -655,3 +800,54 @@ pub use crate_spec::{
     ArtifactManifestFile, ChunkSpec, Crate, CrateArtifacts, CrateChunk, FeatureSelection,
 };
 pub use single_file::{SingleFile, SingleFileArtifacts};
+
+#[cfg(test)]
+mod missing_toolchain_tests {
+    use super::*;
+    use std::process::ExitStatus;
+
+    #[cfg(unix)]
+    fn failing_exit_status() -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(1 << 8)
+    }
+
+    #[cfg(windows)]
+    fn failing_exit_status() -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(1)
+    }
+
+    #[test]
+    fn detects_missing_toolchain_stderr_variants() {
+        let missing_bin = BuildError::CargoMiresMissing {
+            searched: vec![PathBuf::from("cargo-mires")],
+        };
+        assert!(CommonBuildSpec::is_missing_toolchain_error(&missing_bin));
+
+        for stderr in [
+            "error[MIRES_NO_TOOLCHAIN]: custom future wording without legacy phrase",
+            "error[MIRES_NO_TOOLCHAIN]: no Mires toolchain found (checked `/home/user/.mires/toolchains/v0.2.0`)",
+            "error: no Mires toolchain found (checked `/home/user/.mires/toolchains/v0.2.0`)",
+            "no Mires toolchain found (checked `<MIRES_HOME>/toolchains`); run `cargo mires setup` to install v0.2.0",
+            "Mires compiler toolchain not found",
+            "run `cargo mires setup`",
+            "no Mires toolchain installed",
+        ] {
+            let err = BuildError::CargoMires {
+                status: failing_exit_status(),
+                stderr: stderr.to_owned(),
+            };
+            assert!(
+                CommonBuildSpec::is_missing_toolchain_error(&err),
+                "expected missing-toolchain match for stderr: {stderr}"
+            );
+        }
+
+        let compile_err = BuildError::CargoMires {
+            status: failing_exit_status(),
+            stderr: "error[E0425]: cannot find value `x` in this scope".to_owned(),
+        };
+        assert!(!CommonBuildSpec::is_missing_toolchain_error(&compile_err));
+    }
+}

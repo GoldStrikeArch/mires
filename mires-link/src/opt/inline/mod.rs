@@ -11,7 +11,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::analysis::callgraph::Callgraph;
 use crate::item::JsName;
@@ -607,14 +607,6 @@ pub(super) fn is_repr_unlocking_sole_leaf(callee_func: &Func, table: &TypeTable)
 }
 
 pub(super) type Measurement = (u64, BTreeSet<JsName>);
-
-/// Cached `MIRES_O_DEBUG_FUNC` filter, read once per process.
-pub(super) fn debug_func_filter() -> Option<&'static str> {
-    static FILTER: OnceLock<Option<String>> = OnceLock::new();
-    FILTER
-        .get_or_init(|| std::env::var("MIRES_O_DEBUG_FUNC").ok())
-        .as_deref()
-}
 
 /// Cost measurement callback used by [`InlineConfig`].
 pub(crate) type MeasureFn<'a> =

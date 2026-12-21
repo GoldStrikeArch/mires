@@ -6,7 +6,10 @@ use mires_object::jir::semantic::BinaryOp;
 use mires_object::jir::types::{IntRepr, TypeId};
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::{decline, i128_limbs, i64_pair, shim_call, value, Res};
+use super::super::i128_limbs::{self, I128LimbsExpr};
+use super::super::i64_pair::{self, I64PairExpr};
+use super::super::value::{self, OrderingExprs};
+use super::super::{decline, shim_call, Res};
 use super::{Intrinsic, Outcome};
 
 /// Lowers sysroot `__mires_math_*` `extern "C"` calls directly to ES6 `Math.<method>(...)`
@@ -121,7 +124,7 @@ impl Intrinsic<'_, '_> {
         }))
     }
 
-    fn pair_arg(&mut self, index: usize) -> Res<(Expr, Expr)> {
+    fn pair_arg(&mut self, index: usize) -> Res<I64PairExpr> {
         let arg = *self.args.get(index).ok_or_else(|| {
             decline(
                 OpClass::Intrinsic,
@@ -143,7 +146,7 @@ impl Intrinsic<'_, '_> {
             return Ok(jsast::num(f64::from(k)));
         }
         if self.cx.is_i64_ty(ty) {
-            return Ok(self.cx.pair_of(arg)?.0);
+            return Ok(self.cx.pair_of(arg)?.lo.into_expr());
         }
         if self.cx.is_i128_limbs_value(arg) {
             return self.cx.i128_shift_amount_expr(&mut self.prelude, arg);
@@ -170,18 +173,9 @@ impl Intrinsic<'_, '_> {
                 a,
             )),
             "three_way_compare" => {
-                let table = self.cx.table;
-                let interns = self.cx.interns;
                 let ordering_ty = self.ret_ty()?;
-                let variants = value::enum_variants(table, ordering_ty);
-                let variant = |wanted: &str| -> Option<Expr> {
-                    let index = variants
-                        .iter()
-                        .position(|variant| value::variant_name(interns, variant) == wanted)?;
-                    value::enum_value(table, interns, ordering_ty, index as u32, Vec::new())
-                };
-                let (Some(less), Some(equal), Some(greater)) =
-                    (variant("Less"), variant("Equal"), variant("Greater"))
+                let Some(ordering) =
+                    OrderingExprs::from_type(self.cx.table, self.cx.interns, ordering_ty)
                 else {
                     return Ok(self.unsupported(
                         "`three_way_compare` did not return an `Ordering`".to_owned(),
@@ -194,7 +188,7 @@ impl Intrinsic<'_, '_> {
                     signed,
                     a,
                     b,
-                    [less, equal, greater],
+                    ordering,
                 ))
             }
             "wrapping_add" | "unchecked_add" => {
@@ -207,7 +201,7 @@ impl Intrinsic<'_, '_> {
             }
             "wrapping_mul" | "unchecked_mul" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(i64_pair::mul_pair_values(
+                Outcome::FreshPair(i64_pair::mul_pair_values(
                     self.cx,
                     &mut self.prelude,
                     self.args[0],
@@ -218,7 +212,7 @@ impl Intrinsic<'_, '_> {
             }
             "unchecked_div" | "exact_div" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(i64_pair::div_rem_pair(
+                Outcome::FreshPair(i64_pair::div_rem_pair(
                     self.cx,
                     &mut self.prelude,
                     signed,
@@ -229,7 +223,7 @@ impl Intrinsic<'_, '_> {
             }
             "unchecked_rem" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(i64_pair::div_rem_pair(
+                Outcome::FreshPair(i64_pair::div_rem_pair(
                     self.cx,
                     &mut self.prelude,
                     signed,
@@ -295,12 +289,12 @@ impl Intrinsic<'_, '_> {
                     "sub_with_overflow" => BinaryOp::SubWithOverflow,
                     _ => BinaryOp::MulWithOverflow,
                 };
-                let (lo, hi, ovf) =
+                let fresh =
                     i64_pair::with_overflow_pair(self.cx, &mut self.prelude, bin_op, signed, a, b);
-                let lo = i64_pair::materialize(self.cx, &mut self.prelude, lo);
-                let hi = i64_pair::materialize(self.cx, &mut self.prelude, hi);
+                let (pair, ovf) = fresh.settle(self.cx, &mut self.prelude);
+                let pair = pair.materialize(self.cx, &mut self.prelude);
                 Outcome::Value(jsast::array(vec![
-                    i64_pair::pack_bigint(signed, lo, hi),
+                    pair.into_bigint(signed).into_expr(),
                     ovf,
                 ]))
             }
@@ -308,7 +302,7 @@ impl Intrinsic<'_, '_> {
         })
     }
 
-    fn limbs_arg(&mut self, index: usize) -> Res<[Expr; 4]> {
+    fn limbs_arg(&mut self, index: usize) -> Res<I128LimbsExpr> {
         let arg = *self.args.get(index).ok_or_else(|| {
             decline(
                 OpClass::Intrinsic,
@@ -342,12 +336,11 @@ impl Intrinsic<'_, '_> {
         }
         let widen = |cx: &mut super::super::JsCx<'_>,
                      stmts: &mut Vec<mires_jsast::jsast::Stmt>,
-                     pair: (Expr, Expr)| {
-            let typed = i64_pair::I64PairExpr::from_pair(pair);
+                     pair: I64PairExpr| {
             if signed {
-                i128_limbs::I128LimbsExpr::from_i64_pair_sext(cx, stmts, typed).into_array()
+                I128LimbsExpr::from_i64_pair_sext(cx, stmts, pair)
             } else {
-                i128_limbs::I128LimbsExpr::from_i64_pair_zext(typed).into_array()
+                I128LimbsExpr::from_i64_pair_zext(pair)
             }
         };
         let a_pair = self.pair_arg(0)?;
@@ -360,11 +353,11 @@ impl Intrinsic<'_, '_> {
         let carry = widen(self.cx, &mut self.prelude, carry_pair);
         let prod = i128_limbs::mul_limbs(self.cx, &mut self.prelude, a, b);
         let sum1 = i128_limbs::add_limbs(self.cx, &mut self.prelude, prod, addend);
-        let [r0, r1, r2, r3] = i128_limbs::add_limbs(self.cx, &mut self.prelude, sum1, carry);
+        let [r0, r1, r2, r3] = i128_limbs::add_limbs(self.cx, &mut self.prelude, sum1, carry).0;
         // `carrying_mul_add<T, U>` always returns `(low: unsigned U, high: T)`.
         Ok(Some(Outcome::Value(jsast::array(vec![
-            i64_pair::pack_bigint(false, r0, r1),
-            i64_pair::pack_bigint(signed, r2, r3),
+            I64PairExpr::new(r0, r1).into_bigint(false).into_expr(),
+            I64PairExpr::new(r2, r3).into_bigint(signed).into_expr(),
         ]))))
     }
 
@@ -391,7 +384,9 @@ impl Intrinsic<'_, '_> {
             }
             "three_way_compare" => {
                 let ordering_ty = self.ret_ty()?;
-                let Some(outcomes) = self.cx.ordering_variant_exprs(ordering_ty) else {
+                let Some(outcomes) =
+                    OrderingExprs::from_type(self.cx.table, self.cx.interns, ordering_ty)
+                else {
                     return Ok(None);
                 };
                 let a = self.limbs_arg(0)?;
@@ -511,11 +506,8 @@ impl Intrinsic<'_, '_> {
                     a,
                     b,
                 );
-                let res = i128_limbs::materialize_limbs(self.cx, &mut self.prelude, res);
-                Outcome::Value(jsast::array(vec![
-                    i128_limbs::pack_bigint(signed, res),
-                    ovf,
-                ]))
+                let res = res.materialize(self.cx, &mut self.prelude);
+                Outcome::Value(jsast::array(vec![res.into_bigint(signed).into_expr(), ovf]))
             }
             _ => return Ok(None),
         };
@@ -525,7 +517,7 @@ impl Intrinsic<'_, '_> {
     fn arithmetic(&mut self, name: &str, int: Int) -> Res<Outcome> {
         let lhs = self.arg(0)?;
         let rhs = self.arg(1)?;
-        let i32_wrap = (self.int32_only || self.smi_i31)
+        let i32_wrap = self.u32_norm.uses_i32_wrap()
             && int.repr == IntRepr::Number
             && !int.signed
             && int.bits == 32;
@@ -573,7 +565,11 @@ impl Intrinsic<'_, '_> {
             "unchecked_shr" => {
                 let amount = self.shift_amount(int, rhs)?;
                 let shifted = int.shift_right(strip32(lhs), strip32(amount));
-                if int.repr == IntRepr::Number && !int.signed && int.bits == 32 && self.smi_i31 {
+                if int.repr == IntRepr::Number
+                    && !int.signed
+                    && int.bits == 32
+                    && self.u32_norm.omits_shr_wrap()
+                {
                     Outcome::Value(shifted)
                 } else {
                     Outcome::Value(truncate(shifted))
@@ -654,7 +650,7 @@ impl Intrinsic<'_, '_> {
     /// constants: `amount & (bits - 1)` is then a number literal, which needs no temporary and
     /// widens to a BigInt constant (`JsCx::to_bigint`) rather than a `BigInt(..)` call per use.
     fn rotate(&mut self, left: bool, int: Int) -> Res<Outcome> {
-        let int32_only = (self.int32_only || self.smi_i31)
+        let int32_only = self.u32_norm.uses_i32_wrap()
             && int.repr == IntRepr::Number
             && !int.signed
             && int.bits == 32;
@@ -745,17 +741,12 @@ impl Intrinsic<'_, '_> {
     /// `three_way_compare`, whose result is a `core::cmp::Ordering`.
     fn three_way_compare(&mut self, operand_ty: TypeId) -> Res<Outcome> {
         let table = self.cx.table;
-        let interns = self.cx.interns;
         let ordering_ty = self.ret_ty()?;
-        let variants = value::enum_variants(table, ordering_ty);
-        let variant = |wanted: &str| -> Option<Expr> {
-            let index = variants
-                .iter()
-                .position(|variant| value::variant_name(interns, variant) == wanted)?;
-            value::enum_value(table, interns, ordering_ty, index as u32, Vec::new())
-        };
-        let (Some(less), Some(equal), Some(greater)) =
-            (variant("Less"), variant("Equal"), variant("Greater"))
+        let Some(OrderingExprs {
+            less,
+            equal,
+            greater,
+        }) = OrderingExprs::from_type(table, self.cx.interns, ordering_ty)
         else {
             return Ok(
                 self.unsupported("`three_way_compare` did not return an `Ordering`".to_owned())
@@ -794,7 +785,7 @@ impl Intrinsic<'_, '_> {
         } else {
             int.zero_extend(self.arg(0)?)
         };
-        let i32_wrap = (self.int32_only || self.smi_i31) && !int.signed && int.bits == 32;
+        let i32_wrap = self.u32_norm.uses_i32_wrap() && !int.signed && int.bits == 32;
         let truncate = |value: Expr| {
             if i32_wrap {
                 value::simplify_i32_wrap(value)
@@ -1329,7 +1320,7 @@ impl Intrinsic<'_, '_> {
             vec![self.arg(0)?],
         );
         if let Some(signed) = i64_pair::i64_signedness(table, to_ty) {
-            return Ok(Outcome::Pair(i64_pair::float_to_i64_pair(
+            return Ok(Outcome::FreshPair(i64_pair::float_to_i64_pair(
                 self.cx,
                 &mut self.prelude,
                 signed,

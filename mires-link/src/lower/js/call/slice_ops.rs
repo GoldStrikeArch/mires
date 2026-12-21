@@ -213,8 +213,10 @@ impl JsCx<'_> {
         }
 
         let mut setup = Vec::new();
-        let (ab, ao) = self.unpack_revswap_slot(a_expr, &mut setup);
-        let (bb, bo) = self.unpack_revswap_slot(b_expr, &mut setup);
+        let super::super::ptr::SlotParts { buf: ab, off: ao } =
+            self.unpack_revswap_slot(a_expr, &mut setup);
+        let super::super::ptr::SlotParts { buf: bb, off: bo } =
+            self.unpack_revswap_slot(b_expr, &mut setup);
         let n = if matches!(n_expr, Expr::Ident(_) | Expr::Num(_)) {
             n_expr
         } else {
@@ -327,8 +329,10 @@ impl JsCx<'_> {
             id
         };
         let mut loop_body = Vec::new();
-        let (xb, xo) = self.unpack_revswap_slot(x_id, &mut loop_body);
-        let (yb, yo) = self.unpack_revswap_slot(y_id, &mut loop_body);
+        let super::super::ptr::SlotParts { buf: xb, off: xo } =
+            self.unpack_revswap_slot(x_id, &mut loop_body);
+        let super::super::ptr::SlotParts { buf: yb, off: yo } =
+            self.unpack_revswap_slot(y_id, &mut loop_body);
         let (bl, l_name) = self.temp_var(xo);
         let l = jsast::id(l_name.clone());
         loop_body.push(bl);
@@ -590,7 +594,11 @@ impl JsCx<'_> {
         }
     }
 
-    fn unpack_revswap_slot(&mut self, slot: Expr, setup: &mut Vec<Stmt>) -> (Expr, Expr) {
+    fn unpack_revswap_slot(
+        &mut self,
+        slot: Expr,
+        setup: &mut Vec<Stmt>,
+    ) -> super::super::ptr::SlotParts {
         let mut extra_len = None;
         let (buf_raw, off_raw) = match slot {
             Expr::Object(ref entries) if entries.len() == 2 || entries.len() == 3 => {
@@ -640,7 +648,7 @@ impl JsCx<'_> {
         } else {
             off_raw
         };
-        (b, off)
+        super::super::ptr::SlotParts::new(b, off)
     }
 }
 

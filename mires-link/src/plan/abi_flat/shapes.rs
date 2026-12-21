@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::analysis::heap::is_unsafe_cell_descriptor;
+use crate::fast_hash::LookupSet;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Func, Op, OpKind, RCallee, ValueId};
 use crate::jir::semantic::{ConstTree, TypeId};
@@ -11,8 +12,6 @@ use crate::jir::types::{
     PointerForm, TypeDescriptor, TypeKind, TypeTable,
 };
 use crate::opt::candidates;
-
-use super::FastSet;
 
 #[inline]
 fn is_i64_with_desc(table: &TypeTable, desc: &TypeDescriptor) -> bool {
@@ -3068,7 +3067,7 @@ pub(super) fn store_view_ty(table: &TypeTable, field: TypeId) -> Option<TypeId> 
 pub(super) fn has_store_view_ty<'a>(
     table: &'a TypeTable,
     field: TypeId,
-    ref_pointees: impl FnOnce() -> &'a FastSet<TypeId>,
+    ref_pointees: impl FnOnce() -> &'a LookupSet<TypeId>,
 ) -> bool {
     let peeled = table.peeled(field);
     if !matches!(
@@ -3081,8 +3080,8 @@ pub(super) fn has_store_view_ty<'a>(
 }
 
 /// Collects every `pointee` that has at least one `TypeKind::Reference` descriptor in `table`.
-pub(super) fn build_ref_pointees(table: &TypeTable) -> FastSet<TypeId> {
-    let mut set = FastSet::default();
+pub(super) fn build_ref_pointees(table: &TypeTable) -> LookupSet<TypeId> {
+    let mut set = LookupSet::new();
     for descriptor in table.iter() {
         if let TypeKind::Reference { pointee, .. } = descriptor.kind {
             set.insert(pointee);
@@ -3105,7 +3104,7 @@ pub(super) fn shape_agrees_with_opaque(
     check_copy_back: bool,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> bool {
-    let mut cached_refs: Option<FastSet<TypeId>> = None;
+    let mut cached_refs: Option<LookupSet<TypeId>> = None;
     shape_agrees_with_ref_check(
         types,
         shape,

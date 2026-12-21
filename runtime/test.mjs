@@ -1260,3 +1260,198 @@ test("bounded slice_index_of_u8, bstr_slice_index_of, bstr_slice_contains, and b
     assert.equal(rt.bstr_rfind_str(hay, 4, 20, "x"), 4); // 1-byte short backward hit
   }
 });
+
+test("pod_view unwrap preserves fat-slice $l, overlap copy unwraps pod_views, byte_sign handles __proto__ & $s, unscale_1_ind handles sparse writes", () => {
+  const rt = makeRuntime();
+
+  // 1. Field pod_view unwrap preserves added $l and updated subslice $l.
+  {
+    const obj = { x: 42 };
+    const pI32 = rt.pod_view({ $b: obj, $o: "x" }, (v) => v | 0, (v) => v >>> 0, true, "u32>i32", "i32>u32");
+    const sliceI32 = { $b: pI32.$b, $o: pI32.$o, $l: 1 };
+    const sliceU32 = rt.pod_view(sliceI32, (v) => v >>> 0, (v) => v | 0, true, "i32>u32", "u32>i32");
+    assert.equal(sliceU32.$l, 1);
+    assert.equal(sliceU32.$b[sliceU32.$o], 42);
+    // Original slot metadata must not be mutated when unwrapping a fat slice.
+    assert.equal(pI32.$l, undefined);
+
+    const origFat = { $b: obj, $o: "x", $l: 1 };
+    const v1 = rt.pod_view(origFat, (v) => v | 0, (v) => v >>> 0, true, "u32>i32", "i32>u32");
+    const sub0 = { $b: v1.$b, $o: 0, $l: 0 };
+    const v2 = rt.pod_view(sub0, (v) => v >>> 0, (v) => v | 0, true, "i32>u32", "u32>i32");
+    assert.equal(v2.$l, 0);
+    assert.equal(origFat.$l, 1);
+  }
+
+  // 2. Field unscale_1_ind unwrap preserves fat-slice $l (bool <-> u8 round-trip).
+  {
+    const obj = { b: true };
+    const pU8 = rt.pod_view({ $b: obj, $o: "b" }, (v) => (v ? 1 : 0), (v) => !!v, true, "b2u", "u2b");
+    const sliceU8 = { $b: pU8.$b, $o: pU8.$o, $l: 1 };
+    const sliceBool = rt.unscale_1_ind(sliceU8, () => false, (v) => !!v, (v) => (v ? 1 : 0), 1);
+    assert.equal(sliceBool.$l, 1);
+    assert.equal(sliceBool.$b[sliceBool.$o], true);
+  }
+
+  // 3. Overlapping rt.copy(dst, src, count) across two pod_views over the same underlying buffer.
+  {
+    const arr = new Uint32Array([1, 2, 3, 4]);
+    const src = rt.pod_view({ $b: arr, $o: 0 }, (v) => v | 0, (v) => v >>> 0, true, "u32>i32", "i32>u32");
+    const dst = rt.pod_view({ $b: arr, $o: 1 }, (v) => v | 0, (v) => v >>> 0, true, "u32>i32", "i32>u32");
+    rt.copy(dst, src, 3);
+    assert.deepEqual(Array.from(arr), [1, 1, 2, 3]);
+    rt.copy(src, dst, 3);
+    assert.deepEqual(Array.from(arr), [1, 2, 3, 3]);
+  }
+
+  // 4. byte_sign field Proxy handles __proto__ key safely under polluted VM Object.prototype.
+  {
+    const ctx = vm.createContext({ crypto: globalThis.crypto, console });
+    vm.runInContext(source, ctx);
+    const res = vm.runInContext(
+      `(() => {
+        Object.prototype.x = 123;
+        try {
+          const obj = {};
+          Object.defineProperty(obj, "__proto__", { value: 255, writable: true, enumerable: true, configurable: true });
+          const view = __rt.byte_sign({ $b: obj, $o: "__proto__" }, true);
+          const before = view.$b[view.$o];
+          Object.defineProperty(view.$b, view.$o, { value: -2, writable: true, enumerable: true, configurable: true });
+          const after = Object.getOwnPropertyDescriptor(obj, "__proto__").value;
+          return [before, after];
+        } finally {
+          delete Object.prototype.x;
+        }
+      })()`,
+      ctx,
+    );
+    assert.deepEqual(Array.from(res), [-1, 254]);
+  }
+
+  // 5. byte_sign preserves scaled ($s !== undefined) pointers intact and flips scale_scalar views.
+  {
+    const u32 = new Uint32Array([0x040302ff]);
+    const scaled = rt.scale({ $b: u32, $o: 0 }, 4);
+    assert.equal(scaled.$s, 4);
+    const untouched = rt.byte_sign(scaled, true);
+    assert.equal(untouched.$s, 4);
+    assert.equal(untouched.$b, u32);
+
+    const scaledScalar = rt.scale_scalar({ $b: u32, $o: 0 }, 4, "u32", false);
+    const signedView = rt.byte_sign(scaledScalar, true);
+    assert.equal(signedView.$b[signedView.$o], -1);
+  }
+
+  // 6. unscale_1_ind detects sparse non-zero byte writes beyond index 0/last on raw heap buffers
+  //    and keeps bool (`tag === 1`) byte-backed over both `alloc` and `alloc_zeroed`.
+  {
+    const p = rt.alloc(4, 1);
+    p.$b[1] = 1;
+    const bp = rt.unscale_1_ind(p, () => false, (v) => !!v, (v) => (v ? 1 : 0), 1);
+    assert.strictEqual(bp.$b[1], true);
+    bp.$b[2] = true;
+    assert.strictEqual(p.$b[2], 1);
+
+    const pz = rt.alloc_zeroed(4, 1);
+    const bpz = rt.unscale_1_ind(pz, () => false, (v) => !!v, (v) => (v ? 1 : 0), 1);
+    bpz.$b[1] = true;
+    assert.strictEqual(pz.$b[1], 1);
+    assert.strictEqual(bpz.$b[1], true);
+  }
+
+  // 7. pod_view preserves both $pr and $l on field and general slots.
+  {
+    const holder = { a: 7 };
+    const parent = { $b: [holder], $o: 0 };
+    const fieldPtr = { $b: holder, $o: "a", $pr: parent, $l: 1 };
+    const vField = rt.pod_view(fieldPtr, (v) => v | 0, (v) => v >>> 0, true);
+    assert.strictEqual(vField.$l, 1);
+    assert.strictEqual(vField.$pr, fieldPtr);
+
+    const arr = [10, 20];
+    const arrPtr = { $b: arr, $o: 0, $pr: parent, $l: 2 };
+    const vArr = rt.pod_view(arrPtr, (v) => v | 0, (v) => v >>> 0, true);
+    assert.strictEqual(vArr.$l, 2);
+    assert.strictEqual(vArr.$pr, parent);
+  }
+
+  // 8. pod_view over scaled ($s !== undefined) TypedArray bytes aliases live; non-scalar fails closed.
+  {
+    const u32 = new Uint32Array([0x00010001]);
+    const scaled = rt.scale({ $b: u32, $o: 0 }, 4);
+    const bView = rt.pod_view(scaled, (v) => v !== 0, (v) => (v ? 1 : 0), true);
+    assert.strictEqual(bView.$b[0], true);
+    assert.strictEqual(bView.$b[1], false);
+    assert.strictEqual(bView.$b[2], true);
+    bView.$b[1] = true;
+    assert.strictEqual(u32[0], 0x00010101);
+
+    const nonScalar = [{ a: 1 }];
+    const scaledNs = rt.scale({ $b: nonScalar, $o: 0 }, 4);
+    const badView = rt.pod_view(scaledNs, (v) => v !== 0, (v) => (v ? 1 : 0), true);
+    assert.throws(() => badView.$b[0], /cannot view 4-byte non-scalar elements as a byte slice/);
+    assert.throws(() => { badView.$b[0] = true; }, /cannot view 4-byte non-scalar elements as a byte slice/);
+  }
+
+  // 9. Overlapping rt.copy across distinct TypedArray views sharing an ArrayBuffer & minimal _bv=null.
+  {
+    // Same-realm Uint8Array (via rt.alloc) -> Int8Array byte_sign sharing the ArrayBuffer.
+    const rawSlot = rt.alloc(4, 1);
+    rawSlot.$b[0] = 1; rawSlot.$b[1] = 2; rawSlot.$b[2] = 3; rawSlot.$b[3] = 4;
+    const signed = rt.byte_sign(rawSlot, true);
+    const signedSrc = { $b: signed.$b, $o: 0 };
+    const signedDst = { $b: signed.$b, $o: 1 };
+    rt.copy(signedDst, signedSrc, 3);
+    assert.deepEqual(Array.from(rawSlot.$b), [1, 1, 2, 3]);
+
+    // Cross-realm Uint8Array through byte_sign Proxy and pod_view overlap copy.
+    const raw2 = new Uint8Array([1, 0, 1, 0]);
+    const boolSrc = rt.pod_view({ $b: raw2, $o: 0 }, (v) => v !== 0, (v) => (v ? 1 : 0), true);
+    const boolDst2 = rt.pod_view({ $b: raw2, $o: 1 }, (v) => v !== 0, (v) => (v ? 1 : 0), true);
+    rt.copy(boolDst2, boolSrc, 3);
+    assert.deepEqual(Array.from(raw2), [1, 1, 0, 1]);
+
+    // Simulate minimal shim where `_bv === null` while `_sign_view_of` is active.
+    const rtMin = makeRuntime();
+    rtMin._bv = null;
+    const raw3Slot = rtMin.alloc(4, 1);
+    raw3Slot.$b[0] = 10; raw3Slot.$b[1] = 20; raw3Slot.$b[2] = 30; raw3Slot.$b[3] = 40;
+    const s3 = rtMin.byte_sign(raw3Slot, true);
+    rtMin.copy({ $b: s3.$b, $o: 1 }, { $b: raw3Slot.$b, $o: 0 }, 3);
+    assert.deepEqual(Array.from(raw3Slot.$b), [10, 10, 20, 30]);
+  }
+
+  // 10. pod_view 2-arg ($v, $wb) live write-back Proxy propagates rt.overwrite & field writes.
+  {
+    const box = rt.box(0);
+    const view = rt.pod_view(
+      box,
+      (v, wb) => {
+        if (v === undefined) return undefined;
+        const o = v === 0 ? { TAG: 0 } : { TAG: 1, _0: v };
+        return new Proxy(o, {
+          set(t, k, x) {
+            t[k] = x;
+            if (t.TAG === 0 || (Object.prototype.hasOwnProperty.call(t, "_0") && t._0 !== undefined)) {
+              wb(t);
+            }
+            return true;
+          },
+          deleteProperty(t, k) {
+            Reflect.deleteProperty(t, k);
+            if (t.TAG === 0 || (Object.prototype.hasOwnProperty.call(t, "_0") && t._0 !== undefined)) {
+              wb(t);
+            }
+            return true;
+          },
+        });
+      },
+      (v) => (v.TAG === 0 ? 0 : v._0),
+      true,
+    );
+    rt.overwrite(view.$b[view.$o], { TAG: 1, _0: 1234 });
+    assert.strictEqual(box.$b[0], 1234);
+    rt.overwrite(view.$b[view.$o], { TAG: 0 });
+    assert.strictEqual(box.$b[0], 0);
+  }
+});

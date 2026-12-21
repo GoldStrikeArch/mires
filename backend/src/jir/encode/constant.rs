@@ -28,6 +28,15 @@ const MAX_MATERIALIZED_ZST_SLICE_LEN: u64 = 64;
 /// The deepest pointer chain followed while decoding constant memory.
 const MAX_CONST_TREE_DEPTH: u32 = 256;
 
+/// Constant-memory slice handed to [`EncodeCore::const_enum_tree`] / [`EncodeCore::const_union_tree`].
+struct ConstTreeSlot<'a, 'tcx> {
+    allocation: &'a Allocation,
+    offset: Size,
+    ty: Ty<'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    depth: u32,
+}
+
 impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     pub(super) fn constant(
         &mut self,
@@ -561,53 +570,17 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 })
             }
             ty::Pat(base, _) => self.const_tree(allocation, offset, base, depth),
-            ty::Adt(def, args) if def.is_enum() => {
-                let variant_index =
-                    match crate::const_raw::variant_index(tcx, allocation, offset, layout, def) {
-                        Ok(index) => index,
-                        Err(crate::const_raw::TagError::NoSuchVariant(bits))
-                            if crate::value::direct_tag(tcx, ty).is_some() =>
-                        {
-                            // At `-C opt-level=3`, MIR constant propagation can fold unreachable
-                            // `transmute::<usize, Alignment>(non_pow2)` branches into a constant of
-                            // an `EnumRepr::Number` fieldless enum (`AlignmentEnum`) whose bit
-                            // pattern does not match any declared discriminant. Preserve its raw
-                            // bits as `ConstTree::Scalar` for link-time `EnumRepr::Number` decoding.
-                            return Ok(ConstTree::Scalar {
-                                bits,
-                                bytes: layout.size.bytes() as u8,
-                            });
-                        }
-                        Err(_) => {
-                            return Err(EncodeDecline::ConstantVariantUnreadable {
-                                ty: type_name(ty),
-                            });
-                        }
-                    };
-                let variant = def.variant(variant_index);
-                let variant_layout = layout.for_variant(
-                    &rustc_middle::ty::layout::LayoutCx::new(tcx, typing_env()),
-                    variant_index,
-                );
-                let fields = variant
-                    .fields
-                    .iter_enumerated()
-                    .map(|(index, field)| {
-                        let field_ty =
-                            tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
-                        self.const_tree(
-                            allocation,
-                            offset + variant_layout.fields.offset(index.as_usize()),
-                            field_ty,
-                            depth,
-                        )
-                    })
-                    .collect::<Result<_, _>>()?;
-                Ok(ConstTree::Variant {
-                    variant: variant_index.as_u32(),
-                    fields,
-                })
-            }
+            ty::Adt(def, args) if def.is_enum() => self.const_enum_tree(
+                ConstTreeSlot {
+                    allocation,
+                    offset,
+                    ty,
+                    layout,
+                    depth,
+                },
+                def,
+                args,
+            ),
             ty::Adt(def, args) if def.is_struct() => {
                 let variant = def.non_enum_variant();
                 let fields = variant
@@ -691,64 +664,144 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..) => {
                 self.const_pointer_field(allocation, offset, ty, depth)
             }
-            ty::Adt(def, args) if def.is_union() => {
-                if layout.is_zst() {
-                    return Ok(ConstTree::Unit);
-                }
-                let size = layout.size.bytes();
-                let start = offset.bytes();
-                let init_mask = allocation.init_mask();
-                let any_init = (0..size).any(|i| init_mask.get(Size::from_bytes(start + i)));
-                if !any_init {
-                    // All bytes are uninitialized (e.g. `SearcherKind { empty: () }` folded by
-                    // MIR const-prop under `-O`): lowers to an empty union object `{}`.
-                    return Ok(ConstTree::Aggregate(Vec::new()));
-                }
-                // Decode every union field whose byte range is completely initialized and cleanly
-                // decodable (leaving uninitialized fields as `ConstTree::Unit`), verifying that
-                // every initialized byte in the union is covered by at least one decoded field.
-                let variant = def.non_enum_variant();
-                let mut fields = Vec::with_capacity(variant.fields.len());
-                let mut max_covered = 0u64;
-                for (index, field) in variant.fields.iter_enumerated() {
-                    let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
-                    let Ok(field_layout) = tcx.layout_of(typing_env().as_query_input(field_ty))
-                    else {
-                        fields.push(ConstTree::Unit);
-                        continue;
-                    };
-                    if field_layout.is_zst() {
-                        fields.push(ConstTree::Unit);
-                        continue;
-                    }
-                    let field_offset = offset + layout.fields.offset(index.as_usize());
-                    let field_size = field_layout.size;
-                    let field_initialized = init_mask
-                        .is_range_initialized(alloc_range(field_offset, field_size))
-                        .is_ok();
-                    if !field_initialized {
-                        fields.push(ConstTree::Unit);
-                        continue;
-                    }
-                    if let Ok(tree) = self.const_tree(allocation, field_offset, field_ty, depth) {
-                        let end =
-                            layout.fields.offset(index.as_usize()).bytes() + field_size.bytes();
-                        max_covered = max_covered.max(end);
-                        fields.push(tree);
-                    } else {
-                        fields.push(ConstTree::Unit);
-                    }
-                }
-                let all_covered =
-                    (max_covered..size).all(|i| !init_mask.get(Size::from_bytes(start + i)));
-                if max_covered > 0 && all_covered {
-                    Ok(ConstTree::Aggregate(fields))
-                } else {
-                    Err(EncodeDecline::ConstantUnencodable { ty: type_name(ty) })
-                }
-            }
+            ty::Adt(def, args) if def.is_union() => self.const_union_tree(
+                ConstTreeSlot {
+                    allocation,
+                    offset,
+                    ty,
+                    layout,
+                    depth,
+                },
+                def,
+                args,
+            ),
             ty::FnDef(..) => Ok(ConstTree::Unit),
             _ => Err(EncodeDecline::ConstantUnencodable { ty: type_name(ty) }),
+        }
+    }
+
+    fn const_enum_tree(
+        &mut self,
+        slot: ConstTreeSlot<'_, 'tcx>,
+        def: ty::AdtDef<'tcx>,
+        args: ty::GenericArgs<'tcx>,
+    ) -> Result<ConstTree, EncodeDecline> {
+        let ConstTreeSlot {
+            allocation,
+            offset,
+            ty,
+            layout,
+            depth,
+        } = slot;
+        let tcx = self.tcx();
+        let variant_index =
+            match crate::const_raw::variant_index(tcx, allocation, offset, layout, def) {
+                Ok(index) => index,
+                Err(crate::const_raw::TagError::NoSuchVariant(bits))
+                    if crate::value::direct_tag(tcx, ty).is_some() =>
+                {
+                    // At `-C opt-level=3`, MIR constant propagation can fold unreachable
+                    // `transmute::<usize, Alignment>(non_pow2)` branches into a constant of
+                    // an `EnumRepr::Number` fieldless enum (`AlignmentEnum`) whose bit
+                    // pattern does not match any declared discriminant. Preserve its raw
+                    // bits as `ConstTree::Scalar` for link-time `EnumRepr::Number` decoding.
+                    return Ok(ConstTree::Scalar {
+                        bits,
+                        bytes: layout.size.bytes() as u8,
+                    });
+                }
+                Err(_) => {
+                    return Err(EncodeDecline::ConstantVariantUnreadable { ty: type_name(ty) });
+                }
+            };
+        let variant = def.variant(variant_index);
+        let variant_layout = layout.for_variant(
+            &rustc_middle::ty::layout::LayoutCx::new(tcx, typing_env()),
+            variant_index,
+        );
+        let fields = variant
+            .fields
+            .iter_enumerated()
+            .map(|(index, field)| {
+                let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+                self.const_tree(
+                    allocation,
+                    offset + variant_layout.fields.offset(index.as_usize()),
+                    field_ty,
+                    depth,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ConstTree::Variant {
+            variant: variant_index.as_u32(),
+            fields,
+        })
+    }
+
+    fn const_union_tree(
+        &mut self,
+        slot: ConstTreeSlot<'_, 'tcx>,
+        def: ty::AdtDef<'tcx>,
+        args: ty::GenericArgs<'tcx>,
+    ) -> Result<ConstTree, EncodeDecline> {
+        let ConstTreeSlot {
+            allocation,
+            offset,
+            ty,
+            layout,
+            depth,
+        } = slot;
+        if layout.is_zst() {
+            return Ok(ConstTree::Unit);
+        }
+        let tcx = self.tcx();
+        let size = layout.size.bytes();
+        let start = offset.bytes();
+        let init_mask = allocation.init_mask();
+        let any_init = (0..size).any(|i| init_mask.get(Size::from_bytes(start + i)));
+        if !any_init {
+            // All bytes are uninitialized (e.g. `SearcherKind { empty: () }` folded by
+            // MIR const-prop under `-O`): lowers to an empty union object `{}`.
+            return Ok(ConstTree::Aggregate(Vec::new()));
+        }
+        // Decode every union field whose byte range is completely initialized and cleanly
+        // decodable (leaving uninitialized fields as `ConstTree::Unit`), verifying that
+        // every initialized byte in the union is covered by at least one decoded field.
+        let variant = def.non_enum_variant();
+        let mut fields = Vec::with_capacity(variant.fields.len());
+        let mut max_covered = 0u64;
+        for (index, field) in variant.fields.iter_enumerated() {
+            let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+            let Ok(field_layout) = tcx.layout_of(typing_env().as_query_input(field_ty)) else {
+                fields.push(ConstTree::Unit);
+                continue;
+            };
+            if field_layout.is_zst() {
+                fields.push(ConstTree::Unit);
+                continue;
+            }
+            let field_offset = offset + layout.fields.offset(index.as_usize());
+            let field_size = field_layout.size;
+            let field_initialized = init_mask
+                .is_range_initialized(alloc_range(field_offset, field_size))
+                .is_ok();
+            if !field_initialized {
+                fields.push(ConstTree::Unit);
+                continue;
+            }
+            if let Ok(tree) = self.const_tree(allocation, field_offset, field_ty, depth) {
+                let end = layout.fields.offset(index.as_usize()).bytes() + field_size.bytes();
+                max_covered = max_covered.max(end);
+                fields.push(tree);
+            } else {
+                fields.push(ConstTree::Unit);
+            }
+        }
+        let all_covered = (max_covered..size).all(|i| !init_mask.get(Size::from_bytes(start + i)));
+        if max_covered > 0 && all_covered {
+            Ok(ConstTree::Aggregate(fields))
+        } else {
+            Err(EncodeDecline::ConstantUnencodable { ty: type_name(ty) })
         }
     }
 

@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use mires_config::{
-    is_valid_cfg_ident, CfgSpec, DiscoverChunks, EcmaTarget, Edition, MinifyMode,
-    Modules as OutputFormat, PanicFmt, PanicMode, Profile, RuntimeMode, Sha256Hex,
+    is_valid_cfg_ident, CfgSpec, ChunkSpec, DiscoverChunks, EcmaTarget, Edition, MinifyMode,
+    Modules as OutputFormat, PanicFmt, PanicMode, Profile, RuntimeDelivery, RuntimeMode, Sha256Hex,
 };
 
 use crate::error::{MiresError, Result};
@@ -133,88 +133,13 @@ impl ProfileSelection {
     }
 }
 
-/// Resolved runtime delivery mode pairing `External` with its resolved module specifier.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ResolvedRuntime {
-    /// Inline the minimal transitive runtime prelude into each emitted unit.
-    Inline,
-    /// Expect host-supplied global `__rt` with no import or inline prelude.
-    None,
-    /// Import `__rt` from `shim_module` (or emit it locally when `./...`).
-    External { shim_module: String },
-}
-
-impl ResolvedRuntime {
-    /// Resolve runtime delivery mode and default shim specifier (`./shim.mjs`) when
-    /// `mode == RuntimeMode::External`.
-    #[must_use]
-    pub fn resolve(mode: RuntimeMode, _format: OutputFormat, shim_module: Option<String>) -> Self {
-        match mode {
-            RuntimeMode::Inline => Self::Inline,
-            RuntimeMode::None => Self::None,
-            RuntimeMode::External => Self::External {
-                shim_module: shim_module.unwrap_or_else(|| "./shim.mjs".to_owned()),
-            },
-        }
-    }
-
-    /// Underlying [`RuntimeMode`] enum variant.
-    #[must_use]
-    pub const fn mode(&self) -> RuntimeMode {
-        match self {
-            Self::Inline => RuntimeMode::Inline,
-            Self::None => RuntimeMode::None,
-            Self::External { .. } => RuntimeMode::External,
-        }
-    }
-
-    /// External shim module specifier when [`Self::External`], otherwise `None`.
-    #[must_use]
-    pub fn shim_module(&self) -> Option<&str> {
-        match self {
-            Self::External { shim_module } => Some(shim_module.as_str()),
-            Self::Inline | Self::None => None,
-        }
-    }
-}
-
-impl fmt::Display for ResolvedRuntime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.mode().as_str())
-    }
-}
-
-/// Parsed `--chunk <name>:<entry>` argument.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChunkArg {
-    pub name: String,
-    pub entry: String,
-}
-
-impl ChunkArg {
-    /// Parse a strict `<name>:<entry>` chunk specification.
-    pub fn parse_chunk(raw: &str) -> Result<Self> {
-        let Some((name, entry)) = raw.split_once(':') else {
-            return Err(MiresError::Cli(format!(
-                "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
-            )));
-        };
-        if name.trim().is_empty() || entry.trim().is_empty() {
-            return Err(MiresError::Cli(format!(
-                "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
-            )));
-        }
-        Ok(Self {
-            name: name.to_owned(),
-            entry: entry.to_owned(),
-        })
-    }
-}
-
-impl fmt::Display for ChunkArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.name, self.entry)
-    }
+/// Parse a strict `--chunk <name>:<entry>` CLI specification into [`ChunkSpec`].
+pub fn parse_chunk_spec(raw: &str) -> Result<ChunkSpec> {
+    ChunkSpec::parse_pair(raw).ok_or_else(|| {
+        MiresError::Cli(format!(
+            "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
+        ))
+    })
 }
 
 /// Parsed `--extern <name>=<path>` argument for `cargo mires compile`.
@@ -369,40 +294,68 @@ impl fmt::Display for TestJsRuntime {
     }
 }
 
-/// CLI options shared by `build`, `check`, and `watch`.
+/// Cargo workspace, package, target, and feature selection flags shared by Cargo-backed commands.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BuildCliOptions {
+pub struct CargoSelection {
     pub package: Option<String>,
     pub manifest_path: Option<PathBuf>,
+    pub target_selection: TargetSelection,
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+    pub target_dir: Option<PathBuf>,
+}
+
+/// Shared compiler and toolchain flags accepted by `check`, `build`, and `watch`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SharedCompileOptions {
     pub profile: Option<ProfileSelection>,
+    pub panic: Option<PanicMode>,
+    pub panic_fmt: Option<PanicFmt>,
+    pub cfgs: Vec<CfgSpec>,
+    pub mires_root: Option<PathBuf>,
+    pub verbose: bool,
+}
+
+/// CLI options for `cargo mires check`.
+///
+/// Build/emit-only options (`--out-dir`, `--dts`, `--source-map`, `--runtime`, `--chunk`,
+/// `--npm`, etc.) are structurally unrepresentable in `check` mode.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CheckCliOptions {
+    pub cargo: CargoSelection,
+    pub compile: SharedCompileOptions,
+}
+
+/// Raw CLI overrides specific to JavaScript emission and artifact publication (`build`, `watch`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BuildOverrides {
     pub ecma_target: Option<EcmaTarget>,
     pub debug_names: bool,
     pub format: Option<OutputFormat>,
     pub dev_esm: Option<bool>,
     pub runtime: Option<RuntimeMode>,
+    pub shim_module: Option<String>,
     pub out_dir: Option<PathBuf>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
     pub boundary_checks: Option<bool>,
     pub use_client: Option<bool>,
     pub npm: Option<bool>,
-    pub panic: Option<PanicMode>,
-    pub panic_fmt: Option<PanicFmt>,
-    pub mires_root: Option<PathBuf>,
-    pub features: Vec<String>,
-    pub all_features: bool,
-    pub no_default_features: bool,
-    pub target_dir: Option<PathBuf>,
-    pub target_selection: TargetSelection,
-    pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
-    pub chunks: Vec<ChunkArg>,
+    pub chunks: Vec<ChunkSpec>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<DiscoverChunks>,
-    pub shim_module: Option<String>,
     pub message_format: Option<MessageFormat>,
     pub react_report: bool,
-    pub verbose: bool,
+}
+
+/// CLI options for `cargo mires build` and `cargo mires watch`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BuildCliOptions {
+    pub cargo: CargoSelection,
+    pub compile: SharedCompileOptions,
+    pub emit: BuildOverrides,
 }
 
 /// Explicit Cargo test target selection flags for `cargo mires test`.
@@ -533,7 +486,7 @@ pub struct LinkCliOptions {
     pub objects: Vec<PathBuf>,
     pub rlibs: Vec<PathBuf>,
     pub roots: Vec<String>,
-    pub chunks: Vec<ChunkArg>,
+    pub chunks: Vec<ChunkSpec>,
     pub format: Option<OutputFormat>,
     pub runtime: Option<RuntimeMode>,
     pub shim_module: Option<String>,
@@ -710,7 +663,7 @@ pub struct DoctorCliOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     Build(BuildCliOptions),
-    Check(BuildCliOptions),
+    Check(CheckCliOptions),
     Compile(CompileCliOptions),
     Link(LinkCliOptions),
     Test(TestCliOptions),
@@ -754,20 +707,16 @@ where
         "-V" | "--version" => Ok(Command::Version),
         "build" => finish_subcommand(
             "build",
-            parse_build_like(BuildLikeMode::Build, rest),
+            parse_build_or_watch("build", true, rest),
             Command::Build,
         ),
-        "check" => finish_subcommand(
-            "check",
-            parse_build_like(BuildLikeMode::Check, rest),
-            Command::Check,
-        ),
+        "check" => finish_subcommand("check", parse_check(rest), Command::Check),
         "compile" => finish_subcommand("compile", parse_compile(rest), Command::Compile),
         "link" => finish_subcommand("link", parse_link(rest), Command::Link),
         "test" => finish_subcommand("test", parse_test(rest), Command::Test),
         "watch" => finish_subcommand(
             "watch",
-            parse_build_like(BuildLikeMode::Watch, rest),
+            parse_build_or_watch("watch", false, rest),
             Command::Watch,
         ),
         "sysroot" => finish_subcommand("sysroot", parse_sysroot(rest), Command::Sysroot),
@@ -907,7 +856,7 @@ struct CommonBuildFlags<'a> {
     no_default_features: Option<&'a mut bool>,
     target_dir: Option<&'a mut Option<PathBuf>>,
     cfgs: Option<&'a mut Vec<CfgSpec>>,
-    chunks: Option<&'a mut Vec<ChunkArg>>,
+    chunks: Option<&'a mut Vec<ChunkSpec>>,
     message_format: Option<&'a mut Option<MessageFormat>>,
     verbose: Option<&'a mut bool>,
 }
@@ -1105,7 +1054,7 @@ impl CommonBuildFlags<'_> {
                     return Ok(false);
                 };
                 let raw = parser.take_value(flag, inline_value)?;
-                slot.push(ChunkArg::parse_chunk(&raw)?);
+                slot.push(parse_chunk_spec(&raw)?);
             }
             "--message-format" => {
                 let Some(slot) = self.message_format else {
@@ -1131,61 +1080,227 @@ impl CommonBuildFlags<'_> {
     }
 }
 
+/// Exhaustive catalog of build/emit-only CLI flags accepted by `build` (and `watch`, except
+/// `MessageFormat`), and rejected with a dedicated diagnostic by `check`.
+///
+/// Keeping one typed enum guarantees the `build` parser and `check` rejection path cannot drift.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BuildLikeMode {
-    Build,
-    Check,
-    Watch,
+enum EmitFlag {
+    EcmaTarget,
+    DebugNames,
+    Format,
+    DevEsm(bool),
+    Runtime,
+    ShimModule,
+    OutDir,
+    Dts(bool),
+    SourceMap(bool),
+    BoundaryChecks(bool),
+    UseClient(bool),
+    Npm(bool),
+    Reexport,
+    Chunk,
+    SharedChunk,
+    DiscoverChunks,
+    MessageFormat,
+    ReactReport,
 }
 
-impl BuildLikeMode {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Build => "build",
-            Self::Check => "check",
-            Self::Watch => "watch",
+impl EmitFlag {
+    fn from_flag(flag: &str) -> Option<Self> {
+        match flag {
+            "--ecma-target" => Some(Self::EcmaTarget),
+            "--debug-names" => Some(Self::DebugNames),
+            "--format" => Some(Self::Format),
+            "--dev-esm" => Some(Self::DevEsm(true)),
+            "--no-dev-esm" => Some(Self::DevEsm(false)),
+            "--runtime" => Some(Self::Runtime),
+            "--shim-module" => Some(Self::ShimModule),
+            "--out-dir" => Some(Self::OutDir),
+            "--dts" => Some(Self::Dts(true)),
+            "--no-dts" => Some(Self::Dts(false)),
+            "--source-map" => Some(Self::SourceMap(true)),
+            "--no-source-map" => Some(Self::SourceMap(false)),
+            "--boundary-checks" => Some(Self::BoundaryChecks(true)),
+            "--no-boundary-checks" => Some(Self::BoundaryChecks(false)),
+            "--use-client" => Some(Self::UseClient(true)),
+            "--no-use-client" => Some(Self::UseClient(false)),
+            "--npm" => Some(Self::Npm(true)),
+            "--no-npm" => Some(Self::Npm(false)),
+            "--reexport" => Some(Self::Reexport),
+            "--chunk" => Some(Self::Chunk),
+            "--shared-chunk" => Some(Self::SharedChunk),
+            "--discover-chunks" => Some(Self::DiscoverChunks),
+            "--message-format" => Some(Self::MessageFormat),
+            "--react-report" => Some(Self::ReactReport),
+            _ => None,
         }
+    }
+
+    fn apply(
+        self,
+        emit: &mut BuildOverrides,
+        parser: &mut ArgParser<'_>,
+        flag: &str,
+        inline_value: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::EcmaTarget => {
+                emit.ecma_target = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    EcmaTarget::parse,
+                    "`2018`, `2020`, or `latest`",
+                )?);
+            }
+            Self::DebugNames => {
+                reject_value(flag, inline_value)?;
+                emit.debug_names = true;
+            }
+            Self::Format => {
+                emit.format = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    OutputFormat::parse,
+                    "`esm` (script mode was retired)",
+                )?);
+            }
+            Self::DevEsm(on) => {
+                reject_value(flag, inline_value)?;
+                emit.dev_esm = Some(on);
+            }
+            Self::Runtime => {
+                emit.runtime = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    RuntimeMode::parse,
+                    "`inline`, `external`, or `none`",
+                )?);
+            }
+            Self::ShimModule => {
+                emit.shim_module =
+                    Some(parser.take_non_empty(flag, inline_value, "module specifier")?);
+            }
+            Self::OutDir => {
+                emit.out_dir = Some(parser.take_path(flag, inline_value)?);
+            }
+            Self::Dts(on) => {
+                reject_value(flag, inline_value)?;
+                emit.dts = Some(on);
+            }
+            Self::SourceMap(on) => {
+                reject_value(flag, inline_value)?;
+                emit.source_map = Some(on);
+            }
+            Self::BoundaryChecks(on) => {
+                reject_value(flag, inline_value)?;
+                emit.boundary_checks = Some(on);
+            }
+            Self::UseClient(on) => {
+                reject_value(flag, inline_value)?;
+                emit.use_client = Some(on);
+            }
+            Self::Npm(on) => {
+                reject_value(flag, inline_value)?;
+                emit.npm = Some(on);
+            }
+            Self::Reexport => {
+                let raw = parser.take_value(flag, inline_value)?;
+                let normalized = normalize_reexport_crate(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
+                    ))
+                })?;
+                emit.reexport.push(normalized);
+            }
+            Self::Chunk => {
+                let raw = parser.take_value(flag, inline_value)?;
+                emit.chunks.push(parse_chunk_spec(&raw)?);
+            }
+            Self::SharedChunk => {
+                emit.shared_chunk =
+                    Some(parser.take_non_empty(flag, inline_value, "chunk name")?);
+            }
+            Self::DiscoverChunks => {
+                emit.discover_chunks = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    DiscoverChunks::parse,
+                    "`auto`, `on`, or `off`",
+                )?);
+            }
+            Self::MessageFormat => {
+                emit.message_format = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    MessageFormat::parse,
+                    "`human` or `json`",
+                )?);
+            }
+            Self::ReactReport => {
+                reject_value(flag, inline_value)?;
+                emit.react_report = true;
+            }
+        }
+        Ok(())
     }
 }
 
-fn is_build_emit_only_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--out-dir"
-            | "--npm"
-            | "--no-npm"
-            | "--dev-esm"
-            | "--no-dev-esm"
-            | "--chunk"
-            | "--shared-chunk"
-            | "--discover-chunks"
-            | "--use-client"
-            | "--no-use-client"
-            | "--dts"
-            | "--no-dts"
-            | "--source-map"
-            | "--no-source-map"
-            | "--boundary-checks"
-            | "--no-boundary-checks"
-            | "--format"
-            | "--runtime"
-            | "--shim-module"
-            | "--ecma-target"
-            | "--debug-names"
-            | "--reexport"
-            | "--message-format"
-            | "--react-report"
-    )
+fn try_parse_cargo_compile_flag(
+    cargo: &mut CargoSelection,
+    compile: &mut SharedCompileOptions,
+    parser: &mut ArgParser<'_>,
+    flag: &str,
+    inline_value: Option<&str>,
+) -> Result<bool> {
+    if (CommonBuildFlags {
+        package: Some(&mut cargo.package),
+        manifest_path: Some(&mut cargo.manifest_path),
+        profile: Some(&mut compile.profile),
+        panic: Some(&mut compile.panic),
+        panic_fmt: Some(&mut compile.panic_fmt),
+        mires_root: Some(&mut compile.mires_root),
+        features: Some(&mut cargo.features),
+        all_features: Some(&mut cargo.all_features),
+        no_default_features: Some(&mut cargo.no_default_features),
+        target_dir: Some(&mut cargo.target_dir),
+        cfgs: Some(&mut compile.cfgs),
+        verbose: Some(&mut compile.verbose),
+        ..Default::default()
+    })
+    .try_parse(parser, flag, inline_value)?
+    {
+        return Ok(true);
+    }
+
+    match flag {
+        "--lib" => {
+            reject_value(flag, inline_value)?;
+            if matches!(cargo.target_selection, TargetSelection::Bin(_)) {
+                return Err(MiresError::Cli(
+                    "cannot pass both `--lib` and `--bin`".to_owned(),
+                ));
+            }
+            cargo.target_selection = TargetSelection::Lib;
+            Ok(true)
+        }
+        "--bin" => {
+            let name = parser.take_value(flag, inline_value)?;
+            if cargo.target_selection == TargetSelection::Lib {
+                return Err(MiresError::Cli(
+                    "cannot pass both `--lib` and `--bin`".to_owned(),
+                ));
+            }
+            cargo.target_selection = TargetSelection::Bin(name);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
-fn parse_build_like(
-    mode: BuildLikeMode,
-    args: &[String],
-) -> Result<ParsedSubcommand<BuildCliOptions>> {
-    let mut opts = BuildCliOptions::default();
+fn parse_check(args: &[String]) -> Result<ParsedSubcommand<CheckCliOptions>> {
+    let mut opts = CheckCliOptions::default();
     let mut parser = ArgParser::new(args);
-    let allow_emit = mode != BuildLikeMode::Check;
-    let allow_message_format = mode == BuildLikeMode::Build;
 
     while let Some(arg) = parser.next_arg() {
         if matches!(arg, "-h" | "--help") {
@@ -1193,125 +1308,64 @@ fn parse_build_like(
         }
 
         let (flag, inline_value) = split_flag(arg);
-        if mode == BuildLikeMode::Check && is_build_emit_only_flag(flag) {
+        if try_parse_cargo_compile_flag(
+            &mut opts.cargo,
+            &mut opts.compile,
+            &mut parser,
+            flag,
+            inline_value,
+        )? {
+            continue;
+        }
+        if EmitFlag::from_flag(flag).is_some() {
             return Err(MiresError::Cli(format!(
                 "option `{flag}` is not supported by `check` (build/emit-only option; use `cargo mires build`)"
             )));
         }
-        if mode == BuildLikeMode::Watch && flag == "--message-format" {
-            return Err(MiresError::Cli(
-                "option `--message-format` is not supported by `watch` (use `cargo mires build`)"
-                    .to_owned(),
-            ));
+        return Err(MiresError::Cli(format!(
+            "unknown option `{flag}` for `check`"
+        )));
+    }
+
+    Ok(ParsedSubcommand::Opts(opts))
+}
+
+fn parse_build_or_watch(
+    subcmd: &'static str,
+    allow_message_format: bool,
+    args: &[String],
+) -> Result<ParsedSubcommand<BuildCliOptions>> {
+    let mut opts = BuildCliOptions::default();
+    let mut parser = ArgParser::new(args);
+
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
         }
 
-        if (CommonBuildFlags {
-            package: Some(&mut opts.package),
-            manifest_path: Some(&mut opts.manifest_path),
-            profile: Some(&mut opts.profile),
-            ecma_target: allow_emit.then_some(&mut opts.ecma_target),
-            debug_names: allow_emit.then_some(&mut opts.debug_names),
-            format: allow_emit.then_some(&mut opts.format),
-            runtime: allow_emit.then_some(&mut opts.runtime),
-            shim_module: allow_emit.then_some(&mut opts.shim_module),
-            dts: allow_emit.then_some(&mut opts.dts),
-            source_map: allow_emit.then_some(&mut opts.source_map),
-            boundary_checks: allow_emit.then_some(&mut opts.boundary_checks),
-            panic: Some(&mut opts.panic),
-            panic_fmt: Some(&mut opts.panic_fmt),
-            mires_root: Some(&mut opts.mires_root),
-            features: Some(&mut opts.features),
-            all_features: Some(&mut opts.all_features),
-            no_default_features: Some(&mut opts.no_default_features),
-            target_dir: Some(&mut opts.target_dir),
-            cfgs: Some(&mut opts.cfgs),
-            chunks: allow_emit.then_some(&mut opts.chunks),
-            message_format: allow_message_format.then_some(&mut opts.message_format),
-            verbose: Some(&mut opts.verbose),
-        })
-        .try_parse(&mut parser, flag, inline_value)?
-        {
+        let (flag, inline_value) = split_flag(arg);
+        if try_parse_cargo_compile_flag(
+            &mut opts.cargo,
+            &mut opts.compile,
+            &mut parser,
+            flag,
+            inline_value,
+        )? {
             continue;
         }
-
-        match flag {
-            "--out-dir" if allow_emit => {
-                opts.out_dir = Some(parser.take_path(flag, inline_value)?);
+        if let Some(emit_flag) = EmitFlag::from_flag(flag) {
+            if !allow_message_format && emit_flag == EmitFlag::MessageFormat {
+                return Err(MiresError::Cli(
+                    "option `--message-format` is not supported by `watch` (use `cargo mires build`)"
+                        .to_owned(),
+                ));
             }
-            "--npm" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.npm = Some(true);
-            }
-            "--no-npm" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.npm = Some(false);
-            }
-            "--dev-esm" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.dev_esm = Some(true);
-            }
-            "--no-dev-esm" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.dev_esm = Some(false);
-            }
-            "--lib" => {
-                reject_value(flag, inline_value)?;
-                if matches!(opts.target_selection, TargetSelection::Bin(_)) {
-                    return Err(MiresError::Cli(
-                        "cannot pass both `--lib` and `--bin`".to_owned(),
-                    ));
-                }
-                opts.target_selection = TargetSelection::Lib;
-            }
-            "--bin" => {
-                let name = parser.take_value(flag, inline_value)?;
-                if opts.target_selection == TargetSelection::Lib {
-                    return Err(MiresError::Cli(
-                        "cannot pass both `--lib` and `--bin`".to_owned(),
-                    ));
-                }
-                opts.target_selection = TargetSelection::Bin(name);
-            }
-            "--reexport" if allow_emit => {
-                let raw = parser.take_value(flag, inline_value)?;
-                let normalized = normalize_reexport_crate(&raw).ok_or_else(|| {
-                    MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
-                    ))
-                })?;
-                opts.reexport.push(normalized);
-            }
-            "--shared-chunk" if allow_emit => {
-                opts.shared_chunk =
-                    Some(parser.take_non_empty(flag, inline_value, "chunk name")?);
-            }
-            "--discover-chunks" if allow_emit => {
-                opts.discover_chunks = Some(parser.take_enum(
-                    flag,
-                    inline_value,
-                    DiscoverChunks::parse,
-                    "`auto`, `on`, or `off`",
-                )?);
-            }
-            "--use-client" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.use_client = Some(true);
-            }
-            "--no-use-client" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.use_client = Some(false);
-            }
-            "--react-report" if allow_emit => {
-                reject_value(flag, inline_value)?;
-                opts.react_report = true;
-            }
-            other => {
-                return Err(MiresError::Cli(format!(
-                    "unknown option `{other}` for `{}`",
-                    mode.name()
-                )));
-            }
+            emit_flag.apply(&mut opts.emit, &mut parser, flag, inline_value)?;
+            continue;
         }
+        return Err(MiresError::Cli(format!(
+            "unknown option `{flag}` for `{subcmd}`"
+        )));
     }
 
     Ok(ParsedSubcommand::Opts(opts))
@@ -2396,20 +2450,7 @@ Options:
   -h, --help                  Print help
 ";
 
-/// Format top-level or subcommand usage help.
-#[expect(
-    clippy::too_many_lines,
-    reason = "centralized CLI help text for every subcommand"
-)]
-pub fn help_text(topic: Option<&str>) -> &'static str {
-    match topic {
-        Some("new") => HELP_NEW,
-        Some("init") => HELP_INIT,
-        Some("add") => HELP_ADD,
-        Some("types") => HELP_TYPES,
-        Some("doctor") => HELP_DOCTOR,
-        Some("setup") => {
-            "\
+const HELP_SETUP: &str = "\
 Download and install a prebuilt Mires compiler toolchain bundle
 
 Usage: cargo mires setup [OPTIONS]
@@ -2423,10 +2464,9 @@ Options:
       --force                 Reinstall even if this version is already cached
   -v, --verbose               Print verbose download and setup logs
   -h, --help                  Print help
-"
-        }
-        Some("toolchain") => {
-            "\
+";
+
+const HELP_TOOLCHAIN: &str = "\
 Inspect, clean, or package Mires compiler toolchain bundles
 
 Usage: cargo mires toolchain <SUBCOMMAND> [OPTIONS]
@@ -2440,10 +2480,9 @@ Subcommands:
   package   Package a Mires source checkout into a release `.tar.gz` bundle + `.sha256`
             Options: --out <ARCHIVE.tar.gz> [--mires-root <DIR>] [--version <VER>]
                      [--host <TRIPLE>] [--include-cli] [--no-sysroots] [--verbose]
-"
-        }
-        Some("bindgen") => {
-            "\
+";
+
+const HELP_BINDGEN: &str = "\
 Generate idiomatic Mires `js_bindings!` and `#[js_interface]` Rust code from TypeScript `.d.ts` declarations
 
 Usage:
@@ -2470,10 +2509,9 @@ Options:
       --strict                Fail if warnings, 0 declarations, or `JsValue` degradations occur
       --check                 Verify output file(s) match generated bindings without writing
   -h, --help                  Print help
-"
-        }
-        Some("sysroot") => {
-            "\
+";
+
+const HELP_SYSROOT: &str = "\
 Build or refresh the cached Mires sysroot
 
 Usage: cargo mires sysroot [OPTIONS]
@@ -2491,10 +2529,9 @@ Options:
   -p, --package <NAME>          Package whose `[package.metadata.mires]` to read
   -v, --verbose                 Print verbose command logs
   -h, --help                    Print help
-"
-        }
-        Some("test") => {
-            "\
+";
+
+const HELP_TEST: &str = "\
 Compile and run Rust `#[test]` suites in a JavaScript runtime via Mires
 
 Usage: cargo mires test [OPTIONS] [TESTNAME]... [-- <HARNESS_ARGS>...]
@@ -2527,10 +2564,9 @@ Options:
       --fixture-fs <DIR>      Mount read-only fixture directory for `std::fs` reads (repeatable; or set `MIRES_FIXTURE_FS`)
   -v, --verbose               Print verbose compiler/wrapper logs
   -h, --help                  Print help
-"
-        }
-        Some("link") => {
-            "\
+";
+
+const HELP_LINK: &str = "\
 Relink cached `.o` object files and `.rlib` archives directly via `mires-link`
 
 Usage: cargo mires link --out <PATH> [OPTIONS]
@@ -2557,10 +2593,9 @@ Options:
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
   -v, --verbose               Print verbose linker command logs
   -h, --help                  Print help
-"
-        }
-        Some("compile") => {
-            "\
+";
+
+const HELP_COMPILE: &str = "\
 Compile a standalone Rust source file directly to JavaScript via Mires
 
 Usage: cargo mires compile <INPUT.rs> [OPTIONS]
@@ -2590,10 +2625,9 @@ Options:
       --message-format <FMT>  Output format: human|json (default: human)
   -v, --verbose               Print verbose compiler command logs
   -h, --help                  Print help
-"
-        }
-        Some("check") => {
-            "\
+";
+
+const HELP_CHECK: &str = "\
 Typecheck a Cargo crate against the Mires sysroot without JS codegen or linking
 
 Usage: cargo mires check [OPTIONS]
@@ -2615,10 +2649,9 @@ Options:
       --bin <NAME>            Check only the named binary target
   -v, --verbose               Print verbose compiler/wrapper logs
   -h, --help                  Print help
-"
-        }
-        Some("build" | "watch") => {
-            "\
+";
+
+const HELP_BUILD: &str = "\
 Compile or watch a Cargo crate targeting JavaScript via Mires
 
 Usage: cargo mires <build|watch> [OPTIONS]
@@ -2662,10 +2695,9 @@ Options:
       --bin <NAME>            Build only the named binary target
   -v, --verbose               Print verbose compiler/wrapper logs
   -h, --help                  Print help
-"
-        }
-        _ => {
-            "\
+";
+
+const HELP_ROOT: &str = "\
 Cargo subcommand for compiling Rust crates to JavaScript with Mires
 
 Usage: cargo mires <COMMAND> [OPTIONS]
@@ -2691,8 +2723,26 @@ Commands:
 Options:
   -h, --help     Print help
   -V, --version  Print version
-"
-        }
+";
+
+/// Format top-level or subcommand usage help.
+pub fn help_text(topic: Option<&str>) -> &'static str {
+    match topic {
+        Some("new") => HELP_NEW,
+        Some("init") => HELP_INIT,
+        Some("add") => HELP_ADD,
+        Some("types") => HELP_TYPES,
+        Some("doctor") => HELP_DOCTOR,
+        Some("setup") => HELP_SETUP,
+        Some("toolchain") => HELP_TOOLCHAIN,
+        Some("bindgen") => HELP_BINDGEN,
+        Some("sysroot") => HELP_SYSROOT,
+        Some("test") => HELP_TEST,
+        Some("link") => HELP_LINK,
+        Some("compile") => HELP_COMPILE,
+        Some("check") => HELP_CHECK,
+        Some("build" | "watch") => HELP_BUILD,
+        _ => HELP_ROOT,
     }
 }
 
@@ -2716,8 +2766,8 @@ mod tests {
         let Command::Build(opts) = via_cargo else {
             panic!("expected Build command");
         };
-        assert_eq!(opts.profile, Some(ProfileSelection::Release));
-        assert_eq!(opts.format, Some(OutputFormat::Esm));
+        assert_eq!(opts.compile.profile, Some(ProfileSelection::Release));
+        assert_eq!(opts.emit.format, Some(OutputFormat::Esm));
     }
 
     #[test]
@@ -2760,52 +2810,58 @@ mod tests {
         let Command::Build(opts) = cmd else {
             panic!("expected Build");
         };
-        assert_eq!(opts.package.as_deref(), Some("demo-app"));
+        assert_eq!(opts.cargo.package.as_deref(), Some("demo-app"));
         assert_eq!(
-            opts.manifest_path,
+            opts.cargo.manifest_path,
             Some(PathBuf::from("crates/demo/Cargo.toml"))
         );
         assert_eq!(
-            opts.profile,
+            opts.compile.profile,
             Some(ProfileSelection::Explicit {
                 profile: Profile::ReleaseSize,
                 cargo_release: true,
             })
         );
-        assert!(opts.debug_names);
-        assert_eq!(opts.format, Some(OutputFormat::Esm));
-        assert_eq!(opts.runtime, Some(RuntimeMode::External));
-        assert_eq!(opts.out_dir, Some(PathBuf::from("dist/js")));
-        assert_eq!(opts.dts, Some(false));
-        assert_eq!(opts.source_map, Some(false));
-        assert_eq!(opts.npm, Some(true));
-        assert_eq!(opts.panic, Some(PanicMode::Abort));
-        assert_eq!(opts.mires_root, Some(PathBuf::from("/opt/mires")));
-        assert_eq!(opts.features, vec!["a,b".to_owned()]);
-        assert!(opts.all_features);
-        assert!(opts.no_default_features);
-        assert_eq!(opts.target_dir, Some(PathBuf::from("custom-target")));
+        assert!(opts.emit.debug_names);
+        assert_eq!(opts.emit.format, Some(OutputFormat::Esm));
+        assert_eq!(opts.emit.runtime, Some(RuntimeMode::External));
+        assert_eq!(opts.emit.out_dir, Some(PathBuf::from("dist/js")));
+        assert_eq!(opts.emit.dts, Some(false));
+        assert_eq!(opts.emit.source_map, Some(false));
+        assert_eq!(opts.emit.npm, Some(true));
+        assert_eq!(opts.compile.panic, Some(PanicMode::Abort));
+        assert_eq!(opts.compile.mires_root, Some(PathBuf::from("/opt/mires")));
+        assert_eq!(opts.cargo.features, vec!["a,b".to_owned()]);
+        assert!(opts.cargo.all_features);
+        assert!(opts.cargo.no_default_features);
+        assert_eq!(opts.cargo.target_dir, Some(PathBuf::from("custom-target")));
         assert_eq!(
-            opts.target_selection,
+            opts.cargo.target_selection,
             TargetSelection::Bin("main-app".to_owned())
         );
-        assert!(opts.verbose);
+        assert!(opts.compile.verbose);
     }
 
     #[test]
     fn parses_check_watch_sysroot_help_version() {
         assert!(matches!(
             parse_args(["cargo-mires", "mires", "check", "--lib"]).unwrap(),
-            Command::Check(BuildCliOptions {
-                target_selection: TargetSelection::Lib,
+            Command::Check(CheckCliOptions {
+                cargo: CargoSelection {
+                    target_selection: TargetSelection::Lib,
+                    ..
+                },
                 ..
             })
         ));
         assert!(matches!(
             parse_args(["cargo-mires", "watch", "--dts", "--source-map"]).unwrap(),
             Command::Watch(BuildCliOptions {
-                dts: Some(true),
-                source_map: Some(true),
+                emit: BuildOverrides {
+                    dts: Some(true),
+                    source_map: Some(true),
+                    ..
+                },
                 ..
             })
         ));
@@ -3117,9 +3173,9 @@ mod tests {
         let Command::Build(opts) = cmd else {
             panic!("expected Build");
         };
-        assert!(opts.react_report);
+        assert!(opts.emit.react_report);
         assert_eq!(
-            opts.cfgs,
+            opts.compile.cfgs,
             vec![
                 CfgSpec::Flag("client_mode".to_owned()),
                 CfgSpec::KeyValue {
@@ -3129,26 +3185,26 @@ mod tests {
             ]
         );
         assert_eq!(
-            opts.reexport,
+            opts.emit.reexport,
             vec!["shared_models".to_owned(), "ui_kit".to_owned()]
         );
         assert_eq!(
-            opts.chunks,
+            opts.emit.chunks,
             vec![
-                ChunkArg {
+                ChunkSpec {
                     name: "app".to_owned(),
                     entry: "boot".to_owned(),
                 },
-                ChunkArg {
+                ChunkSpec {
                     name: "search".to_owned(),
                     entry: "init_search".to_owned(),
                 },
             ]
         );
-        assert_eq!(opts.shared_chunk.as_deref(), Some("common"));
-        assert_eq!(opts.discover_chunks, Some(DiscoverChunks::On));
-        assert_eq!(opts.shim_module.as_deref(), Some("custom-runtime"));
-        assert_eq!(opts.message_format, Some(MessageFormat::Json));
+        assert_eq!(opts.emit.shared_chunk.as_deref(), Some("common"));
+        assert_eq!(opts.emit.discover_chunks, Some(DiscoverChunks::On));
+        assert_eq!(opts.emit.shim_module.as_deref(), Some("custom-runtime"));
+        assert_eq!(opts.emit.message_format, Some(MessageFormat::Json));
 
         assert_eq!(
             check_cfg_expr("client_mode").as_deref(),
@@ -3196,7 +3252,7 @@ mod tests {
             panic!("expected Build command for --profile=release-fast");
         };
         assert_eq!(
-            opts.profile,
+            opts.compile.profile,
             Some(ProfileSelection::Explicit {
                 profile: Profile::ReleaseFast,
                 cargo_release: true,
@@ -3378,7 +3434,7 @@ mod tests {
         assert_eq!(opts.roots, vec!["entry".to_owned()]);
         assert_eq!(
             opts.chunks,
-            vec![ChunkArg {
+            vec![ChunkSpec {
                 name: "app".to_owned(),
                 entry: "entry".to_owned(),
             }]
@@ -3449,7 +3505,7 @@ mod tests {
         else {
             panic!("expected Build");
         };
-        assert_eq!(b.panic_fmt, Some(PanicFmt::Full));
+        assert_eq!(b.compile.panic_fmt, Some(PanicFmt::Full));
 
         let Command::Compile(c) =
             parse_args(["cargo-mires", "compile", "a.rs", "--panic-fmt=minimal"]).unwrap()
@@ -3563,20 +3619,20 @@ mod tests {
         else {
             panic!("expected Build command");
         };
-        assert_eq!(build_on.dev_esm, Some(true));
+        assert_eq!(build_on.emit.dev_esm, Some(true));
 
         let Command::Build(build_off) =
             parse_args(["cargo-mires", "build", "--no-dev-esm"]).unwrap()
         else {
             panic!("expected Build command");
         };
-        assert_eq!(build_off.dev_esm, Some(false));
+        assert_eq!(build_off.emit.dev_esm, Some(false));
 
         let Command::Watch(watch_on) = parse_args(["cargo-mires", "watch", "--dev-esm"]).unwrap()
         else {
             panic!("expected Watch command");
         };
-        assert_eq!(watch_on.dev_esm, Some(true));
+        assert_eq!(watch_on.emit.dev_esm, Some(true));
 
         assert!(parse_args(["cargo-mires", "build", "--dev-esm=true"]).is_err());
         assert!(parse_args(["cargo-mires", "watch", "--no-dev-esm=false"]).is_err());
@@ -3589,13 +3645,13 @@ mod tests {
         else {
             panic!("expected Build");
         };
-        assert_eq!(b.ecma_target, Some(EcmaTarget::Es2020));
+        assert_eq!(b.emit.ecma_target, Some(EcmaTarget::Es2020));
 
         let Command::Watch(w) = parse_args(["cargo-mires", "watch", "--ecma-target=2018"]).unwrap()
         else {
             panic!("expected Watch");
         };
-        assert_eq!(w.ecma_target, Some(EcmaTarget::Es2018));
+        assert_eq!(w.emit.ecma_target, Some(EcmaTarget::Es2018));
 
         let Command::Compile(c) =
             parse_args(["cargo-mires", "compile", "a.rs", "--ecma-target=latest"]).unwrap()
@@ -3797,27 +3853,52 @@ mod tests {
 
     #[test]
     fn rejects_build_only_flags_on_check_and_message_format_on_watch() {
-        for flag_args in [
-            vec!["cargo-mires", "check", "--npm"],
-            vec!["cargo-mires", "check", "--out-dir", "dist"],
-            vec!["cargo-mires", "check", "--chunk", "a:b"],
-            vec!["cargo-mires", "check", "--dev-esm"],
-            vec!["cargo-mires", "check", "--use-client"],
-            vec!["cargo-mires", "check", "--no-boundary-checks"],
-            vec!["cargo-mires", "check", "--dts"],
-            vec!["cargo-mires", "check", "--source-map"],
-            vec!["cargo-mires", "check", "--message-format", "json"],
-            vec!["cargo-mires", "watch", "--message-format", "json"],
+        for flag in [
+            "--out-dir",
+            "--npm",
+            "--no-npm",
+            "--dev-esm",
+            "--no-dev-esm",
+            "--chunk",
+            "--shared-chunk",
+            "--discover-chunks",
+            "--use-client",
+            "--no-use-client",
+            "--dts",
+            "--no-dts",
+            "--source-map",
+            "--no-source-map",
+            "--boundary-checks",
+            "--no-boundary-checks",
+            "--format",
+            "--runtime",
+            "--shim-module",
+            "--ecma-target",
+            "--debug-names",
+            "--reexport",
+            "--message-format",
+            "--react-report",
         ] {
-            let err = parse_args(&flag_args).unwrap_err();
-            assert!(
-                err.to_string().contains("not supported"),
-                "expected clear unsupported error for {flag_args:?}, got: {err}"
+            let err = parse_args(["cargo-mires", "check", flag]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "option `{flag}` is not supported by `check` (build/emit-only option; use `cargo mires build`)"
+                ),
+                "unexpected error for `check {flag}`"
             );
         }
 
-        // Valid check flags still work.
-        assert!(parse_args([
+        let watch_err = parse_args(["cargo-mires", "watch", "--message-format", "json"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            watch_err,
+            "option `--message-format` is not supported by `watch` (use `cargo mires build`)"
+        );
+
+        // Valid check flags produce a typed `CheckCliOptions`.
+        let Command::Check(checked) = parse_args([
             "cargo-mires",
             "check",
             "-p",
@@ -3829,7 +3910,14 @@ mod tests {
             "web",
             "--lib",
         ])
-        .is_ok());
+        .unwrap() else {
+            panic!("expected Check command");
+        };
+        assert_eq!(checked.cargo.package.as_deref(), Some("demo"));
+        assert_eq!(checked.cargo.target_selection, TargetSelection::Lib);
+        assert_eq!(checked.compile.profile, Some(ProfileSelection::Release));
+        assert_eq!(checked.compile.panic, Some(PanicMode::Unwind));
+        assert_eq!(checked.compile.cfgs, vec![CfgSpec::Flag("web".to_owned())]);
 
         // Help text for `build` documents `--use-client` and `--no-boundary-checks`.
         let build_help = help_text(Some("build"));
@@ -3844,7 +3932,7 @@ mod tests {
         else {
             panic!("expected Build");
         };
-        assert_eq!(b.boundary_checks, Some(false));
+        assert_eq!(b.emit.boundary_checks, Some(false));
 
         let Command::Compile(c) =
             parse_args(["cargo-mires", "compile", "a.rs", "--boundary-checks"]).unwrap()

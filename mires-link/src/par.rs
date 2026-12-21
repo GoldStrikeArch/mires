@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) fn num_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
-        if let Ok(raw) = std::env::var("MIRES_THREADS") {
+        if let Some(raw) = crate::env::read_knob(crate::env::EnvKnob::Threads) {
             if let Ok(parsed) = raw.trim().parse::<usize>() {
                 if parsed >= 1 {
                     return parsed;

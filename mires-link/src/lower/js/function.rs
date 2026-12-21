@@ -642,7 +642,7 @@ fn setup_flat_abi_params(
             let (lo, hi) = super::i64_pair::pair_names(name);
             params.extend([lo.clone(), hi.clone()]);
             logical_param_names.push(name.to_owned());
-            cx.bind_pair(*param, jsast::id(lo), jsast::id(hi));
+            cx.bind_pair(*param, super::i64_pair::I64PairExpr::from_names(lo, hi));
         } else if let Some((_, shape)) = tagged_positions
             .iter()
             .find(|(tagged_position, _)| *tagged_position == position)
@@ -697,19 +697,17 @@ fn setup_flat_abi_params(
         } else if cx.is_i64_pair_value(*param) {
             let (lo, hi) = super::i64_pair::pair_names(name);
             params.push(name.to_owned());
-            cx.bind_pair(*param, jsast::id(lo.clone()), jsast::id(hi.clone()));
+            cx.bind_pair(
+                *param,
+                super::i64_pair::I64PairExpr::from_names(lo.clone(), hi.clone()),
+            );
             unpacked_i64_params.push((name.to_owned(), lo, hi));
         } else if cx.is_i128_limbs_value(*param) {
             let lanes = super::i128_limbs::limb_names(name);
             params.push(name.to_owned());
             cx.bind_limbs(
                 *param,
-                [
-                    jsast::id(lanes[0].clone()),
-                    jsast::id(lanes[1].clone()),
-                    jsast::id(lanes[2].clone()),
-                    jsast::id(lanes[3].clone()),
-                ],
+                super::i128_limbs::I128LimbsExpr::from_names(lanes.clone()),
             );
             unpacked_i128_params.push((name.to_owned(), lanes));
         } else {
@@ -751,6 +749,59 @@ fn setup_flat_abi_params(
         unpacked_i64_params,
         unpacked_i128_params,
     })
+}
+
+/// Emits entry-block unpack assignments for `i64`/`i128` parameters whose scalar lanes are read in
+/// the body, recording every newly unpacked lane name in `unpacked_pair_locals`.
+fn emit_wide_param_entry_unpacks(
+    mentions: &HashSet<String>,
+    unpacked_i64_params: Vec<(String, String, String)>,
+    unpacked_i128_params: Vec<(String, [String; 4])>,
+    entry_unpacks: &mut Vec<Stmt>,
+    unpacked_pair_locals: &mut Vec<String>,
+) {
+    for (canonical, lo, hi) in unpacked_i64_params {
+        let uses_lo = mentions.contains(&lo);
+        let uses_hi = mentions.contains(&hi);
+        if !uses_lo && !uses_hi {
+            continue;
+        }
+        let (lo_expr, hi_expr) = super::i64_pair::BigIntExpr::from_bigint(jsast::id(canonical))
+            .unpack_to_pair()
+            .into_pair();
+        if uses_lo {
+            entry_unpacks.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(lo.clone()),
+                lo_expr,
+            ));
+            unpacked_pair_locals.push(lo);
+        }
+        if uses_hi {
+            entry_unpacks.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(hi.clone()),
+                hi_expr,
+            ));
+            unpacked_pair_locals.push(hi);
+        }
+    }
+    for (canonical, lanes) in unpacked_i128_params {
+        if !lanes.iter().any(|l| mentions.contains(l)) {
+            continue;
+        }
+        let exprs = super::i128_limbs::I128LimbsExpr::unpack_bigint(
+            super::i64_pair::BigIntExpr::from_bigint(jsast::id(canonical)),
+        )
+        .into_array();
+        for (lane, expr) in lanes.into_iter().zip(exprs) {
+            if mentions.contains(&lane) {
+                entry_unpacks.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(lane.clone()),
+                    expr,
+                ));
+                unpacked_pair_locals.push(lane);
+            }
+        }
+    }
 }
 
 /// Emits the structured region tree, prepends lazy `i64`/`i128` entry unpacks, and builds the
@@ -800,43 +851,13 @@ fn lower_body_regions(
         }
     }
     if let Some(mentions) = body_mentions_initial.as_ref() {
-        for (canonical, lo, hi) in unpacked_i64_params {
-            let uses_lo = mentions.contains(&lo);
-            let uses_hi = mentions.contains(&hi);
-            if !uses_lo && !uses_hi {
-                continue;
-            }
-            let (lo_expr, hi_expr) = super::i64_pair::unpack_bigint_exprs(jsast::id(canonical));
-            if uses_lo {
-                entry_unpacks.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(lo.clone()),
-                    lo_expr,
-                ));
-                unpacked_pair_locals.push(lo);
-            }
-            if uses_hi {
-                entry_unpacks.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(hi.clone()),
-                    hi_expr,
-                ));
-                unpacked_pair_locals.push(hi);
-            }
-        }
-        for (canonical, lanes) in unpacked_i128_params {
-            if !lanes.iter().any(|l| mentions.contains(l)) {
-                continue;
-            }
-            let exprs = super::i128_limbs::unpack_bigint_exprs(jsast::id(canonical));
-            for (lane, expr) in lanes.into_iter().zip(exprs) {
-                if mentions.contains(&lane) {
-                    entry_unpacks.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(lane.clone()),
-                        expr,
-                    ));
-                    unpacked_pair_locals.push(lane);
-                }
-            }
-        }
+        emit_wide_param_entry_unpacks(
+            mentions,
+            unpacked_i64_params,
+            unpacked_i128_params,
+            &mut entry_unpacks,
+            &mut unpacked_pair_locals,
+        );
     }
     if !entry_unpacks.is_empty() {
         entry_unpacks.append(&mut body);

@@ -26,6 +26,9 @@ pub enum JirPass {
     InlineProbe = 10,
     Licm = 11,
     BceHoist = 12,
+    LoopUnroll = 13,
+    MemoSlots = 14,
+    DynamicWitness = 15,
 }
 
 impl JirPass {
@@ -55,9 +58,14 @@ impl JirPass {
             Self::Inline => Some("inline"),
             Self::Devirt => Some("devirt"),
             Self::HostArgs => Some("host-args"),
-            Self::SliceForward | Self::Gvn | Self::InlineProbe | Self::Licm | Self::BceHoist => {
-                None
-            }
+            Self::SliceForward
+            | Self::Gvn
+            | Self::InlineProbe
+            | Self::Licm
+            | Self::BceHoist
+            | Self::LoopUnroll
+            | Self::MemoSlots
+            | Self::DynamicWitness => None,
         }
     }
 
@@ -76,6 +84,9 @@ impl JirPass {
             Self::InlineProbe => "inline-probe",
             Self::Licm => "licm",
             Self::BceHoist => "bce-hoist",
+            Self::LoopUnroll => "loop-unroll",
+            Self::MemoSlots => "memo-slots",
+            Self::DynamicWitness => "dynamic-witness",
         }
     }
 }
@@ -116,10 +127,12 @@ impl JirPassMask {
     /// Reads `MIRES_JIR_PASSES` once per process.
     pub fn from_env() -> Self {
         static MASK: OnceLock<JirPassMask> = OnceLock::new();
-        *MASK.get_or_init(|| match std::env::var("MIRES_JIR_PASSES") {
-            Err(_) => Self::ALL,
-            Ok(names) => Self::parse(&names),
-        })
+        *MASK.get_or_init(
+            || match crate::env::read_knob(crate::env::EnvKnob::JirPasses) {
+                None => Self::ALL,
+                Some(names) => Self::parse(&names),
+            },
+        )
     }
 
     #[inline]
@@ -257,10 +270,12 @@ impl PassGroupMask {
     /// Reads `MIRES_DISABLE_PASSES` once per process.
     pub fn disabled_from_env() -> Self {
         static DISABLED: OnceLock<PassGroupMask> = OnceLock::new();
-        *DISABLED.get_or_init(|| match std::env::var("MIRES_DISABLE_PASSES") {
-            Ok(raw) => Self::parse(&raw),
-            Err(_) => Self::EMPTY,
-        })
+        *DISABLED.get_or_init(
+            || match crate::env::read_knob(crate::env::EnvKnob::DisablePasses) {
+                Some(raw) => Self::parse(&raw),
+                None => Self::EMPTY,
+            },
+        )
     }
 
     #[inline]
@@ -386,6 +401,20 @@ impl PassConfig {
     #[must_use]
     pub const fn ssa_bce_hoist(self) -> bool {
         self.release_speed && self.ssa_range() && self.group_enabled(PassGroup::LoopOpt)
+    }
+
+    /// Whether speed-profile SSA loop unrolling is enabled after range analysis.
+    #[inline]
+    #[must_use]
+    pub const fn ssa_loop_unroll(self) -> bool {
+        self.release_speed && self.ssa_dce() && self.group_enabled(PassGroup::LoopOpt)
+    }
+
+    /// Whether React memo-cache dead-slot compaction is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn ssa_memo_slots(self) -> bool {
+        self.ast_dce()
     }
 
     /// Whether SSA partial escape analysis / scalarization is enabled.
@@ -585,5 +614,27 @@ mod tests {
         assert_ne!(base, diff_group);
         assert_ne!(base, diff_jir);
         assert_ne!(diff_group, diff_jir);
+    }
+
+    #[test]
+    fn jir_pass_loop_unroll_memo_slots_and_dynamic_witness_labels_preserve_env_mask() {
+        assert_eq!(JirPass::LoopUnroll.step_name(), "loop-unroll");
+        assert_eq!(JirPass::MemoSlots.step_name(), "memo-slots");
+        assert_eq!(JirPass::DynamicWitness.step_name(), "dynamic-witness");
+        // Non-env-selectable internal step labels must not perturb `MIRES_JIR_PASSES` default bits.
+        assert_eq!(JirPassMask::ALL.raw_bits(), 0x00ff);
+        assert!(!JirPassMask::ALL.contains(JirPass::LoopUnroll));
+        assert!(!JirPassMask::ALL.contains(JirPass::MemoSlots));
+        assert!(!JirPassMask::ALL.contains(JirPass::DynamicWitness));
+
+        let speed = Opts::for_profile(Profile::ReleaseSpeed);
+        let speed_cfg = PassConfig::from_parts(&speed, JirPassMask::ALL, PassGroupMask::EMPTY);
+        assert!(speed_cfg.ssa_loop_unroll());
+        assert!(speed_cfg.ssa_memo_slots());
+
+        let no_loop =
+            PassConfig::from_parts(&speed, JirPassMask::ALL, PassGroupMask::parse("loop_opt"));
+        assert!(!no_loop.ssa_loop_unroll());
+        assert!(no_loop.ssa_memo_slots());
     }
 }

@@ -659,25 +659,35 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    /// Unpacks an SoA slot pointer expression (`{ buf, off }`) into `(buf, off)` without
-    /// duplicating side effects, folding literal `{ buf, off }` objects directly.
-    pub(super) fn soa_unpack_slot_expr_for_place(&mut self, pointer: Expr) -> (Expr, Expr) {
+    /// Unpacks an SoA slot pointer expression (`{ buf, off }`) into [`super::ptr::SlotParts`]
+    /// without duplicating side effects, folding literal `{ buf, off }` objects directly.
+    pub(super) fn soa_unpack_slot_expr_for_place(
+        &mut self,
+        pointer: Expr,
+    ) -> super::ptr::SlotParts {
         let pointer = unwrap_offset_cond(pointer);
         let (pre, tail) = peel_seq(pointer);
         if let Some(slot) = parse_slot_literal(&tail).filter(|slot| slot.extras_droppable) {
-            return (sequenced_vec(pre, slot.buf.clone()), slot.off.clone());
+            return super::ptr::SlotParts::new(
+                sequenced_vec(pre, slot.buf.clone()),
+                slot.off.clone(),
+            );
         }
         let rebuilt = sequenced_vec(pre, tail);
         let (setup, slot) = self.reread(rebuilt, &[BUF, OFF]);
-        (
+        super::ptr::SlotParts::new(
             sequenced(setup, ptr::slot_buf(slot.clone())),
             ptr::slot_off(slot),
         )
     }
 
-    /// Unpacks an SoA slot pointer into `(buf, off)` suitable for multi-column reads/writes,
-    /// binding any non-trivial subexpressions into hoisted temps appended to `stmts`.
-    fn soa_unpack_slot_stmts(&mut self, pointer: Expr, stmts: &mut Vec<Stmt>) -> (Expr, Expr) {
+    /// Unpacks an SoA slot pointer into [`super::ptr::SlotParts`] suitable for multi-column
+    /// reads/writes, binding any non-trivial subexpressions into hoisted temps appended to `stmts`.
+    fn soa_unpack_slot_stmts(
+        &mut self,
+        pointer: Expr,
+        stmts: &mut Vec<Stmt>,
+    ) -> super::ptr::SlotParts {
         let pointer = unwrap_offset_cond(pointer);
         let (pre, tail) = peel_seq(pointer);
         for e in pre {
@@ -703,7 +713,7 @@ impl<'a> JsCx<'a> {
             stmts.push(bind);
             id
         };
-        (b, o)
+        super::ptr::SlotParts::new(b, o)
     }
 
     /// Materializes a canonical by-value JS object or tuple from SoA columns `(buf, off)` for
@@ -1036,7 +1046,7 @@ impl<'a> JsCx<'a> {
 
     /// Reads an entire SoA element through a raw pointer `{ buf, off }`.
     pub fn soa_deref_read(&mut self, layout: &SoaLayout, pointer: Expr) -> Expr {
-        let (buf, off) = self.soa_unpack_slot_expr_for_place(pointer);
+        let super::ptr::SlotParts { buf, off } = self.soa_unpack_slot_expr_for_place(pointer);
         self.soa_read_elem(layout, buf, off)
     }
 
@@ -1050,7 +1060,7 @@ impl<'a> JsCx<'a> {
         maybe_uninit: bool,
     ) -> Res<Vec<Stmt>> {
         let mut stmts = Vec::new();
-        let (buf, off) = self.soa_unpack_slot_stmts(pointer, &mut stmts);
+        let super::ptr::SlotParts { buf, off } = self.soa_unpack_slot_stmts(pointer, &mut stmts);
         stmts.extend(self.soa_write_elem_maybe_uninit(layout, buf, off, value, maybe_uninit)?);
         Ok(stmts)
     }
@@ -1075,8 +1085,10 @@ impl<'a> JsCx<'a> {
         }
         if count_is_one || count == jsast::num(1) {
             let mut stmts = Vec::new();
-            let (db, doff) = self.soa_unpack_slot_stmts(dst, &mut stmts);
-            let (sb, soff) = self.soa_unpack_slot_stmts(src, &mut stmts);
+            let super::ptr::SlotParts { buf: db, off: doff } =
+                self.soa_unpack_slot_stmts(dst, &mut stmts);
+            let super::ptr::SlotParts { buf: sb, off: soff } =
+                self.soa_unpack_slot_stmts(src, &mut stmts);
             // Copy each column directly (each column is an independent primitive TypedArray, so
             // column-by-column reads/writes are safe even when `dst === src`!).
             for f in &layout.fields {
@@ -1125,7 +1137,8 @@ impl<'a> JsCx<'a> {
                 }
                 let slice_expr = self.expr_of(*slice_v)?;
                 let idx_expr = self.expr_of(*idx_v)?;
-                let (buf, off) = self.soa_unpack_slot_expr_for_place(slice_expr);
+                let super::ptr::SlotParts { buf, off } =
+                    self.soa_unpack_slot_expr_for_place(slice_expr);
                 let total_off = if is_zero_num(&off) {
                     idx_expr
                 } else {
@@ -1146,9 +1159,11 @@ impl<'a> JsCx<'a> {
                 };
                 let mut stmts = Vec::new();
                 let a_expr = self.expr_of(*a_v)?;
-                let (ab, ao) = self.soa_unpack_slot_stmts(a_expr, &mut stmts);
+                let super::ptr::SlotParts { buf: ab, off: ao } =
+                    self.soa_unpack_slot_stmts(a_expr, &mut stmts);
                 let b_expr = self.expr_of(*b_v)?;
-                let (bb, bo) = self.soa_unpack_slot_stmts(b_expr, &mut stmts);
+                let super::ptr::SlotParts { buf: bb, off: bo } =
+                    self.soa_unpack_slot_stmts(b_expr, &mut stmts);
                 let tmp_name = self.alloc_temp();
                 let tmp = jsast::id(tmp_name.clone());
                 for f in &layout.fields {
@@ -1335,9 +1350,11 @@ impl<'a> JsCx<'a> {
         };
         let mut setup = Vec::new();
         let a_expr = self.expr_of(*a_v)?;
-        let (ab, ao) = self.soa_unpack_slot_stmts(a_expr, &mut setup);
+        let super::ptr::SlotParts { buf: ab, off: ao } =
+            self.soa_unpack_slot_stmts(a_expr, &mut setup);
         let b_expr = self.expr_of(*b_v)?;
-        let (bb, bo) = self.soa_unpack_slot_stmts(b_expr, &mut setup);
+        let super::ptr::SlotParts { buf: bb, off: bo } =
+            self.soa_unpack_slot_stmts(b_expr, &mut setup);
         let n_expr = self.expr_of(*n_v)?;
         let n = if matches!(n_expr, Expr::Ident(_) | Expr::Num(_)) {
             n_expr

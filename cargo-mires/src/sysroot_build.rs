@@ -865,6 +865,20 @@ impl KeyLock {
     }
 
     fn acquire_with_timeout(lock_parent: &Path, key: &str, timeout: Duration) -> Result<Self> {
+        Self::acquire_with_timeout_and_remover(lock_parent, key, timeout, |dir| {
+            fs::remove_dir_all(dir)
+        })
+    }
+
+    fn acquire_with_timeout_and_remover<F>(
+        lock_parent: &Path,
+        key: &str,
+        timeout: Duration,
+        mut remove_stale: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
         fs::create_dir_all(lock_parent)
             .map_err(|err| io_err(format!("failed to create `{}`", lock_parent.display()), err))?;
         let lock_dir = lock_parent.join(key);
@@ -886,9 +900,22 @@ impl KeyLock {
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let owner = fs::read_to_string(lock_dir.join("pid")).unwrap_or_default();
                     let owner_trimmed = owner.trim();
+                    let mut stale_remove_err: Option<std::io::Error> = None;
                     if is_lock_stale(&lock_dir, owner_trimmed) {
-                        let _ = fs::remove_dir_all(&lock_dir);
-                        continue;
+                        match remove_stale(&lock_dir) {
+                            Ok(()) => continue,
+                            Err(remove_err)
+                                if remove_err.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                continue;
+                            }
+                            Err(remove_err) => {
+                                // Removal failed (e.g. permissions or Windows sharing violation):
+                                // fall through to timeout enforcement and exponential backoff
+                                // instead of busy-spinning forever.
+                                stale_remove_err = Some(remove_err);
+                            }
+                        }
                     }
                     let suffix = if owner_trimmed.is_empty() {
                         String::new()
@@ -897,8 +924,13 @@ impl KeyLock {
                     };
                     let elapsed = started.elapsed();
                     if elapsed >= timeout {
+                        let detail = stale_remove_err
+                            .map(|remove_err| {
+                                format!(" (failed to remove stale lock: {remove_err})")
+                            })
+                            .unwrap_or_default();
                         return Err(MiresError::Toolchain(format!(
-                            "timed out after {}s waiting for sysroot `{key}` lock held{suffix}",
+                            "timed out after {}s waiting for sysroot `{key}` lock held{suffix}{detail}",
                             timeout.as_secs()
                         )));
                     }
@@ -1291,5 +1323,74 @@ mod tests {
             KeyLock::acquire_with_timeout(&locks, "k-stale", Duration::from_millis(200))
                 .expect("stale lock must be reclaimed");
         drop(reclaimed);
+    }
+
+    #[test]
+    fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
+        let base = TempDirGuard::create_unique(
+            &std::env::temp_dir(),
+            "cargo-mires-keylock-stale-remove-fail",
+        )
+        .unwrap();
+        let locks = base.path().join(".locks");
+        let stale_dir = locks.join("k-stuck-stale");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("pid"), std::process::id().to_string()).unwrap();
+        fs::write(stale_dir.join("timestamp"), "1").unwrap();
+
+        // 1. Persistent removal failure must back off and time out instead of spinning forever.
+        let mut attempts = 0usize;
+        let err = KeyLock::acquire_with_timeout_and_remover(
+            &locks,
+            "k-stuck-stale",
+            Duration::from_millis(180),
+            |_| {
+                attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated sharing violation",
+                ))
+            },
+        )
+        .err()
+        .expect("persistent stale-lock removal failure must time out");
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("simulated sharing violation"),
+            "expected removal failure context in error: {msg}"
+        );
+        // Initial poll is 50ms then 100ms, so 180ms should allow only a handful of retries,
+        // proving exponential backoff ran instead of a hot spin loop.
+        assert!(
+            (2..=10).contains(&attempts),
+            "expected bounded backoff attempts, got {attempts}"
+        );
+
+        // 2. Transient removal failure followed by success (or NotFound race) recovers cleanly.
+        let mut transient_attempts = 0usize;
+        let recovered = KeyLock::acquire_with_timeout_and_remover(
+            &locks,
+            "k-stuck-stale",
+            Duration::from_secs(2),
+            |dir| {
+                transient_attempts += 1;
+                if transient_attempts == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "transient lock",
+                    ))
+                } else {
+                    fs::remove_dir_all(dir)?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "already removed by peer",
+                    ))
+                }
+            },
+        )
+        .expect("transient removal failure must recover once directory is removed");
+        assert_eq!(transient_attempts, 2);
+        drop(recovered);
     }
 }

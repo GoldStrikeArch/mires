@@ -12,15 +12,16 @@ use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId, UnaryOp,
 };
 use mires_object::jir::types::{
-    AdtKind, EnumRepr, FieldKey, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable,
+    AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
+    TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::value::{self, is_slot_pointee, size_of, CLONE_PARAM};
 use super::super::{shim_call, JsCx, Res};
 use super::cast_aggregate::{
-    has_distinct_indirect_field_shape, is_distinct_homogeneous_bytes_pair,
-    is_distinct_homogeneous_elems_pair,
+    has_distinct_indirect_field_shape, has_distinct_indirect_field_shape_at,
+    is_distinct_homogeneous_bytes_pair, is_distinct_homogeneous_elems_pair,
 };
 use super::offset::{extract_window_ptr_add, extract_window_slot};
 use super::read_write::is_typed_array_of;
@@ -30,8 +31,8 @@ use super::use_index::{
     PtrUseIndex, PtrUseSite, PtrUseSiteWithLoc, RawViewDerefStep,
 };
 use super::{
-    offset_plus, sequenced, sequenced_vec, unwrap_offset_cond, unwrap_rt_box, FatSliceExpr,
-    RawPtrExpr, ScaledSlotExpr, SlotExpr, WindowSlotExpr,
+    offset_plus, prop_access, sequenced, sequenced_vec, unwrap_offset_cond, unwrap_rt_box,
+    FatSliceExpr, RawPtrExpr, ScaledSlotExpr, SlotExpr, WindowSlotExpr,
 };
 
 /// The depth at which a cast stops peeling and reports (`ptr.rs::CAST_DEPTH`).
@@ -1314,6 +1315,8 @@ pub(super) fn scan_stage1_chunk(chunk_funcs: &[(&Func, &Interns)]) -> Stage1Chun
                                         TypeKind::RawPointer { .. }
                                             | TypeKind::Adt { .. }
                                             | TypeKind::Tuple(_)
+                                            | TypeKind::Closure { .. }
+                                            | TypeKind::CoroutineClosure { .. }
                                     )
                             });
                         if maybe_ptr {
@@ -4263,6 +4266,18 @@ struct PointerCast {
 pub(super) enum CastMaterialization {
     AllowDeferred,
     Materialized,
+    /// Inside a callback arrow (e.g. `pod_view` read/write closure): forbids deferred elision and
+    /// outer-function mutable temporaries so the arrow stays pure and re-entrant.
+    Callback,
+}
+
+impl CastMaterialization {
+    fn nested(self) -> Self {
+        match self {
+            Self::Callback => Self::Callback,
+            Self::AllowDeferred | Self::Materialized => Self::Materialized,
+        }
+    }
 }
 
 impl<'a> JsCx<'a> {
@@ -4331,10 +4346,18 @@ impl<'a> JsCx<'a> {
                 if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, dag)) =
                     self.classify_pod_byte_dag(to)
                 {
-                    return Ok(self.emit_pod_init_slot_value_guarded(value, dag));
+                    return Ok(if materialization == CastMaterialization::Callback {
+                        shim_call(ShimHelper::PodInitSlot, vec![value, dag])
+                    } else {
+                        self.emit_pod_init_slot_value_guarded(value, dag)
+                    });
                 }
                 if let Some((_, _, dag)) = self.classify_pod_elem_dag_auto(to) {
-                    return Ok(self.emit_pod_init_slot_value_guarded(value, dag));
+                    return Ok(if materialization == CastMaterialization::Callback {
+                        shim_call(ShimHelper::PodInitSlot, vec![value, dag])
+                    } else {
+                        self.emit_pod_init_slot_value_guarded(value, dag)
+                    });
                 }
             }
             return Ok(value);
@@ -4387,6 +4410,8 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 }
+            } else if materialization == CastMaterialization::Callback {
+                self.raw_to_ref_guarded_callback(from, value)
             } else {
                 self.raw_to_ref(from, value)
             };
@@ -4456,64 +4481,97 @@ impl<'a> JsCx<'a> {
         to_element: TypeId,
         value: Expr,
         depth: u32,
+        materialization: CastMaterialization,
     ) -> Res<Expr> {
         let table = self.table;
         let from_el = table.peeled(from_element);
         let to_el = table.peeled(to_element);
-        if size_of(table, from_el) == size_of(table, to_el) {
-            if let Some(converted) = self.cast_equal_size_slice(from_el, to_el, &value) {
-                return Ok(converted);
+        if let (Some(from_size), Some(to_size)) = (size_of(table, from_el), size_of(table, to_el)) {
+            if from_size == to_size {
+                if let Some(converted) = self.cast_equal_size_slice(from_el, to_el, &value) {
+                    return Ok(converted);
+                }
+                if !table.is_indirect(from_el) && !table.is_indirect(to_el) {
+                    if let Some(converted) = self.cast_same_width_direct_ptr_at(
+                        from_element,
+                        to_element,
+                        from_el,
+                        to_el,
+                        from_size,
+                        &value,
+                        depth,
+                    ) {
+                        return converted;
+                    }
+                    // Same-width numeric float <-> integer slices (`*const [f32] <-> *const [u32]`)
+                    // fall through to the fat-slice rebuild path below (`scale_scalar` +
+                    // `unscale_scalar`) so TypedArray slices stay zero-copy while preserving `$l`.
+                    let is_float_int_pair = matches!(
+                        (DirectRepr::of(table, from_el), DirectRepr::of(table, to_el)),
+                        (DirectRepr::Float(_), DirectRepr::Int { .. })
+                            | (DirectRepr::Int { .. }, DirectRepr::Float(_))
+                    );
+                    if !is_float_int_pair
+                        && !direct_reprs_differ(table, self.interns, self.pod_flat, from_el, to_el)
+                    {
+                        return Ok(value);
+                    }
+                } else if same_array_repr(table, self.pod_flat, from_el, to_el, 0)
+                    || (table.is_indirect(from_el) == table.is_indirect(to_el)
+                        && !is_struct_vs_array_pair(table, self.pod_flat, from_el, to_el)
+                        && equal_size_tagged_enum_payload_key(table, from_el, to_el).is_none()
+                        && !is_distinct_homogeneous_bytes_pair(
+                            table,
+                            self.interns,
+                            self.pod_flat,
+                            from_el,
+                            to_el,
+                        )
+                        && !is_distinct_homogeneous_elems_pair(
+                            table,
+                            self.interns,
+                            self.pod_flat,
+                            from_el,
+                            to_el,
+                        )
+                        && !has_distinct_indirect_field_shape(
+                            table,
+                            self.interns,
+                            self.pod_flat,
+                            from_el,
+                            to_el,
+                        ))
+                {
+                    return Ok(value);
+                }
             }
-            return match (value::kind(table, from_el), value::kind(table, to_el)) {
-                (
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        width: IntWidth::W8,
-                    }),
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        width: IntWidth::W8,
-                    }),
-                ) => Ok(shim_call(
-                    ShimHelper::ByteSign,
-                    vec![value, Expr::Bool(true)],
-                )),
-                (
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        width: IntWidth::W8,
-                    }),
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        width: IntWidth::W8,
-                    }),
-                ) => Ok(shim_call(
-                    ShimHelper::ByteSign,
-                    vec![value, Expr::Bool(false)],
-                )),
-                _ => Ok(value),
-            };
         }
-        // Different-sized raw slice pointer cast (`*const [u8] as *const [u16]`,
-        // `*const [u16] as *const [u8]`, `*const [u32] as *const [u16]`, etc.):
-        // Rust preserves the slice length metadata `$l` unchanged while converting the
-        // thin data pointer.
-        let (setup, slice_expr) = self.reread(value, &[BUF, OFF, ptr::LEN]);
+        // Different-sized or representation-changing raw slice pointer cast (`*const [u8] as
+        // *const [u16]`, `*const [PairU32] as *const [PairI32]`, etc.): Rust preserves the slice
+        // length metadata `$l` unchanged while converting the thin data pointer.
+        let (setup, slice_expr, callback_arg) = if materialization == CastMaterialization::Callback
+        {
+            (None, jsast::id("$s"), Some(value))
+        } else {
+            let (setup, slice_expr) = self.reread(value, &[BUF, OFF, ptr::LEN]);
+            (setup, slice_expr, None)
+        };
         let slice = FatSliceExpr::from_expr(slice_expr);
         let thin = if table.is_zst(from_el) {
             slice.buf()
         } else {
             SlotExpr::new(slice.buf(), slice.off()).into_expr()
         };
+        let inner_mat = if materialization == CastMaterialization::Callback {
+            CastMaterialization::Callback
+        } else {
+            CastMaterialization::Materialized
+        };
         let converted = match self.cast_scalar_reinterp_ptr(from_element, to_element, thin) {
             Ok(reinterp) => reinterp,
-            Err(thin) => self.cast_pointer_at(
-                from_element,
-                to_element,
-                thin,
-                depth + 1,
-                CastMaterialization::Materialized,
-            )?,
+            Err(thin) => {
+                self.cast_pointer_at(from_element, to_element, thin, depth + 1, inner_mat)?
+            }
         };
         let len_expr = slice.len();
         let rebuilt = if table.is_zst(to_el) {
@@ -4547,9 +4605,20 @@ impl<'a> JsCx<'a> {
                 vec![converted, len_expr],
             )
         };
-        Ok(sequenced(setup, rebuilt))
+        if let Some(arg) = callback_arg {
+            Ok(jsast::call(
+                jsast::arrow(vec!["$s".to_owned()], rebuilt),
+                vec![arg],
+            ))
+        } else {
+            Ok(sequenced(setup, rebuilt))
+        }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ordered pointer-cast matrix dispatch covering unsized tails, slices, arrays, direct/option views, and aggregates"
+    )]
     fn cast_pointer_sized(&mut self, cast: PointerCast) -> Res<Expr> {
         let PointerCast {
             from_pointee,
@@ -4576,7 +4645,13 @@ impl<'a> JsCx<'a> {
         }
         match (value::kind(table, from), value::kind(table, to)) {
             (Some(TypeKind::Slice(from_element)), Some(TypeKind::Slice(to_element))) => {
-                return self.cast_slice_to_slice(*from_element, *to_element, value, depth);
+                return self.cast_slice_to_slice(
+                    *from_element,
+                    *to_element,
+                    value,
+                    depth,
+                    materialization,
+                );
             }
             (Some(TypeKind::Slice(element)), _) => {
                 return self.cast_pointer_at(
@@ -4584,7 +4659,7 @@ impl<'a> JsCx<'a> {
                     to,
                     value,
                     depth + 1,
-                    CastMaterialization::Materialized,
+                    materialization.nested(),
                 );
             }
             (Some(TypeKind::Dynamic { .. }), _) => {
@@ -4636,7 +4711,9 @@ impl<'a> JsCx<'a> {
             from_size,
             &value,
             is_vec_alloc_hook,
-        ) {
+            depth,
+            materialization,
+        )? {
             return Ok(windowed);
         }
         if let Some((element, length)) = self.flat_array_shape(from) {
@@ -4657,29 +4734,6 @@ impl<'a> JsCx<'a> {
                 return Ok(expr);
             }
         }
-        if from_size == 1 && to_size == 1 && !table.is_indirect(from) && !table.is_indirect(to) {
-            if let Some(zero) = self.non_byte_zero_factory(to_pointee) {
-                return Ok(shim_call(
-                    ShimHelper::Retype,
-                    vec![value, jsast::num(1), zero],
-                ));
-            }
-            match (byte_signedness(table, from), byte_signedness(table, to)) {
-                (Some(false), Some(true)) => {
-                    return Ok(shim_call(
-                        ShimHelper::ByteSign,
-                        vec![value, Expr::Bool(true)],
-                    ));
-                }
-                (Some(true), Some(false)) => {
-                    return Ok(shim_call(
-                        ShimHelper::ByteSign,
-                        vec![value, Expr::Bool(false)],
-                    ));
-                }
-                _ => {}
-            }
-        }
         // Pointer-to-reference cast where the inner referents have distinct JS representations
         // (e.g. `generic_array::transmute::<&GenericArray<u8, N>, &[u8; N]>` casting
         // `*const (&GenericArray<u8, N>) -> *const (&[u8; N])`).
@@ -4688,8 +4742,28 @@ impl<'a> JsCx<'a> {
                 return Ok(view);
             }
         }
+        if from_size == to_size && !table.is_indirect(from) && !table.is_indirect(to) {
+            if let Some(converted) = self.cast_same_width_direct_ptr_at(
+                from_pointee,
+                to_pointee,
+                from,
+                to,
+                from_size,
+                &value,
+                depth,
+            ) {
+                return converted;
+            }
+        }
+        if from_size == 4 && to_size == 4 && (table.is_indirect(from) || table.is_indirect(to)) {
+            if let Some(converted) = self.cast_tagged_ptr_option_view(from, to, &value, depth) {
+                return converted;
+            }
+        }
         if from_size == to_size
             && table.is_indirect(from) == table.is_indirect(to)
+            && (table.is_indirect(from)
+                || !direct_reprs_differ(table, self.interns, self.pod_flat, from, to))
             && !is_struct_vs_array_pair(table, self.pod_flat, from, to)
             && equal_size_tagged_enum_payload_key(table, from, to).is_none()
             && !is_distinct_homogeneous_bytes_pair(table, self.interns, self.pod_flat, from, to)
@@ -4728,7 +4802,7 @@ impl<'a> JsCx<'a> {
                     depth,
                     false,
                     CastMaterialization::Materialized,
-                )
+                )?
                 .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                 .unwrap_or_else(jsast::null);
             return Ok(shim_call(
@@ -4750,9 +4824,9 @@ impl<'a> JsCx<'a> {
             to_size,
             value.clone(),
             depth,
-            true,
+            materialization != CastMaterialization::Callback,
             materialization,
-        ) {
+        )? {
             // For `MaybeUninit<Agg> -> *mut T` with no offset-0 prefix or equal-size POD view
             // (where `cast_initialized_aggregate_ptr` only matched byte-scaling), still allow
             // uninitialized scratch allocation while keeping initialized values on `scale`.
@@ -4787,7 +4861,7 @@ impl<'a> JsCx<'a> {
                         depth,
                         false,
                         CastMaterialization::Materialized,
-                    )
+                    )?
                     .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                     .unwrap_or_else(jsast::null);
                 return Ok(shim_call(
@@ -4842,7 +4916,7 @@ impl<'a> JsCx<'a> {
                         cast.to,
                         unwindowed,
                         cast.depth + 1,
-                        CastMaterialization::Materialized,
+                        CastMaterialization::Callback,
                     ) {
                         let fallback_fn = self
                             .hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback));
@@ -4873,7 +4947,7 @@ impl<'a> JsCx<'a> {
                     cast.to,
                     unwindowed,
                     cast.depth + 1,
-                    CastMaterialization::Materialized,
+                    cast.materialization.nested(),
                 )
                 .map(Some);
         }
@@ -5170,7 +5244,7 @@ impl<'a> JsCx<'a> {
     /// 1-byte pointer re-keyed to `E` (`ptr.rs::cast_pointer_to_array`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors PointerCast fields plus precomputed pointee size and hook flag"
+        reason = "mirrors PointerCast fields plus precomputed pointee size, hook flag, depth, and materialization"
     )]
     fn cast_pointer_to_array(
         &mut self,
@@ -5181,40 +5255,56 @@ impl<'a> JsCx<'a> {
         from_size: u64,
         value: &Expr,
         is_vec_alloc_hook: bool,
-    ) -> Option<Expr> {
+        depth: u32,
+        materialization: CastMaterialization,
+    ) -> Res<Option<Expr>> {
         let table = self.table;
-        let (to_element, width) = self.flat_array_shape(to)?;
+        let Some((to_element, width)) = self.flat_array_shape(to) else {
+            return Ok(None);
+        };
         let element = table.peeled(to_element);
         let element_size = size_of(table, element);
         let same_elem = same_array_repr(table, self.pod_flat, element, from, 0);
-        let keyed: SlotExpr = if same_elem {
+        let keyed: Option<SlotExpr> = if same_elem {
             Some(SlotExpr::from_expr(value.clone()))
-        } else if from_size == 1
+        } else if Some(from_size) == element_size
             && !table.is_indirect(from)
-            && element_size == Some(1)
             && !table.is_indirect(element)
             && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
         {
-            if let Some(zero) = self.non_byte_zero_factory(to_element) {
-                Some(SlotExpr::from_expr(shim_call(
-                    ShimHelper::Retype,
-                    vec![value.clone(), jsast::num(1), zero],
-                )))
+            if let Some(converted) = self.cast_same_width_direct_ptr_at(
+                from_pointee,
+                to_element,
+                from,
+                element,
+                from_size,
+                value,
+                depth,
+            ) {
+                Some(SlotExpr::from_expr(converted?))
+            } else if from_size == 1 {
+                Some(SlotExpr::from_expr(value.clone()))
             } else {
-                match (
-                    byte_signedness(table, from),
-                    byte_signedness(table, element),
-                ) {
-                    (Some(false), Some(true)) => Some(SlotExpr::from_expr(shim_call(
-                        ShimHelper::ByteSign,
-                        vec![value.clone(), Expr::Bool(true)],
-                    ))),
-                    (Some(true), Some(false)) => Some(SlotExpr::from_expr(shim_call(
-                        ShimHelper::ByteSign,
-                        vec![value.clone(), Expr::Bool(false)],
-                    ))),
-                    _ => Some(SlotExpr::from_expr(value.clone())),
-                }
+                None
+            }
+        } else if Some(from_size) == element_size
+            && from_size > 0
+            && (table.is_indirect(from) || table.is_indirect(element))
+            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
+        {
+            let z_len = self.state.zombies.len();
+            let casted = self.cast_pointer_at(
+                from_pointee,
+                to_element,
+                value.clone(),
+                depth + 1,
+                materialization.nested(),
+            )?;
+            if self.state.zombies.len() > z_len {
+                self.state.zombies.truncate(z_len);
+                None
+            } else {
+                Some(SlotExpr::from_expr(casted))
             }
         } else if from_size == 1
             && !table.is_indirect(from)
@@ -5255,14 +5345,17 @@ impl<'a> JsCx<'a> {
             }
         } else {
             None
-        }?;
+        };
+        let Some(keyed) = keyed else {
+            return Ok(None);
+        };
         if width == 1 && same_elem {
-            return Some(keyed.into_pod_window(None).into_expr());
+            return Ok(Some(keyed.into_pod_window(None).into_expr()));
         }
         if !same_elem {
-            return Some(keyed.into_pod_window(Some(width)).into_expr());
+            return Ok(Some(keyed.into_pod_window(Some(width)).into_expr()));
         }
-        Some(keyed.into_window(self, width).into_expr())
+        Ok(Some(keyed.into_window(self, width).into_expr()))
     }
 
     /// Equal-size slice pointer conversion when element JS representations differ (e.g.
@@ -5497,6 +5590,1637 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Converts a raw pointer between two same-width direct (`!is_indirect`) element types
+    /// whenever their JS value representations diverge (signed/unsigned integers of any width,
+    /// `bool <-> u8/i8`, `FnPtr` / thin `RawPointer` / thin `Reference` <-> 32-bit integers or
+    /// `f32` or each other, fieldless/niche enums <-> integers).
+    ///
+    /// Returns `None` when the two types already share the exact same JS value representation (or
+    /// when a numeric float <-> int slice should take the TypedArray `scale_scalar` path).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors PointerCast fields plus bounded recursion depth for nested pointer-to-pointer views"
+    )]
+    fn cast_same_width_direct_ptr_at(
+        &mut self,
+        _from_pointee: TypeId,
+        to_pointee: TypeId,
+        from: TypeId,
+        to: TypeId,
+        size: u64,
+        value: &Expr,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        let table = self.table;
+        if from == to {
+            return None;
+        }
+        let from_repr = DirectRepr::of(table, from);
+        let to_repr = DirectRepr::of(table, to);
+        match (from_repr, to_repr) {
+            (
+                DirectRepr::Int {
+                    signed: s1,
+                    bits: b1,
+                },
+                DirectRepr::Int {
+                    signed: s2,
+                    bits: b2,
+                },
+            ) if b1 == b2 => {
+                if s1 == s2 {
+                    return None;
+                }
+                if b1 == 8 {
+                    return Some(Ok(shim_call(
+                        ShimHelper::ByteSign,
+                        vec![value.clone(), Expr::Bool(s2)],
+                    )));
+                }
+                let (tag, unwrap_tag) = match (b1, s2) {
+                    (16, true) => ("u16>i16", "i16>u16"),
+                    (16, false) => ("i16>u16", "u16>i16"),
+                    (32, true) => ("u32>i32", "i32>u32"),
+                    (32, false) => ("i32>u32", "u32>i32"),
+                    (64, true) => ("u64>i64", "i64>u64"),
+                    (64, false) => ("i64>u64", "u64>i64"),
+                    (128, true) => ("u128>i128", "i128>u128"),
+                    (128, false) => ("i128>u128", "u128>i128"),
+                    _ => return None,
+                };
+                Some(Ok(pod_view_direct_tagged(
+                    value.clone(),
+                    int_mask_arrow(s2, b1),
+                    int_mask_arrow(s1, b1),
+                    tag,
+                    unwrap_tag,
+                )))
+            }
+            (DirectRepr::Bool, DirectRepr::Bool) => None,
+            (
+                DirectRepr::Bool,
+                DirectRepr::Int {
+                    signed: to_s,
+                    bits: 8,
+                },
+            ) => {
+                if to_s {
+                    Some(Ok(pod_view_direct(
+                        value.clone(),
+                        bool_to_byte_arrow(),
+                        byte_to_bool_arrow(),
+                    )))
+                } else {
+                    Some(Ok(pod_view_direct_tagged(
+                        value.clone(),
+                        bool_to_byte_arrow(),
+                        byte_to_bool_arrow(),
+                        "b2u",
+                        "u2b",
+                    )))
+                }
+            }
+            (
+                DirectRepr::Int {
+                    signed: from_s,
+                    bits: 8,
+                },
+                DirectRepr::Bool,
+            ) => {
+                if from_s {
+                    Some(Ok(pod_view_direct(
+                        value.clone(),
+                        byte_to_bool_arrow(),
+                        bool_to_byte_arrow(),
+                    )))
+                } else {
+                    Some(Ok(shim_call(
+                        ShimHelper::Unscale1Ind,
+                        vec![
+                            value.clone(),
+                            jsast::arrow(Vec::new(), Expr::Bool(false)),
+                            byte_to_bool_arrow(),
+                            bool_to_byte_arrow(),
+                            jsast::num(1),
+                        ],
+                    )))
+                }
+            }
+            (DirectRepr::Float(b1), DirectRepr::Int { bits: b2, .. })
+            | (DirectRepr::Int { bits: b1, .. }, DirectRepr::Float(b2))
+                if b1 == b2 =>
+            {
+                // Pure integer types (`u32/i32/char/u64/i64`) are handled by `cast_scalar_reinterp_ptr`
+                // (or fat-slice rebuild). Fieldless `EnumRepr::Number` enums fall through here.
+                let is_num_enum = |ty: TypeId| {
+                    matches!(
+                        value::kind(table, ty),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Enum { .. },
+                            ..
+                        })
+                    )
+                };
+                if is_num_enum(from) || is_num_enum(to) {
+                    let rd = super::super::pod_codec::pod_transmute_arrow(self, from, to, true)?;
+                    let wr = super::super::pod_codec::pod_transmute_arrow(self, to, from, true)
+                        .map(wrap_pod_arrow_undef)
+                        .unwrap_or_else(jsast::null);
+                    return Some(Ok(pod_view_direct(
+                        value.clone(),
+                        wrap_pod_arrow_undef(rd),
+                        wr,
+                    )));
+                }
+                None
+            }
+            (DirectRepr::Other, _) | (_, DirectRepr::Other) => self.cast_same_width_other_direct(
+                to_pointee, from, to, from_repr, to_repr, size, value, depth,
+            ),
+            _ => self.cast_same_width_ptr_or_fn_direct(from_repr, to_repr, value, depth),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive pairwise dispatch across thin/wide pointer, ref, fn-ptr, int32, and f32 same-width direct representations"
+    )]
+    fn cast_same_width_ptr_or_fn_direct(
+        &mut self,
+        from_repr: DirectRepr,
+        to_repr: DirectRepr,
+        value: &Expr,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        let table = self.table;
+        match (from_repr, to_repr) {
+            (
+                DirectRepr::FnPtr,
+                DirectRepr::Int {
+                    signed: to_s,
+                    bits: 32,
+                },
+            ) => {
+                let (tag, unwrap_tag) = if to_s {
+                    ("fn>i32", "i32>fn")
+                } else {
+                    ("fn>u32", "u32>fn")
+                };
+                Some(Ok(pod_view_direct_tagged(
+                    value.clone(),
+                    fn_to_int32_arrow(to_s),
+                    int32_to_fn_arrow(to_s),
+                    tag,
+                    unwrap_tag,
+                )))
+            }
+            (
+                DirectRepr::Int {
+                    signed: from_s,
+                    bits: 32,
+                },
+                DirectRepr::FnPtr,
+            ) => {
+                let (tag, unwrap_tag) = if from_s {
+                    ("i32>fn", "fn>i32")
+                } else {
+                    ("u32>fn", "fn>u32")
+                };
+                Some(Ok(pod_view_direct_tagged(
+                    value.clone(),
+                    int32_to_fn_arrow(from_s),
+                    fn_to_int32_arrow(from_s),
+                    tag,
+                    unwrap_tag,
+                )))
+            }
+            (
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                DirectRepr::Int {
+                    signed: to_s,
+                    bits: 32,
+                },
+            ) => {
+                let is_ref = matches!(from_repr, DirectRepr::ThinRef { .. });
+                let rd = self.thin_ptr_to_int32_arrow(pointee, is_ref, to_s);
+                let wr = self.int32_to_thin_ptr_arrow(pointee, is_ref, to_s);
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (
+                DirectRepr::Int {
+                    signed: from_s,
+                    bits: 32,
+                },
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+            ) => {
+                let is_ref = matches!(to_repr, DirectRepr::ThinRef { .. });
+                let rd = self.int32_to_thin_ptr_arrow(pointee, is_ref, from_s);
+                let wr = self.thin_ptr_to_int32_arrow(pointee, is_ref, from_s);
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (DirectRepr::ThinRawPtr { .. }, DirectRepr::FnPtr) => Some(Ok(pod_view_direct(
+                value.clone(),
+                raw_to_fn_arrow(),
+                identity_arrow(),
+            ))),
+            (DirectRepr::FnPtr, DirectRepr::ThinRawPtr { .. }) => Some(Ok(pod_view_direct(
+                value.clone(),
+                identity_arrow(),
+                raw_to_fn_arrow(),
+            ))),
+            (DirectRepr::ThinRef { pointee }, DirectRepr::FnPtr) => {
+                if is_slot_pointee(table, pointee) && table.is_indirect(pointee) {
+                    let rd = undef_guarded_arrow(|v| {
+                        let raw = self.ref_value_to_raw(pointee, v);
+                        let addr = self.ptr_addr(pointee, raw);
+                        shim_call(
+                            ShimHelper::ResolveAddr,
+                            vec![jsast::u32_wrap(addr), jsast::num(1)],
+                        )
+                    });
+                    let wr = undef_guarded_arrow(|v| {
+                        let addr =
+                            jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]));
+                        self.int32_to_thin_ptr_expr(pointee, true, addr)
+                    });
+                    Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+                } else {
+                    Some(Ok(pod_view_direct(
+                        value.clone(),
+                        raw_to_fn_arrow(),
+                        identity_arrow(),
+                    )))
+                }
+            }
+            (DirectRepr::FnPtr, DirectRepr::ThinRef { pointee }) => {
+                if is_slot_pointee(table, pointee) && table.is_indirect(pointee) {
+                    let rd = undef_guarded_arrow(|v| {
+                        let addr =
+                            jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]));
+                        self.int32_to_thin_ptr_expr(pointee, true, addr)
+                    });
+                    let wr = undef_guarded_arrow(|v| {
+                        let raw = self.ref_value_to_raw(pointee, v);
+                        let addr = self.ptr_addr(pointee, raw);
+                        shim_call(
+                            ShimHelper::ResolveAddr,
+                            vec![jsast::u32_wrap(addr), jsast::num(1)],
+                        )
+                    });
+                    Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+                } else {
+                    Some(Ok(pod_view_direct(
+                        value.clone(),
+                        identity_arrow(),
+                        raw_to_fn_arrow(),
+                    )))
+                }
+            }
+            (
+                DirectRepr::ThinRef { pointee: p1 } | DirectRepr::ThinRawPtr { pointee: p1 },
+                DirectRepr::ThinRef { pointee: p2 } | DirectRepr::ThinRawPtr { pointee: p2 },
+            ) => {
+                let from_is_ref = matches!(from_repr, DirectRepr::ThinRef { .. });
+                let to_is_ref = matches!(to_repr, DirectRepr::ThinRef { .. });
+                let v = jsast::id("$v");
+                let rd_body = match self.convert_thin_ptr_value(
+                    p1,
+                    from_is_ref,
+                    p2,
+                    to_is_ref,
+                    v.clone(),
+                    depth,
+                    false,
+                ) {
+                    Ok(ThinPtrConv::Convert(expr)) => expr,
+                    Ok(ThinPtrConv::Identity | ThinPtrConv::Unsupported) => return None,
+                    Err(err) => return Some(Err(err)),
+                };
+                let wr = match self.convert_thin_ptr_value(
+                    p2,
+                    to_is_ref,
+                    p1,
+                    from_is_ref,
+                    v,
+                    depth,
+                    true,
+                ) {
+                    Ok(ThinPtrConv::Convert(expr)) => undef_guarded_expr_arrow(expr),
+                    Ok(ThinPtrConv::Identity) => identity_arrow(),
+                    Ok(ThinPtrConv::Unsupported) => jsast::null(),
+                    Err(err) => return Some(Err(err)),
+                };
+                let rd = undef_guarded_expr_arrow(rd_body);
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (
+                DirectRepr::WidePtr {
+                    ty: from_ty,
+                    pointee: p1,
+                },
+                DirectRepr::WidePtr {
+                    ty: to_ty,
+                    pointee: p2,
+                },
+            ) => {
+                let v = jsast::id("$v");
+                let rd_body = match self.convert_wide_ptr_value(
+                    from_ty,
+                    p1,
+                    to_ty,
+                    p2,
+                    v.clone(),
+                    depth,
+                    false,
+                ) {
+                    Ok(ThinPtrConv::Convert(expr)) => expr,
+                    Ok(ThinPtrConv::Identity | ThinPtrConv::Unsupported) => return None,
+                    Err(err) => return Some(Err(err)),
+                };
+                let wr = match self.convert_wide_ptr_value(to_ty, p2, from_ty, p1, v, depth, true) {
+                    Ok(ThinPtrConv::Convert(expr)) => undef_guarded_expr_arrow(expr),
+                    Ok(ThinPtrConv::Identity) => identity_arrow(),
+                    Ok(ThinPtrConv::Unsupported) => jsast::null(),
+                    Err(err) => return Some(Err(err)),
+                };
+                let rd = undef_guarded_expr_arrow(rd_body);
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (DirectRepr::FnPtr, DirectRepr::Float(32)) => {
+                let rd = undef_guarded_arrow(|v| {
+                    let addr = jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]));
+                    f32_from_u32_expr(addr)
+                });
+                let wr = undef_guarded_arrow(|v| {
+                    let bits = u32_from_f32_expr(v);
+                    shim_call(ShimHelper::ResolveAddr, vec![bits, jsast::num(1)])
+                });
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (DirectRepr::Float(32), DirectRepr::FnPtr) => {
+                let rd = undef_guarded_arrow(|v| {
+                    let bits = u32_from_f32_expr(v);
+                    shim_call(ShimHelper::ResolveAddr, vec![bits, jsast::num(1)])
+                });
+                let wr = undef_guarded_arrow(|v| {
+                    let addr = jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]));
+                    f32_from_u32_expr(addr)
+                });
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                DirectRepr::Float(32),
+            ) => {
+                let is_ref = matches!(from_repr, DirectRepr::ThinRef { .. });
+                let rd = {
+                    let convert = |v: Expr| {
+                        let raw = if is_ref {
+                            self.ref_value_to_raw(pointee, v)
+                        } else {
+                            v
+                        };
+                        let addr = jsast::u32_wrap(self.ptr_addr(pointee, raw));
+                        f32_from_u32_expr(addr)
+                    };
+                    if table.is_zst(pointee) {
+                        jsast::arrow(vec!["$v".to_owned()], convert(jsast::id("$v")))
+                    } else {
+                        undef_guarded_arrow(convert)
+                    }
+                };
+                let wr = undef_guarded_arrow(|v| {
+                    let bits = u32_from_f32_expr(v);
+                    self.int32_to_thin_ptr_expr(pointee, is_ref, bits)
+                });
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            (
+                DirectRepr::Float(32),
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+            ) => {
+                let is_ref = matches!(to_repr, DirectRepr::ThinRef { .. });
+                let rd = undef_guarded_arrow(|v| {
+                    let bits = u32_from_f32_expr(v);
+                    self.int32_to_thin_ptr_expr(pointee, is_ref, bits)
+                });
+                let wr = {
+                    let convert = |v: Expr| {
+                        let raw = if is_ref {
+                            self.ref_value_to_raw(pointee, v)
+                        } else {
+                            v
+                        };
+                        let addr = jsast::u32_wrap(self.ptr_addr(pointee, raw));
+                        f32_from_u32_expr(addr)
+                    };
+                    if table.is_zst(pointee) {
+                        jsast::arrow(vec!["$v".to_owned()], convert(jsast::id("$v")))
+                    } else {
+                        undef_guarded_arrow(convert)
+                    }
+                };
+                Some(Ok(pod_view_direct(value.clone(), rd, wr)))
+            }
+            _ => None,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors cast_same_width_direct_ptr_at inputs for DirectRepr::Other dispatch"
+    )]
+    fn cast_same_width_other_direct(
+        &mut self,
+        to_pointee: TypeId,
+        from: TypeId,
+        to: TypeId,
+        from_repr: DirectRepr,
+        to_repr: DirectRepr,
+        size: u64,
+        value: &Expr,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        // `Option<NonNull<T>>` / `Option<&T>` / `Option<fn()>` (`NullNiche`/`SentinelNiche`) <->
+        // another `Option<Ptr>` or `usize/isize/u32/i32/f32` / `*const T` / `&T` / `fn()`:
+        // preserve live pointer slots while mapping `None <-> None/0` and adapting representation.
+        if size == 4 {
+            if let Some(res) =
+                self.cast_ptr_option_pair_or_direct(from, to, from_repr, to_repr, value, depth)
+            {
+                return Some(res);
+            }
+        }
+        let touches_raw_or_ref = matches!(
+            from_repr,
+            DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. } | DirectRepr::WidePtr { .. }
+        ) || matches!(
+            to_repr,
+            DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. } | DirectRepr::WidePtr { .. }
+        );
+        if size == 1 {
+            if let Some(zero) = self.non_byte_zero_factory(to_pointee) {
+                if !touches_raw_or_ref {
+                    if let Some(rd) =
+                        super::super::pod_codec::pod_transmute_arrow(self, from, to, true)
+                    {
+                        let wr = super::super::pod_codec::pod_transmute_arrow(self, to, from, true)
+                            .map(wrap_pod_arrow_undef)
+                            .unwrap_or_else(jsast::null);
+                        // Distinct string tag separates non-`bool` 1-byte direct types from
+                        // `bool` (`1`) and from each other across 128-bit `TypeId`s.
+                        let tag = format!("t:{:x}", to.0);
+                        return Some(Ok(shim_call(
+                            ShimHelper::Unscale1Ind,
+                            vec![
+                                value.clone(),
+                                zero,
+                                wrap_pod_arrow_undef(rd),
+                                wr,
+                                jsast::string(tag),
+                            ],
+                        )));
+                    }
+                }
+                return Some(Ok(shim_call(
+                    ShimHelper::Retype,
+                    vec![value.clone(), jsast::num(1), zero],
+                )));
+            }
+        }
+        if !touches_raw_or_ref {
+            if let Some(rd) = super::super::pod_codec::pod_transmute_arrow(self, from, to, true) {
+                let wr = super::super::pod_codec::pod_transmute_arrow(self, to, from, true)
+                    .map(wrap_pod_arrow_undef)
+                    .unwrap_or_else(jsast::null);
+                return Some(Ok(pod_view_direct(
+                    value.clone(),
+                    wrap_pod_arrow_undef(rd),
+                    wr,
+                )));
+            }
+        }
+        None
+    }
+
+    /// Handles pointer-option casts where at least one side is an indirect tagged enum
+    /// (`EnumRepr::Tag` / `EnumRepr::IntTag`, e.g. `Option<NonNull<T>>` / `Option<&T>` /
+    /// `Option<fn()>` in `dev` mode or across exported boundaries).
+    fn cast_tagged_ptr_option_view(
+        &mut self,
+        from: TypeId,
+        to: TypeId,
+        value: &Expr,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        let from_repr = if self.table.is_indirect(from) {
+            DirectRepr::Other
+        } else {
+            DirectRepr::of(self.table, from)
+        };
+        let to_repr = if self.table.is_indirect(to) {
+            DirectRepr::Other
+        } else {
+            DirectRepr::of(self.table, to)
+        };
+        self.cast_ptr_option_pair_or_direct(from, to, from_repr, to_repr, value, depth)
+    }
+
+    fn cast_ptr_option_pair_or_direct(
+        &mut self,
+        from: TypeId,
+        to: TypeId,
+        from_repr: DirectRepr,
+        to_repr: DirectRepr,
+        value: &Expr,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        let from_opt = ptr_option_info(self.table, self.interns, from);
+        let to_opt = ptr_option_info(self.table, self.interns, to);
+        let from_is_direct = !self.table.is_indirect(from);
+        match (from_opt, to_opt) {
+            (Some(opt1), Some(opt2)) => {
+                self.cast_ptr_option_to_ptr_option(&opt1, &opt2, value, from_is_direct, depth)
+            }
+            (Some(opt), None) if !self.table.is_indirect(to) => {
+                self.cast_ptr_option_to_direct(&opt, to_repr, value, false, from_is_direct, depth)
+            }
+            (None, Some(opt)) if !self.table.is_indirect(from) => {
+                self.cast_ptr_option_to_direct(&opt, from_repr, value, true, from_is_direct, depth)
+            }
+            _ => None,
+        }
+    }
+
+    /// Converts a single thin pointer value (`&T`, `&mut T`, `*const T`, `*mut T`) from
+    /// `(from_pt, from_is_ref)` to `(to_pt, to_is_ref)` inside a callback arrow (`expr` is a
+    /// non-`undefined`, non-`null` expression such as `$v`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries source/target pointee types, ref flags, callback expr, recursion depth, and rollback mode"
+    )]
+    fn convert_thin_ptr_value(
+        &mut self,
+        from_pt: TypeId,
+        from_is_ref: bool,
+        to_pt: TypeId,
+        to_is_ref: bool,
+        expr: Expr,
+        depth: u32,
+        speculative: bool,
+    ) -> Res<ThinPtrConv> {
+        let table = self.table;
+        let from_is_slot_ref =
+            from_is_ref && is_slot_pointee(table, from_pt) && table.is_indirect(from_pt);
+        let to_is_slot_ref = to_is_ref && is_slot_pointee(table, to_pt) && table.is_indirect(to_pt);
+        let k1 = table.peeled(from_pt);
+        let k2 = table.peeled(to_pt);
+
+        let raw_in = if from_is_slot_ref {
+            self.ref_value_to_raw(from_pt, expr)
+        } else {
+            expr
+        };
+
+        let mut did_pointee_cast = false;
+        let raw_out = if k1 == k2 {
+            raw_in
+        } else if depth >= CAST_DEPTH {
+            if speculative {
+                return Ok(ThinPtrConv::Unsupported);
+            }
+            let zombie = self.zombie(format!(
+                "mires cannot cast a pointer to `{}` into a pointer to `{}`",
+                self.type_display(from_pt),
+                self.type_display(to_pt),
+            ));
+            return Ok(ThinPtrConv::Convert(zombie));
+        } else if !table.is_indirect(k1)
+            && !table.is_indirect(k2)
+            && size_of(table, k1).is_some_and(|s| s > 0 && size_of(table, k2) == Some(s))
+        {
+            let s1 = size_of(table, k1).expect("checked non-zero size above");
+            match self.cast_same_width_direct_ptr_at(from_pt, to_pt, k1, k2, s1, &raw_in, depth + 4)
+            {
+                Some(Ok(converted)) => {
+                    did_pointee_cast = true;
+                    converted
+                }
+                Some(Err(err)) => return Err(err),
+                None => match self.cast_scalar_reinterp_ptr(from_pt, to_pt, raw_in.clone()) {
+                    Ok(converted) => {
+                        did_pointee_cast = true;
+                        converted
+                    }
+                    Err(_) => {
+                        if direct_reprs_differ(table, self.interns, self.pod_flat, k1, k2) {
+                            let z_len = self.state.zombies.len();
+                            let casted = self.cast_pointer_at(
+                                from_pt,
+                                to_pt,
+                                raw_in.clone(),
+                                depth + 4,
+                                CastMaterialization::Callback,
+                            )?;
+                            if self.state.zombies.len() > z_len {
+                                if speculative {
+                                    self.state.zombies.truncate(z_len);
+                                    return Ok(ThinPtrConv::Unsupported);
+                                }
+                                return Ok(ThinPtrConv::Convert(casted));
+                            }
+                            if casted != raw_in {
+                                did_pointee_cast = true;
+                            }
+                            casted
+                        } else {
+                            raw_in
+                        }
+                    }
+                },
+            }
+        } else {
+            let z_len = self.state.zombies.len();
+            let casted = self.cast_pointer_at(
+                from_pt,
+                to_pt,
+                raw_in.clone(),
+                depth + 4,
+                CastMaterialization::Callback,
+            )?;
+            if self.state.zombies.len() > z_len {
+                if speculative {
+                    self.state.zombies.truncate(z_len);
+                    return Ok(ThinPtrConv::Unsupported);
+                }
+                // Fail closed on unsupported nested pointee conversions rather than dropping the
+                // zombie and silently reusing an incompatible JS representation.
+                return Ok(ThinPtrConv::Convert(casted));
+            } else if casted == raw_in {
+                raw_in
+            } else {
+                did_pointee_cast = true;
+                casted
+            }
+        };
+
+        if !did_pointee_cast && from_is_slot_ref == to_is_slot_ref {
+            return Ok(ThinPtrConv::Identity);
+        }
+
+        let out = if to_is_slot_ref {
+            self.raw_to_ref_guarded_callback(to_pt, raw_out)
+        } else {
+            raw_out
+        };
+        Ok(ThinPtrConv::Convert(out))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries source/target wide pointer types, pointees, callback expr, recursion depth, and rollback mode"
+    )]
+    fn convert_wide_ptr_value(
+        &mut self,
+        from_ty: TypeId,
+        from_pt: TypeId,
+        to_ty: TypeId,
+        to_pt: TypeId,
+        expr: Expr,
+        depth: u32,
+        speculative: bool,
+    ) -> Res<ThinPtrConv> {
+        let table = self.table;
+        if table.peeled(from_ty) == table.peeled(to_ty) {
+            return Ok(ThinPtrConv::Identity);
+        }
+        let k1 = table.peeled(from_pt);
+        let k2 = table.peeled(to_pt);
+        let bstr_from_slice = |slice_expr: Expr| -> Expr {
+            if matches!(slice_expr, Expr::Ident(_)) {
+                shim_call(
+                    ShimHelper::BstrOf,
+                    vec![
+                        ptr::slot_buf(slice_expr.clone()),
+                        ptr::slot_off(slice_expr.clone()),
+                        ptr::slot_len(slice_expr),
+                    ],
+                )
+            } else {
+                let s = jsast::id("$s");
+                jsast::call(
+                    jsast::arrow(
+                        vec!["$s".to_owned()],
+                        shim_call(
+                            ShimHelper::BstrOf,
+                            vec![
+                                ptr::slot_buf(s.clone()),
+                                ptr::slot_off(s.clone()),
+                                ptr::slot_len(s),
+                            ],
+                        ),
+                    ),
+                    vec![slice_expr],
+                )
+            }
+        };
+        match (value::kind(table, k1), value::kind(table, k2)) {
+            (Some(TypeKind::Slice(e1)), Some(TypeKind::Slice(e2))) => {
+                let mut visited = BTreeSet::new();
+                if !pointee_reprs_differ(
+                    table,
+                    self.interns,
+                    self.pod_flat,
+                    *e1,
+                    *e2,
+                    0,
+                    &mut visited,
+                ) {
+                    return Ok(ThinPtrConv::Identity);
+                }
+                if depth >= CAST_DEPTH {
+                    if speculative {
+                        return Ok(ThinPtrConv::Unsupported);
+                    }
+                    let zombie = self.zombie(format!(
+                        "mires cannot cast a pointer to `{}` into a pointer to `{}`",
+                        self.type_display(from_pt),
+                        self.type_display(to_pt),
+                    ));
+                    return Ok(ThinPtrConv::Convert(zombie));
+                }
+                let z_len = self.state.zombies.len();
+                let casted = self.cast_slice_to_slice(
+                    *e1,
+                    *e2,
+                    expr.clone(),
+                    depth + 4,
+                    CastMaterialization::Callback,
+                )?;
+                if self.state.zombies.len() > z_len {
+                    if speculative {
+                        self.state.zombies.truncate(z_len);
+                        return Ok(ThinPtrConv::Unsupported);
+                    }
+                    return Ok(ThinPtrConv::Convert(casted));
+                }
+                if casted == expr {
+                    Ok(ThinPtrConv::Identity)
+                } else {
+                    Ok(ThinPtrConv::Convert(casted))
+                }
+            }
+            (Some(TypeKind::Str), Some(TypeKind::Str)) => {
+                let from_fat = self.is_fat_str_ptr(from_ty);
+                let to_fat = self.is_fat_str_ptr(to_ty);
+                match (from_fat, to_fat) {
+                    (a, b) if a == b => Ok(ThinPtrConv::Identity),
+                    (false, true) => Ok(ThinPtrConv::Convert(self.str_to_bytes(expr))),
+                    (true, false) => Ok(ThinPtrConv::Convert(bstr_from_slice(expr))),
+                    _ => unreachable!(),
+                }
+            }
+            (Some(TypeKind::Str), Some(TypeKind::Slice(e2))) => {
+                let Some(TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W8,
+                }) = value::kind(table, table.peeled(*e2))
+                else {
+                    return Ok(ThinPtrConv::Unsupported);
+                };
+                let bytes = if self.is_fat_str_ptr(from_ty) {
+                    expr
+                } else {
+                    self.str_to_bytes(expr)
+                };
+                if *signed {
+                    Ok(ThinPtrConv::Convert(shim_call(
+                        ShimHelper::ByteSign,
+                        vec![bytes, Expr::Bool(true)],
+                    )))
+                } else if self.is_fat_str_ptr(from_ty) {
+                    Ok(ThinPtrConv::Identity)
+                } else {
+                    Ok(ThinPtrConv::Convert(bytes))
+                }
+            }
+            (Some(TypeKind::Slice(e1)), Some(TypeKind::Str)) => {
+                let Some(TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W8,
+                }) = value::kind(table, table.peeled(*e1))
+                else {
+                    return Ok(ThinPtrConv::Unsupported);
+                };
+                let u8_slice = if *signed {
+                    shim_call(ShimHelper::ByteSign, vec![expr, Expr::Bool(false)])
+                } else {
+                    expr
+                };
+                if self.is_fat_str_ptr(to_ty) {
+                    if *signed {
+                        Ok(ThinPtrConv::Convert(u8_slice))
+                    } else {
+                        Ok(ThinPtrConv::Identity)
+                    }
+                } else {
+                    Ok(ThinPtrConv::Convert(bstr_from_slice(u8_slice)))
+                }
+            }
+            (
+                Some(TypeKind::Dynamic { principal: pr1, .. }),
+                Some(TypeKind::Dynamic { principal: pr2, .. }),
+            ) if pr1.is_some() && pr1 == pr2 => Ok(ThinPtrConv::Identity),
+            _ => Ok(ThinPtrConv::Unsupported),
+        }
+    }
+
+    fn convert_direct_ptr_or_fn(
+        &mut self,
+        from: DirectRepr,
+        to: DirectRepr,
+        expr: Expr,
+        depth: u32,
+        speculative: bool,
+    ) -> Res<ThinPtrConv> {
+        let table = self.table;
+        match (from, to) {
+            (DirectRepr::FnPtr, DirectRepr::FnPtr)
+            | (DirectRepr::FnPtr, DirectRepr::ThinRawPtr { .. }) => Ok(ThinPtrConv::Identity),
+            (DirectRepr::ThinRawPtr { .. }, DirectRepr::FnPtr) => Ok(ThinPtrConv::Convert(
+                shim_call(ShimHelper::ResolveAddr, vec![expr, jsast::num(1)]),
+            )),
+            (DirectRepr::ThinRef { pointee }, DirectRepr::FnPtr) => {
+                if is_slot_pointee(table, pointee) && table.is_indirect(pointee) {
+                    let raw = self.ref_value_to_raw(pointee, expr);
+                    let addr = jsast::u32_wrap(self.ptr_addr(pointee, raw));
+                    Ok(ThinPtrConv::Convert(shim_call(
+                        ShimHelper::ResolveAddr,
+                        vec![addr, jsast::num(1)],
+                    )))
+                } else {
+                    Ok(ThinPtrConv::Convert(shim_call(
+                        ShimHelper::ResolveAddr,
+                        vec![expr, jsast::num(1)],
+                    )))
+                }
+            }
+            (DirectRepr::FnPtr, DirectRepr::ThinRef { pointee }) => {
+                if is_slot_pointee(table, pointee) && table.is_indirect(pointee) {
+                    let addr =
+                        jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![expr, jsast::num(1)]));
+                    Ok(ThinPtrConv::Convert(
+                        self.int32_to_thin_ptr_expr(pointee, true, addr),
+                    ))
+                } else {
+                    Ok(ThinPtrConv::Identity)
+                }
+            }
+            (
+                DirectRepr::ThinRawPtr { pointee: p1 } | DirectRepr::ThinRef { pointee: p1 },
+                DirectRepr::ThinRawPtr { pointee: p2 } | DirectRepr::ThinRef { pointee: p2 },
+            ) => self.convert_thin_ptr_value(
+                p1,
+                matches!(from, DirectRepr::ThinRef { .. }),
+                p2,
+                matches!(to, DirectRepr::ThinRef { .. }),
+                expr,
+                depth,
+                speculative,
+            ),
+            _ => Ok(ThinPtrConv::Unsupported),
+        }
+    }
+
+    fn convert_ptr_option_to_other_non_null(
+        &mut self,
+        opt: &PtrOptionInfo,
+        other: DirectRepr,
+        v: Expr,
+        depth: u32,
+        speculative: bool,
+    ) -> Res<Option<Expr>> {
+        match (opt.payload, other) {
+            (DirectRepr::FnPtr, DirectRepr::Int { signed, bits: 32 }) => Ok(Some(value::mask(
+                IntRepr::Number,
+                signed,
+                32,
+                shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]),
+            ))),
+            (
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                DirectRepr::Int { signed, bits: 32 },
+            ) => {
+                let raw = if matches!(opt.payload, DirectRepr::ThinRef { .. }) {
+                    self.ref_value_to_raw(pointee, v)
+                } else {
+                    v
+                };
+                Ok(Some(value::mask(
+                    IntRepr::Number,
+                    signed,
+                    32,
+                    self.ptr_addr(pointee, raw),
+                )))
+            }
+            (DirectRepr::FnPtr, DirectRepr::Float(32)) => {
+                let addr = jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]));
+                Ok(Some(f32_from_u32_expr(addr)))
+            }
+            (
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                DirectRepr::Float(32),
+            ) => {
+                let raw = if matches!(opt.payload, DirectRepr::ThinRef { .. }) {
+                    self.ref_value_to_raw(pointee, v)
+                } else {
+                    v
+                };
+                let addr = jsast::u32_wrap(self.ptr_addr(pointee, raw));
+                Ok(Some(f32_from_u32_expr(addr)))
+            }
+            (
+                DirectRepr::FnPtr | DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. },
+                DirectRepr::FnPtr | DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. },
+            ) => match self.convert_direct_ptr_or_fn(
+                opt.payload,
+                other,
+                v.clone(),
+                depth,
+                speculative,
+            )? {
+                ThinPtrConv::Identity => Ok(Some(v)),
+                ThinPtrConv::Convert(expr) => Ok(Some(expr)),
+                ThinPtrConv::Unsupported => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn convert_other_to_ptr_option_non_null(
+        &mut self,
+        opt: &PtrOptionInfo,
+        other: DirectRepr,
+        v: Expr,
+        depth: u32,
+        speculative: bool,
+    ) -> Res<Option<Expr>> {
+        match (other, opt.payload) {
+            (DirectRepr::Int { signed, bits: 32 }, DirectRepr::FnPtr) => {
+                let u = if signed { jsast::u32_wrap(v) } else { v };
+                Ok(Some(shim_call(
+                    ShimHelper::ResolveAddr,
+                    vec![u, jsast::num(1)],
+                )))
+            }
+            (
+                DirectRepr::Int { signed, bits: 32 },
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+            ) => {
+                let u = if signed { jsast::u32_wrap(v) } else { v };
+                Ok(Some(self.int32_to_thin_ptr_expr(
+                    pointee,
+                    matches!(opt.payload, DirectRepr::ThinRef { .. }),
+                    u,
+                )))
+            }
+            (DirectRepr::Float(32), DirectRepr::FnPtr) => {
+                let bits = u32_from_f32_expr(v);
+                Ok(Some(shim_call(
+                    ShimHelper::ResolveAddr,
+                    vec![bits, jsast::num(1)],
+                )))
+            }
+            (
+                DirectRepr::Float(32),
+                DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+            ) => {
+                let bits = u32_from_f32_expr(v);
+                Ok(Some(self.int32_to_thin_ptr_expr(
+                    pointee,
+                    matches!(opt.payload, DirectRepr::ThinRef { .. }),
+                    bits,
+                )))
+            }
+            (
+                DirectRepr::FnPtr | DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. },
+                DirectRepr::FnPtr | DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. },
+            ) => match self.convert_direct_ptr_or_fn(
+                other,
+                opt.payload,
+                v.clone(),
+                depth,
+                speculative,
+            )? {
+                ThinPtrConv::Identity => Ok(Some(v)),
+                ThinPtrConv::Convert(expr) => Ok(Some(expr)),
+                ThinPtrConv::Unsupported => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn cast_ptr_option_to_ptr_option(
+        &mut self,
+        from_opt: &PtrOptionInfo,
+        to_opt: &PtrOptionInfo,
+        value: &Expr,
+        from_is_direct: bool,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        let same_shell =
+            from_opt.repr == to_opt.repr && from_opt.some_field_key == to_opt.some_field_key;
+        let v = jsast::id("$v");
+        let rd_payload_in = from_opt.extract_payload(v.clone());
+        let rd_payload = match self.convert_direct_ptr_or_fn(
+            from_opt.payload,
+            to_opt.payload,
+            rd_payload_in.clone(),
+            depth,
+            false,
+        ) {
+            Ok(ThinPtrConv::Identity) => {
+                if same_shell {
+                    return None;
+                }
+                rd_payload_in
+            }
+            Ok(ThinPtrConv::Convert(expr)) => expr,
+            Ok(ThinPtrConv::Unsupported) => {
+                if same_shell {
+                    return None;
+                }
+                rd_payload_in
+            }
+            Err(err) => return Some(Err(err)),
+        };
+        let wr_payload_in = to_opt.extract_payload(v.clone());
+        let (wr, wr_writable) = match self.convert_direct_ptr_or_fn(
+            to_opt.payload,
+            from_opt.payload,
+            wr_payload_in.clone(),
+            depth,
+            true,
+        ) {
+            Ok(ThinPtrConv::Identity) => {
+                if same_shell {
+                    (identity_arrow(), true)
+                } else {
+                    (
+                        undef_guarded_expr_arrow(jsast::cond(
+                            to_opt.is_none_cond(v.clone()),
+                            from_opt.none_expr(),
+                            from_opt.some_expr(wr_payload_in),
+                        )),
+                        true,
+                    )
+                }
+            }
+            Ok(ThinPtrConv::Convert(expr)) => (
+                undef_guarded_expr_arrow(jsast::cond(
+                    to_opt.is_none_cond(v.clone()),
+                    from_opt.none_expr(),
+                    from_opt.some_expr(expr),
+                )),
+                true,
+            ),
+            Ok(ThinPtrConv::Unsupported) => (jsast::null(), false),
+            Err(err) => return Some(Err(err)),
+        };
+        let rd_body = jsast::cond(
+            from_opt.is_none_cond(v),
+            to_opt.none_expr(),
+            to_opt.some_expr(rd_payload),
+        );
+        let rd = if wr_writable {
+            to_opt.wrap_read_arrow_if_tagged(rd_body)
+        } else {
+            undef_guarded_expr_arrow(rd_body)
+        };
+        Some(Ok(pod_view_maybe_direct(
+            value.clone(),
+            rd,
+            wr,
+            from_is_direct,
+        )))
+    }
+
+    fn cast_ptr_option_to_direct(
+        &mut self,
+        opt: &PtrOptionInfo,
+        other: DirectRepr,
+        value: &Expr,
+        reverse: bool,
+        from_is_direct: bool,
+        depth: u32,
+    ) -> Option<Res<Expr>> {
+        let v = jsast::id("$v");
+        let opt_to_other_body = match self.convert_ptr_option_to_other_non_null(
+            opt,
+            other,
+            opt.extract_payload(v.clone()),
+            depth,
+            reverse,
+        ) {
+            Ok(body) => body,
+            Err(err) => return Some(Err(err)),
+        };
+        let other_to_opt_body =
+            match self.convert_other_to_ptr_option_non_null(opt, other, v.clone(), depth, !reverse)
+            {
+                Ok(body) => body,
+                Err(err) => return Some(Err(err)),
+            };
+        let opt_to_other = opt_to_other_body.map(|body| {
+            undef_guarded_expr_arrow(jsast::cond(
+                opt.is_none_cond(v.clone()),
+                jsast::num(0),
+                body,
+            ))
+        });
+        let other_to_opt_raw = other_to_opt_body.map(|body| {
+            let is_zero_or_null = other_is_none_cond(other, v);
+            jsast::cond(is_zero_or_null, opt.none_expr(), opt.some_expr(body))
+        });
+        let (rd, wr) = if reverse {
+            let rd_body = other_to_opt_raw?;
+            let (wr, wr_writable) = match opt_to_other {
+                Some(w) => (w, true),
+                None => (jsast::null(), false),
+            };
+            let rd = if wr_writable {
+                opt.wrap_read_arrow_if_tagged(rd_body)
+            } else {
+                undef_guarded_expr_arrow(rd_body)
+            };
+            (rd, wr)
+        } else {
+            (
+                opt_to_other?,
+                other_to_opt_raw
+                    .map(undef_guarded_expr_arrow)
+                    .unwrap_or_else(jsast::null),
+            )
+        };
+        Some(Ok(pod_view_maybe_direct(
+            value.clone(),
+            rd,
+            wr,
+            from_is_direct,
+        )))
+    }
+
+    /// Converts a single same-width field value (`from_ty -> to_ty`) inside a structural
+    /// equal-size aggregate view callback (`cast_equal_size_structural_struct_ptr`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches same-width field conversions across pointer options, direct scalars/ptrs/slices, and POD fallbacks"
+    )]
+    pub(super) fn convert_same_width_field_value(
+        &mut self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        expr: Expr,
+        depth: u32,
+        speculative: bool,
+        on_write: Option<&Expr>,
+    ) -> Res<ThinPtrConv> {
+        let table = self.table;
+        let from = table.peeled(from_ty);
+        let to = table.peeled(to_ty);
+        if from == to || (table.is_zst(from) && table.is_zst(to)) {
+            return Ok(ThinPtrConv::Identity);
+        }
+        let from_ind = table.is_indirect(from);
+        let to_ind = table.is_indirect(to);
+        if !from_ind
+            && !to_ind
+            && !direct_reprs_differ(table, self.interns, self.pod_flat, from, to)
+        {
+            return Ok(ThinPtrConv::Identity);
+        }
+        if from_ind
+            && to_ind
+            && !is_struct_vs_array_pair(table, self.pod_flat, from, to)
+            && !has_distinct_indirect_field_shape(table, self.interns, self.pod_flat, from, to)
+        {
+            return Ok(ThinPtrConv::Identity);
+        }
+
+        let bind_undef_guarded = |body: Expr, input: Expr| -> Expr {
+            jsast::call(
+                jsast::arrow(
+                    vec!["$f".to_owned()],
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id("$f"), jsast::undefined()),
+                        jsast::undefined(),
+                        body,
+                    ),
+                ),
+                vec![input],
+            )
+        };
+        let wrap_tagged_nested = |opt: &PtrOptionInfo, body: Expr, input: Expr| -> Expr {
+            if let (Some(cb), Some(guard)) = (on_write, opt.tagged_writeback_guard()) {
+                let f = jsast::id("$f");
+                let o = jsast::id("$o");
+                let stmts = vec![
+                    jsast::if_(
+                        jsast::binary(BinOp::StrictEq, f, jsast::undefined()),
+                        vec![jsast::ret(jsast::undefined())],
+                    ),
+                    jsast::const_("$o", body),
+                    jsast::ret(live_writeback_proxy_with_action(
+                        o,
+                        Some(guard),
+                        jsast::call(cb.clone(), Vec::new()),
+                        false,
+                    )),
+                ];
+                jsast::call(
+                    jsast::arrow_block(vec!["$f".to_owned()], stmts),
+                    vec![input],
+                )
+            } else {
+                bind_undef_guarded(body, input)
+            }
+        };
+
+        // 1. Pointer options (`Option<NonNull<T>>`, `Option<&T>`, `Option<fn()>`), whether
+        //    direct (`NullNiche`/`SentinelNiche`) or indirect (`Tagged` in `dev` mode).
+        if size_of(table, from) == Some(4) && size_of(table, to) == Some(4) {
+            let from_opt = ptr_option_info(table, self.interns, from);
+            let to_opt = ptr_option_info(table, self.interns, to);
+            let f_id = jsast::id("$f");
+            match (from_opt, to_opt) {
+                (Some(opt1), Some(opt2)) => {
+                    let payload_in = opt1.extract_payload(f_id.clone());
+                    let payload_out = match self.convert_direct_ptr_or_fn(
+                        opt1.payload,
+                        opt2.payload,
+                        payload_in.clone(),
+                        depth,
+                        speculative,
+                    )? {
+                        ThinPtrConv::Identity => payload_in,
+                        ThinPtrConv::Convert(e) => e,
+                        ThinPtrConv::Unsupported => return Ok(ThinPtrConv::Unsupported),
+                    };
+                    let body = jsast::cond(
+                        opt1.is_none_cond(f_id),
+                        opt2.none_expr(),
+                        opt2.some_expr(payload_out),
+                    );
+                    return Ok(ThinPtrConv::Convert(wrap_tagged_nested(&opt2, body, expr)));
+                }
+                (Some(opt), None) if !to_ind => {
+                    let to_repr = DirectRepr::of(table, to);
+                    if let Some(payload_out) = self.convert_ptr_option_to_other_non_null(
+                        &opt,
+                        to_repr,
+                        opt.extract_payload(f_id.clone()),
+                        depth,
+                        speculative,
+                    )? {
+                        let body = jsast::cond(opt.is_none_cond(f_id), jsast::num(0), payload_out);
+                        return Ok(ThinPtrConv::Convert(bind_undef_guarded(body, expr)));
+                    }
+                }
+                (None, Some(opt)) if !from_ind => {
+                    let from_repr = DirectRepr::of(table, from);
+                    if let Some(payload_out) = self.convert_other_to_ptr_option_non_null(
+                        &opt,
+                        from_repr,
+                        f_id.clone(),
+                        depth,
+                        speculative,
+                    )? {
+                        let body = jsast::cond(
+                            other_is_none_cond(from_repr, f_id),
+                            opt.none_expr(),
+                            opt.some_expr(payload_out),
+                        );
+                        return Ok(ThinPtrConv::Convert(wrap_tagged_nested(&opt, body, expr)));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Direct <-> Direct fields (integers, bool, floats, thin ptrs/refs, fn ptrs, wide ptrs).
+        if !from_ind && !to_ind {
+            let from_repr = DirectRepr::of(table, from);
+            let to_repr = DirectRepr::of(table, to);
+            let f_id = jsast::id("$f");
+            let converted: Option<Expr> = match (from_repr, to_repr) {
+                (
+                    DirectRepr::Int {
+                        signed: s1,
+                        bits: b1,
+                    },
+                    DirectRepr::Int {
+                        signed: s2,
+                        bits: b2,
+                    },
+                ) if b1 == b2 => {
+                    if s1 == s2 {
+                        return Ok(ThinPtrConv::Identity);
+                    }
+                    let repr = if b1 >= 64 {
+                        IntRepr::BigInt
+                    } else {
+                        IntRepr::Number
+                    };
+                    Some(value::mask(repr, s2, b1, f_id))
+                }
+                (DirectRepr::Bool, DirectRepr::Int { bits: 8, .. }) => {
+                    Some(jsast::cond(f_id, jsast::num(1), jsast::num(0)))
+                }
+                (DirectRepr::Int { bits: 8, .. }, DirectRepr::Bool) => {
+                    Some(jsast::binary(BinOp::StrictNe, f_id, jsast::num(0)))
+                }
+                (DirectRepr::Float(32), DirectRepr::Int { signed, bits: 32 }) => {
+                    let bits = u32_from_f32_expr(f_id);
+                    Some(if signed {
+                        value::mask(IntRepr::Number, true, 32, bits)
+                    } else {
+                        bits
+                    })
+                }
+                (DirectRepr::Int { signed, bits: 32 }, DirectRepr::Float(32)) => {
+                    let u = if signed { jsast::u32_wrap(f_id) } else { f_id };
+                    Some(f32_from_u32_expr(u))
+                }
+                (DirectRepr::FnPtr, DirectRepr::Int { signed, bits: 32 }) => Some(value::mask(
+                    IntRepr::Number,
+                    signed,
+                    32,
+                    shim_call(ShimHelper::Addr, vec![f_id, jsast::num(1)]),
+                )),
+                (DirectRepr::Int { signed, bits: 32 }, DirectRepr::FnPtr) => {
+                    let u = if signed { jsast::u32_wrap(f_id) } else { f_id };
+                    Some(shim_call(ShimHelper::ResolveAddr, vec![u, jsast::num(1)]))
+                }
+                (
+                    DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                    DirectRepr::Int { signed, bits: 32 },
+                ) => {
+                    let raw = if matches!(from_repr, DirectRepr::ThinRef { .. }) {
+                        self.ref_value_to_raw(pointee, f_id)
+                    } else {
+                        f_id
+                    };
+                    Some(value::mask(
+                        IntRepr::Number,
+                        signed,
+                        32,
+                        self.ptr_addr(pointee, raw),
+                    ))
+                }
+                (
+                    DirectRepr::Int { signed, bits: 32 },
+                    DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                ) => {
+                    let u = if signed { jsast::u32_wrap(f_id) } else { f_id };
+                    Some(self.int32_to_thin_ptr_expr(
+                        pointee,
+                        matches!(to_repr, DirectRepr::ThinRef { .. }),
+                        u,
+                    ))
+                }
+                (DirectRepr::FnPtr, DirectRepr::Float(32)) => {
+                    let addr =
+                        jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![f_id, jsast::num(1)]));
+                    Some(f32_from_u32_expr(addr))
+                }
+                (DirectRepr::Float(32), DirectRepr::FnPtr) => {
+                    let bits = u32_from_f32_expr(f_id);
+                    Some(shim_call(
+                        ShimHelper::ResolveAddr,
+                        vec![bits, jsast::num(1)],
+                    ))
+                }
+                (
+                    DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                    DirectRepr::Float(32),
+                ) => {
+                    let raw = if matches!(from_repr, DirectRepr::ThinRef { .. }) {
+                        self.ref_value_to_raw(pointee, f_id)
+                    } else {
+                        f_id
+                    };
+                    let addr = jsast::u32_wrap(self.ptr_addr(pointee, raw));
+                    Some(f32_from_u32_expr(addr))
+                }
+                (
+                    DirectRepr::Float(32),
+                    DirectRepr::ThinRawPtr { pointee } | DirectRepr::ThinRef { pointee },
+                ) => {
+                    let bits = u32_from_f32_expr(f_id);
+                    Some(self.int32_to_thin_ptr_expr(
+                        pointee,
+                        matches!(to_repr, DirectRepr::ThinRef { .. }),
+                        bits,
+                    ))
+                }
+                (
+                    DirectRepr::FnPtr | DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. },
+                    DirectRepr::FnPtr | DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. },
+                ) => match self.convert_direct_ptr_or_fn(
+                    from_repr,
+                    to_repr,
+                    f_id,
+                    depth,
+                    speculative,
+                )? {
+                    ThinPtrConv::Identity => return Ok(ThinPtrConv::Identity),
+                    ThinPtrConv::Convert(e) => Some(e),
+                    ThinPtrConv::Unsupported => return Ok(ThinPtrConv::Unsupported),
+                },
+                (
+                    DirectRepr::WidePtr {
+                        ty: t1,
+                        pointee: p1,
+                    },
+                    DirectRepr::WidePtr {
+                        ty: t2,
+                        pointee: p2,
+                    },
+                ) => match self.convert_wide_ptr_value(t1, p1, t2, p2, f_id, depth, speculative)? {
+                    ThinPtrConv::Identity => return Ok(ThinPtrConv::Identity),
+                    ThinPtrConv::Convert(e) => Some(e),
+                    ThinPtrConv::Unsupported => return Ok(ThinPtrConv::Unsupported),
+                },
+                _ => None,
+            };
+            if let Some(body) = converted {
+                return Ok(ThinPtrConv::Convert(bind_undef_guarded(body, expr)));
+            }
+        }
+
+        // 3. Nested indirect structural aggregates (e.g. `OuterA { inner: InnerA }` <-> `OuterB`).
+        if from_ind && to_ind {
+            if let Some(nested) = self.build_structural_aggregate_field_expr(
+                from,
+                to,
+                expr.clone(),
+                depth + 1,
+                speculative,
+                on_write,
+            )? {
+                return Ok(ThinPtrConv::Convert(nested));
+            }
+        }
+
+        // 4. Fallback to `pod_transmute_arrow` (e.g. `f64 <-> u64`, fieldless/niche enums,
+        //    or direct <-> indirect POD subfields).
+        if let Some(arrow) = super::super::pod_codec::pod_transmute_arrow(self, from, to, true) {
+            let f_id = jsast::id("$f");
+            let called = jsast::call(arrow, vec![f_id]);
+            if to_ind {
+                if let Some(cb) = on_write {
+                    let is_arr = self.is_js_array_aggregate(to);
+                    let o = jsast::id("$o");
+                    let is_obj = jsast::binary(
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::StrictNe, o.clone(), jsast::null()),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::unary(UnOp::TypeOf, o.clone()),
+                                jsast::string("object"),
+                            ),
+                        ),
+                        jsast::unary(
+                            UnOp::Not,
+                            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![o.clone()]),
+                        ),
+                    );
+                    let proxied = live_writeback_proxy_with_action(
+                        o.clone(),
+                        None,
+                        jsast::call(cb.clone(), Vec::new()),
+                        is_arr,
+                    );
+                    let stmts = vec![
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("$f"), jsast::undefined()),
+                            vec![jsast::ret(jsast::undefined())],
+                        ),
+                        jsast::const_("$o", called),
+                        jsast::ret(jsast::cond(is_obj, proxied, o)),
+                    ];
+                    return Ok(ThinPtrConv::Convert(jsast::call(
+                        jsast::arrow_block(vec!["$f".to_owned()], stmts),
+                        vec![expr],
+                    )));
+                }
+            }
+            return Ok(ThinPtrConv::Convert(bind_undef_guarded(called, expr)));
+        }
+
+        Ok(ThinPtrConv::Unsupported)
+    }
+
+    fn thin_ptr_to_int32_arrow(&self, pointee: TypeId, is_ref: bool, to_signed: bool) -> Expr {
+        let convert = |v: Expr| {
+            let raw = if is_ref {
+                self.ref_value_to_raw(pointee, v)
+            } else {
+                v
+            };
+            let addr = self.ptr_addr(pointee, raw);
+            value::mask(IntRepr::Number, to_signed, 32, addr)
+        };
+        if self.table.is_zst(pointee) {
+            jsast::arrow(vec!["$v".to_owned()], convert(jsast::id("$v")))
+        } else {
+            undef_guarded_arrow(convert)
+        }
+    }
+
+    fn int32_to_thin_ptr_expr(&mut self, pointee: TypeId, is_ref: bool, u32_expr: Expr) -> Expr {
+        let size = size_of(self.table, self.table.peeled(pointee)).unwrap_or(0);
+        let resolve = if size > 0 {
+            shim_call(
+                ShimHelper::ResolveAddr,
+                vec![u32_expr, jsast::num(size as f64)],
+            )
+        } else {
+            shim_call(ShimHelper::ResolveAddr, vec![u32_expr])
+        };
+        let needs_raw_to_ref =
+            is_ref && is_slot_pointee(self.table, pointee) && self.table.is_indirect(pointee);
+        if !needs_raw_to_ref {
+            return resolve;
+        }
+        self.raw_to_ref_guarded_callback(pointee, resolve)
+    }
+
+    fn int32_to_thin_ptr_arrow(
+        &mut self,
+        pointee: TypeId,
+        is_ref: bool,
+        from_signed: bool,
+    ) -> Expr {
+        let v = jsast::id("$v");
+        let u = if from_signed { jsast::u32_wrap(v) } else { v };
+        let body = self.int32_to_thin_ptr_expr(pointee, is_ref, u);
+        undef_guarded_expr_arrow(body)
+    }
+
+    /// Callback-safe `raw_to_ref` that guards against numeric/non-slot pointers and allocates no
+    /// outer-function mutable temporaries.
+    fn raw_to_ref_guarded_callback(&self, pointee: TypeId, raw: Expr) -> Expr {
+        let table = self.table;
+        if !is_slot_pointee(table, pointee) || !table.is_indirect(pointee) {
+            return raw;
+        }
+        if self.soa_layout(pointee).is_some() {
+            return raw;
+        }
+        let build = |r: Expr| -> Expr {
+            let is_slot_obj = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, r.clone(), jsast::null()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, r.clone()),
+                        jsast::string("object"),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    ptr::slot_buf(r.clone()),
+                    jsast::undefined(),
+                ),
+            );
+            let as_ref = if let Some((element, length)) = self.flat_array_shape(pointee) {
+                let mut args = vec![r.clone(), jsast::num(length as f64)];
+                if let Some(es) = size_of(table, element).filter(|&s| s > 0) {
+                    args.push(jsast::num(es as f64));
+                }
+                shim_call(ShimHelper::ArrayRef, args)
+            } else if let Some(dag) = self.pod_init_dag(pointee) {
+                shim_call(ShimHelper::PodInitRef, vec![r.clone(), dag])
+            } else {
+                jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r.clone()))
+            };
+            jsast::cond(is_slot_obj, as_ref, r)
+        };
+        if matches!(raw, Expr::Ident(_)) {
+            build(raw)
+        } else {
+            jsast::call(
+                jsast::arrow(vec!["$r".to_owned()], build(jsast::id("$r"))),
+                vec![raw],
+            )
+        }
+    }
+
     /// A zero factory for a type whose zero is not the byte zero
     /// (`alloc_support.rs::non_byte_zero_factory`).
     fn non_byte_zero_factory(&self, ty: TypeId) -> Option<Expr> {
@@ -5523,9 +7247,9 @@ impl<'a> JsCx<'a> {
     }
 }
 
-/// Whether one side is an ADT (JS object) and the other is an Array/Tuple/`PodFlat` (JS array /
-/// TypedArray), so equal byte size and `is_indirect` do NOT imply an identical JS container
-/// representation.
+/// Whether one side is an object-shaped ADT/coroutine and the other is an
+/// Array/Tuple/Closure/`PodFlat` (JS array / TypedArray), so equal byte size and `is_indirect`
+/// do NOT imply an identical JS container representation.
 fn is_struct_vs_array_pair(
     table: &TypeTable,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
@@ -5537,24 +7261,785 @@ fn is_struct_vs_array_pair(
         !is_flat(ty)
             && matches!(
                 value::kind(table, ty),
-                Some(TypeKind::Adt {
-                    kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
-                    ..
-                })
+                Some(
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { .. } | AdtKind::Enum { .. } | AdtKind::Union { .. },
+                        ..
+                    } | TypeKind::Coroutine(_)
+                )
             )
     };
     let is_arr = |ty: TypeId| {
         is_flat(ty)
             || matches!(
                 value::kind(table, ty),
-                Some(TypeKind::Array { .. } | TypeKind::Tuple(_))
+                Some(
+                    TypeKind::Array { .. }
+                        | TypeKind::Tuple(_)
+                        | TypeKind::Closure { .. }
+                        | TypeKind::CoroutineClosure { .. }
+                )
             )
     };
     (is_obj(a) && is_arr(b)) || (is_arr(a) && is_obj(b))
 }
 
-/// Whether `agg` is a struct or tuple carrying a zero-length alignment-marker array `[target; 0]`
-/// (such as `core::slice::rotate`'s `([usize; 32], [T; 0])`).
+/// Direct (`!is_indirect`) JS value representation class used for same-width pointer casts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectRepr {
+    /// Integer, `char` (`u32`), or fieldless `EnumRepr::Number`.
+    Int { signed: bool, bits: u32 },
+    /// `bool`: JS `boolean`.
+    Bool,
+    /// `f32` or `f64`: JS IEEE-754 `number`.
+    Float(u32),
+    /// Thin raw pointer (`*const T` / `*mut T` where `T` is sized or foreign).
+    ThinRawPtr { pointee: TypeId },
+    /// Thin reference (`&T` / `&mut T` where `T` is sized or foreign).
+    ThinRef { pointee: TypeId },
+    /// Function pointer (`fn(...) -> ...`): JS `Function`.
+    FnPtr,
+    /// Wide pointer (`&[T]`, `*const [T]`, `&str`, `&dyn Trait`, unsized tail).
+    WidePtr { ty: TypeId, pointee: TypeId },
+    /// Any other direct type (`EnumRepr::Tag`, `IntTag`, `NullNiche`, `SentinelNiche`, `ErrBox`).
+    Other,
+}
+
+impl DirectRepr {
+    fn of(table: &TypeTable, ty: TypeId) -> Self {
+        let peeled = table.peeled(ty);
+        match value::kind(table, peeled) {
+            Some(TypeKind::Integer { signed, width }) => Self::Int {
+                signed: *signed,
+                bits: width.bits(),
+            },
+            Some(TypeKind::Char) => Self::Int {
+                signed: false,
+                bits: 32,
+            },
+            Some(TypeKind::Bool) => Self::Bool,
+            Some(TypeKind::Float(width)) => Self::Float(width.bits()),
+            Some(TypeKind::FnPtr { .. }) => Self::FnPtr,
+            Some(TypeKind::RawPointer { pointee, .. }) => {
+                if table
+                    .get(table.peeled(*pointee))
+                    .is_some_and(|d| d.layout.is_sized() || matches!(d.kind, TypeKind::Foreign(_)))
+                {
+                    Self::ThinRawPtr { pointee: *pointee }
+                } else {
+                    Self::WidePtr {
+                        ty: peeled,
+                        pointee: *pointee,
+                    }
+                }
+            }
+            Some(TypeKind::Reference { pointee, .. }) => {
+                if table
+                    .get(table.peeled(*pointee))
+                    .is_some_and(|d| d.layout.is_sized() || matches!(d.kind, TypeKind::Foreign(_)))
+                {
+                    Self::ThinRef { pointee: *pointee }
+                } else {
+                    Self::WidePtr {
+                        ty: peeled,
+                        pointee: *pointee,
+                    }
+                }
+            }
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            }) => match table.enum_repr(peeled) {
+                Some(EnumRepr::Number { signed, width }) => Self::Int {
+                    signed,
+                    bits: width.bits(),
+                },
+                _ => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(super) enum ThinPtrConv {
+    /// Source and target representations are already identical.
+    Identity,
+    /// Runtime conversion expression.
+    Convert(Expr),
+    /// Conversion unsupported (any speculative zombie was rolled back).
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PtrOptionRepr {
+    NullNiche,
+    SentinelNiche { none_expr: Expr },
+    Tagged { none_tag: Expr, some_tag: Expr },
+}
+
+struct PtrOptionInfo {
+    some_field_key: Option<String>,
+    repr: PtrOptionRepr,
+    payload: DirectRepr,
+}
+
+impl PtrOptionInfo {
+    fn none_expr(&self) -> Expr {
+        match &self.repr {
+            PtrOptionRepr::NullNiche => jsast::null(),
+            PtrOptionRepr::SentinelNiche { none_expr } => none_expr.clone(),
+            PtrOptionRepr::Tagged { none_tag, .. } => {
+                jsast::object(vec![(value::TAG.to_owned(), none_tag.clone())])
+            }
+        }
+    }
+
+    fn some_expr(&self, payload: Expr) -> Expr {
+        match &self.repr {
+            PtrOptionRepr::NullNiche | PtrOptionRepr::SentinelNiche { .. } => payload,
+            PtrOptionRepr::Tagged { some_tag, .. } => {
+                let key = self
+                    .some_field_key
+                    .clone()
+                    .expect("tagged PtrOptionInfo carries payload field key");
+                jsast::object(vec![
+                    (value::TAG.to_owned(), some_tag.clone()),
+                    (key, payload),
+                ])
+            }
+        }
+    }
+
+    fn is_none_cond(&self, v: Expr) -> Expr {
+        match &self.repr {
+            PtrOptionRepr::NullNiche => jsast::binary(BinOp::StrictEq, v, jsast::null()),
+            PtrOptionRepr::SentinelNiche { none_expr } => {
+                jsast::binary(BinOp::StrictEq, v, none_expr.clone())
+            }
+            PtrOptionRepr::Tagged { none_tag, .. } => jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(v, value::TAG),
+                none_tag.clone(),
+            ),
+        }
+    }
+
+    fn extract_payload(&self, v: Expr) -> Expr {
+        match &self.repr {
+            PtrOptionRepr::NullNiche | PtrOptionRepr::SentinelNiche { .. } => v,
+            PtrOptionRepr::Tagged { .. } => {
+                let key = self
+                    .some_field_key
+                    .as_deref()
+                    .expect("tagged PtrOptionInfo carries payload field key");
+                prop_access(v, key)
+            }
+        }
+    }
+
+    /// Guard expression over `$t` ensuring `__rt.overwrite` only writes back once a tagged
+    /// `Option` is in a coherent `None` state or a `Some` state with its payload own-property
+    /// populated (avoiding half-written `{ TAG: some_tag }` / `{ TAG: none_tag, _0: ... }` states).
+    fn tagged_writeback_guard(&self) -> Option<Expr> {
+        let PtrOptionRepr::Tagged { none_tag, .. } = &self.repr else {
+            return None;
+        };
+        let key = self
+            .some_field_key
+            .as_deref()
+            .expect("tagged PtrOptionInfo carries payload field key");
+        let t = jsast::id("$t");
+        let is_none = jsast::binary(
+            BinOp::StrictEq,
+            jsast::member(t.clone(), value::TAG),
+            none_tag.clone(),
+        );
+        let has_own = jsast::method_call(
+            jsast::member(
+                jsast::member(jsast::id("Object"), "prototype"),
+                "hasOwnProperty",
+            ),
+            "call",
+            vec![t.clone(), jsast::string(key)],
+        );
+        let has_payload = jsast::binary(
+            BinOp::And,
+            has_own,
+            jsast::binary(BinOp::StrictNe, prop_access(t, key), jsast::undefined()),
+        );
+        Some(jsast::binary(BinOp::Or, is_none, has_payload))
+    }
+
+    fn wrap_read_arrow_if_tagged(&self, body: Expr) -> Expr {
+        let Some(guard) = self.tagged_writeback_guard() else {
+            return undef_guarded_expr_arrow(body);
+        };
+        let v = jsast::id("$v");
+        let wb = jsast::id("$wb");
+        let o = jsast::id("$o");
+        let proxied = live_writeback_proxy_with_action(
+            o,
+            Some(guard),
+            jsast::call(wb, vec![jsast::id("$t")]),
+            false,
+        );
+        let stmts = vec![
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, v, jsast::undefined()),
+                vec![jsast::ret(jsast::undefined())],
+            ),
+            jsast::const_("$o", body),
+            jsast::ret(proxied),
+        ];
+        jsast::arrow_block(vec!["$v".to_owned(), "$wb".to_owned()], stmts)
+    }
+}
+
+fn other_is_none_cond(other: DirectRepr, v: Expr) -> Expr {
+    if matches!(other, DirectRepr::Float(32)) {
+        // Distinguish `+0.0f32` (all-zero bits -> `None`) from `-0.0f32` (`0x8000_0000` -> `Some`).
+        jsast::method_call(jsast::id("Object"), "is", vec![v, jsast::num(0)])
+    } else {
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::StrictEq, v.clone(), jsast::num(0)),
+            jsast::binary(BinOp::StrictEq, v, jsast::null()),
+        )
+    }
+}
+
+/// Wraps an indirect JS object or array expression `$o` in a live write-back `Proxy` that
+/// invokes `on_write_expr` (e.g. `$wb($t)` or `$cb()`) whenever a property is mutated or deleted.
+pub(super) fn live_writeback_proxy_with_action(
+    target: Expr,
+    guard_over_t: Option<Expr>,
+    on_write_expr: Expr,
+    is_array: bool,
+) -> Expr {
+    let t = jsast::id("$t");
+    let k = jsast::id("$k");
+    let x = jsast::id("$x");
+    let write_stmt = if is_array {
+        jsast::expr_stmt(jsast::assign(
+            jsast::AssignTarget::index(t.clone(), k.clone()),
+            x,
+        ))
+    } else {
+        jsast::expr_stmt(jsast::method_call(
+            jsast::id("Object"),
+            "defineProperty",
+            vec![
+                t.clone(),
+                k.clone(),
+                jsast::object(vec![
+                    ("value".to_owned(), x),
+                    ("writable".to_owned(), Expr::Bool(true)),
+                    ("enumerable".to_owned(), Expr::Bool(true)),
+                    ("configurable".to_owned(), Expr::Bool(true)),
+                ]),
+            ],
+        ))
+    };
+    let effective_guard = if is_array {
+        let not_len = jsast::binary(BinOp::StrictNe, k.clone(), jsast::string("length"));
+        Some(match guard_over_t.clone() {
+            Some(g) => jsast::binary(BinOp::And, not_len, g),
+            None => not_len,
+        })
+    } else {
+        guard_over_t.clone()
+    };
+    let notify_set = match effective_guard {
+        Some(cond) => jsast::if_(cond, vec![jsast::expr_stmt(on_write_expr.clone())]),
+        None => jsast::expr_stmt(on_write_expr.clone()),
+    };
+    let notify_del = match guard_over_t {
+        Some(cond) => jsast::if_(cond, vec![jsast::expr_stmt(on_write_expr)]),
+        None => jsast::expr_stmt(on_write_expr),
+    };
+    let set_fn = jsast::arrow_block(
+        vec!["$t".to_owned(), "$k".to_owned(), "$x".to_owned()],
+        vec![write_stmt, notify_set, jsast::ret(Expr::Bool(true))],
+    );
+    let del_fn = jsast::arrow_block(
+        vec!["$t".to_owned(), "$k".to_owned()],
+        vec![
+            jsast::expr_stmt(jsast::method_call(
+                jsast::id("Reflect"),
+                "deleteProperty",
+                vec![t, k],
+            )),
+            notify_del,
+            jsast::ret(Expr::Bool(true)),
+        ],
+    );
+    jsast::new(
+        jsast::id("Proxy"),
+        vec![
+            target,
+            jsast::object(vec![
+                ("set".to_owned(), set_fn),
+                ("deleteProperty".to_owned(), del_fn),
+            ]),
+        ],
+    )
+}
+
+/// Wraps a 1-arg `pod_transmute_arrow` into a 2-arg `($v, $wb)` `pod_view` read arrow whose
+/// returned indirect object/array propagates `&mut *p` mutations back through `$wb`.
+pub(super) fn wrap_read_arrow_live_writeback(read_arrow: Expr, is_array: bool) -> Expr {
+    let v = jsast::id("$v");
+    let wb = jsast::id("$wb");
+    let o = jsast::id("$o");
+    let call_read = jsast::call(read_arrow, vec![v.clone()]);
+    let is_obj = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::StrictNe, o.clone(), jsast::null()),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, o.clone()),
+                jsast::string("object"),
+            ),
+        ),
+        jsast::unary(
+            UnOp::Not,
+            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![o.clone()]),
+        ),
+    );
+    let proxied = live_writeback_proxy_with_action(
+        o.clone(),
+        None,
+        jsast::call(wb, vec![jsast::id("$t")]),
+        is_array,
+    );
+    let stmts = vec![
+        jsast::if_(
+            jsast::binary(BinOp::StrictEq, v, jsast::undefined()),
+            vec![jsast::ret(jsast::undefined())],
+        ),
+        jsast::const_("$o", call_read),
+        jsast::ret(jsast::cond(is_obj, proxied, o)),
+    ];
+    jsast::arrow_block(vec!["$v".to_owned(), "$wb".to_owned()], stmts)
+}
+
+/// Whether two direct (`!is_indirect`) types have distinct JS value representations and therefore
+/// cannot share an identity pointer cast when nested inside equal-size indirect structs, tuples,
+/// closures, arrays, or enums.
+pub(super) fn direct_reprs_differ(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    a: TypeId,
+    b: TypeId,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    direct_reprs_differ_at(table, interns, pod_flat, a, b, 0, &mut visited)
+}
+
+pub(super) fn direct_reprs_differ_at(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    a: TypeId,
+    b: TypeId,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    let a = table.peeled(a);
+    let b = table.peeled(b);
+    if a == b || (table.is_zst(a) && table.is_zst(b)) {
+        return false;
+    }
+    if depth > 32 {
+        return true;
+    }
+    let ra = DirectRepr::of(table, a);
+    let rb = DirectRepr::of(table, b);
+    match (ra, rb) {
+        (DirectRepr::Other, DirectRepr::Other) => match (
+            ptr_option_info(table, interns, a),
+            ptr_option_info(table, interns, b),
+        ) {
+            (Some(opt1), Some(opt2))
+                if opt1.repr == opt2.repr && opt1.some_field_key == opt2.some_field_key =>
+            {
+                direct_repr_pair_differs(
+                    table,
+                    interns,
+                    pod_flat,
+                    opt1.payload,
+                    opt2.payload,
+                    depth + 1,
+                    visited,
+                )
+            }
+            _ => true,
+        },
+        _ => direct_repr_pair_differs(table, interns, pod_flat, ra, rb, depth, visited),
+    }
+}
+
+pub(super) fn pointee_reprs_differ(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    p1: TypeId,
+    p2: TypeId,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    let k1 = table.peeled(p1);
+    let k2 = table.peeled(p2);
+    if k1 == k2 || (table.is_zst(k1) && table.is_zst(k2)) {
+        return false;
+    }
+    if depth > 32 {
+        return true;
+    }
+    if matches!(
+        (value::kind(table, k1), value::kind(table, k2)),
+        (Some(TypeKind::Foreign(_)), _) | (_, Some(TypeKind::Foreign(_)))
+    ) {
+        return false;
+    }
+    if same_array_repr(table, pod_flat, k1, k2, 0) {
+        return false;
+    }
+    let (Some(s1), Some(s2)) = (size_of(table, k1), size_of(table, k2)) else {
+        return true;
+    };
+    if s1 != s2 {
+        return true;
+    }
+    let ind1 = table.is_indirect(k1);
+    let ind2 = table.is_indirect(k2);
+    if ind1 != ind2 {
+        return true;
+    }
+    if !ind1 {
+        if !visited.insert((k1, k2)) {
+            return false;
+        }
+        direct_reprs_differ_at(table, interns, pod_flat, k1, k2, depth + 1, visited)
+    } else {
+        is_struct_vs_array_pair(table, pod_flat, k1, k2)
+            || has_distinct_indirect_field_shape_at(
+                table,
+                interns,
+                pod_flat,
+                k1,
+                k2,
+                depth + 1,
+                visited,
+            )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads type/interns/plan tables, wide pointer types/pointees, depth, and cycle set"
+)]
+fn wide_pointee_reprs_differ(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    ty1: TypeId,
+    p1: TypeId,
+    ty2: TypeId,
+    p2: TypeId,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    let ty1 = table.peeled(ty1);
+    let ty2 = table.peeled(ty2);
+    if ty1 == ty2 {
+        return false;
+    }
+    if depth > 32 {
+        return true;
+    }
+    let k1 = table.peeled(p1);
+    let k2 = table.peeled(p2);
+    match (value::kind(table, k1), value::kind(table, k2)) {
+        (Some(TypeKind::Slice(e1)), Some(TypeKind::Slice(e2))) => {
+            pointee_reprs_differ(table, interns, pod_flat, *e1, *e2, depth + 1, visited)
+        }
+        (Some(TypeKind::Str), Some(TypeKind::Str)) => {
+            value::is_mut_str_ptr(table, ty1) != value::is_mut_str_ptr(table, ty2)
+        }
+        (
+            Some(TypeKind::Dynamic { principal: pr1, .. }),
+            Some(TypeKind::Dynamic { principal: pr2, .. }),
+        ) => pr1.is_none() || pr1 != pr2,
+        _ => true,
+    }
+}
+
+fn direct_repr_pair_differs(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    ra: DirectRepr,
+    rb: DirectRepr,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    match (ra, rb) {
+        (
+            DirectRepr::Int {
+                signed: s1,
+                bits: b1,
+            },
+            DirectRepr::Int {
+                signed: s2,
+                bits: b2,
+            },
+        ) => s1 != s2 || b1 != b2,
+        (DirectRepr::Bool, DirectRepr::Bool) => false,
+        (DirectRepr::Float(b1), DirectRepr::Float(b2)) => b1 != b2,
+        (DirectRepr::FnPtr, DirectRepr::FnPtr) => false,
+        (
+            DirectRepr::WidePtr {
+                ty: ty1,
+                pointee: p1,
+            },
+            DirectRepr::WidePtr {
+                ty: ty2,
+                pointee: p2,
+            },
+        ) => wide_pointee_reprs_differ(table, interns, pod_flat, ty1, p1, ty2, p2, depth, visited),
+        (DirectRepr::ThinRawPtr { pointee: p1 }, DirectRepr::ThinRawPtr { pointee: p2 }) => {
+            pointee_reprs_differ(table, interns, pod_flat, p1, p2, depth + 1, visited)
+        }
+        (DirectRepr::ThinRef { pointee: p1 }, DirectRepr::ThinRef { pointee: p2 }) => {
+            let ref1 = is_slot_pointee(table, p1) && table.is_indirect(p1);
+            let ref2 = is_slot_pointee(table, p2) && table.is_indirect(p2);
+            ref1 != ref2
+                || pointee_reprs_differ(table, interns, pod_flat, p1, p2, depth + 1, visited)
+        }
+        (DirectRepr::ThinRef { pointee: p1 }, DirectRepr::ThinRawPtr { pointee: p2 })
+        | (DirectRepr::ThinRawPtr { pointee: p2 }, DirectRepr::ThinRef { pointee: p1 }) => {
+            (is_slot_pointee(table, p1) && table.is_indirect(p1))
+                || pointee_reprs_differ(table, interns, pod_flat, p1, p2, depth + 1, visited)
+        }
+        _ => true,
+    }
+}
+
+fn ptr_option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<PtrOptionInfo> {
+    let peeled = table.peeled(ty);
+    if size_of(table, peeled) != Some(4) {
+        return None;
+    }
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Enum {
+            variants,
+            tag_layout,
+            ..
+        },
+        ..
+    }) = value::kind(table, peeled)
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let enum_repr = table.enum_repr(peeled)?;
+    let (none_variant, some_variant, repr) = match enum_repr {
+        EnumRepr::NullNiche {
+            none_variant,
+            some_variant,
+            ..
+        } => (none_variant, some_variant, PtrOptionRepr::NullNiche),
+        EnumRepr::SentinelNiche {
+            none_variant,
+            some_variant,
+            ..
+        } => (
+            none_variant,
+            some_variant,
+            PtrOptionRepr::SentinelNiche {
+                none_expr: value::niche_none_expr(table, enum_repr)?,
+            },
+        ),
+        EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false } => {
+            let EnumTagLayout::Niche(niche) = tag_layout else {
+                return None;
+            };
+            if value::niche_width(table, variants, niche) != Some(32) {
+                return None;
+            }
+            let tags = value::niche_variant_tags(table, variants, niche, 32)?;
+            let [(none_variant, 0)] = tags.as_slice() else {
+                return None;
+            };
+            let some_variant = niche.untagged_variant;
+            let none_tag = value::variant_tag(table, interns, peeled, *none_variant)?;
+            let some_tag = value::variant_tag(table, interns, peeled, some_variant)?;
+            (
+                *none_variant,
+                some_variant,
+                PtrOptionRepr::Tagged { none_tag, some_tag },
+            )
+        }
+        _ => return None,
+    };
+    if none_variant == some_variant {
+        return None;
+    }
+    if variants
+        .get(none_variant as usize)?
+        .fields
+        .iter()
+        .any(|f| !table.is_zst(f.ty))
+    {
+        return None;
+    }
+    let mut payload_field = None;
+    for field in &variants.get(some_variant as usize)?.fields {
+        if table.is_zst(field.ty) {
+            continue;
+        }
+        if payload_field.is_some() || field.offset != 0 {
+            return None;
+        }
+        payload_field = Some(field);
+    }
+    let payload_field = payload_field?;
+    let payload = DirectRepr::of(table, payload_field.ty);
+    if !matches!(
+        payload,
+        DirectRepr::ThinRawPtr { .. } | DirectRepr::ThinRef { .. } | DirectRepr::FnPtr
+    ) {
+        return None;
+    }
+    let some_field_key = match &repr {
+        PtrOptionRepr::Tagged { .. } => Some(value::field_key_name(interns, payload_field.key)?),
+        PtrOptionRepr::NullNiche | PtrOptionRepr::SentinelNiche { .. } => None,
+    };
+    Some(PtrOptionInfo {
+        some_field_key,
+        repr,
+        payload,
+    })
+}
+
+fn undef_guarded_arrow(body: impl FnOnce(Expr) -> Expr) -> Expr {
+    let v = jsast::id("$v");
+    undef_guarded_expr_arrow(body(v))
+}
+
+fn undef_guarded_expr_arrow(body: Expr) -> Expr {
+    jsast::arrow(
+        vec!["$v".to_owned()],
+        jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id("$v"), jsast::undefined()),
+            jsast::undefined(),
+            body,
+        ),
+    )
+}
+
+fn pod_view_maybe_direct(value: Expr, rd: Expr, wr: Expr, direct: bool) -> Expr {
+    if direct {
+        pod_view_direct(value, rd, wr)
+    } else {
+        shim_call(ShimHelper::PodView, vec![value, rd, wr])
+    }
+}
+
+fn pod_view_direct(value: Expr, rd: Expr, wr: Expr) -> Expr {
+    shim_call(ShimHelper::PodView, vec![value, rd, wr, Expr::Bool(true)])
+}
+
+fn pod_view_direct_tagged(
+    value: Expr,
+    rd: Expr,
+    wr: Expr,
+    tag: &'static str,
+    unwrap_tag: &'static str,
+) -> Expr {
+    shim_call(
+        ShimHelper::PodView,
+        vec![
+            value,
+            rd,
+            wr,
+            Expr::Bool(true),
+            jsast::string(tag),
+            jsast::string(unwrap_tag),
+        ],
+    )
+}
+
+fn int_mask_arrow(signed: bool, bits: u32) -> Expr {
+    let repr = if bits >= 64 {
+        IntRepr::BigInt
+    } else {
+        IntRepr::Number
+    };
+    undef_guarded_arrow(|v| value::mask(repr, signed, bits, v))
+}
+
+fn bool_to_byte_arrow() -> Expr {
+    undef_guarded_arrow(|v| jsast::cond(v, jsast::num(1), jsast::num(0)))
+}
+
+fn byte_to_bool_arrow() -> Expr {
+    undef_guarded_arrow(|v| jsast::unary(UnOp::Not, jsast::unary(UnOp::Not, v)))
+}
+
+fn fn_to_int32_arrow(to_signed: bool) -> Expr {
+    undef_guarded_arrow(|v| {
+        value::mask(
+            IntRepr::Number,
+            to_signed,
+            32,
+            shim_call(ShimHelper::Addr, vec![v, jsast::num(1)]),
+        )
+    })
+}
+
+fn int32_to_fn_arrow(from_signed: bool) -> Expr {
+    undef_guarded_arrow(|v| {
+        let u = if from_signed { jsast::u32_wrap(v) } else { v };
+        shim_call(ShimHelper::ResolveAddr, vec![u, jsast::num(1)])
+    })
+}
+
+fn raw_to_fn_arrow() -> Expr {
+    undef_guarded_arrow(|v| shim_call(ShimHelper::ResolveAddr, vec![v, jsast::num(1)]))
+}
+
+fn identity_arrow() -> Expr {
+    jsast::arrow(vec!["$v".to_owned()], jsast::id("$v"))
+}
+
+fn f32_from_u32_expr(u: Expr) -> Expr {
+    let src = jsast::new(jsast::id("Uint32Array"), vec![jsast::array(vec![u])]);
+    let view = jsast::new(
+        jsast::id("Float32Array"),
+        vec![jsast::member(src, "buffer")],
+    );
+    jsast::index(view, jsast::num(0))
+}
+
+fn u32_from_f32_expr(f: Expr) -> Expr {
+    let src = jsast::new(jsast::id("Float32Array"), vec![jsast::array(vec![f])]);
+    let view = jsast::new(jsast::id("Uint32Array"), vec![jsast::member(src, "buffer")]);
+    jsast::index(view, jsast::num(0))
+}
+
+fn wrap_pod_arrow_undef(arrow: Expr) -> Expr {
+    undef_guarded_arrow(|v| jsast::call(arrow, vec![v]))
+}
+
+/// Whether `agg` is a struct, tuple, or closure carrying a zero-length alignment-marker array
+/// `[target; 0]` (such as `core::slice::rotate`'s `([usize; 32], [T; 0])`).
 fn has_zero_len_array_of(table: &TypeTable, agg: TypeId, target: TypeId) -> bool {
     let target = table.peeled(target);
     let Some(desc) = table.get(table.peeled(agg)) else {
@@ -5565,7 +8050,13 @@ fn has_zero_len_array_of(table: &TypeTable, agg: TypeId, target: TypeId) -> bool
             kind: AdtKind::Struct { fields, .. },
             ..
         } => fields.as_slice(),
-        TypeKind::Tuple(_) => desc.js.fields.as_slice(),
+        TypeKind::Tuple(elems)
+        | TypeKind::Closure { upvars: elems, .. }
+        | TypeKind::CoroutineClosure { upvars: elems, .. }
+            if desc.js.fields.len() == elems.len() =>
+        {
+            desc.js.fields.as_slice()
+        }
         _ => return false,
     };
     fields.iter().any(|f| {
@@ -5574,29 +8065,6 @@ fn has_zero_len_array_of(table: &TypeTable, agg: TypeId, target: TypeId) -> bool
             Some(TypeKind::Array { element, length: 0 }) if table.peeled(*element) == target
         )
     })
-}
-
-/// Signedness of a 1-byte direct integer or `#[repr(u8|i8)]` fieldless numeric enum
-/// (`u8`, `i8`, `tinystr::AsciiByte`, `utf_types::Ascii`).
-fn byte_signedness(table: &TypeTable, ty: TypeId) -> Option<bool> {
-    let peeled = table.peeled(ty);
-    match value::kind(table, peeled) {
-        Some(TypeKind::Integer {
-            signed,
-            width: IntWidth::W8,
-        }) => Some(*signed),
-        Some(TypeKind::Adt {
-            kind: AdtKind::Enum { .. },
-            ..
-        }) if !table.is_indirect(peeled) => match table.enum_repr(peeled) {
-            Some(EnumRepr::Number {
-                signed,
-                width: IntWidth::W8,
-            }) => Some(signed),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// Whether `a` and `b` have identical JS array representation after peeling transparent wrappers

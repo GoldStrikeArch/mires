@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    DtsFile, DtsItem, ExportKind, TsClass, TsConst, TsEnum, TsFunction, TsInterface,
-    TsInterfaceMember, TsNamespace, TsType, TsTypeAlias,
+    DtsFile, DtsItem, ExportKind, TsClass, TsConst, TsEnum, TsFunction, TsInterface, TsNamespace,
+    TsType, TsTypeAlias,
 };
-use crate::BindgenOptions;
+use crate::{BindgenOptions, ImportMode};
 
 use super::rust_type::RustType;
 use super::ts_ops::{
     has_construct_signature, merge_ctor_interface_into_class, merge_interface_into_class,
-    merge_interface_into_interface, unwrap_parens,
+    merge_interface_into_interface, unwrap_parens, CtorStaticHandling,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -140,10 +140,10 @@ pub(super) struct MergedNamespace {
     pub(super) scope: MergedScope,
 }
 
-/// Merged declarations belonging to one Rust module scope and one JS module specifier.
+/// Merged declarations belonging to one Rust module scope and one JS binding target.
 #[derive(Clone, Debug)]
 pub(super) struct MergedScope {
-    pub(super) module: Option<String>,
+    pub(super) import_mode: ImportMode,
     pub(super) js_prefix: Option<String>,
     pub(super) decls: Vec<ScopedDecl>,
 }
@@ -165,12 +165,16 @@ pub(super) fn partition_scopes(file: &DtsFile, options: &BindgenOptions) -> Vec<
 
     // If `options.module` is `None` and the file declares a single `declare module "pkg"`,
     // inherit `"pkg"` automatically as the default module specifier.
-    let inherited_single_module = if options.module.is_none() && declared_modules.len() == 1 {
-        declared_modules.iter().next().cloned()
-    } else {
-        None
+    let default_import_mode = match options.import_mode() {
+        ImportMode::Module(spec) => ImportMode::Module(spec),
+        ImportMode::Global if declared_modules.len() == 1 => ImportMode::Module(
+            declared_modules
+                .into_iter()
+                .next()
+                .expect("checked len == 1"),
+        ),
+        ImportMode::Global => ImportMode::Global,
     };
-    let default_module = options.module.clone().or(inherited_single_module);
 
     let mut top_items = Vec::new();
     let mut module_groups: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
@@ -179,21 +183,18 @@ pub(super) fn partition_scopes(file: &DtsFile, options: &BindgenOptions) -> Vec<
     for item in &file.items {
         match item {
             DtsItem::Module(m) => {
-                let target = options
-                    .module
-                    .clone()
-                    .unwrap_or_else(|| m.specifier.clone());
-                if default_module.as_deref() == Some(target.as_str()) {
+                let target = options.module.as_deref().unwrap_or(m.specifier.as_str());
+                if default_import_mode.module_specifier() == Some(target) {
                     top_items.extend(m.items.iter().cloned());
                 } else {
                     module_groups
-                        .entry(target)
+                        .entry(target.to_owned())
                         .or_default()
                         .extend(m.items.iter().cloned());
                 }
             }
             DtsItem::Global(items) => {
-                if default_module.is_none() {
+                if default_import_mode.is_global() {
                     top_items.extend(items.iter().cloned());
                 } else {
                     global_items.extend(items.iter().cloned());
@@ -205,15 +206,15 @@ pub(super) fn partition_scopes(file: &DtsFile, options: &BindgenOptions) -> Vec<
 
     let mut scopes = Vec::new();
     if !top_items.is_empty() {
-        scopes.push(merge_items(default_module, None, &top_items));
+        scopes.push(merge_items(default_import_mode, None, &top_items));
     }
     for (spec, items) in module_groups {
         if !items.is_empty() {
-            scopes.push(merge_items(Some(spec), None, &items));
+            scopes.push(merge_items(ImportMode::Module(spec), None, &items));
         }
     }
     if !global_items.is_empty() {
-        scopes.push(merge_items(None, None, &global_items));
+        scopes.push(merge_items(ImportMode::Global, None, &global_items));
     }
     scopes
 }
@@ -229,7 +230,7 @@ pub(super) enum RawDecl {
 }
 
 pub(super) fn merge_items(
-    module: Option<String>,
+    import_mode: ImportMode,
     js_prefix: Option<String>,
     items: &[DtsItem],
 ) -> MergedScope {
@@ -325,71 +326,8 @@ pub(super) fn merge_items(
         }
     }
 
-    // Promote paired `interface Foo { ... }` + `declare const Foo: FooConstructor` /
-    // `declare var Foo: { new(...): Foo; ... }` into a single `TsClass` with constructor and
-    // static members so callers get ergonomic `Foo::new(...)` without duplicate definitions.
-    let mut promotions: Vec<(usize, usize, String, TsClass)> = Vec::new();
-    for &c_idx in &const_indices {
-        let RawDecl::Const(c) = &raw[c_idx] else {
-            continue;
-        };
-        if class_idx.contains_key(&c.name) {
-            continue;
-        }
-        let Some(&i_idx) = iface_idx.get(&c.name) else {
-            continue;
-        };
-        let ctor_members: Option<(Vec<TsInterfaceMember>, bool)> = match unwrap_parens(&c.ty) {
-            TsType::Object(members) if has_construct_signature(members) => {
-                Some((members.clone(), false))
-            }
-            TsType::Reference(r) if r.path.len() == 1 => {
-                iface_idx.get(&r.path[0]).and_then(|&target_idx| {
-                    if let RawDecl::Interface(target_iface) = &raw[target_idx] {
-                        has_construct_signature(&target_iface.members)
-                            .then(|| (target_iface.members.clone(), target_idx == i_idx))
-                    } else {
-                        None
-                    }
-                })
-            }
-            _ => None,
-        };
-        let Some((ctor_members, same_as_instance)) = ctor_members else {
-            continue;
-        };
-
-        let RawDecl::Interface(iface) = &raw[i_idx] else {
-            continue;
-        };
-        let export = if c.export.is_exported() {
-            c.export.clone()
-        } else if iface.export.is_exported() {
-            ExportKind::Named { alias: None }
-        } else {
-            ExportKind::Local
-        };
-        let mut promoted = TsClass {
-            doc: iface.doc.clone().or_else(|| c.doc.clone()),
-            name: iface.name.clone(),
-            export,
-            type_params: iface.type_params.clone(),
-            extends: iface.extends.first().cloned(),
-            implements: Vec::new(),
-            is_abstract: false,
-            members: Vec::new(),
-        };
-        merge_interface_into_class(&mut promoted, iface);
-        merge_ctor_interface_into_class(&mut promoted, &ctor_members, same_as_instance);
-        promotions.push((i_idx, c_idx, c.name.clone(), promoted));
-    }
-
-    let mut consumed_consts: BTreeSet<usize> = BTreeSet::new();
-    for (i_idx, c_idx, name, promoted) in promotions {
-        raw[i_idx] = RawDecl::Class(promoted);
-        class_idx.insert(name, i_idx);
-        consumed_consts.insert(c_idx);
-    }
+    let consumed_consts =
+        promote_paired_ctor_interfaces(&mut raw, &const_indices, &mut class_idx, &iface_idx);
 
     // Finalize declarations into `Vec<ScopedDecl>`, dropping consumed consts, interfaces that
     // merged into a class of the same name, and shadowed type aliases, and recursively merging
@@ -420,7 +358,7 @@ pub(super) fn merge_items(
                     Some(prev) => format!("{prev}.{ns_js}"),
                     None => ns_js.to_owned(),
                 };
-                let sub_scope = merge_items(module.clone(), Some(full_prefix), &ns.items);
+                let sub_scope = merge_items(import_mode.clone(), Some(full_prefix), &ns.items);
                 decls.push(ScopedDecl::Namespace(MergedNamespace {
                     doc: ns.doc,
                     name: ns.name,
@@ -431,10 +369,88 @@ pub(super) fn merge_items(
     }
 
     MergedScope {
-        module,
+        import_mode,
         js_prefix,
         decls,
     }
+}
+
+/// Promotes paired `interface Foo { ... }` + `declare const Foo: FooConstructor` /
+/// `declare var Foo: { new(...): Foo; ... }` into a single `TsClass` with constructor and
+/// static members so callers get ergonomic `Foo::new(...)` without duplicate definitions.
+fn promote_paired_ctor_interfaces(
+    raw: &mut [RawDecl],
+    const_indices: &[usize],
+    class_idx: &mut BTreeMap<String, usize>,
+    iface_idx: &BTreeMap<String, usize>,
+) -> BTreeSet<usize> {
+    let mut promotions: Vec<(usize, usize, String, TsClass)> = Vec::new();
+    for &c_idx in const_indices {
+        let RawDecl::Const(c) = &raw[c_idx] else {
+            continue;
+        };
+        if class_idx.contains_key(&c.name) {
+            continue;
+        }
+        let Some(&i_idx) = iface_idx.get(&c.name) else {
+            continue;
+        };
+        let ctor_source = match unwrap_parens(&c.ty) {
+            TsType::Object(members) if has_construct_signature(members) => {
+                Some((members.clone(), CtorStaticHandling::IncludeStaticMembers))
+            }
+            TsType::Reference(r) if r.path.len() == 1 => {
+                iface_idx.get(&r.path[0]).and_then(|&target_idx| {
+                    let RawDecl::Interface(target_iface) = &raw[target_idx] else {
+                        return None;
+                    };
+                    let handling = if target_idx == i_idx {
+                        CtorStaticHandling::InstanceOnly
+                    } else {
+                        CtorStaticHandling::IncludeStaticMembers
+                    };
+                    has_construct_signature(&target_iface.members)
+                        .then(|| (target_iface.members.clone(), handling))
+                })
+            }
+            _ => None,
+        };
+        let Some((ctor_members, static_handling)) = ctor_source else {
+            continue;
+        };
+
+        let RawDecl::Interface(iface) = &raw[i_idx] else {
+            continue;
+        };
+        let export = if c.export.is_exported() {
+            c.export.clone()
+        } else if iface.export.is_exported() {
+            ExportKind::Named { alias: None }
+        } else {
+            ExportKind::Local
+        };
+        let mut promoted = TsClass {
+            doc: iface.doc.clone().or_else(|| c.doc.clone()),
+            name: iface.name.clone(),
+            export,
+            type_params: iface.type_params.clone(),
+            extends: iface.extends.first().cloned(),
+            implements: Vec::new(),
+            is_abstract: false,
+            members: Vec::new(),
+        };
+        merge_interface_into_class(&mut promoted, iface);
+        merge_ctor_interface_into_class(&mut promoted, &ctor_members, static_handling);
+        promotions.push((i_idx, c_idx, c.name.clone(), promoted));
+    }
+
+    let mut consumed_consts = BTreeSet::new();
+    for (i_idx, c_idx, name, promoted) in promotions {
+        raw[i_idx] = RawDecl::Class(promoted);
+        class_idx.insert(name, i_idx);
+        consumed_consts.insert(c_idx);
+    }
+    consumed_consts
 }
 
 pub(super) fn filter_scope(

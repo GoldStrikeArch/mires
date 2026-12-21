@@ -87,15 +87,11 @@ pub(super) const SMALL_CONST_VEC_MAX: u64 = 8;
 
 pub(super) fn soa_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("MIRES_SOA_DEBUG").is_some())
+    *DEBUG.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::SoaDebug))
 }
 
 pub(super) fn soa_explain() -> bool {
-    static EXPLAIN: OnceLock<bool> = OnceLock::new();
-    *EXPLAIN.get_or_init(|| {
-        std::env::var_os("MIRES_SOA_DEBUG").is_some()
-            || std::env::var_os("MIRES_EXPLAIN_REPR").is_some()
-    })
+    soa_debug() || crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr)
 }
 
 /// TypedArray column storage kind for one scalar field of an SoA element type.

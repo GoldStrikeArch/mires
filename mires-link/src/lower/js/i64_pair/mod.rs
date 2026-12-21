@@ -34,7 +34,7 @@ use analyze::analyze_i64_function;
 pub(super) use analyze::{FusedBeBytesRole, FusedDivRemRole, I64FuncAnalysis};
 pub use arith::{
     add_pair, cmp_pair, div_rem_both_pair, div_rem_pair, min_max_pair, mul_pair, mul_pair_values,
-    neg_pair, saturating_pair, sub_pair, three_way_ordering, with_overflow_pair,
+    neg_pair, saturating_pair, sub_pair, three_way_ordering, with_overflow_pair, DivRemPairs,
 };
 pub(super) use arrays::{
     emit_assign_interleaved_pair, emit_assign_typed_array_pair, emit_pack_elems_to_interleaved,
@@ -52,9 +52,17 @@ pub use bitwise::{
 pub use carriers::{
     bits_pair_to_f64, bytes_expr_to_i64_pair_be, bytes_expr_to_i64_pair_with, cast_to_i64_pair,
     const_i32, emit_assign_pair, f64_to_bits_pair, float_to_i64_pair, i64_pair_to_bytes_expr,
-    i64_pair_to_bytes_expr_be, i64_pair_to_float, is_trivial, literal_pair, materialize,
-    materialize_pair, pack_8_bytes_with, pack_bigint, pair_names, unpack_bigint_exprs,
+    i64_pair_to_bytes_expr_be, i64_pair_to_float, is_trivial, materialize, pack_8_bytes_with,
+    pair_names, BigIntExpr, FreshPair, I64PairExpr, Int32Expr,
 };
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "volatile scratch guard types re-exported at i64_pair root for module API and unit tests"
+    )
+)]
+pub use carriers::{FreshBool, FreshOverflow, Volatile};
 pub use helpers::{
     needed_helper_items, HELPER_BITS_TO_F64, HELPER_DIV, HELPER_DIVREM, HELPER_F2I,
     HELPER_F64_TO_BITS, HELPER_HI, HELPER_I64_F32, HELPER_MUL, HELPER_MUL_OVF, HELPER_NAMES,
@@ -65,8 +73,6 @@ pub use null_niche::{
     null_niche_i64_info, null_niche_or_expr, pack_null_niche_i64, pack_null_niche_i64_stmts,
     unpack_null_niche_i64_stmts, NullNicheI64Info,
 };
-
-pub use carriers::{BigIntExpr, I64PairExpr, Int32Expr};
 
 #[cfg_attr(
     not(test),
@@ -90,16 +96,6 @@ pub use helpers::helper_preamble_js;
     reason = "preserved i64_pair internal analysis types re-exported at module root"
 )]
 pub(super) use analyze::FusedDivRemFirst;
-#[expect(
-    unused_imports,
-    reason = "preserved i64_pair API re-exports for lowering extensions and helper metadata"
-)]
-pub use arith::three_way_sign_expr;
-#[expect(
-    unused_imports,
-    reason = "preserved i64_pair API re-exports for lowering extensions and helper metadata"
-)]
-pub use carriers::{emit_assign_pair_typed, emit_unpack_bigint};
 #[expect(
     unused_imports,
     reason = "preserved i64_pair API re-exports for lowering extensions and helper metadata"

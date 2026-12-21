@@ -138,7 +138,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
                     last_snapshot = watch_state.snapshot();
                 }
                 Err(err) => {
-                    if opts.verbose {
+                    if opts.compile.verbose {
                         eprintln!(
                             "cargo-mires (watch): keeping previous watch roots after Cargo.toml reload error: {err}"
                         );
@@ -167,7 +167,7 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
             eprintln!("\nchange detected; rebuilding...");
         }
         if let Some(guard) = daemon.as_mut() {
-            guard.restart_if_exited(opts.verbose);
+            guard.restart_if_exited(opts.compile.verbose);
         }
         run_once(opts);
     }
@@ -225,10 +225,13 @@ fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option
     if !cfg!(unix) {
         return None;
     }
-    let mires_link = match link::resolve_mires_link_bin(opts.mires_root.as_deref(), opts.verbose) {
+    let mires_link = match link::resolve_mires_link_bin(
+        opts.compile.mires_root.as_deref(),
+        opts.compile.verbose,
+    ) {
         Ok(path) => path,
         Err(err) => {
-            if opts.verbose {
+            if opts.compile.verbose {
                 eprintln!(
                     "cargo-mires (watch): continuing without linker daemon (could not locate mires-link: {err})"
                 );
@@ -237,9 +240,9 @@ fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option
         }
     };
     let sock_path = daemon_socket_path(target_directory, std::process::id());
-    match DaemonGuard::start(&mires_link, sock_path, opts.verbose) {
+    match DaemonGuard::start(&mires_link, sock_path, opts.compile.verbose) {
         Some(guard) => {
-            if opts.verbose {
+            if opts.compile.verbose {
                 eprintln!(
                     "cargo-mires (watch): persistent linker daemon active at {}",
                     guard.socket_path().display()
@@ -248,7 +251,7 @@ fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option
             Some(guard)
         }
         None => {
-            if opts.verbose {
+            if opts.compile.verbose {
                 eprintln!(
                     "cargo-mires (watch): linker daemon failed to start; falling back to per-build linking"
                 );

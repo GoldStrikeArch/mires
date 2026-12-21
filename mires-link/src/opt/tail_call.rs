@@ -43,6 +43,7 @@ use crate::jir::decline::Decline;
 use crate::opt::cfg::Cfg;
 use crate::opt::observed_carriers;
 use crate::plan::native_types::NativeBody;
+use crate::ptr_key::InternsKey;
 
 const MAX_TAIL_HOPS: usize = 16;
 const MAX_DROP_WRAPPER_HOPS: usize = 4;
@@ -196,7 +197,7 @@ pub fn collect_box_drop_wrapper_callees(
     seed_names: &[JsName],
     allowed_helpers: Option<&BTreeSet<JsName>>,
 ) -> Vec<JsName> {
-    let mut frontier: VecDeque<(JsName, usize, *const Interns)> = VecDeque::new();
+    let mut frontier: VecDeque<(JsName, usize, InternsKey<'_>)> = VecDeque::new();
     let mut seen: BTreeSet<JsName> = BTreeSet::new();
     let mut helpers: Vec<JsName> = Vec::new();
     let seed_set: BTreeSet<&JsName> = seed_names.iter().collect();
@@ -212,11 +213,11 @@ pub fn collect_box_drop_wrapper_callees(
             continue;
         };
         if seen.insert(name.clone()) {
-            frontier.push_back((name.clone(), 0, std::ptr::from_ref(seed_interns)));
+            frontier.push_back((name.clone(), 0, InternsKey::new(seed_interns)));
         }
     }
 
-    while let Some((cur, depth, seed_interns_ptr)) = frontier.pop_front() {
+    while let Some((cur, depth, seed_interns_key)) = frontier.pop_front() {
         if depth > MAX_DROP_WRAPPER_HOPS {
             continue;
         }
@@ -272,7 +273,7 @@ pub fn collect_box_drop_wrapper_callees(
                 && !target_item
                     .jir
                     .interns()
-                    .is_some_and(|ti| std::ptr::eq(std::ptr::from_ref(ti), seed_interns_ptr))
+                    .is_some_and(|ti| InternsKey::new(ti) == seed_interns_key)
             {
                 continue;
             }
@@ -291,7 +292,7 @@ pub fn collect_box_drop_wrapper_callees(
                 helpers.push(target.clone());
             }
             if depth < MAX_DROP_WRAPPER_HOPS {
-                frontier.push_back((target, depth + 1, seed_interns_ptr));
+                frontier.push_back((target, depth + 1, seed_interns_key));
             }
         }
     }

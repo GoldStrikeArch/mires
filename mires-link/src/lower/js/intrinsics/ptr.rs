@@ -60,11 +60,11 @@ impl Intrinsic<'_, '_> {
                     })?;
                     let cond_expr = self.cx.expr_of(cond_id)?;
                     let cond = self.temp(cond_expr);
-                    let (tlo, thi) = self.cx.pair_of(t_id)?;
-                    let (flo, fhi) = self.cx.pair_of(f_id)?;
-                    Outcome::Pair((
-                        jsast::cond(cond.clone(), tlo, flo),
-                        jsast::cond(cond, thi, fhi),
+                    let t = self.cx.pair_of(t_id)?;
+                    let f = self.cx.pair_of(f_id)?;
+                    Outcome::Pair(super::super::i64_pair::I64PairExpr::new(
+                        super::super::i64_pair::Int32Expr::cond(cond.clone(), t.lo, f.lo),
+                        super::super::i64_pair::Int32Expr::cond(cond, t.hi, f.hi),
                     ))
                 } else {
                     Outcome::Value(jsast::cond(self.arg(0)?, self.arg(1)?, self.arg(2)?))
@@ -691,7 +691,7 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
     stmts: &mut Vec<Stmt>,
     pointee: TypeId,
     ptr_val: ValueId,
-) -> Res<Option<(Expr, Expr)>> {
+) -> Res<Option<super::super::i64_pair::I64PairExpr>> {
     if !cx.opts.is_optimized() || !cx.is_i64_ty(pointee) || cx.is_direct_ref_copy_cast(ptr_val) {
         return Ok(None);
     }
@@ -720,14 +720,17 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
     let guard = super::super::ptr::flat_byte_buf_guard(cx, &p, &buf_var, &off_var, 8, from_signed);
     let res_lo = cx.alloc_temp();
     let res_hi = cx.alloc_temp();
-    let (fast_lo, fast_hi) = super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
+    let (fast_lo, fast_hi) =
+        super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true).into_pair();
     let fast = vec![
         jsast::assign_stmt(jsast::AssignTarget::ident(res_lo.clone()), fast_lo),
         jsast::assign_stmt(jsast::AssignTarget::ident(res_hi.clone()), fast_hi),
     ];
     let (bu, u_id) = cx.temp(fb_ptr);
     let (bf, fb_val) = cx.temp(ptr::slot_element(u_id));
-    let (slow_lo, slow_hi) = super::super::i64_pair::unpack_bigint_exprs(fb_val);
+    let (slow_lo, slow_hi) = super::super::i64_pair::BigIntExpr::from_bigint(fb_val)
+        .unpack_to_pair()
+        .into_pair();
     let slow = vec![
         bu,
         bf,
@@ -735,7 +738,9 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
         jsast::assign_stmt(jsast::AssignTarget::ident(res_hi.clone()), slow_hi),
     ];
     stmts.push(jsast::if_else(guard, fast, slow));
-    Ok(Some((jsast::id(res_lo), jsast::id(res_hi))))
+    Ok(Some(super::super::i64_pair::I64PairExpr::from_names(
+        res_lo, res_hi,
+    )))
 }
 
 /// Lowers single-access `read_via_copy` / `write_via_move` (and volatile/unaligned siblings)
@@ -811,10 +816,9 @@ pub(super) fn try_lower_unscale_scalar_access(
             16 | 32 => super::super::ptr::le_byte_load_32(
                 &buf_id, &off_id, 0, bits, signed, true, int32_only,
             ),
-            64 => {
-                let (lo, hi) = super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
-                super::super::i64_pair::pack_bigint(signed, lo, hi)
-            }
+            64 => super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true)
+                .into_bigint(signed)
+                .into_expr(),
             _ => unreachable!(),
         };
         let (bu, u_id) = cx.temp(fb_ptr);
@@ -844,14 +848,12 @@ pub(super) fn try_lower_unscale_scalar_access(
     let guard =
         super::super::ptr::flat_byte_buf_guard(cx, &p, &buf_var, &off_var, width, from_signed);
     if bits == 64 && cx.is_i64_value(val_arg) {
-        let (lo_raw, hi_raw) = cx.pair_of(val_arg)?;
-        let lo = super::super::i64_pair::materialize(cx, &mut stmts, lo_raw);
-        let hi = super::super::i64_pair::materialize(cx, &mut stmts, hi_raw);
+        let pair = cx.pair_of(val_arg)?.materialize(cx, &mut stmts);
         let fast = super::super::ptr::le_byte_store_stmts(
             &buf_id,
             &off_id,
-            &lo,
-            Some(&hi),
+            pair.lo.as_expr(),
+            Some(pair.hi.as_expr()),
             8,
             from_signed,
         );
@@ -860,7 +862,7 @@ pub(super) fn try_lower_unscale_scalar_access(
             bu,
             jsast::assign_stmt(
                 ptr::slot_element_target(u_id),
-                super::super::i64_pair::pack_bigint(signed, lo, hi),
+                pair.into_bigint(signed).into_expr(),
             ),
         ];
         stmts.push(jsast::if_else(guard, fast, slow));
@@ -875,7 +877,9 @@ pub(super) fn try_lower_unscale_scalar_access(
         id_v
     };
     let fast = if bits == 64 {
-        let (lo_e, hi_e) = super::super::i64_pair::unpack_bigint_exprs(v.clone());
+        let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v.clone())
+            .unpack_to_pair()
+            .into_pair();
         let (bl, lo_id) = cx.temp(lo_e);
         let (bh, hi_id) = cx.temp(hi_e);
         let mut body = vec![bl, bh];

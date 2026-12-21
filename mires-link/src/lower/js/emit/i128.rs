@@ -8,7 +8,8 @@ use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, UnaryOp};
 use mires_object::jir::types::{AdtKind, FieldKey, IntRepr, TypeId, TypeKind};
 
 use super::super::i128_limbs::{self, I128LimbsExpr};
-use super::super::i64_pair::{self, I64PairExpr, Int32Expr};
+use super::super::i64_pair::{self, BigIntExpr, Int32Expr};
+use super::super::value::OrderingExprs;
 use super::super::{decline, value, JsCx, Res};
 
 impl<'a> JsCx<'a> {
@@ -101,7 +102,8 @@ impl<'a> JsCx<'a> {
             let b = self.limbs_of_stmts(&mut stmts, r)?;
             let expr = if bin == BinaryOp::Cmp {
                 let result_ty = self.ty_of(result)?;
-                let Some(outcomes) = self.ordering_variant_exprs(result_ty) else {
+                let Some(outcomes) = OrderingExprs::from_type(self.table, self.interns, result_ty)
+                else {
                     return Ok(None);
                 };
                 i128_limbs::three_way_ordering_limbs(self, &mut stmts, signed, a, b, outcomes)
@@ -170,7 +172,7 @@ impl<'a> JsCx<'a> {
                         jsast::num(f64::from(c.trailing_zeros())),
                     )
                 } else {
-                    i128_limbs::bitwise_limbs(JsBinOp::BitAnd, a, i128_limbs::literal_limbs(c - 1))
+                    i128_limbs::bitwise_limbs(JsBinOp::BitAnd, a, I128LimbsExpr::literal(c - 1))
                 }
             }
             _ => return Ok(None),
@@ -195,7 +197,11 @@ impl<'a> JsCx<'a> {
                 CastKind::Transmute => self.transmute_to_i128_limbs(&mut stmts, from, to, v)?,
                 _ => {
                     let expr = self.op_expr(op, result)?;
-                    i128_limbs::unpack_bigint_stmts(self, &mut stmts, expr)
+                    I128LimbsExpr::unpack_bigint_stmts(
+                        self,
+                        &mut stmts,
+                        BigIntExpr::from_bigint(expr),
+                    )
                 }
             };
             return self.bind_i128_limbs_result(result, stmts, limbs).map(Some);
@@ -207,16 +213,14 @@ impl<'a> JsCx<'a> {
                     if self.is_i64_pair_value(result) {
                         let mut stmts = Vec::new();
                         let limbs = self.limbs_of_stmts(&mut stmts, v)?;
-                        let pair = I128LimbsExpr::from_array(limbs)
-                            .into_i64_pair(&mut stmts)
-                            .into_pair();
+                        let pair = limbs.into_i64_pair(&mut stmts);
                         return self.bind_i64_pair_result(result, stmts, pair).map(Some);
                     }
                     if let Some((to_signed, bits)) = self.table.int_info(to) {
                         if bits <= 32 {
                             let mut stmts = Vec::new();
                             let limbs = self.limbs_of_stmts(&mut stmts, v)?;
-                            let [l0, l1, l2, l3] = I128LimbsExpr::from_array(limbs).0;
+                            let [l0, l1, l2, l3] = limbs.0;
                             for dead in [l1, l2, l3] {
                                 let e = dead.into_expr();
                                 if !jsast::is_droppable(&e) {
@@ -273,7 +277,7 @@ impl<'a> JsCx<'a> {
         stmts: &mut Vec<Stmt>,
         from: TypeId,
         v: ValueId,
-    ) -> Res<[Expr; 4]> {
+    ) -> Res<I128LimbsExpr> {
         if self.is_i128_ty(from) {
             return self.limbs_of_stmts(stmts, v);
         }
@@ -282,24 +286,22 @@ impl<'a> JsCx<'a> {
                 self.pair_of(v)?
             } else {
                 let expr = self.expr_of(v)?;
-                let atom = i64_pair::materialize(self, stmts, expr);
-                i64_pair::unpack_bigint_exprs(atom)
+                BigIntExpr::from_bigint(expr).materialize_and_unpack(self, stmts)
             };
-            let typed = I64PairExpr::from_pair(pair);
             let limbs = if from_signed {
-                I128LimbsExpr::from_i64_pair_sext(self, stmts, typed)
+                I128LimbsExpr::from_i64_pair_sext(self, stmts, pair)
             } else {
-                I128LimbsExpr::from_i64_pair_zext(typed)
+                I128LimbsExpr::from_i64_pair_zext(pair)
             };
-            return Ok(limbs.into_array());
+            return Ok(limbs);
         }
         if value::is_bool(self.table, from) {
             let expr = self.expr_of(v)?;
-            return Ok(I128LimbsExpr::from_i32_zext(Int32Expr::from_bool(expr)).into_array());
+            return Ok(I128LimbsExpr::from_i32_zext(Int32Expr::from_bool(expr)));
         }
         if value::is_char(self.table, from) {
             let expr = self.expr_of(v)?;
-            return Ok(I128LimbsExpr::from_i32_zext(Int32Expr::wrap(expr)).into_array());
+            return Ok(I128LimbsExpr::from_i32_zext(Int32Expr::wrap(expr)));
         }
         if let Some((from_signed, bits)) = self.table.int_info(from) {
             if bits <= 32 {
@@ -310,11 +312,15 @@ impl<'a> JsCx<'a> {
                 } else {
                     I128LimbsExpr::from_i32_zext(lo)
                 };
-                return Ok(limbs.into_array());
+                return Ok(limbs);
             }
         }
         let expr = self.expr_of(v)?;
-        Ok(i128_limbs::unpack_bigint_stmts(self, stmts, expr))
+        Ok(I128LimbsExpr::unpack_bigint_stmts(
+            self,
+            stmts,
+            BigIntExpr::from_bigint(expr),
+        ))
     }
 
     pub(super) fn emit_i128_value_op_stmts(
@@ -327,15 +333,19 @@ impl<'a> JsCx<'a> {
         let limbs = match &op.kind {
             OpKind::Const(tree) => {
                 match i128_limbs::const_u128_from_tree(self.table, tree, result_ty) {
-                    Some(raw) => i128_limbs::literal_limbs(raw),
+                    Some(raw) => I128LimbsExpr::literal(raw),
                     None if matches!(tree, ConstTree::Unit)
                         && self.table.crosses_transparent_union(result_ty) =>
                     {
-                        i128_limbs::literal_limbs(0)
+                        I128LimbsExpr::zero()
                     }
                     None => {
                         let op_expr = self.op_expr(op, result)?;
-                        i128_limbs::unpack_bigint_stmts(self, &mut stmts, op_expr)
+                        I128LimbsExpr::unpack_bigint_stmts(
+                            self,
+                            &mut stmts,
+                            BigIntExpr::from_bigint(op_expr),
+                        )
                     }
                 }
             }
@@ -372,12 +382,12 @@ impl<'a> JsCx<'a> {
                     }
                 );
                 if is_union && active_field.is_some_and(|active| active != inner.field) {
-                    i128_limbs::literal_limbs(0)
+                    I128LimbsExpr::zero()
                 } else {
                     let idx = if is_union { 0 } else { inner.field as usize };
                     match fields.get(idx) {
                         Some(&field) => self.limbs_of_stmts(&mut stmts, field)?,
-                        None => i128_limbs::literal_limbs(0),
+                        None => I128LimbsExpr::zero(),
                     }
                 }
             }
@@ -397,7 +407,11 @@ impl<'a> JsCx<'a> {
             }
             _ => {
                 let op_expr = self.op_expr(op, result)?;
-                i128_limbs::unpack_bigint_stmts(self, &mut stmts, op_expr)
+                I128LimbsExpr::unpack_bigint_stmts(
+                    self,
+                    &mut stmts,
+                    BigIntExpr::from_bigint(op_expr),
+                )
             }
         };
         self.bind_i128_limbs_result(result, stmts, limbs)
@@ -407,23 +421,23 @@ impl<'a> JsCx<'a> {
         &mut self,
         result: ValueId,
         mut stmts: Vec<Stmt>,
-        limbs: [Expr; 4],
+        limbs: I128LimbsExpr,
     ) -> Res<Vec<Stmt>> {
         if self.is_inline(result) {
-            let [l0, l1, l2, l3] = limbs;
-            let limbs = [
+            let [l0, l1, l2, l3] = limbs.0;
+            let limbs = I128LimbsExpr::new([
                 materialize_inline_i128_lane(self, &mut stmts, l0),
                 materialize_inline_i128_lane(self, &mut stmts, l1),
                 materialize_inline_i128_lane(self, &mut stmts, l2),
                 materialize_inline_i128_lane(self, &mut stmts, l3),
-            ];
+            ]);
             self.bind_limbs(result, limbs);
             return Ok(stmts);
         }
         let Some(name) = self.name_of(result) else {
-            for lane in limbs {
-                if !i64_pair::is_trivial(&lane) {
-                    stmts.push(jsast::expr_stmt(lane));
+            for lane in limbs.0 {
+                if !lane.is_trivial() {
+                    stmts.push(jsast::expr_stmt(lane.into_expr()));
                 }
             }
             return Ok(stmts);
@@ -449,16 +463,17 @@ impl<'a> JsCx<'a> {
             return Ok(jsast::num(f64::from(k)));
         }
         if self.is_i64_pair_value(shift) {
-            return Ok(self.pair_of(shift)?.0);
+            return Ok(self.pair_of(shift)?.lo.into_expr());
         }
         if self.is_i128_limbs_value(shift) {
-            let [l0, l1, l2, l3] = self.limbs_of_stmts(stmts, shift)?;
+            let [l0, l1, l2, l3] = self.limbs_of_stmts(stmts, shift)?.0;
             for dead in [l1, l2, l3] {
-                if !jsast::is_droppable(&dead) {
-                    stmts.push(Stmt::ExprStmt(dead));
+                let e = dead.into_expr();
+                if !jsast::is_droppable(&e) {
+                    stmts.push(Stmt::ExprStmt(e));
                 }
             }
-            return Ok(l0);
+            return Ok(l0.into_expr());
         }
         let ty = self.ty_of(shift)?;
         let expr = self.expr_of(shift)?;
@@ -482,26 +497,6 @@ impl<'a> JsCx<'a> {
             }
         }
         None
-    }
-
-    pub(in super::super) fn ordering_variant_exprs(
-        &self,
-        ordering_ty: TypeId,
-    ) -> Option<[Expr; 3]> {
-        let variants = value::enum_variants(self.table, ordering_ty);
-        let variant = |wanted: &str| -> Option<Expr> {
-            let index = variants
-                .iter()
-                .position(|variant| value::variant_name(self.interns, variant) == wanted)?;
-            value::enum_value(
-                self.table,
-                self.interns,
-                ordering_ty,
-                index as u32,
-                Vec::new(),
-            )
-        };
-        Some([variant("Less")?, variant("Equal")?, variant("Greater")?])
     }
 
     /// Declines cleanly if a 128-bit limb expression was requested for a value that has no
@@ -562,11 +557,13 @@ fn should_materialize_inline_i128_lane(expr: &Expr) -> bool {
     !visitor.has_bigint && (visitor.nodes >= 16 || visitor.temps >= 4)
 }
 
-fn materialize_inline_i128_lane(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
-    if cx.opts.is_optimized() && should_materialize_inline_i128_lane(&expr) {
-        let (bind, ident) = cx.temp(expr);
-        stmts.push(bind);
-        ident
+fn materialize_inline_i128_lane(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    expr: Int32Expr,
+) -> Int32Expr {
+    if cx.opts.is_optimized() && should_materialize_inline_i128_lane(expr.as_expr()) {
+        expr.bind_temp(cx, stmts)
     } else {
         expr
     }

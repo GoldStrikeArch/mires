@@ -26,8 +26,7 @@ use crate::jir::semantic::{CallSemantic, ItemId, TypeId};
 use crate::jir::types::{AdtKind, FieldKey, FloatWidth, IntWidth, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::common::{host_marker_op, is_host_handle_like, is_plain_primitive_scalar};
 use super::eq_synth::{ensure_synth_interns, SynthIds};
@@ -1235,134 +1234,134 @@ pub(super) fn run_with_count(
                 break;
             }
 
-            let outcome = try_rewrite_func(
-                func,
-                &next_interns.types,
-                |candidate| {
-                    let n_blocks = candidate.blocks.len();
-                    for bi_raw in 0..n_blocks {
-                        let bi = RBlockId(bi_raw as u32);
-                        let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
-                        let inv_oi = old_ops.len();
-                        let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
+            let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+                let n_blocks = candidate.blocks.len();
+                for bi_raw in 0..n_blocks {
+                    let bi = RBlockId(bi_raw as u32);
+                    let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
+                    let inv_oi = old_ops.len();
+                    let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
 
-                        for (oi, op) in old_ops.into_iter().enumerate() {
-                            match prepared.get(&(bi, oi)) {
-                                Some(PreparedSite::New { val }) => {
-                                    new_ops.push(host_marker_op(
-                                        op.result,
-                                        op.origin,
-                                        ids.base.s_rawtojs,
-                                        ids.base.s_memo_synth,
-                                        vec![*val],
-                                        9,
-                                    ));
-                                }
-                                Some(PreparedSite::Val { cell }) => {
-                                    new_ops.push(host_marker_op(
-                                        op.result,
-                                        op.origin,
-                                        ids.base.s_rawfromjs,
-                                        ids.base.s_memo_synth,
-                                        vec![*cell],
-                                        10,
-                                    ));
-                                }
-                                Some(PreparedSite::Ref(prep)) => {
-                                    let (prefix, call_op) = build_box_ref_direct_call(
-                                        candidate,
-                                        &next_interns.types,
-                                        &ids,
-                                        prep,
-                                        op.result,
-                                        op.origin,
-                                    );
-                                    new_ops.extend(prefix);
-                                    new_ops.push(call_op);
-                                }
-                                None => new_ops.push(op),
+                    for (oi, op) in old_ops.into_iter().enumerate() {
+                        match prepared.get(&(bi, oi)) {
+                            Some(PreparedSite::New { val }) => {
+                                new_ops.push(host_marker_op(
+                                    op.result,
+                                    op.origin,
+                                    ids.base.s_rawtojs,
+                                    ids.base.s_memo_synth,
+                                    vec![*val],
+                                    9,
+                                ));
                             }
-                        }
-
-                        if let Some(site) = prepared.get(&(bi, inv_oi)) {
-                            match site {
-                                PreparedSite::New { val } => {
-                                    let RTerm::Invoke {
-                                        op: inv, normal, ..
-                                    } = std::mem::replace(
-                                        &mut candidate.blocks[bi].term,
-                                        RTerm::Unreachable,
-                                    )
-                                    else {
-                                        return None;
-                                    };
-                                    new_ops.push(host_marker_op(
-                                        inv.result,
-                                        inv.origin,
-                                        ids.base.s_rawtojs,
-                                        ids.base.s_memo_synth,
-                                        vec![*val],
-                                        9,
-                                    ));
-                                    candidate.blocks[bi].term = RTerm::Goto(normal);
-                                }
-                                PreparedSite::Val { cell } => {
-                                    let RTerm::Invoke {
-                                        op: inv, normal, ..
-                                    } = std::mem::replace(
-                                        &mut candidate.blocks[bi].term,
-                                        RTerm::Unreachable,
-                                    )
-                                    else {
-                                        return None;
-                                    };
-                                    new_ops.push(host_marker_op(
-                                        inv.result,
-                                        inv.origin,
-                                        ids.base.s_rawfromjs,
-                                        ids.base.s_memo_synth,
-                                        vec![*cell],
-                                        10,
-                                    ));
-                                    candidate.blocks[bi].term = RTerm::Goto(normal);
-                                }
-                                PreparedSite::Ref(prep) => {
-                                    let (res, origin) = candidate.blocks[bi]
-                                        .invoke_op()
-                                        .map(|inv| (inv.result, inv.origin))?;
-                                    let (prefix, call_op) = build_box_ref_direct_call(
-                                        candidate,
-                                        &next_interns.types,
-                                        &ids,
-                                        prep,
-                                        res,
-                                        origin,
-                                    );
-                                    new_ops.extend(prefix);
-                                    let next_inv = InvokeOp::try_from_op(call_op).ok()?;
-                                    if let RTerm::Invoke { op: inv, .. } =
-                                        &mut candidate.blocks[bi].term
-                                    {
-                                        **inv = next_inv;
-                                    } else {
-                                        return None;
-                                    }
-                                }
+                            Some(PreparedSite::Val { cell }) => {
+                                new_ops.push(host_marker_op(
+                                    op.result,
+                                    op.origin,
+                                    ids.base.s_rawfromjs,
+                                    ids.base.s_memo_synth,
+                                    vec![*cell],
+                                    10,
+                                ));
                             }
+                            Some(PreparedSite::Ref(prep)) => {
+                                let (prefix, call_op) = build_box_ref_direct_call(
+                                    candidate,
+                                    &next_interns.types,
+                                    &ids,
+                                    prep,
+                                    op.result,
+                                    op.origin,
+                                );
+                                new_ops.extend(prefix);
+                                new_ops.push(call_op);
+                            }
+                            None => new_ops.push(op),
                         }
-
-                        candidate.blocks[bi].plain_ops = new_ops;
                     }
-                    Some(())
-                },
-                |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-            );
+
+                    if let Some(site) = prepared.get(&(bi, inv_oi)) {
+                        match site {
+                            PreparedSite::New { val } => {
+                                let RTerm::Invoke {
+                                    op: inv, normal, ..
+                                } = std::mem::replace(
+                                    &mut candidate.blocks[bi].term,
+                                    RTerm::Unreachable,
+                                )
+                                else {
+                                    return None;
+                                };
+                                new_ops.push(host_marker_op(
+                                    inv.result,
+                                    inv.origin,
+                                    ids.base.s_rawtojs,
+                                    ids.base.s_memo_synth,
+                                    vec![*val],
+                                    9,
+                                ));
+                                candidate.blocks[bi].term = RTerm::Goto(normal);
+                            }
+                            PreparedSite::Val { cell } => {
+                                let RTerm::Invoke {
+                                    op: inv, normal, ..
+                                } = std::mem::replace(
+                                    &mut candidate.blocks[bi].term,
+                                    RTerm::Unreachable,
+                                )
+                                else {
+                                    return None;
+                                };
+                                new_ops.push(host_marker_op(
+                                    inv.result,
+                                    inv.origin,
+                                    ids.base.s_rawfromjs,
+                                    ids.base.s_memo_synth,
+                                    vec![*cell],
+                                    10,
+                                ));
+                                candidate.blocks[bi].term = RTerm::Goto(normal);
+                            }
+                            PreparedSite::Ref(prep) => {
+                                let (res, origin) = candidate.blocks[bi]
+                                    .invoke_op()
+                                    .map(|inv| (inv.result, inv.origin))?;
+                                let (prefix, call_op) = build_box_ref_direct_call(
+                                    candidate,
+                                    &next_interns.types,
+                                    &ids,
+                                    prep,
+                                    res,
+                                    origin,
+                                );
+                                new_ops.extend(prefix);
+                                let next_inv = InvokeOp::try_from_op(call_op).ok()?;
+                                if let RTerm::Invoke { op: inv, .. } =
+                                    &mut candidate.blocks[bi].term
+                                {
+                                    **inv = next_inv;
+                                } else {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+
+                    candidate.blocks[bi].plain_ops = new_ops;
+                }
+                Some((
+                    (),
+                    Evidence::StructuralOnly(
+                        "React HostBox scalar unboxing rewrite; structural SSA transformation",
+                    ),
+                ))
+            });
 
             match outcome {
                 TxOutcome::Committed { func: updated, .. } => {
                     staged.insert(fname.clone(), (updated, next_interns, extra_refs));
                 }
-                TxOutcome::Unchanged | TxOutcome::RolledBack(_) => {
+                TxOutcome::Unchanged | TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {
                     all_ok = false;
                     break;
                 }

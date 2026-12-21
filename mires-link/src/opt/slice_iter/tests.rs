@@ -2607,7 +2607,7 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
     let loops = run(&mut after, &tbl);
     assert_eq!(loops.len(), 1);
     let witnesses = vec![loops[0].to_witness()];
-    crate::opt::witness::check_all(&witnesses, &after, &tbl)
+    crate::opt::witness::check_anchored(&witnesses, &after, &tbl)
         .expect("SliceCursorLoop witness must verify before DCE");
     crate::opt::dce::run(&mut after, &tbl);
     after.verify(&tbl).expect("post verify");
@@ -2845,7 +2845,7 @@ fn scalarized_slice_any_parameterized_exit_lowers_and_rejects_tainted_exit_arg()
         "Iter::any loop with parameterized exit_target must lower to SMI cursor"
     );
     let witnesses = vec![loops[0].to_witness()];
-    crate::opt::witness::check_all(&witnesses, &after, &tbl)
+    crate::opt::witness::check_anchored(&witnesses, &after, &tbl)
         .expect("SliceCursorLoop witness verifies for parameterized exit");
     crate::opt::dce::run(&mut after, &tbl);
     after.verify(&tbl).expect("post verify");

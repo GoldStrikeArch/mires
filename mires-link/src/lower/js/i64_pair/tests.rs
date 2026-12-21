@@ -5,8 +5,9 @@ use mires_object::item::JsName;
 use mires_object::jir::types::TypeId;
 use mires_object::opts::Profile;
 
+use super::super::ptr::SlotParts;
+use super::super::value::OrderingExprs;
 use super::super::JsCx;
-use super::arith::add_pair_typed;
 use super::bitwise::{fold_bit_or_i32, fold_cond_i32, fold_shl, fold_shr_signed};
 use super::*;
 use mires_jir_ssa::repr::{FuncBuilder, RTerm};
@@ -74,22 +75,29 @@ fn typed_carriers_are_zero_cost_and_preserve_pair_bigint_round_trips() {
     assert_eq!(lit.lo.const_val(), Some(0xCAFE_BABEu32 as i32));
     assert_eq!(lit.hi.const_val(), Some(0xDEAD_BEEFu32 as i32));
 
-    let big_u = I64PairExpr::new(Int32Expr::ident("lo"), Int32Expr::ident("hi")).into_bigint(false);
-    let big_s = I64PairExpr::new(Int32Expr::ident("lo"), Int32Expr::ident("hi")).into_bigint(true);
+    let big_u = I64PairExpr::from_names("lo", "hi").into_bigint(false);
+    let big_s = I64PairExpr::from_names("lo", "hi").into_bigint(true);
     assert_eq!(
-        big_u.into_expr(),
-        pack_bigint(false, jsast::id("lo"), jsast::id("hi"))
+        jsast::expr_to_string(&big_u.into_expr()),
+        "BigInt(hi >>> 0) << 32n | BigInt(lo >>> 0)"
     );
     assert_eq!(
-        big_s.into_expr(),
-        pack_bigint(true, jsast::id("lo"), jsast::id("hi"))
+        jsast::expr_to_string(&big_s.into_expr()),
+        "BigInt(hi) << 32n | BigInt(lo >>> 0)"
     );
 
-    let unpacked = I64PairExpr::from_bigint_to_pair(BigIntExpr::from_bigint(jsast::id("b")));
-    assert_eq!(unpacked.into_pair(), unpack_bigint_exprs(jsast::id("b")));
+    let unpacked = BigIntExpr::from_bigint(jsast::id("b")).unpack_to_pair();
+    assert_eq!(
+        jsast::expr_to_string(unpacked.lo.as_expr()),
+        "Number(BigInt.asIntN(32, b)) | 0"
+    );
+    assert_eq!(
+        jsast::expr_to_string(unpacked.hi.as_expr()),
+        "Number(BigInt.asIntN(32, b >> 32n)) | 0"
+    );
 
     with_cx(|cx, stmts| {
-        let sum = add_pair_typed(
+        let sum = add_pair(
             cx,
             stmts,
             I64PairExpr::literal(0x0000_0001_FFFF_FFFF),
@@ -111,12 +119,7 @@ fn typed_carriers_are_zero_cost_and_preserve_pair_bigint_round_trips() {
 fn shl_shr_rotate_peepholes_fold_zero_lanes_and_one_u64_bitmask() {
     with_cx(|cx, stmts| {
         // 1u64 << f (byteset bitmask in TwoWaySearcher): no `0 <<` and no `1 >>> 1`
-        let (lo, hi) = shl_pair(
-            cx,
-            stmts,
-            (jsast::num(1.0), jsast::num(0.0)),
-            jsast::id("f"),
-        );
+        let (lo, hi) = shl_pair(cx, stmts, I64PairExpr::literal(1), jsast::id("f")).into_pair();
         let lo_s = jsast::expr_to_string(&lo);
         let hi_s = jsast::expr_to_string(&hi);
         assert!(
@@ -126,23 +129,13 @@ fn shl_shr_rotate_peepholes_fold_zero_lanes_and_one_u64_bitmask() {
         assert!(!hi_s.contains(">>> 1"), "{hi_s}");
 
         // (v, 0) << 8: no `0 << 8 |`
-        let (lo8, hi8) = shl_pair(
-            cx,
-            stmts,
-            (jsast::id("v"), jsast::num(0.0)),
-            jsast::num(8.0),
-        );
+        let v0 = || I64PairExpr::new(Int32Expr::ident("v"), Int32Expr::zero());
+        let (lo8, hi8) = shl_pair(cx, stmts, v0(), jsast::num(8.0)).into_pair();
         assert_eq!(jsast::expr_to_string(&lo8), "v << 8");
         assert_eq!(jsast::expr_to_string(&hi8), "v >>> 24");
 
         // (v, 0) >>> k (unsigned dynamic shift): folds hi to 0 and keeps | 0 on lo
-        let (rlo, rhi) = shr_pair(
-            cx,
-            stmts,
-            false,
-            (jsast::id("v"), jsast::num(0.0)),
-            jsast::id("k"),
-        );
+        let (rlo, rhi) = shr_pair(cx, stmts, false, v0(), jsast::id("k")).into_pair();
         let rlo_s = jsast::expr_to_string(&rlo);
         assert!(!rlo_s.contains("0 <<"), "{rlo_s}");
         assert!(
@@ -152,13 +145,7 @@ fn shl_shr_rotate_peepholes_fold_zero_lanes_and_one_u64_bitmask() {
         assert_eq!(jsast::expr_to_string(&rhi), "0");
 
         // rotate_left((v, 0), 8): folds zero lane terms away
-        let (rot_lo, rot_hi) = rotate_pair(
-            cx,
-            stmts,
-            true,
-            (jsast::id("v"), jsast::num(0.0)),
-            jsast::num(8.0),
-        );
+        let (rot_lo, rot_hi) = rotate_pair(cx, stmts, true, v0(), jsast::num(8.0)).into_pair();
         assert_eq!(jsast::expr_to_string(&rot_lo), "v << 8");
         assert_eq!(jsast::expr_to_string(&rot_hi), "v >>> 24");
     });
@@ -178,43 +165,25 @@ fn peepholes_preserve_impure_call_operands() {
 
     // 0u64 << call(), 0u64 >> call(), 0i64 >> call(), rotate_pair(0, call())
     with_cx(|cx, stmts| {
-        let (lo, hi) = shl_pair(cx, stmts, (jsast::num(0.0), jsast::num(0.0)), bump(1.0));
+        let (lo, hi) = shl_pair(cx, stmts, I64PairExpr::zero(), bump(1.0)).into_pair();
         assert_eq!(jsast::expr_to_string(&lo), "0");
         assert_eq!(jsast::expr_to_string(&hi), "0");
         assert!(stmts_contain(stmts, "bump(1)"), "{stmts:?}");
     });
     with_cx(|cx, stmts| {
-        let (lo, hi) = shr_pair(
-            cx,
-            stmts,
-            false,
-            (jsast::num(0.0), jsast::num(0.0)),
-            bump(2.0),
-        );
+        let (lo, hi) = shr_pair(cx, stmts, false, I64PairExpr::zero(), bump(2.0)).into_pair();
         assert_eq!(jsast::expr_to_string(&lo), "0");
         assert_eq!(jsast::expr_to_string(&hi), "0");
         assert!(stmts_contain(stmts, "bump(2)"), "{stmts:?}");
     });
     with_cx(|cx, stmts| {
-        let (lo, hi) = shr_pair(
-            cx,
-            stmts,
-            true,
-            (jsast::num(0.0), jsast::num(0.0)),
-            bump(3.0),
-        );
+        let (lo, hi) = shr_pair(cx, stmts, true, I64PairExpr::zero(), bump(3.0)).into_pair();
         assert_eq!(jsast::expr_to_string(&lo), "0");
         assert_eq!(jsast::expr_to_string(&hi), "0");
         assert!(stmts_contain(stmts, "bump(3)"), "{stmts:?}");
     });
     with_cx(|cx, stmts| {
-        let (lo, hi) = rotate_pair(
-            cx,
-            stmts,
-            true,
-            (jsast::num(0.0), jsast::num(0.0)),
-            bump(4.0),
-        );
+        let (lo, hi) = rotate_pair(cx, stmts, true, I64PairExpr::zero(), bump(4.0)).into_pair();
         assert_eq!(jsast::expr_to_string(&lo), "0");
         assert_eq!(jsast::expr_to_string(&hi), "0");
         assert!(stmts_contain(stmts, "bump(4)"), "{stmts:?}");
@@ -222,14 +191,33 @@ fn peepholes_preserve_impure_call_operands() {
 
     // Constant shifts dropping one lane (`k >= 32`) & `0u64 * call()`
     with_cx(|cx, stmts| {
-        let (lo, hi) = shl_pair(cx, stmts, (bump(5.0), bump(6.0)), jsast::num(32.0));
+        let (lo, hi) = shl_pair(
+            cx,
+            stmts,
+            I64PairExpr::new(
+                Int32Expr::from_i32(bump(5.0)),
+                Int32Expr::from_i32(bump(6.0)),
+            ),
+            jsast::num(32.0),
+        )
+        .into_pair();
         assert!(stmts_contain(stmts, "bump(5)"), "{stmts:?}");
         assert!(stmts_contain(stmts, "bump(6)"), "{stmts:?}");
         assert_eq!(jsast::expr_to_string(&lo), "0");
         assert!(!jsast::expr_to_string(&hi).is_empty());
     });
     with_cx(|cx, stmts| {
-        let (lo, hi) = shr_pair(cx, stmts, false, (bump(7.0), bump(8.0)), jsast::num(40.0));
+        let (lo, hi) = shr_pair(
+            cx,
+            stmts,
+            false,
+            I64PairExpr::new(
+                Int32Expr::from_i32(bump(7.0)),
+                Int32Expr::from_i32(bump(8.0)),
+            ),
+            jsast::num(40.0),
+        )
+        .into_pair();
         assert!(stmts_contain(stmts, "bump(7)"), "{stmts:?}");
         assert!(stmts_contain(stmts, "bump(8)"), "{stmts:?}");
         assert_eq!(jsast::expr_to_string(&hi), "0");
@@ -239,9 +227,14 @@ fn peepholes_preserve_impure_call_operands() {
         let (lo, hi) = mul_pair(
             cx,
             stmts,
-            (jsast::num(0.0), jsast::num(0.0)),
-            (bump(9.0), bump(10.0)),
-        );
+            I64PairExpr::zero(),
+            I64PairExpr::new(
+                Int32Expr::from_i32(bump(9.0)),
+                Int32Expr::from_i32(bump(10.0)),
+            ),
+        )
+        .settle(cx, stmts)
+        .into_pair();
         assert_eq!(jsast::expr_to_string(&lo), "0");
         assert_eq!(jsast::expr_to_string(&hi), "0");
         assert!(stmts_contain(stmts, "bump(9)"), "{stmts:?}");
@@ -271,16 +264,24 @@ fn peepholes_preserve_impure_call_operands() {
     );
     let (and_lo, and_hi) = bitwise_pair(
         JsBinOp::BitAnd,
-        (jsast::num(0.0), jsast::num(0.0)),
-        (bump(15.0), bump(16.0)),
-    );
+        I64PairExpr::zero(),
+        I64PairExpr::new(
+            Int32Expr::from_i32(bump(15.0)),
+            Int32Expr::from_i32(bump(16.0)),
+        ),
+    )
+    .into_pair();
     assert!(jsast::expr_to_string(&and_lo).contains("bump(15)"));
     assert!(jsast::expr_to_string(&and_hi).contains("bump(16)"));
     let (or_lo, or_hi) = bitwise_pair(
         JsBinOp::BitOr,
-        (jsast::num(-1.0), jsast::num(-1.0)),
-        (bump(17.0), bump(18.0)),
-    );
+        I64PairExpr::new(Int32Expr::lit(-1), Int32Expr::lit(-1)),
+        I64PairExpr::new(
+            Int32Expr::from_i32(bump(17.0)),
+            Int32Expr::from_i32(bump(18.0)),
+        ),
+    )
+    .into_pair();
     assert!(jsast::expr_to_string(&or_lo).contains("bump(17)"));
     assert!(jsast::expr_to_string(&or_hi).contains("bump(18)"));
 }
@@ -294,9 +295,11 @@ fn div_rem_pair_folds_constants_and_pow2_and_dispatches_specialized_helpers() {
             stmts,
             true,
             false,
-            literal_pair((-100i64) as u64 as u128),
-            literal_pair(7u128),
-        );
+            I64PairExpr::literal((-100i64) as u64 as u128),
+            I64PairExpr::literal(7u128),
+        )
+        .settle(cx, stmts)
+        .into_pair();
         assert_eq!(const_i32(&lo), Some(-14));
         assert_eq!(const_i32(&hi), Some(-1));
 
@@ -306,9 +309,11 @@ fn div_rem_pair_folds_constants_and_pow2_and_dispatches_specialized_helpers() {
             stmts,
             false,
             false,
-            (jsast::id("al"), jsast::id("ah")),
-            literal_pair(16u128),
-        );
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::literal(16u128),
+        )
+        .settle(cx, stmts)
+        .into_pair();
         assert!(!jsast::expr_to_string(&qlo).contains("$__mires_i64_"));
         assert_eq!(jsast::expr_to_string(&qhi), "ah >>> 4");
 
@@ -317,22 +322,25 @@ fn div_rem_pair_folds_constants_and_pow2_and_dispatches_specialized_helpers() {
             stmts,
             false,
             true,
-            (jsast::id("al"), jsast::id("ah")),
-            literal_pair(16u128),
-        );
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::literal(16u128),
+        )
+        .settle(cx, stmts)
+        .into_pair();
         assert_eq!(jsast::expr_to_string(&rlo), "al & 15");
         assert_eq!(jsast::expr_to_string(&rhi), "0");
 
         // Dynamic divisor dispatches to monomorphic 4-arg helpers
         stmts.clear();
-        let _ = div_rem_pair(
+        div_rem_pair(
             cx,
             stmts,
             true,
             false,
-            (jsast::id("al"), jsast::id("ah")),
-            (jsast::id("bl"), jsast::id("bh")),
-        );
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        )
+        .discard(stmts);
         let s0 = jsast::stmt_to_string(&stmts[0]);
         assert!(
             s0.contains("$__mires_i64_sdiv(al, ah, bl, bh)"),
@@ -340,14 +348,15 @@ fn div_rem_pair_folds_constants_and_pow2_and_dispatches_specialized_helpers() {
         );
 
         stmts.clear();
-        let _ = div_rem_pair(
+        div_rem_pair(
             cx,
             stmts,
             false,
             true,
-            (jsast::id("al"), jsast::id("ah")),
-            (jsast::id("bl"), jsast::id("bh")),
-        );
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        )
+        .discard(stmts);
         let s1 = jsast::stmt_to_string(&stmts[0]);
         assert!(
             s1.contains("$__mires_i64_urem(al, ah, bl, bh)"),
@@ -583,9 +592,11 @@ fn inline_mul_pair_is_spill_free_and_bit_exact_in_node() {
         let (lo, hi) = mul_pair(
             cx,
             stmts,
-            (jsast::id("al"), jsast::id("ah")),
-            (jsast::id("bl"), jsast::id("bh")),
-        );
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        )
+        .settle(cx, stmts)
+        .into_pair();
         let mut body = vec![jsast::lets(
             cx.temps().into_iter().map(|t| (t, None)).collect(),
         )];
@@ -601,9 +612,11 @@ fn inline_mul_pair_is_spill_free_and_bit_exact_in_node() {
         let (lo2, hi2) = mul_pair(
             cx,
             stmts,
-            (jsast::id("al"), jsast::num(0.0)),
-            (jsast::id("bl"), jsast::num(0.0)),
-        );
+            I64PairExpr::new(Int32Expr::ident("al"), Int32Expr::zero()),
+            I64PairExpr::new(Int32Expr::ident("bl"), Int32Expr::zero()),
+        )
+        .settle(cx, stmts)
+        .into_pair();
         let mut body2 = vec![jsast::lets(
             cx.temps().into_iter().map(|t| (t, None)).collect(),
         )];
@@ -733,9 +746,11 @@ fn small_const_div_rem_pair_is_bit_exact_in_node() {
                 stmts,
                 false,
                 is_rem,
-                (jsast::id("al"), jsast::id("ah")),
-                literal_pair(v),
-            );
+                I64PairExpr::from_names("al", "ah"),
+                I64PairExpr::literal(v),
+            )
+            .settle(cx, stmts)
+            .into_pair();
             let mut body = vec![jsast::lets(
                 cx.temps().into_iter().map(|t| (t, None)).collect(),
             )];
@@ -4300,7 +4315,7 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
             let pname = cx.name_of(p).expect("param name").to_owned();
             if cx.is_i64_pair_value(p) {
                 let (lo, hi) = pair_names(&pname);
-                cx.bind_pair(p, jsast::id(lo.clone()), jsast::id(hi.clone()));
+                cx.bind_pair(p, I64PairExpr::from_names(lo.clone(), hi.clone()));
                 unpacked_i64_params.push((pname.clone(), lo, hi));
             }
             param_names.insert(pname.clone());
@@ -4312,7 +4327,9 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
         let mut decls: Vec<(String, Option<Expr>)> = Vec::new();
         let mut declared = std::collections::HashSet::new();
         for (canonical, lo, hi) in unpacked_i64_params {
-            let (lo_e, hi_e) = unpack_bigint_exprs(jsast::id(canonical));
+            let (lo_e, hi_e) = BigIntExpr::from_bigint(jsast::id(canonical))
+                .unpack_to_pair()
+                .into_pair();
             body.insert(0, jsast::assign_stmt(jsast::AssignTarget::ident(&hi), hi_e));
             body.insert(0, jsast::assign_stmt(jsast::AssignTarget::ident(&lo), lo_e));
             for lane in [lo, hi] {
@@ -4968,7 +4985,7 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
                 .resize(p1.0 as usize + 1, false);
         }
         cx.env.i64_analysis.bigint_native[p0] = false;
-        cx.bind_pair(p0, jsast::id("p0_lo"), jsast::id("p0_hi"));
+        cx.bind_pair(p0, I64PairExpr::from_names("p0_lo", "p0_hi"));
         // Make p1 exercise the BigInt fallback path when an operand is bigint_native.
         cx.env.i64_analysis.bigint_native[p1] = true;
         cx.bind_expr(p1, jsast::id("p1_big"));
@@ -7867,4 +7884,131 @@ for (const v of [0, 1, 0x7fffffff, -0x80000000, -1]) {{
         );
         run_node("i64_pair_into_bigint_zero_hi_and_zero_lo", &script);
     }
+}
+
+#[test]
+fn volatile_fresh_pair_fresh_overflow_and_divrem_settle_safely() {
+    with_cx(|cx, stmts| {
+        // 1. Settled FreshPair emits zero statements on `settle`.
+        let settled = FreshPair::settled(I64PairExpr::from_names("a_lo", "a_hi"));
+        let before = stmts.len();
+        let durable = settled.settle(cx, stmts);
+        assert_eq!(stmts.len(), before);
+        assert_eq!(durable, I64PairExpr::from_names("a_lo", "a_hi"));
+
+        // 2. VolatileHi (`div_rem_pair` on dynamic divisor) captures `$__mires_i64_hi` on
+        //    `settle`, or writes directly to `dst$hi = $__mires_i64_hi` on `assign_to` with no
+        //    extra temp.
+        stmts.clear();
+        let fresh_div = div_rem_pair(
+            cx,
+            stmts,
+            false,
+            false,
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        );
+        assert!(matches!(fresh_div, FreshPair::VolatileHi { .. }));
+        let settled_div = fresh_div.settle(cx, stmts);
+        let settle_js = jsast::program_to_string(stmts);
+        assert!(
+            settle_js.contains(HELPER_HI),
+            "settling VolatileHi must capture {HELPER_HI} into a temp:\n{settle_js}"
+        );
+        assert_ne!(jsast::expr_to_string(settled_div.hi.as_expr()), HELPER_HI);
+
+        stmts.clear();
+        let fresh_assign = div_rem_pair(
+            cx,
+            stmts,
+            true,
+            true,
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        );
+        fresh_assign.assign_to(cx, stmts, "dst$lo", "dst$hi");
+        let assign_js = jsast::program_to_string(stmts);
+        assert!(
+            assign_js.contains(&format!("dst$hi = {HELPER_HI};")),
+            "assign_to must read {HELPER_HI} directly without an intermediate temp:\n{assign_js}"
+        );
+
+        // 3. `div_rem_both_pair` returns `DivRemPairs { quot: VolatileHi, rem: VolatileBoth }`.
+        stmts.clear();
+        let DivRemPairs { quot, rem } = div_rem_both_pair(
+            cx,
+            stmts,
+            false,
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        );
+        assert!(matches!(quot, FreshPair::VolatileHi { .. }));
+        assert!(matches!(rem, FreshPair::VolatileBoth { .. }));
+        let q = quot.settle(cx, stmts);
+        let r = rem.settle(cx, stmts);
+        assert_ne!(jsast::expr_to_string(q.hi.as_expr()), HELPER_HI);
+        assert_ne!(jsast::expr_to_string(r.lo.as_expr()), HELPER_RL);
+        assert_ne!(jsast::expr_to_string(r.hi.as_expr()), HELPER_RH);
+
+        // 4. `FreshOverflow` + `FreshBool`: AddWithOverflow is settled; MulWithOverflow is
+        //    volatile on both `hi` and `ovf`.
+        stmts.clear();
+        let add_ovf: FreshOverflow = with_overflow_pair(
+            cx,
+            stmts,
+            mires_object::jir::semantic::BinaryOp::AddWithOverflow,
+            false,
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        );
+        assert!(matches!(add_ovf.pair, FreshPair::Settled(_)));
+        assert!(matches!(add_ovf.ovf, FreshBool::Settled(_)));
+        let _ = add_ovf.settle(cx, stmts);
+
+        stmts.clear();
+        let mul_ovf: FreshOverflow = with_overflow_pair(
+            cx,
+            stmts,
+            mires_object::jir::semantic::BinaryOp::MulWithOverflow,
+            true,
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+        );
+        assert!(matches!(mul_ovf.pair, FreshPair::VolatileHi { .. }));
+        assert!(matches!(mul_ovf.ovf, FreshBool::Volatile(_)));
+        let (mul_pair_res, mul_flag) = mul_ovf.settle(cx, stmts);
+        assert_ne!(jsast::expr_to_string(mul_pair_res.hi.as_expr()), HELPER_HI);
+        assert_ne!(jsast::expr_to_string(&mul_flag), HELPER_OVF);
+
+        // 5. Direct `Volatile<Int32Expr>` / `Volatile<Expr>` round-trip & `snapshot_if_mentions`.
+        stmts.clear();
+        let v_hi: Volatile<Int32Expr> = Volatile::new(Int32Expr::ident(HELPER_HI));
+        let s_hi = v_hi.settle(cx, stmts);
+        assert_ne!(jsast::expr_to_string(s_hi.as_expr()), HELPER_HI);
+        let v_ovf: Volatile<Expr> = Volatile::new(jsast::id(HELPER_OVF));
+        let s_ovf = v_ovf.settle(cx, stmts);
+        assert_ne!(jsast::expr_to_string(&s_ovf), HELPER_OVF);
+
+        stmts.clear();
+        let mut aliased = FreshPair::settled(I64PairExpr::from_names("x$lo", "x$hi"));
+        aliased.snapshot_if_mentions(cx, stmts, &["x$lo"]);
+        let aliased_settled = aliased.settle(cx, stmts);
+        assert_ne!(jsast::expr_to_string(aliased_settled.lo.as_expr()), "x$lo");
+        assert_eq!(jsast::expr_to_string(aliased_settled.hi.as_expr()), "x$hi");
+
+        // 6. Named domain structs: `OrderingExprs` and `SlotParts`.
+        stmts.clear();
+        let ord = three_way_ordering(
+            cx,
+            stmts,
+            true,
+            I64PairExpr::from_names("al", "ah"),
+            I64PairExpr::from_names("bl", "bh"),
+            OrderingExprs::signs(),
+        );
+        assert!(jsast::expr_to_string(&ord).contains("-1"));
+        let slot = SlotParts::new(jsast::id("buf"), jsast::id("off"));
+        assert_eq!(jsast::expr_to_string(&slot.buf), "buf");
+        assert_eq!(jsast::expr_to_string(&slot.off), "off");
+    });
 }

@@ -28,12 +28,10 @@ use crate::analysis::type_escape::{
     audit_post_ssa_boundaries, lookup_desc, peel_global, transparent_step, InternsKey,
     PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
 };
+use crate::analysis::vocab::Signedness;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
-
-/// Whole-program toggle enabling homogeneous-byte POD struct flattening.
-pub(crate) const POD_FLAT_LOWERING_READY: bool = true;
 
 const MAX_POD_FLAT_BYTES: u64 = 65_536;
 const MIN_POD_FLAT_ROOT_BYTES: u64 = 2;
@@ -42,7 +40,7 @@ const PROFITABLE_MIN_DEPTH: u8 = 2;
 
 fn pod_flat_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("MIRES_POD_FLAT_DEBUG").is_some())
+    *DEBUG.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::PodFlatDebug))
 }
 
 /// Homogeneous 1-byte scalar element type backing a [`PodFlatLayout`].
@@ -53,8 +51,22 @@ pub enum PodFlatElem {
 }
 
 impl PodFlatElem {
+    pub const fn from_signedness(signedness: Signedness) -> Self {
+        match signedness {
+            Signedness::Signed => Self::I8,
+            Signedness::Unsigned => Self::U8,
+        }
+    }
+
+    pub const fn signedness(self) -> Signedness {
+        match self {
+            Self::I8 => Signedness::Signed,
+            Self::U8 => Signedness::Unsigned,
+        }
+    }
+
     pub const fn signed(self) -> bool {
-        matches!(self, Self::I8)
+        self.signedness().is_signed()
     }
 
     pub const fn ta_ctor(self) -> &'static str {
@@ -759,11 +771,7 @@ fn build_structural_layout<'a>(
                 if fsize != 1 {
                     return None;
                 }
-                let e = if *signed {
-                    PodFlatElem::I8
-                } else {
-                    PodFlatElem::U8
-                };
+                let e = PodFlatElem::from_signedness(Signedness::from_bool(*signed));
                 (
                     e,
                     PodFlatFieldKind::ByteLeaf {
@@ -784,11 +792,7 @@ fn build_structural_layout<'a>(
                 else {
                     return None;
                 };
-                let e = if signed {
-                    PodFlatElem::I8
-                } else {
-                    PodFlatElem::U8
-                };
+                let e = PodFlatElem::from_signedness(Signedness::from_bool(signed));
                 (
                     e,
                     PodFlatFieldKind::SubBytes {

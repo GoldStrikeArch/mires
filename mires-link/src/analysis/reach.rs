@@ -84,11 +84,12 @@ impl InterceptedOpPolicy {
         }
     }
 
-    /// Returns a copy with `typed_heap` (and `rc_alloc_slice`) set to `enabled` (leaving
-    /// `skip_fast_str_hooks` untouched).
+    /// Returns a copy with `typed_heap` and `rc_alloc_slice` set to `enabled`, keeping
+    /// `skip_fast_str_hooks` consistent (`enabled && !self.fat_str`, matching [`Self::from_heap`]).
     pub(crate) const fn with_typed_heap(mut self, enabled: bool) -> Self {
         self.typed_heap = enabled;
         self.rc_alloc_slice = enabled;
+        self.skip_fast_str_hooks = enabled && !self.fat_str;
         self
     }
 
@@ -697,12 +698,16 @@ mod tests {
         }
         .is_intercepted_call_site(StandardOperation::BstrEq));
 
-        // Pre-heap reachability with typed-heap hooks excluded skips float parsers and typed-heap
-        // hooks, but never fast-str hooks.
+        // Enabling `typed_heap` on baseline keeps `skip_fast_str_hooks` consistent with
+        // `from_heap` (`typed_heap && !fat_str`); explicit overrides use `with_skip_fast_str_hooks`.
         let pre_heap_typed = base.with_typed_heap(true);
         assert!(pre_heap_typed.skips_hook_in_reachability(StandardOperation::F32FromStr));
         assert!(pre_heap_typed.skips_hook_in_reachability(StandardOperation::TypedAlloc));
-        assert!(!pre_heap_typed.skips_hook_in_reachability(StandardOperation::BstrEq));
+        assert!(pre_heap_typed.skips_hook_in_reachability(StandardOperation::BstrEq));
+        assert!(!pre_heap_typed.is_dead_hook_item(StandardOperation::BstrEq));
+        assert!(!pre_heap_typed
+            .with_skip_fast_str_hooks(false)
+            .skips_hook_in_reachability(StandardOperation::BstrEq));
 
         // Fat-slice replacements keep their symbols live even when reachability
         // skips expansion of the original bodies.
@@ -805,5 +810,47 @@ mod tests {
                 "fmt mismatch for {op:?}"
             );
         }
+    }
+
+    #[test]
+    fn with_typed_heap_keeps_skip_fast_str_hooks_consistent() {
+        let base = InterceptedOpPolicy::baseline();
+        let enabled_bstr = base.with_typed_heap(true);
+        assert!(enabled_bstr.typed_heap);
+        assert!(enabled_bstr.rc_alloc_slice);
+        assert!(enabled_bstr.skip_fast_str_hooks);
+        assert!(enabled_bstr.skips_hook_in_reachability(StandardOperation::BstrEq));
+
+        let enabled_fat = InterceptedOpPolicy {
+            fat_str: true,
+            ..base
+        }
+        .with_typed_heap(true);
+        assert!(enabled_fat.typed_heap);
+        assert!(enabled_fat.rc_alloc_slice);
+        assert!(!enabled_fat.skip_fast_str_hooks);
+        assert!(!enabled_fat.skips_hook_in_reachability(StandardOperation::BstrEq));
+
+        let heap = HeapPlan {
+            typed_heap_enabled: true,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        let disabled_from_bstr =
+            InterceptedOpPolicy::from_heap(&heap, false).with_typed_heap(false);
+        assert!(!disabled_from_bstr.typed_heap);
+        assert!(!disabled_from_bstr.rc_alloc_slice);
+        assert!(!disabled_from_bstr.skip_fast_str_hooks);
+        assert!(!disabled_from_bstr.skips_hook_in_reachability(StandardOperation::BstrEq));
+        assert!(!disabled_from_bstr.skips_hook_in_reachability(StandardOperation::TypedAlloc));
+
+        let disabled_from_override = InterceptedOpPolicy::from_heap(&heap, true)
+            .with_skip_fast_str_hooks(true)
+            .with_typed_heap(false);
+        assert!(!disabled_from_override.typed_heap);
+        assert!(!disabled_from_override.rc_alloc_slice);
+        assert!(!disabled_from_override.skip_fast_str_hooks);
+        assert!(!disabled_from_override.skips_hook_in_reachability(StandardOperation::BstrEq));
     }
 }

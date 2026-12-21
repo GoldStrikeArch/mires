@@ -10,6 +10,8 @@ use structurizer::{CaseId, Label, Region, Scrut, SelId, SwitchArm, Test, TmpId};
 
 use crate::lower::plan::{self, BlockPayload, RScrut};
 
+use super::super::i128_limbs::I128LimbsExpr;
+use super::super::i64_pair::I64PairExpr;
 use super::super::value;
 use super::super::{decline, shim_call, JsCx, Res};
 use super::{
@@ -21,7 +23,7 @@ impl Emitter<'_, '_> {
     fn scrutinee_i64_pair(
         &mut self,
         scrut: &Scrut<RScrut>,
-    ) -> Res<Option<((Expr, Expr), ScrutRepr)>> {
+    ) -> Res<Option<(I64PairExpr, ScrutRepr)>> {
         if !self.cx.has_i64_values {
             return Ok(None);
         }
@@ -41,7 +43,7 @@ impl Emitter<'_, '_> {
             }
             Scrut::Tmp(tmp) => {
                 let (lo, hi) = super::super::i64_pair::pair_names(&tmp_name(*tmp));
-                (jsast::id(lo), jsast::id(hi))
+                I64PairExpr::from_names(lo, hi)
             }
             Scrut::Payload(RScrut::Invoke(_)) => return Ok(None),
         };
@@ -51,7 +53,7 @@ impl Emitter<'_, '_> {
     fn test_i64_pair(
         &mut self,
         setup: &mut Vec<Stmt>,
-        pair: (Expr, Expr),
+        pair: I64PairExpr,
         scrut: ScrutRepr,
         test: Test,
         negated: bool,
@@ -59,11 +61,11 @@ impl Emitter<'_, '_> {
         let table = self.cx.table;
         let ty = scrut.ty();
         let signed = super::super::i64_pair::i64_signedness(table, ty).unwrap_or(false);
-        let (al, ah) = super::super::i64_pair::materialize_pair(self.cx, setup, pair);
-        let lit =
-            |encoded: u128| super::super::i64_pair::literal_pair(plan::decode(table, ty, encoded));
+        let pair = pair.materialize(self.cx, setup);
+        let lit = |encoded: u128| I64PairExpr::literal(plan::decode(table, ty, encoded));
         match test {
             Test::IsTrue => {
+                let (al, ah) = pair.into_pair();
                 let nz = jsast::binary(
                     BinOp::StrictNe,
                     jsast::binary(BinOp::BitOr, al, ah),
@@ -77,15 +79,15 @@ impl Emitter<'_, '_> {
             }
             Test::Eq(v) => {
                 let op = if negated { BinaryOp::Ne } else { BinaryOp::Eq };
-                super::super::i64_pair::cmp_pair(self.cx, setup, op, signed, (al, ah), lit(v))
+                super::super::i64_pair::cmp_pair(self.cx, setup, op, signed, pair, lit(v))
             }
             Test::Lt(v) => {
                 let op = if negated { BinaryOp::Le } else { BinaryOp::Gt };
-                super::super::i64_pair::cmp_pair(self.cx, setup, op, signed, (al, ah), lit(v))
+                super::super::i64_pair::cmp_pair(self.cx, setup, op, signed, pair, lit(v))
             }
             Test::Le(v) => {
                 let op = if negated { BinaryOp::Lt } else { BinaryOp::Ge };
-                super::super::i64_pair::cmp_pair(self.cx, setup, op, signed, (al, ah), lit(v))
+                super::super::i64_pair::cmp_pair(self.cx, setup, op, signed, pair, lit(v))
             }
             Test::InRange(range) => {
                 let lo_pair = lit(range.lo());
@@ -96,7 +98,7 @@ impl Emitter<'_, '_> {
                         setup,
                         BinaryOp::Lt,
                         signed,
-                        (al.clone(), ah.clone()),
+                        pair.clone(),
                         lo_pair,
                     );
                     let above = super::super::i64_pair::cmp_pair(
@@ -104,7 +106,7 @@ impl Emitter<'_, '_> {
                         setup,
                         BinaryOp::Gt,
                         signed,
-                        (al, ah),
+                        pair,
                         hi_pair,
                     );
                     jsast::binary(BinOp::Or, below, above)
@@ -114,7 +116,7 @@ impl Emitter<'_, '_> {
                         setup,
                         BinaryOp::Ge,
                         signed,
-                        (al.clone(), ah.clone()),
+                        pair.clone(),
                         lo_pair,
                     );
                     let below = super::super::i64_pair::cmp_pair(
@@ -122,7 +124,7 @@ impl Emitter<'_, '_> {
                         setup,
                         BinaryOp::Le,
                         signed,
-                        (al, ah),
+                        pair,
                         hi_pair,
                     );
                     jsast::binary(BinOp::And, above, below)
@@ -134,7 +136,7 @@ impl Emitter<'_, '_> {
     fn scrutinee_i128_limbs(
         &mut self,
         scrut: &Scrut<RScrut>,
-    ) -> Res<Option<([Expr; 4], ScrutRepr)>> {
+    ) -> Res<Option<(I128LimbsExpr, ScrutRepr)>> {
         if !self.cx.has_i128_limbs {
             return Ok(None);
         }
@@ -153,8 +155,7 @@ impl Emitter<'_, '_> {
                 self.cx.limbs_of(*value)?
             }
             Scrut::Tmp(tmp) => {
-                let [l0, l1, l2, l3] = super::super::i128_limbs::limb_names(&tmp_name(*tmp));
-                [jsast::id(l0), jsast::id(l1), jsast::id(l2), jsast::id(l3)]
+                I128LimbsExpr::from_names(super::super::i128_limbs::limb_names(&tmp_name(*tmp)))
             }
             Scrut::Payload(RScrut::Invoke(_)) => return Ok(None),
         };
@@ -164,7 +165,7 @@ impl Emitter<'_, '_> {
     fn test_i128_limbs(
         &mut self,
         setup: &mut Vec<Stmt>,
-        limbs: [Expr; 4],
+        limbs: I128LimbsExpr,
         scrut: ScrutRepr,
         test: Test,
         negated: bool,
@@ -172,10 +173,8 @@ impl Emitter<'_, '_> {
         let table = self.cx.table;
         let ty = scrut.ty();
         let signed = super::super::i128_limbs::i128_signedness(table, ty).unwrap_or(false);
-        let limbs = super::super::i128_limbs::materialize_limbs(self.cx, setup, limbs);
-        let lit = |encoded: u128| {
-            super::super::i128_limbs::literal_limbs(plan::decode(table, ty, encoded))
-        };
+        let limbs = limbs.materialize(self.cx, setup);
+        let lit = |encoded: u128| I128LimbsExpr::literal(plan::decode(table, ty, encoded));
         match test {
             Test::IsTrue => {
                 let op = if negated { BinaryOp::Eq } else { BinaryOp::Ne };
@@ -185,7 +184,7 @@ impl Emitter<'_, '_> {
                     op,
                     false,
                     limbs,
-                    super::super::i128_limbs::literal_limbs(0),
+                    I128LimbsExpr::zero(),
                 )
             }
             Test::Eq(v) => {
@@ -272,12 +271,11 @@ impl Emitter<'_, '_> {
                     out.push(jsast::if_else(cond, then_, else_));
                 }
                 (true, true) if inline => {
-                    let (lo, hi) = pair;
-                    if !super::super::i64_pair::is_trivial(&lo) {
-                        out.push(jsast::expr_stmt(lo));
+                    if !pair.lo.is_trivial() {
+                        out.push(jsast::expr_stmt(pair.lo.into_expr()));
                     }
-                    if !super::super::i64_pair::is_trivial(&hi) {
-                        out.push(jsast::expr_stmt(hi));
+                    if !pair.hi.is_trivial() {
+                        out.push(jsast::expr_stmt(pair.hi.into_expr()));
                     }
                 }
                 (true, true) => {}
@@ -305,9 +303,9 @@ impl Emitter<'_, '_> {
                     out.push(jsast::if_else(cond, then_, else_));
                 }
                 (true, true) if inline => {
-                    for lane in limbs {
-                        if !super::super::i64_pair::is_trivial(&lane) {
-                            out.push(jsast::expr_stmt(lane));
+                    for lane in limbs.0 {
+                        if !lane.is_trivial() {
+                            out.push(jsast::expr_stmt(lane.into_expr()));
                         }
                     }
                 }
@@ -391,13 +389,12 @@ impl Emitter<'_, '_> {
         let loc = self.scrutinee_loc(&scrut);
         if let Some((pair, scrut_ty)) = self.scrutinee_i64_pair(&scrut)? {
             let before = out.len();
-            let pair = super::super::i64_pair::materialize_pair(self.cx, out, pair);
+            let pair = pair.materialize(self.cx, out);
             let mut compiled_arms = Vec::with_capacity(arms.len());
             for arm in arms {
                 let body = self.region(arm.body)?;
                 let mut cmp_val = |v: u128| {
-                    let lit =
-                        super::super::i64_pair::literal_pair(self.cx.decode(scrut_ty.ty(), v));
+                    let lit = I64PairExpr::literal(self.cx.decode(scrut_ty.ty(), v));
                     super::super::i64_pair::cmp_pair(
                         self.cx,
                         out,
@@ -598,7 +595,7 @@ impl Emitter<'_, '_> {
 
     fn switch_i128_limbs_into(
         &mut self,
-        (limbs, scrut_ty): ([Expr; 4], ScrutRepr),
+        (limbs, scrut_ty): (I128LimbsExpr, ScrutRepr),
         arms: Vec<SwitchArm<BlockPayload, RScrut>>,
         default: Region<BlockPayload, RScrut>,
         label: Option<Label>,
@@ -606,12 +603,12 @@ impl Emitter<'_, '_> {
         out: &mut Vec<Stmt>,
     ) -> Res<()> {
         let before = out.len();
-        let limbs = super::super::i128_limbs::materialize_limbs(self.cx, out, limbs);
+        let limbs = limbs.materialize(self.cx, out);
         let mut compiled_arms = Vec::with_capacity(arms.len());
         for arm in arms {
             let body = self.region(arm.body)?;
             let mut cmp_val = |v: u128| {
-                let lit = super::super::i128_limbs::literal_limbs(self.cx.decode(scrut_ty.ty(), v));
+                let lit = I128LimbsExpr::literal(self.cx.decode(scrut_ty.ty(), v));
                 super::super::i128_limbs::cmp_limbs(
                     self.cx,
                     out,
@@ -1259,8 +1256,8 @@ impl<'a> JsCx<'a> {
                     .and_then(|sig| sig.result.as_ref())
                     .is_some_and(|result| result.is_i64_pair())
                 {
-                    let (lo, hi) = self.pair_of(*v)?;
-                    self.state.pending_return = Some(super::super::PendingReturn::I64Pair(lo, hi));
+                    let pair = self.pair_of(*v)?;
+                    self.state.pending_return = Some(super::super::PendingReturn::I64Pair(pair));
                     return Ok(());
                 }
                 // A `()` (or other zero-sized) result lowers to a bare `return`.
@@ -1359,7 +1356,8 @@ impl<'a> JsCx<'a> {
             Some(super::super::PendingReturn::ByValueOptRef(pending)) => {
                 self.emit_by_value_opt_ref_return(pending)
             }
-            Some(super::super::PendingReturn::I64Pair(lo, hi)) => {
+            Some(super::super::PendingReturn::I64Pair(pair)) => {
+                let (lo, hi) = pair.into_pair();
                 let spill_str = spill_name_of(self.spills(), 1);
                 if super::super::ast_util::expr_mentions_ident(&lo, &spill_str) {
                     let tmp = self.alloc_temp();

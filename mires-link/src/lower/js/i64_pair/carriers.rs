@@ -1,5 +1,6 @@
-//! Zero-cost expression carriers ([`Int32Expr`], [`BigIntExpr`], [`I64PairExpr`]) and
-//! pack/unpack/cast/float/byte conversion helpers for 64-bit scalar-pair lowering.
+//! Zero-cost expression carriers ([`Int32Expr`], [`BigIntExpr`], [`I64PairExpr`]),
+//! volatile scratch-register guards ([`Volatile`], [`FreshPair`], [`FreshBool`], [`FreshOverflow`]),
+//! and pack/unpack/cast/float/byte conversion helpers for 64-bit scalar-pair lowering.
 
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp};
 
@@ -24,9 +25,12 @@ pub struct Int32Expr(Expr);
 
 impl Int32Expr {
     /// Wraps an expression already known to evaluate to a normalized signed 32-bit `Int32`.
+    ///
+    /// Kept private to `i64_pair` so external callers cannot forge arbitrary JS expressions into
+    /// `Int32Expr` outside proven 32-bit integer constructors.
     #[inline]
     #[must_use]
-    pub fn from_i32(expr: Expr) -> Self {
+    pub(super) fn from_i32(expr: Expr) -> Self {
         Self(expr)
     }
 
@@ -68,6 +72,122 @@ impl Int32Expr {
             Expr::Bool(b) => Self::lit(if b { 1 } else { 0 }),
             other => Self(jsast::i32_wrap(other)),
         }
+    }
+
+    /// Bitwise AND (`lhs & rhs`): always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn bit_and(lhs: Expr, rhs: Expr) -> Self {
+        Self(jsast::binary(JsBinOp::BitAnd, lhs, rhs))
+    }
+
+    /// Bitwise OR (`lhs | rhs`): always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn bit_or(lhs: Expr, rhs: Expr) -> Self {
+        Self(jsast::binary(JsBinOp::BitOr, lhs, rhs))
+    }
+
+    /// Bitwise XOR (`lhs ^ rhs`): always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn bit_xor(lhs: Expr, rhs: Expr) -> Self {
+        Self(jsast::binary(JsBinOp::BitXor, lhs, rhs))
+    }
+
+    /// Bitwise NOT (`~val`): always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn bit_not(val: Expr) -> Self {
+        Self(jsast::bit_not(val))
+    }
+
+    /// Left shift (`lhs << rhs`): always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn shl(lhs: Expr, rhs: Expr) -> Self {
+        Self(jsast::binary(JsBinOp::Shl, lhs, rhs))
+    }
+
+    /// Arithmetic right shift (`lhs >> rhs`): always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn shr(lhs: Expr, rhs: Expr) -> Self {
+        Self(jsast::binary(JsBinOp::Shr, lhs, rhs))
+    }
+
+    /// Logical right shift by a compile-time positive shift `1 <= shift <= 31`: result lies in
+    /// `[0, 2^31 - 1]` and is therefore already a normalized signed `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn ushr_pos(lhs: Expr, shift: u32) -> Self {
+        debug_assert!(
+            (1..=31).contains(&shift),
+            "Int32Expr::ushr_pos requires 1 <= shift <= 31, got {shift}"
+        );
+        Self(jsast::binary(
+            JsBinOp::UShr,
+            lhs,
+            jsast::num(f64::from(shift)),
+        ))
+    }
+
+    /// Two-step logical right shift `(lhs >>> 1) >>> inv_shift`: after `>>> 1`, bit 31 is `0`, so
+    /// any further `>>>` lands in `[0, 2^31 - 1]` (normalized signed `Int32`) even when `inv_shift`
+    /// is dynamic.
+    #[inline]
+    #[must_use]
+    pub fn ushr_shr1(lhs: Self, inv_shift: Expr) -> Self {
+        let sh1 = jsast::binary(JsBinOp::UShr, lhs.0, jsast::num(1.0));
+        Self(jsast::binary(JsBinOp::UShr, sh1, inv_shift))
+    }
+
+    /// `Math.imul(lhs, rhs)`: always produces a normalized signed `Int32` in JS.
+    #[inline]
+    #[must_use]
+    pub fn imul(lhs: Expr, rhs: Expr) -> Self {
+        Self(jsast::imul(lhs, rhs))
+    }
+
+    /// Conditional selection `cond ? then_val : else_val` between two normalized `Int32` lanes.
+    #[inline]
+    #[must_use]
+    pub fn cond(cond: Expr, then_val: Self, else_val: Self) -> Self {
+        Self(jsast::cond(cond, then_val.0, else_val.0))
+    }
+
+    /// Preserves a non-droppable side-effect expression ahead of a normalized `Int32` lane.
+    #[inline]
+    #[must_use]
+    pub fn with_effect(dropped: Expr, val: Self) -> Self {
+        if jsast::is_droppable(&dropped) {
+            val
+        } else {
+            Self(jsast::seq(vec![dropped, val.0]))
+        }
+    }
+
+    /// Element read `arr[idx]` from an `Int32Array`, whose elements are normalized signed `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn int32_array_elem(arr: Expr, idx: Expr) -> Self {
+        Self(jsast::index(arr, idx))
+    }
+
+    /// Property read `base.<prop>` from a split-`i64` struct field known to hold signed `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn split_field(base: Expr, prop: impl Into<String>) -> Self {
+        Self(jsast::member(base, prop))
+    }
+
+    /// Unconditionally binds this lane to a fresh hoisted `$tN` temporary in `stmts`.
+    #[inline]
+    #[must_use]
+    pub fn bind_temp(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        let (bind, name) = cx.temp_var(self.0);
+        stmts.push(bind);
+        Self::ident(name)
     }
 
     /// If this lane is a compile-time constant 32-bit integer, returns its signed `i32` bits.
@@ -201,13 +321,13 @@ impl I64PairExpr {
         Self { lo, hi }
     }
 
-    /// Wraps a raw `(lo, hi)` expression tuple known to hold normalized signed-`Int32` lanes.
+    /// Constructs a 64-bit pair referencing two signed-`Int32` local variable names `(lo, hi)`.
     #[inline]
     #[must_use]
-    pub fn from_pair((lo, hi): (Expr, Expr)) -> Self {
+    pub fn from_names(lo: impl Into<String>, hi: impl Into<String>) -> Self {
         Self {
-            lo: Int32Expr::from_i32(lo),
-            hi: Int32Expr::from_i32(hi),
+            lo: Int32Expr::ident(lo),
+            hi: Int32Expr::ident(hi),
         }
     }
 
@@ -311,18 +431,231 @@ impl I64PairExpr {
         BigIntExpr::from_bigint(jsast::binary(JsBinOp::BitOr, shifted_hi, lo_u32))
     }
 
-    /// Unpacks a trivial canonical [`BigIntExpr`] into a signed-`Int32` [`I64PairExpr`].
-    #[inline]
-    #[must_use]
-    pub fn from_bigint_to_pair(src: BigIntExpr) -> Self {
-        src.unpack_to_pair()
-    }
-
     /// Unwraps into the raw `(lo, hi)` JS AST expression tuple.
     #[inline]
     #[must_use]
     pub fn into_pair(self) -> (Expr, Expr) {
         (self.lo.into_expr(), self.hi.into_expr())
+    }
+}
+
+/// Single-use value held in a shared module-scope scratch register (`$__mires_i64_hi`,
+/// `$__mires_i64_rl`, `$__mires_i64_rh`, or `$__mires_i64_ovf`) that will be clobbered by any
+/// subsequent `i64_pair` helper call.
+///
+/// Intentionally neither `Clone` nor `Copy`, and `#[must_use]`, so callers must explicitly settle
+/// it into a hoisted temporary or immediately assign it to a destination local before issuing
+/// another helper call.
+#[repr(transparent)]
+#[must_use = "volatile scratch register must be settled or assigned before the next helper call"]
+#[derive(Debug, PartialEq)]
+pub struct Volatile<T>(T);
+
+impl<T> Volatile<T> {
+    #[inline]
+    pub(super) const fn new(inner: T) -> Self {
+        Self(inner)
+    }
+
+    /// Consumes the volatile register directly for immediate destination assignment before any
+    /// subsequent helper call can run.
+    #[inline]
+    pub(super) fn into_direct(self) -> T {
+        self.0
+    }
+}
+
+impl Volatile<Int32Expr> {
+    /// Captures this volatile scratch `Int32` register into a hoisted `$tN` temporary in `stmts`.
+    #[inline]
+    #[must_use]
+    pub fn settle(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Int32Expr {
+        self.0.bind_temp(cx, stmts)
+    }
+}
+
+impl Volatile<Expr> {
+    /// Captures this volatile scratch register (e.g. `$__mires_i64_ovf`) into a hoisted `$tN`
+    /// temporary in `stmts`.
+    #[inline]
+    #[must_use]
+    pub fn settle(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Expr {
+        let (bind, tmp) = cx.temp(self.0);
+        stmts.push(bind);
+        tmp
+    }
+}
+
+/// A 64-bit `(lo, hi)` pair produced by an operation that may leave one or both lanes in shared
+/// module-scope scratch registers (`$__mires_i64_hi`, `$__mires_i64_rl`, `$__mires_i64_rh`).
+///
+/// Intentionally neither `Clone` nor `Copy`, and `#[must_use]`: callers cannot feed a `FreshPair`
+/// into another `i64_pair` operation or inline cache without calling [`Self::settle`] (which
+/// snapshots volatile scratch lanes into `$tN` temporaries and is zero-cost on already-settled
+/// pairs), or immediately assigning it to destination locals via [`Self::assign_to`].
+#[must_use = "FreshPair may reference volatile scratch registers and must be settled or assigned"]
+#[derive(Debug, PartialEq)]
+pub enum FreshPair {
+    /// Both lanes are durable [`Int32Expr`] values (no shared scratch globals).
+    Settled(I64PairExpr),
+    /// `lo` is durable (typically a `$tN` temp holding a helper return value) and `hi` resides in
+    /// the volatile `$__mires_i64_hi` scratch register.
+    VolatileHi {
+        lo: Int32Expr,
+        hi: Volatile<Int32Expr>,
+    },
+    /// Both lanes reside in volatile scratch registers (`$__mires_i64_rl`, `$__mires_i64_rh`).
+    VolatileBoth {
+        lo: Volatile<Int32Expr>,
+        hi: Volatile<Int32Expr>,
+    },
+}
+
+impl FreshPair {
+    /// Wraps an already-settled [`I64PairExpr`] with zero runtime cost.
+    #[inline]
+    pub fn settled(pair: I64PairExpr) -> Self {
+        Self::Settled(pair)
+    }
+
+    #[inline]
+    pub(super) fn volatile_hi(lo: Int32Expr, hi: Volatile<Int32Expr>) -> Self {
+        Self::VolatileHi { lo, hi }
+    }
+
+    #[inline]
+    pub(super) fn volatile_both(lo: Volatile<Int32Expr>, hi: Volatile<Int32Expr>) -> Self {
+        Self::VolatileBoth { lo, hi }
+    }
+
+    /// Snapshots any volatile scratch lanes into hoisted `$tN` temporaries in `stmts`, returning a
+    /// durable [`I64PairExpr`]. Emits zero statements when already [`Self::Settled`].
+    #[must_use]
+    pub fn settle(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> I64PairExpr {
+        match self {
+            Self::Settled(pair) => pair,
+            Self::VolatileHi { lo, hi } => I64PairExpr::new(lo, hi.settle(cx, stmts)),
+            Self::VolatileBoth { lo, hi } => {
+                let lo = lo.settle(cx, stmts);
+                let hi = hi.settle(cx, stmts);
+                I64PairExpr::new(lo, hi)
+            }
+        }
+    }
+
+    /// Assigns this fresh pair directly to `(dst_lo, dst_hi)` without introducing an intermediate
+    /// temporary for volatile scratch registers (`dst_hi = $__mires_i64_hi`).
+    pub fn assign_to(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, dst_lo: &str, dst_hi: &str) {
+        let pair = match self {
+            Self::Settled(pair) => pair,
+            Self::VolatileHi { lo, hi } => I64PairExpr::new(lo, hi.into_direct()),
+            Self::VolatileBoth { lo, hi } => I64PairExpr::new(lo.into_direct(), hi.into_direct()),
+        };
+        emit_assign_pair(cx, stmts, dst_lo, dst_hi, pair);
+    }
+
+    /// Discards an unused pair result while preserving any side effects on non-trivial settled lanes.
+    pub fn discard(self, stmts: &mut Vec<Stmt>) {
+        match self {
+            Self::Settled(pair) => {
+                if !pair.lo.is_trivial() {
+                    stmts.push(jsast::expr_stmt(pair.lo.into_expr()));
+                }
+                if !pair.hi.is_trivial() {
+                    stmts.push(jsast::expr_stmt(pair.hi.into_expr()));
+                }
+            }
+            Self::VolatileHi { lo, hi: _ } => {
+                if !lo.is_trivial() {
+                    stmts.push(jsast::expr_stmt(lo.into_expr()));
+                }
+            }
+            Self::VolatileBoth { .. } => {}
+        }
+    }
+
+    /// Snapshots any settled lane that mentions one of `names` into a `$tN` temp before `names`
+    /// are overwritten (no-op on volatile scratch registers, which cannot alias user locals).
+    pub fn snapshot_if_mentions(
+        &mut self,
+        cx: &mut JsCx<'_>,
+        stmts: &mut Vec<Stmt>,
+        names: &[&str],
+    ) {
+        let Self::Settled(pair) = self else {
+            return;
+        };
+        if names
+            .iter()
+            .any(|n| ast_util::expr_mentions_ident(pair.lo.as_expr(), n))
+        {
+            let old = std::mem::replace(&mut pair.lo, Int32Expr::zero());
+            pair.lo = old.bind_temp(cx, stmts);
+        }
+        if names
+            .iter()
+            .any(|n| ast_util::expr_mentions_ident(pair.hi.as_expr(), n))
+        {
+            let old = std::mem::replace(&mut pair.hi, Int32Expr::zero());
+            pair.hi = old.bind_temp(cx, stmts);
+        }
+    }
+}
+
+/// A boolean flag produced alongside a 64-bit operation that may reside in the volatile
+/// `$__mires_i64_ovf` scratch register.
+#[must_use = "FreshBool may reference a volatile scratch register and must be settled"]
+#[derive(Debug, PartialEq)]
+pub enum FreshBool {
+    Settled(Expr),
+    Volatile(Volatile<Expr>),
+}
+
+impl FreshBool {
+    #[inline]
+    pub fn settled(expr: Expr) -> Self {
+        Self::Settled(expr)
+    }
+
+    #[inline]
+    pub(super) fn volatile(flag: Volatile<Expr>) -> Self {
+        Self::Volatile(flag)
+    }
+
+    /// Snapshots a volatile overflow flag into a hoisted `$tN` temporary in `stmts`.
+    #[must_use]
+    pub fn settle(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Expr {
+        match self {
+            Self::Settled(expr) => expr,
+            Self::Volatile(flag) => flag.settle(cx, stmts),
+        }
+    }
+}
+
+/// Output of a 64-bit `*WithOverflow` operation whose high lane or overflow flag may still reside
+/// in shared module-scope scratch registers (`$__mires_i64_hi`, `$__mires_i64_ovf`).
+#[must_use = "FreshOverflow may reference volatile scratch registers and must be settled"]
+#[derive(Debug, PartialEq)]
+pub struct FreshOverflow {
+    pub pair: FreshPair,
+    pub ovf: FreshBool,
+}
+
+impl FreshOverflow {
+    #[inline]
+    pub fn settled(pair: I64PairExpr, ovf: Expr) -> Self {
+        Self {
+            pair: FreshPair::settled(pair),
+            ovf: FreshBool::settled(ovf),
+        }
+    }
+
+    /// Snapshots any volatile scratch outputs into hoisted `$tN` temporaries in `stmts`.
+    #[must_use]
+    pub fn settle(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> (I64PairExpr, Expr) {
+        let pair = self.pair.settle(cx, stmts);
+        let ovf = self.ovf.settle(cx, stmts);
+        (pair, ovf)
     }
 }
 
@@ -359,11 +692,6 @@ fn match_number_bigint_as_int_n_32(expr: &Expr) -> Option<&Expr> {
     (const_i32(width) == Some(32)).then_some(arg)
 }
 
-/// Splits a raw 64-bit bit pattern into normalized signed `Int32` literals `(lo, hi)`.
-pub fn literal_pair(raw: u128) -> (Expr, Expr) {
-    I64PairExpr::literal(raw).into_pair()
-}
-
 /// If `expr` is an integer numeric literal in signed/unsigned 32-bit range, returns its `i32` bits.
 pub fn const_i32(expr: &Expr) -> Option<i32> {
     if let Some(v) = ast_util::exact_int_lit(expr) {
@@ -392,58 +720,9 @@ pub fn materialize(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr
     cx.bind_atom(expr, stmts)
 }
 
-/// Materializes `(lo, hi)` only when either lane is non-trivial.
-pub fn materialize_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    pair: (Expr, Expr),
-) -> (Expr, Expr) {
-    I64PairExpr::from_pair(pair)
-        .materialize(cx, stmts)
-        .into_pair()
-}
-
-/// Packs normalized signed-`Int32` `(lo, hi)` into a canonical 64-bit JS `BigInt`.
-///
-/// Uses `BigInt("32")` under `EcmaTarget::Es2018` via `jsast::bigint(32u32)` so both ES2018 and
-/// latest JS syntax targets validate cleanly.
-pub fn pack_bigint(signed: bool, lo: Expr, hi: Expr) -> Expr {
-    I64PairExpr::from_pair((lo, hi))
-        .into_bigint(signed)
-        .into_expr()
-}
-
-/// Extracts `(lo_expr, hi_expr)` from a canonical `BigInt` expression `src` (already trivial).
-pub fn unpack_bigint_exprs(src: Expr) -> (Expr, Expr) {
-    I64PairExpr::from_bigint_to_pair(BigIntExpr::from_bigint(src)).into_pair()
-}
-
-/// Emits statements unpacking a canonical `BigInt` expression `src` into `(dst_lo, dst_hi)`.
-#[expect(
-    dead_code,
-    reason = "i64 pair unpacking helper retained for lowering tests and extensions"
-)]
-pub fn emit_unpack_bigint(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    src: Expr,
-    dst_lo: &str,
-    dst_hi: &str,
-) {
-    let pair = BigIntExpr::from_bigint(src).materialize_and_unpack(cx, stmts);
-    stmts.push(jsast::assign_stmt(
-        jsast::AssignTarget::ident(dst_lo),
-        pair.lo.into_expr(),
-    ));
-    stmts.push(jsast::assign_stmt(
-        jsast::AssignTarget::ident(dst_hi),
-        pair.hi.into_expr(),
-    ));
-}
-
 /// Assigns `pair` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
 /// expression reads it (for example in-place `x = x + y` or `x = x.rotate_left(k)`).
-pub fn emit_assign_pair_typed(
+pub fn emit_assign_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     dst_lo: &str,
@@ -482,18 +761,6 @@ pub fn emit_assign_pair_typed(
     ));
 }
 
-/// Assigns `(lo, hi)` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
-/// expression reads it (for example in-place `x = x + y` or `x = x.rotate_left(k)`).
-pub fn emit_assign_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    dst_lo: &str,
-    dst_hi: &str,
-    pair: (Expr, Expr),
-) {
-    emit_assign_pair_typed(cx, stmts, dst_lo, dst_hi, I64PairExpr::from_pair(pair));
-}
-
 /// Emits `expr` as a statement when it may have side effects (calls, assignments, raw JS).
 pub(super) fn discard_effect(stmts: &mut Vec<Stmt>, expr: Expr) {
     if !jsast::is_droppable(&expr) {
@@ -512,14 +779,12 @@ pub(super) fn discard_pair_effects(stmts: &mut Vec<Stmt>, pair: I64PairExpr) {
 
 /// Returns `val` directly if `dropped` is droppable, otherwise `(dropped, val)`.
 pub(super) fn keep_effect_i32(dropped: Expr, val: Int32Expr) -> Int32Expr {
-    if jsast::is_droppable(&dropped) {
-        val
-    } else {
-        Int32Expr::from_i32(jsast::seq(vec![dropped, val.into_expr()]))
-    }
+    Int32Expr::with_effect(dropped, val)
 }
 
-fn cast_to_i64_pair_typed(
+/// Widens a small integer / `bool` / `char` / `BigInt` (`i128`/`u128`) into a signed-`Int32`
+/// [`I64PairExpr`].
+pub fn cast_to_i64_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     from_signed: bool,
@@ -535,32 +800,16 @@ fn cast_to_i64_pair_typed(
     }
     let lo = Int32Expr::wrap(val).materialize(cx, stmts);
     let hi = if from_signed {
-        Int32Expr::from_i32(jsast::binary(
-            JsBinOp::Shr,
-            lo.as_expr().clone(),
-            jsast::num(31.0),
-        ))
+        Int32Expr::shr(lo.as_expr().clone(), jsast::num(31.0))
     } else {
         Int32Expr::zero()
     };
     I64PairExpr::new(lo, hi)
 }
 
-/// Widens a small integer / `bool` / `char` / `BigInt` (`i128`/`u128`) into `(lo, hi)`.
-pub fn cast_to_i64_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    from_signed: bool,
-    from_bits: u32,
-    from_is_bool: bool,
-    from_is_128: bool,
-    val: Expr,
-) -> (Expr, Expr) {
-    let _ = from_bits;
-    cast_to_i64_pair_typed(cx, stmts, from_signed, from_is_bool, from_is_128, val).into_pair()
-}
-
-fn i64_pair_to_float_typed(signed: bool, float_bits: u32, pair: I64PairExpr) -> Expr {
+/// Converts a 64-bit [`I64PairExpr`] into `f32` or `f64` with ZERO `BigInt` and without
+/// `f64` intermediate double-rounding on `f32`.
+pub fn i64_pair_to_float(signed: bool, float_bits: u32, pair: I64PairExpr) -> Expr {
     if float_bits == 32 {
         let helper = if signed {
             HELPER_I64_F32
@@ -581,32 +830,21 @@ fn i64_pair_to_float_typed(signed: bool, float_bits: u32, pair: I64PairExpr) -> 
     jsast::binary(JsBinOp::Add, hi_scaled, pair.lo.into_u32_expr())
 }
 
-/// Converts a 64-bit `(lo, hi)` pair into `f32` or `f64` with ZERO `BigInt` and without
-/// `f64` intermediate double-rounding on `f32`.
-pub fn i64_pair_to_float(signed: bool, float_bits: u32, pair: (Expr, Expr)) -> Expr {
-    i64_pair_to_float_typed(signed, float_bits, I64PairExpr::from_pair(pair))
-}
-
-fn float_to_i64_pair_typed(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    signed: bool,
-    val: Expr,
-) -> I64PairExpr {
-    let call = jsast::call(jsast::id(HELPER_F2I), vec![val, jsast::boolean(signed)]);
-    let (bind, lo) = cx.temp(call);
-    stmts.push(bind);
-    I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::ident(HELPER_HI))
-}
-
-/// Converts an `f32`/`f64` expression into `(lo, hi)` using Rust saturating float-to-int rules.
+/// Converts an `f32`/`f64` expression into a [`FreshPair`] using Rust saturating float-to-int
+/// rules (the high lane resides in volatile `$__mires_i64_hi` until settled or assigned).
 pub fn float_to_i64_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     val: Expr,
-) -> (Expr, Expr) {
-    float_to_i64_pair_typed(cx, stmts, signed, val).into_pair()
+) -> FreshPair {
+    let call = jsast::call(jsast::id(HELPER_F2I), vec![val, jsast::boolean(signed)]);
+    let (bind, lo_name) = cx.temp_var(call);
+    stmts.push(bind);
+    FreshPair::volatile_hi(
+        Int32Expr::ident(lo_name),
+        Volatile::new(Int32Expr::ident(HELPER_HI)),
+    )
 }
 
 fn is_known_u8_byte(cx: Option<&JsCx<'_>>, temp_aliases: &[(&str, &Expr)], e: &Expr) -> bool {
@@ -692,7 +930,7 @@ fn is_known_u8_byte(cx: Option<&JsCx<'_>>, temp_aliases: &[(&str, &Expr)], e: &E
     }
 }
 
-fn pack_8_bytes_typed_with(
+fn pack_8_bytes_inner(
     cx: Option<&JsCx<'_>>,
     temp_aliases: &[(&str, &Expr)],
     known_u8: bool,
@@ -717,7 +955,7 @@ fn pack_8_bytes_typed_with(
         let s3 = jsast::binary(JsBinOp::Shl, x3, jsast::num(24.0));
         let lo2 = jsast::binary(JsBinOp::BitOr, x0, s1);
         let hi2 = jsast::binary(JsBinOp::BitOr, s2, s3);
-        Int32Expr::from_i32(jsast::binary(JsBinOp::BitOr, lo2, hi2))
+        Int32Expr::bit_or(lo2, hi2)
     };
     I64PairExpr::new(combine4(b0, b1, b2, b3), combine4(b4, b5, b6, b7))
 }
@@ -731,13 +969,14 @@ fn order_8_bytes(bytes: [Expr; 8], big_endian: bool) -> [Expr; 8] {
     }
 }
 
-/// Packs 8 byte expressions `[b0..b7]` (little- or big-endian) directly into signed `Int32`
-/// `(lo, hi)`, eliding `& 255` masks when `known_u8` proves every byte is already in `0..=255`.
-pub fn pack_8_bytes_with(bytes: [Expr; 8], known_u8: bool, big_endian: bool) -> (Expr, Expr) {
-    pack_8_bytes_typed_with(None, &[], known_u8, order_8_bytes(bytes, big_endian)).into_pair()
+/// Packs 8 byte expressions `[b0..b7]` (little- or big-endian) directly into signed-`Int32`
+/// [`I64PairExpr`], eliding `& 255` masks when `known_u8` proves every byte is already in `0..=255`.
+pub fn pack_8_bytes_with(bytes: [Expr; 8], known_u8: bool, big_endian: bool) -> I64PairExpr {
+    pack_8_bytes_inner(None, &[], known_u8, order_8_bytes(bytes, big_endian))
 }
 
-/// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed `Int32` `(lo, hi)`.
+/// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed-`Int32`
+/// [`I64PairExpr`].
 #[cfg_attr(
     not(test),
     expect(
@@ -745,11 +984,11 @@ pub fn pack_8_bytes_with(bytes: [Expr; 8], known_u8: bool, big_endian: bool) -> 
         reason = "convenience wrapper preserved for i64_pair unit tests"
     )
 )]
-pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
+pub fn pack_8_bytes(bytes: [Expr; 8]) -> I64PairExpr {
     pack_8_bytes_with(bytes, false, false)
 }
 
-/// Converts a `[u8; 8]` array expression into `(lo, hi)` with ZERO `BigInt` or `.slice()`.
+/// Converts a `[u8; 8]` array expression into [`I64PairExpr`] with ZERO `BigInt` or `.slice()`.
 /// Peels `Expr::Seq(prefix, [b0..b7])` and bare `[b0..b7]` literals directly so inline window reads
 /// (`try_inline_read_array`) pack straight from the backing buffer with zero array allocation.
 pub fn bytes_expr_to_i64_pair_with(
@@ -758,7 +997,7 @@ pub fn bytes_expr_to_i64_pair_with(
     arr: Expr,
     known_u8: bool,
     big_endian: bool,
-) -> (Expr, Expr) {
+) -> I64PairExpr {
     let can_peel_array = |elems: &[jsast::ArgOrElem]| -> bool {
         elems.len() == 8
             && elems.iter().all(|e| {
@@ -774,8 +1013,7 @@ pub fn bytes_expr_to_i64_pair_with(
                 .collect::<Vec<_>>()
                 .try_into()
                 .expect("verified 8 elements");
-            pack_8_bytes_typed_with(Some(cx), &[], known_u8, order_8_bytes(bytes, big_endian))
-                .into_pair()
+            pack_8_bytes_inner(Some(cx), &[], known_u8, order_8_bytes(bytes, big_endian))
         }
         Expr::Seq(mut items)
             if items.last().is_some_and(
@@ -800,13 +1038,12 @@ pub fn bytes_expr_to_i64_pair_with(
                 .collect::<Vec<_>>()
                 .try_into()
                 .expect("verified 8 elements");
-            let pair = pack_8_bytes_typed_with(
+            let pair = pack_8_bytes_inner(
                 Some(cx),
                 &temp_aliases,
                 known_u8,
                 order_8_bytes(bytes, big_endian),
-            )
-            .into_pair();
+            );
             for pre in items {
                 stmts.push(jsast::expr_stmt(pre));
             }
@@ -828,12 +1065,12 @@ pub fn bytes_expr_to_i64_pair_with(
                 ],
                 big_endian,
             );
-            pack_8_bytes_typed_with(Some(cx), &[], known_u8, bytes).into_pair()
+            pack_8_bytes_inner(Some(cx), &[], known_u8, bytes)
         }
     }
 }
 
-/// Converts a `[u8; 8]` array expression (little endian) into `(lo, hi)` with ZERO `BigInt`.
+/// Converts a `[u8; 8]` array expression (little endian) into [`I64PairExpr`] with ZERO `BigInt`.
 #[cfg_attr(
     not(test),
     expect(
@@ -841,21 +1078,21 @@ pub fn bytes_expr_to_i64_pair_with(
         reason = "convenience wrapper preserved for i64_pair unit tests"
     )
 )]
-pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
+pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> I64PairExpr {
     bytes_expr_to_i64_pair_with(cx, stmts, arr, false, false)
 }
 
-/// Converts a `[u8; 8]` array expression (big endian) into `(lo, hi)` with ZERO `BigInt`.
+/// Converts a `[u8; 8]` array expression (big endian) into [`I64PairExpr`] with ZERO `BigInt`.
 pub fn bytes_expr_to_i64_pair_be(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     arr: Expr,
     known_u8: bool,
-) -> (Expr, Expr) {
+) -> I64PairExpr {
     bytes_expr_to_i64_pair_with(cx, stmts, arr, known_u8, true)
 }
 
-fn i64_pair_to_bytes_expr_typed(
+fn i64_pair_to_bytes_expr_endian(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     pair: I64PairExpr,
@@ -903,44 +1140,36 @@ fn i64_pair_to_bytes_expr_typed(
     }
 }
 
-/// Converts a 64-bit `(lo, hi)` pair into a little-endian `[u8; 8]` array literal with ZERO `BigInt`.
-pub fn i64_pair_to_bytes_expr(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    pair: (Expr, Expr),
-) -> Expr {
-    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair), false)
+/// Converts a 64-bit [`I64PairExpr`] into a little-endian `[u8; 8]` array literal with ZERO `BigInt`.
+pub fn i64_pair_to_bytes_expr(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, pair: I64PairExpr) -> Expr {
+    i64_pair_to_bytes_expr_endian(cx, stmts, pair, false)
 }
 
-/// Converts a 64-bit `(lo, hi)` pair into a big-endian `[u8; 8]` array literal with ZERO `BigInt`.
+/// Converts a 64-bit [`I64PairExpr`] into a big-endian `[u8; 8]` array literal with ZERO `BigInt`.
 pub fn i64_pair_to_bytes_expr_be(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    pair: (Expr, Expr),
+    pair: I64PairExpr,
 ) -> Expr {
-    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair), true)
+    i64_pair_to_bytes_expr_endian(cx, stmts, pair, true)
 }
 
-fn f64_to_bits_pair_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> I64PairExpr {
+/// Bit-casts an `f64` expression to a [`FreshPair`] via reusable 8-byte buffer views (the high
+/// lane resides in volatile `$__mires_i64_hi` until settled or assigned).
+pub fn f64_to_bits_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> FreshPair {
     let call = jsast::call(jsast::id(HELPER_F64_TO_BITS), vec![val]);
-    let (bind, lo) = cx.temp(call);
+    let (bind, lo_name) = cx.temp_var(call);
     stmts.push(bind);
-    I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::ident(HELPER_HI))
+    FreshPair::volatile_hi(
+        Int32Expr::ident(lo_name),
+        Volatile::new(Int32Expr::ident(HELPER_HI)),
+    )
 }
 
-/// Bit-casts an `f64` expression to `(lo, hi)` via reusable 8-byte buffer views.
-pub fn f64_to_bits_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> (Expr, Expr) {
-    f64_to_bits_pair_typed(cx, stmts, val).into_pair()
-}
-
-fn bits_pair_to_f64_typed(pair: I64PairExpr) -> Expr {
+/// Bit-casts a 64-bit [`I64PairExpr`] back to `f64`.
+pub fn bits_pair_to_f64(pair: I64PairExpr) -> Expr {
     jsast::call(
         jsast::id(HELPER_BITS_TO_F64),
         vec![pair.lo.into_expr(), pair.hi.into_expr()],
     )
-}
-
-/// Bit-casts a 64-bit `(lo, hi)` pair back to `f64`.
-pub fn bits_pair_to_f64(pair: (Expr, Expr)) -> Expr {
-    bits_pair_to_f64_typed(I64PairExpr::from_pair(pair))
 }

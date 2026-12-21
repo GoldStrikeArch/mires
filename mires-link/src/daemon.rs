@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use mires_config::{EnvKnob, EnvScope};
 use mires_object::jir::hash::Hash128;
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
@@ -29,10 +30,10 @@ use crate::link::partition::cache::{CachedPartition, PartitionMeta, ProgramStrPr
 use crate::plan_api::ManifestCliArgs;
 
 /// Environment variable pointing client `mires-link` invocations at a running daemon socket.
-pub const ENV_DAEMON_SOCK: &str = "MIRES_DAEMON_SOCK";
+pub const ENV_DAEMON_SOCK: &str = crate::env::ENV_DAEMON_SOCK;
 
 /// Environment variable that bypasses the linker daemon when set to `"1"` (or truthy).
-pub const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
+pub const ENV_DAEMON_DISABLE: &str = crate::env::ENV_DAEMON_DISABLE;
 
 /// Wire protocol version checked on every request and response frame.
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
@@ -52,44 +53,25 @@ const MAX_PARTITION_META_ENTRIES: usize = 4096;
 /// Maximum number of whole-program [`ProgramStrProvHint`] entries retained in [`PartitionMemCache`].
 const MAX_STRPROV_HINT_ENTRIES: usize = 1024;
 
-/// Dynamic env vars read per-link (never frozen in process-wide `OnceLock`s).
-/// The daemon applies these under an RAII restore guard for the duration of each request.
-const DYNAMIC_ENV_VARS: &[&str] = &[
-    "MIRES_CACHE_DIR",
-    "MIRES_CACHE_DISABLE",
-    "MIRES_STR_PROVENANCE",
-    "MIRES_FAT_STR_REGION",
-    "MIRES_JIR_SELFCHECK",
-    "MIRES_JIR_ABI_FAULT",
-    "MIRES_SUMMARY_REPORT",
-    "MIRES_REACT_REPORT",
-    "MIRES_TYPEID_DEBUG",
-    "MIRES_STR_PROV_DEBUG",
-    "MIRES_O_DEBUG_FUNC",
-];
+/// Per-link env knobs derived from [`EnvKnob::ALL`] (never frozen in process-wide `OnceLock`s,
+/// or overridden per link via [`crate::StrictZeroFailuresGuard`]). The daemon swaps these under an
+/// RAII restore guard for the duration of each request.
+fn per_link_knobs() -> impl Iterator<Item = EnvKnob> {
+    EnvKnob::ALL
+        .iter()
+        .copied()
+        .filter(|knob| knob.scope() == EnvScope::PerLink)
+}
 
-/// Process-sticky env vars cached in `OnceLock` inside `mires-link`.
+/// Process-sticky env knobs derived from [`EnvKnob::ALL`] (cached in `OnceLock` or worker pool).
 /// Any mismatch between the client's values and the daemon's startup environment fails closed with
 /// [`DaemonResponse::FallbackRequired`] so the client runs locally with exact semantics.
-const STICKY_ENV_VARS: &[&str] = &[
-    "MIRES_COST_PROFILE",
-    "MIRES_THREADS",
-    "MIRES_WITNESS_CHECK",
-    "MIRES_WITNESS_FAULT",
-    "MIRES_JIR_PASSES",
-    "MIRES_DISABLE_PASSES",
-    "MIRES_OPT_DEBUG_FUNC",
-    "MIRES_REPR_DEBUG_SOLVE",
-    "MIRES_REPR_DEBUG",
-    "MIRES_HEAP_DEBUG",
-    "MIRES_BV_DEBUG",
-    "MIRES_POD_FLAT_DEBUG",
-    "MIRES_SOA_DEBUG",
-];
-
-/// Strict-witness env vars overridable per link via [`crate::StrictZeroFailuresGuard`].
-const STRICT_WITNESS_ENV_VARS: &[&str] =
-    &["MIRES_WITNESS_STRICT", "MIRES_ASSERT_ZERO_WITNESS_FAILURES"];
+fn sticky_knobs() -> impl Iterator<Item = EnvKnob> {
+    EnvKnob::ALL
+        .iter()
+        .copied()
+        .filter(|knob| knob.scope() == EnvScope::ProcessSticky)
+}
 
 // -------------------------------------------------------------------------------------------
 // Protocol types & wire encoding (pure postcard tuples, zero direct `serde` dependency)
@@ -1140,27 +1122,14 @@ impl Drop for ActiveCachesGuard {
 // Environment helpers & CLI parsing
 // -------------------------------------------------------------------------------------------
 
-fn parse_env_truthy(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !(trimmed.is_empty()
-        || trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("no"))
-}
-
 /// Returns `true` when `MIRES_DAEMON_DISABLE` is set to a truthy value (e.g. `"1"`).
 pub fn is_disabled_in_env() -> bool {
-    std::env::var(ENV_DAEMON_DISABLE)
-        .ok()
-        .is_some_and(|v| parse_env_truthy(&v))
+    crate::env::daemon_disabled()
 }
 
 /// Reads a non-empty daemon socket path from `MIRES_DAEMON_SOCK`, if configured.
 pub fn socket_path_from_env() -> Option<PathBuf> {
-    std::env::var_os(ENV_DAEMON_SOCK)
-        .filter(|val| !val.is_empty())
-        .map(PathBuf::from)
+    crate::env::daemon_socket_path()
 }
 
 /// Parsed CLI options for `mires-link --daemon`.
@@ -1220,13 +1189,9 @@ pub fn parse_daemon_args(args: &[String]) -> Result<PathBuf, String> {
 pub fn collect_forwarded_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let cwd = std::env::current_dir().ok();
-    for &key in DYNAMIC_ENV_VARS
-        .iter()
-        .chain(STICKY_ENV_VARS.iter())
-        .chain(STRICT_WITNESS_ENV_VARS.iter())
-    {
-        if let Ok(mut value) = std::env::var(key) {
-            if key == "MIRES_CACHE_DIR" && !value.is_empty() {
+    for &knob in EnvKnob::ALL {
+        if let Some(mut value) = crate::env::read_knob(knob) {
+            if knob == EnvKnob::CacheDir && !value.is_empty() {
                 let p = PathBuf::from(&value);
                 if p.is_relative() {
                     if let Some(dir) = cwd.as_deref() {
@@ -1234,22 +1199,23 @@ pub fn collect_forwarded_env() -> BTreeMap<String, String> {
                     }
                 }
             }
-            env.insert(key.to_owned(), value);
+            env.insert(knob.name().to_owned(), value);
         }
     }
     env
 }
 
-/// RAII guard restoring all [`DYNAMIC_ENV_VARS`] to their pre-request values on drop.
+/// RAII guard restoring all [`EnvScope::PerLink`] knobs to their pre-request values on drop.
 struct ScopedEnvGuard {
     saved: Vec<(&'static str, Option<OsString>)>,
 }
 
 impl ScopedEnvGuard {
     fn apply(env: &BTreeMap<String, String>) -> Self {
-        let mut saved = Vec::with_capacity(DYNAMIC_ENV_VARS.len());
-        for &key in DYNAMIC_ENV_VARS {
-            let prev = std::env::var_os(key);
+        let mut saved = Vec::new();
+        for knob in per_link_knobs() {
+            let key = knob.name();
+            let prev = crate::env::read_knob_os(knob);
             saved.push((key, prev));
             match env.get(key) {
                 Some(val) => std::env::set_var(key, val),
@@ -1273,9 +1239,9 @@ impl Drop for ScopedEnvGuard {
 
 fn snapshot_sticky_env() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for &key in STICKY_ENV_VARS {
-        if let Ok(val) = std::env::var(key) {
-            out.insert(key.to_owned(), val);
+    for knob in sticky_knobs() {
+        if let Some(val) = crate::env::read_knob(knob) {
+            out.insert(knob.name().to_owned(), val);
         }
     }
     out
@@ -1385,7 +1351,8 @@ impl DaemonProcessor {
         assert_zero_witness_failures: Option<bool>,
         env: &BTreeMap<String, String>,
     ) -> DaemonResponse {
-        for &key in STICKY_ENV_VARS {
+        for knob in sticky_knobs() {
+            let key = knob.name();
             if env.get(key) != self.startup_sticky_env.get(key) {
                 return DaemonResponse::FallbackRequired {
                     reason: format!("process-sticky env `{key}` differs from daemon startup env"),
@@ -1419,9 +1386,9 @@ impl DaemonProcessor {
 
         let effective_strict = assert_zero_witness_failures.or_else(|| {
             let val = env
-                .get("MIRES_WITNESS_STRICT")
-                .or_else(|| env.get("MIRES_ASSERT_ZERO_WITNESS_FAILURES"));
-            Some(val.is_some_and(|raw| parse_env_truthy(raw)))
+                .get(EnvKnob::WitnessStrict.name())
+                .or_else(|| env.get(EnvKnob::AssertZeroWitnessFailures.name()));
+            Some(val.is_some_and(|raw| crate::env::is_truthy_or_selector(raw)))
         });
 
         let _env_guard = ScopedEnvGuard::apply(env);
@@ -2370,6 +2337,64 @@ mod tests {
 
         if fs::remove_dir_all(&dir).is_err() {
             // Best-effort temp cleanup in test.
+        }
+    }
+
+    #[test]
+    fn daemon_env_partition_covers_every_env_knob_and_rejects_sticky_mismatches() {
+        let per_link: std::collections::BTreeSet<EnvKnob> = per_link_knobs().collect();
+        let sticky: std::collections::BTreeSet<EnvKnob> = sticky_knobs().collect();
+        assert!(
+            per_link.is_disjoint(&sticky),
+            "PerLink and ProcessSticky sets must be disjoint"
+        );
+        assert_eq!(
+            per_link.len() + sticky.len(),
+            EnvKnob::ALL.len(),
+            "every EnvKnob must belong to either PerLink or ProcessSticky"
+        );
+        for knob in [
+            EnvKnob::ODebugFunc,
+            EnvKnob::StrProvDebug,
+            EnvKnob::ExplainRepr,
+            EnvKnob::ThinLto,
+            EnvKnob::World2Raw,
+            EnvKnob::Utf16Str,
+            EnvKnob::HostStr,
+            EnvKnob::DiagFormat,
+        ] {
+            assert!(per_link.contains(&knob), "{knob} must be PerLink");
+        }
+        for knob in [
+            EnvKnob::DisableRcCell,
+            EnvKnob::DynamicWitness,
+            EnvKnob::FlatI64ArrayDebug,
+            EnvKnob::JirPasses,
+            EnvKnob::Threads,
+        ] {
+            assert!(sticky.contains(&knob), "{knob} must be ProcessSticky");
+        }
+
+        let processor = DaemonProcessor::new(Arc::new(DaemonCaches::new()));
+        for knob in [
+            EnvKnob::DisableRcCell,
+            EnvKnob::DynamicWitness,
+            EnvKnob::FlatI64ArrayDebug,
+        ] {
+            let mut env = processor.startup_sticky_env.clone();
+            env.insert(knob.name().to_owned(), "__daemon_sticky_probe__".to_owned());
+            let (resp, shutdown_flag) = processor.handle(DaemonRequest::RunManifest {
+                manifest_path: PathBuf::from("unused.manifest"),
+                cwd: None,
+                test_main: None,
+                assert_zero_witness_failures: None,
+                env,
+            });
+            assert!(!shutdown_flag);
+            assert!(
+                matches!(resp, DaemonResponse::FallbackRequired { .. }),
+                "sticky mismatch on {knob} must return FallbackRequired, got {resp:?}"
+            );
         }
     }
 }

@@ -8,12 +8,15 @@ use crate::events::{Event, EventListener, EventTarget};
 
 js_bindings! {
     /// An opaque browser `Navigator` handle (`window.navigator`).
+    #[js(ts = "Navigator")]
     pub type Navigator;
 
     /// An opaque browser async `Clipboard` handle (`navigator.clipboard`).
+    #[js(ts = "Clipboard")]
     pub type Clipboard;
 
     /// An opaque browser `MediaQueryList` handle (`window.matchMedia(query)`).
+    #[js(ts = "MediaQueryList")]
     pub type MediaQueryList;
 
     /// Returns the browser `navigator` global object.

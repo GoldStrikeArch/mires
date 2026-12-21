@@ -8,14 +8,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mires_config::{BuildJsonOutput, SafeRelPath, IPC_JSON_SCHEMA};
+use mires_config::{ArtifactManifest, BuildJsonOutput, SafeRelPath, IPC_JSON_SCHEMA};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use crate::{BuildError, Result};
 
 use super::crate_spec::{ArtifactManifestFile, CrateArtifacts, CrateChunk};
-use super::single_file::SingleFileArtifacts;
+
+/// Borrowed artifact publication view shared by [`CrateArtifacts`] and
+/// [`super::single_file::SingleFileArtifacts`] when rendering a Rust assets module.
+pub(super) struct RustModuleSource<'a> {
+    pub(super) out_dir: &'a Path,
+    pub(super) program: &'a Path,
+    pub(super) source_map: Option<&'a Path>,
+    pub(super) runtime: Option<&'a Path>,
+    pub(super) chunks: &'a [CrateChunk],
+    pub(super) extra_files: &'a [PathBuf],
+    pub(super) external_imports: &'a [String],
+    pub(super) manifest_path: Option<&'a Path>,
+    pub(super) manifest_json: Option<&'a str>,
+}
 
 pub(super) fn parse_ipc_json<T: DeserializeOwned>(
     stdout: &str,
@@ -49,13 +62,13 @@ pub(super) fn parse_ipc_json<T: DeserializeOwned>(
     Ok(parsed)
 }
 
-pub(super) fn parse_cargo_mires_json(stdout: &str) -> Result<BuildJsonOutput<serde_json::Value>> {
+pub(super) fn parse_cargo_mires_json(stdout: &str) -> Result<BuildJsonOutput<ArtifactManifest>> {
     parse_ipc_json(stdout, |parsed| parsed.schema)
 }
 
 pub(super) fn load_artifact_manifest(
     manifest_path: Option<PathBuf>,
-    fallback_value: Option<&serde_json::Value>,
+    fallback_manifest: Option<&ArtifactManifest>,
 ) -> Result<(Option<PathBuf>, Option<String>)> {
     if let Some(path) = manifest_path {
         if path.is_file() {
@@ -66,17 +79,17 @@ pub(super) fn load_artifact_manifest(
             let pair = ArtifactManifestFile { path, json };
             return Ok((Some(pair.path), Some(pair.json)));
         }
-        let fallback_json = fallback_value.and_then(|v| serde_json::to_string_pretty(v).ok());
+        let fallback_json = fallback_manifest.and_then(|v| serde_json::to_string_pretty(v).ok());
         return Ok((Some(path), fallback_json));
     }
     Ok((
         None,
-        fallback_value.and_then(|v| serde_json::to_string_pretty(v).ok()),
+        fallback_manifest.and_then(|v| serde_json::to_string_pretty(v).ok()),
     ))
 }
 
 pub(super) fn build_artifacts_from_json(
-    parsed: BuildJsonOutput<serde_json::Value>,
+    parsed: BuildJsonOutput<ArtifactManifest>,
 ) -> Result<CrateArtifacts> {
     if !parsed.program.is_file() {
         return Err(BuildError::MissingOutput {
@@ -85,35 +98,10 @@ pub(super) fn build_artifacts_from_json(
     }
 
     let (manifest_path, manifest_json) =
-        load_artifact_manifest(parsed.manifest_path, parsed.manifest.as_ref())?;
+        load_artifact_manifest(parsed.manifest_path.clone(), parsed.manifest.as_ref())?;
 
-    let chunks: Vec<CrateChunk> = parsed
-        .chunks
-        .into_iter()
-        .map(|chunk| CrateChunk {
-            name: chunk.name,
-            kind: chunk.kind,
-            path: chunk.path,
-            source_map: chunk.source_map,
-            dts: chunk.dts,
-            sha256: chunk.sha256,
-            bytes: chunk.bytes,
-        })
-        .collect();
-
-    let extra_files = collect_extra_asset_files(
-        &parsed.out_dir,
-        &parsed.program,
-        parsed.source_map.as_deref(),
-        parsed.dts.as_deref(),
-        parsed.runtime_file.as_deref(),
-        parsed.package_json.as_deref(),
-        manifest_path.as_deref(),
-        &chunks,
-        &parsed.extra_files,
-        parsed.manifest.as_ref(),
-        manifest_json.as_deref(),
-    );
+    let extra_files =
+        collect_extra_asset_files(&parsed, manifest_path.as_deref(), manifest_json.as_deref());
 
     Ok(CrateArtifacts {
         program: parsed.program,
@@ -122,7 +110,7 @@ pub(super) fn build_artifacts_from_json(
         runtime: parsed.runtime_file,
         package_json: parsed.package_json,
         out_dir: parsed.out_dir,
-        chunks,
+        chunks: parsed.chunks,
         external_imports: parsed.external_imports,
         extra_files,
         manifest_path,
@@ -132,46 +120,35 @@ pub(super) fn build_artifacts_from_json(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "asset collection deduplicates against all primary, chunk, and manifest paths"
-)]
 fn collect_extra_asset_files(
-    out_dir: &Path,
-    program: &Path,
-    source_map: Option<&Path>,
-    dts: Option<&Path>,
-    runtime: Option<&Path>,
-    package_json: Option<&Path>,
+    parsed: &BuildJsonOutput<ArtifactManifest>,
     manifest_path: Option<&Path>,
-    chunks: &[CrateChunk],
-    reported_extra: &[PathBuf],
-    manifest_val: Option<&serde_json::Value>,
     manifest_json: Option<&str>,
 ) -> Vec<PathBuf> {
+    let out_dir = &parsed.out_dir;
     let mut known_rel = BTreeSet::new();
     let mut record_known = |path: &Path| {
         if let Ok(rel) = path.strip_prefix(out_dir) {
             known_rel.insert(to_forward_slash(rel));
         }
     };
-    record_known(program);
-    if let Some(p) = source_map {
+    record_known(&parsed.program);
+    if let Some(p) = parsed.source_map.as_deref() {
         record_known(p);
     }
-    if let Some(p) = dts {
+    if let Some(p) = parsed.dts.as_deref() {
         record_known(p);
     }
-    if let Some(p) = runtime {
+    if let Some(p) = parsed.runtime_file.as_deref() {
         record_known(p);
     }
-    if let Some(p) = package_json {
+    if let Some(p) = parsed.package_json.as_deref() {
         record_known(p);
     }
     if let Some(p) = manifest_path {
         record_known(p);
     }
-    for chunk in chunks {
+    for chunk in &parsed.chunks {
         record_known(&chunk.path);
         if let Some(p) = &chunk.source_map {
             record_known(p);
@@ -195,12 +172,12 @@ fn collect_extra_asset_files(
         }
     };
 
-    for path in reported_extra {
+    for path in &parsed.extra_files {
         maybe_add(path.clone());
     }
 
     // Discover `--dev-esm` partition files under `<out_dir>/<stem>.parts/`.
-    if let Some(stem) = program.file_stem().and_then(OsStr::to_str) {
+    if let Some(stem) = parsed.program.file_stem().and_then(OsStr::to_str) {
         let parts_dir = out_dir.join(format!("{stem}.parts"));
         if parts_dir.is_dir() {
             let mut stack = vec![parts_dir];
@@ -221,29 +198,21 @@ fn collect_extra_asset_files(
     }
 
     // Discover crate-local `./...` JS assets referenced in the linker manifest.
-    let parsed_fallback = if manifest_val.is_none() {
-        manifest_json.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    let parsed_fallback = if parsed.manifest.is_none() {
+        manifest_json.and_then(|s| serde_json::from_str::<ArtifactManifest>(s).ok())
     } else {
         None
     };
-    if let Some(doc) = manifest_val.or(parsed_fallback.as_ref()) {
-        if let Some(artifacts_obj) = doc.get("artifacts").and_then(serde_json::Value::as_object) {
-            for artifact in artifacts_obj.values() {
-                let Some(imports) = artifact
-                    .get("imports")
-                    .and_then(serde_json::Value::as_object)
-                else {
+    if let Some(doc) = parsed.manifest.as_ref().or(parsed_fallback.as_ref()) {
+        for artifact in doc.artifacts.values() {
+            for (specifier, target) in &artifact.imports {
+                if target.is_some() {
+                    continue;
+                }
+                let Some(safe_rel) = SafeRelPath::parse_dot_slash(specifier) else {
                     continue;
                 };
-                for (specifier, target) in imports {
-                    if !target.is_null() {
-                        continue;
-                    }
-                    let Some(safe_rel) = SafeRelPath::parse_dot_slash(specifier) else {
-                        continue;
-                    };
-                    maybe_add(safe_rel.join_onto(out_dir));
-                }
+                maybe_add(safe_rel.join_onto(out_dir));
             }
         }
     }
@@ -254,50 +223,27 @@ fn collect_extra_asset_files(
 #[cfg(test)]
 pub(super) fn write_rust_module(artifacts: &CrateArtifacts, file_name: &str) -> Result<PathBuf> {
     let rel = validate_relative_module_path(file_name)?;
-    write_rust_module_rel(artifacts, &rel, true)
+    write_rust_module_rel(&artifacts.as_rust_module_source(), &rel, true)
 }
 
 pub(super) fn write_rust_module_rel(
-    artifacts: &CrateArtifacts,
+    source: &RustModuleSource<'_>,
     rel: &SafeRelPath,
     embed_source_map: bool,
 ) -> Result<PathBuf> {
-    let module_path = rel.join_onto(&artifacts.out_dir);
+    let module_path = rel.join_onto(source.out_dir);
     if let Some(parent) = module_path.parent() {
         fs::create_dir_all(parent).map_err(|source| BuildError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
     }
-    let rendered = render_rust_module(artifacts, &module_path, embed_source_map)?;
+    let rendered = render_rust_module(source, &module_path, embed_source_map)?;
     fs::write(&module_path, rendered.as_bytes()).map_err(|source| BuildError::Io {
         path: module_path.clone(),
         source,
     })?;
     Ok(module_path)
-}
-
-pub(super) fn write_single_file_rust_module_rel(
-    artifacts: &SingleFileArtifacts,
-    rel: &SafeRelPath,
-    embed_source_map: bool,
-) -> Result<PathBuf> {
-    let view = CrateArtifacts {
-        program: artifacts.program.clone(),
-        source_map: artifacts.source_map.clone(),
-        dts: artifacts.dts.clone(),
-        runtime: artifacts.runtime.clone(),
-        package_json: None,
-        out_dir: artifacts.out_dir.clone(),
-        chunks: Vec::new(),
-        external_imports: Vec::new(),
-        extra_files: Vec::new(),
-        manifest_path: artifacts.manifest_path.clone(),
-        manifest_json: artifacts.manifest_json.clone(),
-        rust_module: artifacts.rust_module.clone(),
-        is_stub: artifacts.is_stub,
-    };
-    write_rust_module_rel(&view, rel, embed_source_map)
 }
 
 pub(super) fn validate_relative_module_path(file_name: &str) -> Result<SafeRelPath> {
@@ -416,22 +362,22 @@ pub(super) fn reconcile_published_outputs(
 }
 
 pub(super) fn render_rust_module(
-    artifacts: &CrateArtifacts,
+    artifacts: &RustModuleSource<'_>,
     module_path: &Path,
     embed_source_map: bool,
 ) -> Result<String> {
     let module_dir = module_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(&artifacts.out_dir);
+        .unwrap_or(artifacts.out_dir);
 
-    let entry_bytes = fs::read(&artifacts.program).map_err(|source| BuildError::Io {
-        path: artifacts.program.clone(),
+    let entry_bytes = fs::read(artifacts.program).map_err(|source| BuildError::Io {
+        path: artifacts.program.to_path_buf(),
         source,
     })?;
     let entry_sha256 = format!("{:x}", Sha256::digest(&entry_bytes));
-    let entry_name = relative_asset_name(&artifacts.out_dir, &artifacts.program);
-    let entry_inc = include_path_for(module_dir, &artifacts.program);
+    let entry_name = relative_asset_name(artifacts.out_dir, artifacts.program);
+    let entry_inc = include_path_for(module_dir, artifacts.program);
 
     let mut out = String::new();
     out.push_str("// @generated by mires-build; do not edit.\n\n");
@@ -468,7 +414,7 @@ pub(super) fn render_rust_module(
         out,
         "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
-    if let Some(map_path) = &artifacts.source_map {
+    if let Some(map_path) = artifacts.source_map {
         let map_inc = include_path_for(module_dir, map_path);
         let _ = writeln!(
             out,
@@ -498,8 +444,8 @@ pub(super) fn render_rust_module(
         "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     out.push_str("pub const CHUNKS: &[ChunkAsset] = &[\n");
-    for chunk in &artifacts.chunks {
-        let chunk_file = relative_asset_name(&artifacts.out_dir, &chunk.path);
+    for chunk in artifacts.chunks {
+        let chunk_file = relative_asset_name(artifacts.out_dir, &chunk.path);
         let chunk_inc = include_path_for(module_dir, &chunk.path);
         let map_expr = match &chunk.source_map {
             Some(map) => format!(
@@ -538,23 +484,23 @@ pub(super) fn render_rust_module(
     let mut files: Vec<(String, String)> = Vec::new();
     let mut seen_files = BTreeSet::new();
     let mut push_file = |path: &Path| {
-        let rel = relative_asset_name(&artifacts.out_dir, path);
+        let rel = relative_asset_name(artifacts.out_dir, path);
         if seen_files.insert(rel.clone()) {
             let inc = include_path_for(module_dir, path);
             files.push((rel, inc));
         }
     };
 
-    push_file(&artifacts.program);
+    push_file(artifacts.program);
     if embed_source_map {
-        if let Some(map_path) = &artifacts.source_map {
+        if let Some(map_path) = artifacts.source_map {
             push_file(map_path);
         }
     }
-    if let Some(runtime_path) = &artifacts.runtime {
+    if let Some(runtime_path) = artifacts.runtime {
         push_file(runtime_path);
     }
-    for chunk in &artifacts.chunks {
+    for chunk in artifacts.chunks {
         push_file(&chunk.path);
         if embed_source_map {
             if let Some(map_path) = &chunk.source_map {
@@ -562,7 +508,7 @@ pub(super) fn render_rust_module(
             }
         }
     }
-    for extra in &artifacts.extra_files {
+    for extra in artifacts.extra_files {
         if !embed_source_map && extra.extension() == Some(OsStr::new("map")) {
             continue;
         }
@@ -589,7 +535,7 @@ pub(super) fn render_rust_module(
         "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
     out.push_str("pub const EXTERNAL_IMPORTS: &[&str] = &[\n");
-    for specifier in &artifacts.external_imports {
+    for specifier in artifacts.external_imports {
         let _ = writeln!(out, "    {},", rust_str_lit(specifier));
     }
     out.push_str("];\n\n");
@@ -598,7 +544,7 @@ pub(super) fn render_rust_module(
         out,
         "#[allow(clippy::allow_attributes, dead_code, reason = \"generated asset constants may be used selectively\")]"
     );
-    if let Some(manifest_path) = &artifacts.manifest_path {
+    if let Some(manifest_path) = artifacts.manifest_path {
         if manifest_path.is_file() {
             let manifest_inc = include_path_for(module_dir, manifest_path);
             let _ = writeln!(
@@ -606,7 +552,7 @@ pub(super) fn render_rust_module(
                 "pub const MANIFEST_JSON: Option<&str> = Some(include_str!({}));",
                 rust_str_lit(&manifest_inc)
             );
-        } else if let Some(json) = &artifacts.manifest_json {
+        } else if let Some(json) = artifacts.manifest_json {
             let _ = writeln!(
                 out,
                 "pub const MANIFEST_JSON: Option<&str> = Some({});",
@@ -615,7 +561,7 @@ pub(super) fn render_rust_module(
         } else {
             out.push_str("pub const MANIFEST_JSON: Option<&str> = None;\n");
         }
-    } else if let Some(json) = &artifacts.manifest_json {
+    } else if let Some(json) = artifacts.manifest_json {
         let _ = writeln!(
             out,
             "pub const MANIFEST_JSON: Option<&str> = Some({});",

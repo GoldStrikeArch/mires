@@ -6,7 +6,7 @@ use crate::ast::{
     DtsFile, TsImport, TsInterface, TsInterfaceMember, TsPrimitive, TsType, TsTypeAlias,
 };
 use crate::resolve::ResolvedDtsProgram;
-use crate::{BindgenOptions, BindgenOutput, BindgenStats};
+use crate::{BindgenOptions, BindgenOutput, BindgenStats, ImportMode};
 
 use super::deps::{collect_scope_dependencies, collect_type_deps};
 use super::ident::{
@@ -394,8 +394,10 @@ impl IndexedProgram {
                     let arity = alias.type_params.len();
                     let shape = if is_obj {
                         SymbolShape::TypeAliasObject { param_arity: arity }
-                    } else if let Some((_, nullable)) = string_union {
-                        SymbolShape::StringUnionEnum { nullable }
+                    } else if let Some(su) = string_union {
+                        SymbolShape::StringUnionEnum {
+                            nullable: su.nullable,
+                        }
                     } else {
                         SymbolShape::TypeAlias {
                             kept_param_indices: (0..arity).collect(),
@@ -745,19 +747,24 @@ impl IndexedProgram {
         }
     }
 
-    pub(super) fn infer_banner_module(&self) -> Option<String> {
-        if let Some(m) = &self.options.module {
-            return Some(m.clone());
+    pub(super) fn infer_banner_import_mode(&self) -> ImportMode {
+        if let ImportMode::Module(spec) = self.options.import_mode() {
+            return ImportMode::Module(spec);
         }
         let mods: BTreeSet<&str> = self
             .scopes
             .iter()
-            .filter_map(|s| s.module.as_deref())
+            .filter_map(|s| s.import_mode.module_specifier())
             .collect();
         if mods.len() == 1 {
-            mods.into_iter().next().map(str::to_owned)
+            ImportMode::Module(
+                mods.into_iter()
+                    .next()
+                    .expect("checked len == 1")
+                    .to_owned(),
+            )
         } else {
-            None
+            ImportMode::Global
         }
     }
 

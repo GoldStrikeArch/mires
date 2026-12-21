@@ -17,7 +17,7 @@ use crate::plan::flat_i64_array::{FlatI64ArrayInfo, FlatI64ArrayPlan};
 
 use super::super::{ast_util, value, JsCx};
 use super::analyze::FuncUseIndex;
-use super::carriers::{const_i32, discard_effect, materialize, BigIntExpr, I64PairExpr};
+use super::carriers::{discard_effect, materialize, BigIntExpr, I64PairExpr};
 use super::{i64_signedness, is_i64};
 
 // ---------------------------------------------------------------------------------------------
@@ -4838,7 +4838,7 @@ fn collect_flat_i64_refs(
 
 /// Emits `(lo_arr[idx] = lo; hi_arr[idx] = hi;)` while snapshotting `hi` first if it reads
 /// `lo_arr` (avoiding clobbering `lo_arr` before reading it on self-updates like `w[i] = w[j]`).
-fn emit_assign_typed_array_pair_typed(
+pub(in super::super) fn emit_assign_typed_array_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     lo_arr: &str,
@@ -4864,26 +4864,6 @@ fn emit_assign_typed_array_pair_typed(
         jsast::AssignTarget::index(jsast::id(hi_arr), idx),
         hi,
     ));
-}
-
-/// Emits `(lo_arr[idx] = lo; hi_arr[idx] = hi;)` while snapshotting `hi` first if it reads
-/// `lo_arr` (avoiding clobbering `lo_arr` before reading it on self-updates like `w[i] = w[j]`).
-pub(in super::super) fn emit_assign_typed_array_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    lo_arr: &str,
-    hi_arr: &str,
-    idx: Expr,
-    pair: (Expr, Expr),
-) {
-    emit_assign_typed_array_pair_typed(
-        cx,
-        stmts,
-        lo_arr,
-        hi_arr,
-        idx,
-        I64PairExpr::from_pair(pair),
-    );
 }
 
 /// Emits parallel scalar-slot assignments `[(dst_name, src_expr), ...]` safely without clobbering
@@ -5131,14 +5111,14 @@ pub(in super::super) fn emit_assign_interleaved_pair(
     arr: Expr,
     const_idx: Option<usize>,
     dyn_idx: Option<Expr>,
-    pair: (Expr, Expr),
+    pair: I64PairExpr,
 ) {
     let arr = materialize(cx, stmts, arr);
     let arr_ident = match &arr {
         Expr::Ident(id) => Some(id.as_str()),
         _ => None,
     };
-    let (lo, hi_raw) = pair;
+    let (lo, hi_raw) = pair.into_pair();
     let (lo_idx, hi_idx) = match const_idx {
         Some(k) => (jsast::num((2 * k) as f64), jsast::num((2 * k + 1) as f64)),
         None => {
@@ -5264,13 +5244,15 @@ pub(in super::super) fn emit_pack_elems_to_interleaved(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     dst: Expr,
-    mut elem_pairs: Vec<(Expr, Expr)>,
+    elem_pairs: Vec<I64PairExpr>,
 ) {
     let dst = materialize(cx, stmts, dst);
     let dst_ident = match &dst {
         Expr::Ident(id) => Some(id.as_str()),
         _ => None,
     };
+    let mut elem_pairs: Vec<(Expr, Expr)> =
+        elem_pairs.into_iter().map(I64PairExpr::into_pair).collect();
     let mut pre = Vec::new();
     for (k, (lo, hi)) in elem_pairs.iter_mut().enumerate() {
         if k > 0 && expr_may_read_heap_or_ident(lo, dst_ident) {
@@ -5365,16 +5347,18 @@ pub(in super::super) fn emit_pack_repeat_to_interleaved(
     stmts: &mut Vec<Stmt>,
     dst: Expr,
     len: usize,
-    mut lo: Expr,
-    mut hi: Expr,
+    pair: I64PairExpr,
 ) {
     let dst = materialize(cx, stmts, dst);
     let dst_ident = match &dst {
         Expr::Ident(id) => Some(id.as_str()),
         _ => None,
     };
-    if let (Some(cl), Some(ch)) = (const_i32(&lo), const_i32(&hi)) {
-        if cl == ch && jsast::is_droppable(&lo) && jsast::is_droppable(&hi) {
+    if let (Some(cl), Some(ch)) = (pair.lo.const_val(), pair.hi.const_val()) {
+        if cl == ch
+            && jsast::is_droppable(pair.lo.as_expr())
+            && jsast::is_droppable(pair.hi.as_expr())
+        {
             stmts.push(jsast::expr_stmt(jsast::method_call(
                 dst,
                 "fill",
@@ -5383,6 +5367,7 @@ pub(in super::super) fn emit_pack_repeat_to_interleaved(
             return;
         }
     }
+    let (mut lo, mut hi) = pair.into_pair();
     if expr_may_read_heap_or_ident(&lo, dst_ident) || (len > 1 && !ast_util::is_pure_atom(&lo)) {
         let (bind, tmp) = cx.temp(lo);
         stmts.push(bind);

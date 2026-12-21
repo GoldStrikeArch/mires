@@ -5,20 +5,16 @@ use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 
 use super::super::i64_pair::{const_i32, materialize, Int32Expr};
 use super::super::JsCx;
-use super::carriers::{discard_i32_effect, keep_effect_i32, I128LimbsExpr};
+use super::carriers::{discard_effect, discard_i32_effect, I128LimbsExpr};
 
 fn fold_bit_and_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
     match (lhs.const_val(), rhs.const_val()) {
         (Some(a), Some(b)) => Int32Expr::lit(a & b),
-        (Some(0), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::zero()),
-        (_, Some(0)) => keep_effect_i32(lhs.into_expr(), Int32Expr::zero()),
+        (Some(0), _) => Int32Expr::with_effect(rhs.into_expr(), Int32Expr::zero()),
+        (_, Some(0)) => Int32Expr::with_effect(lhs.into_expr(), Int32Expr::zero()),
         (Some(-1), _) => rhs,
         (_, Some(-1)) => lhs,
-        _ => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitAnd,
-            lhs.into_expr(),
-            rhs.into_expr(),
-        )),
+        _ => Int32Expr::bit_and(lhs.into_expr(), rhs.into_expr()),
     }
 }
 
@@ -27,13 +23,9 @@ pub(super) fn fold_bit_or_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
         (Some(a), Some(b)) => Int32Expr::lit(a | b),
         (Some(0), _) => rhs,
         (_, Some(0)) => lhs,
-        (Some(-1), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::lit(-1)),
-        (_, Some(-1)) => keep_effect_i32(lhs.into_expr(), Int32Expr::lit(-1)),
-        _ => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitOr,
-            lhs.into_expr(),
-            rhs.into_expr(),
-        )),
+        (Some(-1), _) => Int32Expr::with_effect(rhs.into_expr(), Int32Expr::lit(-1)),
+        (_, Some(-1)) => Int32Expr::with_effect(lhs.into_expr(), Int32Expr::lit(-1)),
+        _ => Int32Expr::bit_or(lhs.into_expr(), rhs.into_expr()),
     }
 }
 
@@ -42,40 +34,28 @@ fn fold_bit_xor_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
         (Some(a), Some(b)) => Int32Expr::lit(a ^ b),
         (Some(0), _) => rhs,
         (_, Some(0)) => lhs,
-        (Some(-1), _) => Int32Expr::from_i32(jsast::bit_not(rhs.into_expr())),
-        (_, Some(-1)) => Int32Expr::from_i32(jsast::bit_not(lhs.into_expr())),
-        _ => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitXor,
-            lhs.into_expr(),
-            rhs.into_expr(),
-        )),
+        (Some(-1), _) => Int32Expr::bit_not(rhs.into_expr()),
+        (_, Some(-1)) => Int32Expr::bit_not(lhs.into_expr()),
+        _ => Int32Expr::bit_xor(lhs.into_expr(), rhs.into_expr()),
     }
 }
 
 pub(super) fn fold_shl_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
     match (lhs.const_val(), rhs.const_val()) {
         (Some(a), Some(b)) => Int32Expr::lit(a.wrapping_shl(b as u32)),
-        (Some(0), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::zero()),
+        (Some(0), _) => Int32Expr::with_effect(rhs.into_expr(), Int32Expr::zero()),
         (_, Some(b)) if (b & 31) == 0 => lhs,
-        _ => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::Shl,
-            lhs.into_expr(),
-            rhs.into_expr(),
-        )),
+        _ => Int32Expr::shl(lhs.into_expr(), rhs.into_expr()),
     }
 }
 
 fn fold_shr_signed_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
     match (lhs.const_val(), rhs.const_val()) {
         (Some(a), Some(b)) => Int32Expr::lit(a.wrapping_shr(b as u32)),
-        (Some(0), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::zero()),
-        (Some(-1), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::lit(-1)),
+        (Some(0), _) => Int32Expr::with_effect(rhs.into_expr(), Int32Expr::zero()),
+        (Some(-1), _) => Int32Expr::with_effect(rhs.into_expr(), Int32Expr::lit(-1)),
         (_, Some(b)) if (b & 31) == 0 => lhs,
-        _ => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::Shr,
-            lhs.into_expr(),
-            rhs.into_expr(),
-        )),
+        _ => Int32Expr::shr(lhs.into_expr(), rhs.into_expr()),
     }
 }
 
@@ -84,18 +64,14 @@ fn fold_shr_signed_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
 fn fold_ushr_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
     match (lhs.const_val(), rhs.const_val()) {
         (Some(a), Some(b)) => Int32Expr::lit(((a as u32).wrapping_shr(b as u32)) as i32),
-        (Some(0), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::zero()),
+        (Some(0), _) => Int32Expr::with_effect(rhs.into_expr(), Int32Expr::zero()),
         (_, Some(b)) => {
             let s = (b as u32) & 31;
             if s == 0 {
                 lhs
             } else {
                 // `1 <= s <= 31`, so `lhs >>> s` is in `[0, 2^31 - 1]` (already signed `Int32`).
-                Int32Expr::from_i32(jsast::binary(
-                    JsBinOp::UShr,
-                    lhs.into_expr(),
-                    jsast::num(f64::from(s)),
-                ))
+                Int32Expr::ushr_pos(lhs.into_expr(), s)
             }
         }
         (_, None) => Int32Expr::wrap(jsast::binary(
@@ -108,60 +84,39 @@ fn fold_ushr_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
 
 fn fold_cond_i32(cond: Expr, then_val: Int32Expr, else_val: Int32Expr) -> Int32Expr {
     if then_val == else_val && then_val.is_trivial() {
-        return keep_effect_i32(cond, then_val);
+        return Int32Expr::with_effect(cond, then_val);
     }
-    Int32Expr::from_i32(jsast::cond(
-        cond,
-        then_val.into_expr(),
-        else_val.into_expr(),
-    ))
+    Int32Expr::cond(cond, then_val, else_val)
 }
 
-pub(super) fn bitwise_limbs_typed(
-    op: JsBinOp,
-    a: I128LimbsExpr,
-    b: I128LimbsExpr,
-) -> I128LimbsExpr {
+pub fn bitwise_limbs(op: JsBinOp, a: I128LimbsExpr, b: I128LimbsExpr) -> I128LimbsExpr {
     let [a0, a1, a2, a3] = a.0;
     let [b0, b1, b2, b3] = b.0;
     let lane = |x: Int32Expr, y: Int32Expr| match op {
         JsBinOp::BitAnd => fold_bit_and_i32(x, y),
         JsBinOp::BitOr => fold_bit_or_i32(x, y),
         JsBinOp::BitXor => fold_bit_xor_i32(x, y),
-        _ => Int32Expr::from_i32(jsast::binary(op, x.into_expr(), y.into_expr())),
+        _ => unreachable!("bitwise_limbs expects BitAnd, BitOr, or BitXor"),
     };
     I128LimbsExpr::new([lane(a0, b0), lane(a1, b1), lane(a2, b2), lane(a3, b3)])
 }
 
-pub fn bitwise_limbs(op: JsBinOp, a: [Expr; 4], b: [Expr; 4]) -> [Expr; 4] {
-    bitwise_limbs_typed(
-        op,
-        I128LimbsExpr::from_array(a),
-        I128LimbsExpr::from_array(b),
-    )
-    .into_array()
-}
-
-pub(super) fn bit_not_limbs_typed(a: I128LimbsExpr) -> I128LimbsExpr {
+pub fn bit_not_limbs(a: I128LimbsExpr) -> I128LimbsExpr {
     let not_lane = |x: Int32Expr| match x.const_val() {
         Some(v) => Int32Expr::lit(!v),
-        None => Int32Expr::from_i32(jsast::bit_not(x.into_expr())),
+        None => Int32Expr::bit_not(x.into_expr()),
     };
     let [a0, a1, a2, a3] = a.0;
     I128LimbsExpr::new([not_lane(a0), not_lane(a1), not_lane(a2), not_lane(a3)])
 }
 
-pub fn bit_not_limbs(a: [Expr; 4]) -> [Expr; 4] {
-    bit_not_limbs_typed(I128LimbsExpr::from_array(a)).into_array()
-}
-
-pub(super) fn shl_limbs_typed(
+pub fn shl_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     a: I128LimbsExpr,
-    shift: Int32Expr,
+    shift: Expr,
 ) -> I128LimbsExpr {
-    if let Some(c) = shift.const_val() {
+    if let Some(c) = const_i32(&shift) {
         let k = (c as u32) & 127;
         if let Some(av) = a.const_u128() {
             return I128LimbsExpr::literal(av.wrapping_shl(k));
@@ -214,30 +169,18 @@ pub(super) fn shl_limbs_typed(
     }
 
     if a.is_zero() {
-        discard_i32_effect(stmts, shift);
+        discard_effect(stmts, shift);
         return I128LimbsExpr::zero();
     }
     let a = a.materialize(cx, stmts);
-    let s = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        shift.into_expr(),
-        jsast::num(127.0),
-    ))
-    .materialize(cx, stmts);
-    let b = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        s.as_expr().clone(),
-        jsast::num(31.0),
-    ))
-    .materialize(cx, stmts);
-    let w = Int32Expr::from_i32(jsast::binary(JsBinOp::UShr, s.into_expr(), jsast::num(5.0)))
-        .materialize(cx, stmts);
-    let inv = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::Sub,
-        jsast::num(31.0),
-        b.as_expr().clone(),
-    ))
-    .materialize(cx, stmts);
+    let s = Int32Expr::bit_and(shift, jsast::num(127.0)).materialize(cx, stmts);
+    let b = Int32Expr::bit_and(s.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
+    let w = Int32Expr::ushr_pos(s.into_expr(), 5).materialize(cx, stmts);
+    let inv = materialize(
+        cx,
+        stmts,
+        jsast::binary(JsBinOp::Sub, jsast::num(31.0), b.as_expr().clone()),
+    );
 
     // `(prev >>> 1) >>> (31 - b)` avoids JS's `>>> 32 === >>> 0` trap when `b == 0`
     // and stays in `[0, 2^31 - 1]` (normalized signed `Int32`).
@@ -245,8 +188,7 @@ pub(super) fn shl_limbs_typed(
         if prev.is_zero() {
             Int32Expr::zero()
         } else {
-            let sh1 = jsast::binary(JsBinOp::UShr, prev.as_expr().clone(), jsast::num(1.0));
-            Int32Expr::from_i32(jsast::binary(JsBinOp::UShr, sh1, inv.as_expr().clone()))
+            Int32Expr::ushr_shr1(prev.clone(), inv.clone())
         }
     };
     let t0 = fold_shl_i32(a.0[0].clone(), b.clone()).materialize(cx, stmts);
@@ -286,24 +228,14 @@ pub(super) fn shl_limbs_typed(
     I128LimbsExpr::new([r0, r1, r2, r3])
 }
 
-pub fn shl_limbs(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: [Expr; 4], shift: Expr) -> [Expr; 4] {
-    shl_limbs_typed(
-        cx,
-        stmts,
-        I128LimbsExpr::from_array(a),
-        Int32Expr::from_i32(shift),
-    )
-    .into_array()
-}
-
-pub(super) fn shr_limbs_typed(
+pub fn shr_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     a: I128LimbsExpr,
-    shift: Int32Expr,
+    shift: Expr,
 ) -> I128LimbsExpr {
-    if let Some(c) = shift.const_val() {
+    if let Some(c) = const_i32(&shift) {
         let k = (c as u32) & 127;
         if let Some(av) = a.const_u128() {
             let shifted = if signed {
@@ -386,30 +318,18 @@ pub(super) fn shr_limbs_typed(
     }
 
     if a.is_zero() {
-        discard_i32_effect(stmts, shift);
+        discard_effect(stmts, shift);
         return I128LimbsExpr::zero();
     }
     let a = a.materialize(cx, stmts);
-    let s = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        shift.into_expr(),
-        jsast::num(127.0),
-    ))
-    .materialize(cx, stmts);
-    let b = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        s.as_expr().clone(),
-        jsast::num(31.0),
-    ))
-    .materialize(cx, stmts);
-    let w = Int32Expr::from_i32(jsast::binary(JsBinOp::UShr, s.into_expr(), jsast::num(5.0)))
-        .materialize(cx, stmts);
-    let inv = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::Sub,
-        jsast::num(31.0),
-        b.as_expr().clone(),
-    ))
-    .materialize(cx, stmts);
+    let s = Int32Expr::bit_and(shift, jsast::num(127.0)).materialize(cx, stmts);
+    let b = Int32Expr::bit_and(s.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
+    let w = Int32Expr::ushr_pos(s.into_expr(), 5).materialize(cx, stmts);
+    let inv = materialize(
+        cx,
+        stmts,
+        jsast::binary(JsBinOp::Sub, jsast::num(31.0), b.as_expr().clone()),
+    );
     let fill = if signed {
         fold_shr_signed_i32(a.0[3].clone(), Int32Expr::lit(31)).materialize(cx, stmts)
     } else {
@@ -423,12 +343,12 @@ pub(super) fn shr_limbs_typed(
             return fold_ushr_i32(cur.clone(), b.clone());
         }
         let sh1 = jsast::binary(JsBinOp::Shl, next.as_expr().clone(), jsast::num(1.0));
-        let cross = Int32Expr::from_i32(jsast::binary(JsBinOp::Shl, sh1, inv.as_expr().clone()));
+        let cross = Int32Expr::shl(sh1, inv.clone());
         if cur.is_zero() {
             cross
         } else {
             let lo = jsast::binary(JsBinOp::UShr, cur.as_expr().clone(), b.as_expr().clone());
-            Int32Expr::from_i32(jsast::binary(JsBinOp::BitOr, lo, cross.into_expr()))
+            Int32Expr::bit_or(lo, cross.into_expr())
         }
     };
     let t0 = shift_mid(&a.0[0], &a.0[1]);
@@ -476,31 +396,14 @@ pub(super) fn shr_limbs_typed(
     I128LimbsExpr::new([r0, r1, r2, r3])
 }
 
-pub fn shr_limbs(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    signed: bool,
-    a: [Expr; 4],
-    shift: Expr,
-) -> [Expr; 4] {
-    shr_limbs_typed(
-        cx,
-        stmts,
-        signed,
-        I128LimbsExpr::from_array(a),
-        Int32Expr::from_i32(shift),
-    )
-    .into_array()
-}
-
-pub(super) fn rotate_limbs_typed(
+pub fn rotate_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     is_left: bool,
     a: I128LimbsExpr,
-    shift: Int32Expr,
+    shift: Expr,
 ) -> I128LimbsExpr {
-    if let Some(c) = shift.const_val() {
+    if let Some(c) = const_i32(&shift) {
         let r = if is_left {
             (c as u32) & 127
         } else {
@@ -541,42 +444,30 @@ pub(super) fn rotate_limbs_typed(
     }
 
     if a.is_zero() {
-        discard_i32_effect(stmts, shift);
+        discard_effect(stmts, shift);
         return I128LimbsExpr::zero();
     }
     let a = a.materialize(cx, stmts);
-    let r_raw = if is_left {
-        jsast::binary(JsBinOp::BitAnd, shift.into_expr(), jsast::num(127.0))
+    let r = if is_left {
+        Int32Expr::bit_and(shift, jsast::num(127.0))
     } else {
-        jsast::binary(
-            JsBinOp::BitAnd,
-            jsast::neg(shift.into_expr()),
-            jsast::num(127.0),
-        )
-    };
-    let r = Int32Expr::from_i32(r_raw).materialize(cx, stmts);
-    let b = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        r.as_expr().clone(),
-        jsast::num(31.0),
-    ))
+        Int32Expr::bit_and(jsast::neg(shift), jsast::num(127.0))
+    }
     .materialize(cx, stmts);
-    let w = Int32Expr::from_i32(jsast::binary(JsBinOp::UShr, r.into_expr(), jsast::num(5.0)))
-        .materialize(cx, stmts);
-    let inv = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::Sub,
-        jsast::num(31.0),
-        b.as_expr().clone(),
-    ))
-    .materialize(cx, stmts);
+    let b = Int32Expr::bit_and(r.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
+    let w = Int32Expr::ushr_pos(r.into_expr(), 5).materialize(cx, stmts);
+    let inv = materialize(
+        cx,
+        stmts,
+        jsast::binary(JsBinOp::Sub, jsast::num(31.0), b.as_expr().clone()),
+    );
 
     let rot_lane = |cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, cur: &Int32Expr, prev: &Int32Expr| {
         let lo = fold_shl_i32(cur.clone(), b.clone());
         let hi = if prev.is_zero() {
             Int32Expr::zero()
         } else {
-            let sh1 = jsast::binary(JsBinOp::UShr, prev.as_expr().clone(), jsast::num(1.0));
-            Int32Expr::from_i32(jsast::binary(JsBinOp::UShr, sh1, inv.as_expr().clone()))
+            Int32Expr::ushr_shr1(prev.clone(), inv.clone())
         };
         fold_bit_or_i32(lo, hi).materialize(cx, stmts)
     };
@@ -627,23 +518,6 @@ pub(super) fn rotate_limbs_typed(
     I128LimbsExpr::new([r0, r1, r2, r3])
 }
 
-pub fn rotate_limbs(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    is_left: bool,
-    a: [Expr; 4],
-    shift: Expr,
-) -> [Expr; 4] {
-    rotate_limbs_typed(
-        cx,
-        stmts,
-        is_left,
-        I128LimbsExpr::from_array(a),
-        Int32Expr::from_i32(shift),
-    )
-    .into_array()
-}
-
 fn bswap32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, x: Int32Expr) -> Int32Expr {
     if let Some(v) = x.const_val() {
         return Int32Expr::lit((v as u32).swap_bytes() as i32);
@@ -658,11 +532,10 @@ fn bswap32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, x: Int32Expr) -> Int32Expr 
         jsast::num(16_711_680.0),
     );
     let b3 = e(JsBinOp::Shl, 24.0);
-    Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitOr,
+    Int32Expr::bit_or(
         jsast::binary(JsBinOp::BitOr, b0, b1),
         jsast::binary(JsBinOp::BitOr, b2, b3),
-    ))
+    )
 }
 
 fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, x: Int32Expr) -> Int32Expr {
@@ -685,7 +558,7 @@ fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, x: Int32Expr) -> Int32
             jsast::binary(JsBinOp::UShr, cur.into_expr(), jsast::num(shift)),
             jsast::num(f64::from(mask as i32)),
         );
-        Int32Expr::from_i32(jsast::binary(JsBinOp::BitOr, lo, hi))
+        Int32Expr::bit_or(lo, hi)
     };
     let x = step(cx, stmts, x, 0x5555_5555, 1.0);
     let x = step(cx, stmts, x, 0x3333_3333, 2.0);
@@ -742,10 +615,10 @@ pub fn bit_permute_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
-    a: [Expr; 4],
-) -> [Expr; 4] {
-    let [a0, a1, a2, a3] = I128LimbsExpr::from_array(a).0;
-    let out = match name {
+    a: I128LimbsExpr,
+) -> I128LimbsExpr {
+    let [a0, a1, a2, a3] = a.0;
+    match name {
         "bswap" => I128LimbsExpr::new([
             bswap32(cx, stmts, a3),
             bswap32(cx, stmts, a2),
@@ -759,17 +632,15 @@ pub fn bit_permute_limbs(
             bitreverse32(cx, stmts, a0),
         ]),
         _ => unreachable!(),
-    };
-    out.into_array()
+    }
 }
 
 pub fn bit_count_intrinsic_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
-    a: [Expr; 4],
+    limbs: I128LimbsExpr,
 ) -> Expr {
-    let limbs = I128LimbsExpr::from_array(a);
     if let Some(av) = limbs.const_u128() {
         let count = match name {
             "ctpop" => av.count_ones(),
@@ -873,7 +744,7 @@ fn order_16_bytes(mut bytes: [Expr; 16], big_endian: bool) -> [Expr; 16] {
 
 /// Packs 16 byte expressions `[b0..b15]` (little- or big-endian) directly into signed-`Int32`
 /// `[l0, l1, l2, l3]`, eliding `& 255` masks when `known_u8` proves every byte is in `0..=255`.
-pub fn pack_16_bytes_with(bytes: [Expr; 16], known_u8: bool, big_endian: bool) -> [Expr; 4] {
+pub fn pack_16_bytes_with(bytes: [Expr; 16], known_u8: bool, big_endian: bool) -> I128LimbsExpr {
     let ordered = order_16_bytes(bytes, big_endian);
     let mask_u8 = |e: Expr| -> Expr {
         if let Some(c) = const_i32(&e) {
@@ -884,26 +755,25 @@ pub fn pack_16_bytes_with(bytes: [Expr; 16], known_u8: bool, big_endian: bool) -
             jsast::binary(JsBinOp::BitAnd, e, jsast::num(255.0))
         }
     };
-    let combine4 = |x0: Expr, x1: Expr, x2: Expr, x3: Expr| -> Expr {
+    let combine4 = |x0: Expr, x1: Expr, x2: Expr, x3: Expr| -> Int32Expr {
         let x0 = mask_u8(x0);
         let x1 = mask_u8(x1);
         let x2 = mask_u8(x2);
         let s1 = jsast::binary(JsBinOp::Shl, x1, jsast::num(8.0));
         let s2 = jsast::binary(JsBinOp::Shl, x2, jsast::num(16.0));
         let s3 = jsast::binary(JsBinOp::Shl, x3, jsast::num(24.0));
-        jsast::binary(
-            JsBinOp::BitOr,
+        Int32Expr::bit_or(
             jsast::binary(JsBinOp::BitOr, x0, s1),
             jsast::binary(JsBinOp::BitOr, s2, s3),
         )
     };
     let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = ordered;
-    [
+    I128LimbsExpr::new([
         combine4(b0, b1, b2, b3),
         combine4(b4, b5, b6, b7),
         combine4(b8, b9, b10, b11),
         combine4(b12, b13, b14, b15),
-    ]
+    ])
 }
 
 /// Converts a `[u8; 16]` array expression into signed-`Int32` `[l0, l1, l2, l3]` with ZERO `BigInt`.
@@ -913,7 +783,7 @@ pub fn bytes_expr_to_i128_limbs_with(
     arr: Expr,
     known_u8: bool,
     big_endian: bool,
-) -> [Expr; 4] {
+) -> I128LimbsExpr {
     let can_peel_array = |elems: &[jsast::ArgOrElem]| -> bool {
         elems.len() == 16
             && elems.iter().all(|e| {
@@ -963,10 +833,10 @@ pub fn bytes_expr_to_i128_limbs_with(
 pub fn i128_limbs_to_bytes_expr(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    limbs: [Expr; 4],
+    limbs: I128LimbsExpr,
     big_endian: bool,
 ) -> Expr {
-    let limbs = I128LimbsExpr::from_array(limbs).materialize(cx, stmts);
+    let limbs = limbs.materialize(cx, stmts);
     let extract = |word: &Int32Expr, byte_idx: u32| {
         let shifted = if byte_idx == 0 {
             word.as_expr().clone()

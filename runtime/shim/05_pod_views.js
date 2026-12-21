@@ -399,10 +399,47 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
 // Reads convert `From -> To` via `readFn`; writes convert `To -> From` via `writeFn` and store
 // in place via `_put` so boxed locals see the mutation.
 globalThis.__rt._pod_view_of = null;
-globalThis.__rt.pod_view = (p, readFn, writeFn) => {
-  if (p === null || typeof p !== "object" || p.$b === undefined) return p;
+globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
+  if (p === null || typeof p !== "object" || p.$b === undefined || typeof p.$b === "number") return p;
+  if (
+    unwrapTag !== undefined &&
+    globalThis.__rt._pod_view_of !== null &&
+    p.$b !== null &&
+    typeof p.$b === "object"
+  ) {
+    const pv = globalThis.__rt._pod_view_of.get(p.$b);
+    if (pv !== undefined && pv.tag === unwrapTag) {
+      if (pv.orig !== undefined) {
+        if (p.$o === 0) {
+          const orig = pv.orig;
+          if (p.$l === orig.$l) return orig;
+          const out = { $b: orig.$b, $o: orig.$o };
+          if (p.$l !== undefined) out.$l = p.$l;
+          if (orig.$bo !== undefined) out.$bo = orig.$bo;
+          if (orig.$f !== undefined) out.$f = orig.$f;
+          if (orig.$ps !== undefined) out.$ps = orig.$ps;
+          if (orig.$pr !== undefined) out.$pr = orig.$pr;
+          if (orig.$s !== undefined) out.$s = orig.$s;
+          if (orig.$w !== undefined) out.$w = orig.$w;
+          if (orig.$es !== undefined) out.$es = orig.$es;
+          return out;
+        }
+      } else {
+        const out = { $b: pv.buf, $o: p.$o };
+        if (p.$l !== undefined) out.$l = p.$l;
+        if (p.$pr !== undefined) out.$pr = p.$pr;
+        return out;
+      }
+    }
+  }
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  const wrapSlot = (view, off) => {
+    const out = { $b: view, $o: off };
+    if (p.$l !== undefined) out.$l = p.$l;
+    if (p.$pr !== undefined) out.$pr = p.$pr;
+    return out;
+  };
   // Single-element field or boxed-local fast path: a plain accessor object avoids `new Proxy`,
   // `parseIdx`, `Reflect.*`, and `_field_view` WeakMap/Map churn on hot atomic/mutex casts.
   if (p.$s === undefined && p.$w === undefined && p.$b !== null && typeof p.$b === "object") {
@@ -416,6 +453,13 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
           const cur = isStrKey && !Object.prototype.hasOwnProperty.call(obj, key)
             ? undefined
             : obj[key];
+          if (readFn.length >= 2 && typeof writeFn === "function") {
+            return readFn(cur, (val) => {
+              const converted = writeFn(val);
+              if (direct) globalThis.__rt._set_prop(obj, key, converted);
+              else globalThis.__rt._put(obj, key, converted);
+            });
+          }
           return readFn(cur);
         },
         set 0(value) {
@@ -424,13 +468,19 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
               "mires: cannot write through a read-only POD pointer view",
             ));
           }
-          globalThis.__rt._put(obj, key, writeFn(value));
+          const converted = writeFn(value);
+          if (direct) {
+            globalThis.__rt._set_prop(obj, key, converted);
+          } else {
+            globalThis.__rt._put(obj, key, converted);
+          }
         },
       });
       _has_views = true;
       if (p.$pr !== undefined) {
-        globalThis.__rt._pod_view_of.set(view, { buf: obj });
-        return { $b: view, $o: 0, $pr: p };
+        const meta = tag !== undefined ? { buf: obj, tag, orig: p } : { buf: obj };
+        globalThis.__rt._pod_view_of.set(view, meta);
+        return p.$l !== undefined ? { $b: view, $o: 0, $l: p.$l, $pr: p } : { $b: view, $o: 0, $pr: p };
       }
       if (p.$f === 1 || p.$bo !== undefined) {
         if (globalThis.__rt._field_view_of === null) globalThis.__rt._field_view_of = new WeakMap();
@@ -439,13 +489,16 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
         if (p.$f === 1) info.f = true;
         if (p.$ps !== undefined) info.ps = p.$ps;
         globalThis.__rt._field_view_of.set(view, info);
-        globalThis.__rt._pod_view_of.set(view, { buf: obj });
-        return { $b: view, $o: 0 };
+        const meta = tag !== undefined ? { buf: obj, tag, orig: p } : { buf: obj };
+        globalThis.__rt._pod_view_of.set(view, meta);
+        return wrapSlot(view, 0);
       }
-      globalThis.__rt._pod_view_of.set(view, {
-        buf: globalThis.__rt._field_view(obj, key, p.$bo, false, p.$ps),
-      });
-      return { $b: view, $o: 0 };
+      const fbuf = globalThis.__rt._field_view(obj, key, p.$bo, false, p.$ps);
+      globalThis.__rt._pod_view_of.set(
+        view,
+        tag !== undefined ? { buf: fbuf, tag, orig: p } : { buf: fbuf },
+      );
+      return wrapSlot(view, 0);
     }
     if (
       p.$o === 0 &&
@@ -459,6 +512,13 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
       const view = _tag_view({
         length: 1,
         get 0() {
+          if (readFn.length >= 2 && typeof writeFn === "function") {
+            return readFn(boxBuf[0], (val) => {
+              const converted = writeFn(val);
+              if (direct) boxBuf[0] = converted;
+              else globalThis.__rt._put(boxBuf, 0, converted);
+            });
+          }
           return readFn(boxBuf[0]);
         },
         set 0(value) {
@@ -467,13 +527,83 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
               "mires: cannot write through a read-only POD pointer view",
             ));
           }
-          globalThis.__rt._put(boxBuf, 0, writeFn(value));
+          const converted = writeFn(value);
+          if (direct) {
+            boxBuf[0] = converted;
+          } else {
+            globalThis.__rt._put(boxBuf, 0, converted);
+          }
         },
       });
       _has_views = true;
-      globalThis.__rt._pod_view_of.set(view, { buf: boxBuf });
-      return { $b: view, $o: 0 };
+      globalThis.__rt._pod_view_of.set(
+        view,
+        tag !== undefined ? { buf: boxBuf, tag } : { buf: boxBuf },
+      );
+      return wrapSlot(view, 0);
     }
+  }
+  if (p.$s !== undefined) {
+    const parseIdx = globalThis.__rt._parse_idx;
+    const vs = globalThis.__rt._view_sym;
+    _has_views = true;
+    if (ArrayBuffer.isView(p.$b) && p.$b.BYTES_PER_ELEMENT === p.$s) {
+      const rawBytes = new Uint8Array(p.$b.buffer, p.$b.byteOffset, p.$b.byteLength);
+      const view = new Proxy([], {
+        get(_t, prop, receiver) {
+          if (prop === vs) return 1;
+          if (prop === "length") return rawBytes.length;
+          if (typeof prop === "string") {
+            const idx = parseIdx(prop);
+            if (idx >= 0) return readFn(rawBytes[idx]);
+          }
+          return Reflect.get(_t, prop, receiver);
+        },
+        set(_t, prop, value, receiver) {
+          if (typeof prop === "string") {
+            const idx = parseIdx(prop);
+            if (idx >= 0) {
+              if (typeof writeFn !== "function") {
+                throw __rt.abort_error(new Error(
+                  "mires: cannot write through a read-only POD pointer view",
+                ));
+              }
+              rawBytes[idx] = writeFn(value);
+              return true;
+            }
+          }
+          return Reflect.set(_t, prop, value, receiver);
+        },
+        has(_t, prop) {
+          if (typeof prop === "string") {
+            const idx = parseIdx(prop);
+            if (idx >= 0) return idx < rawBytes.length;
+          }
+          return Reflect.has(_t, prop);
+        },
+      });
+      globalThis.__rt._pod_view_of.set(view, { buf: rawBytes });
+      return wrapSlot(view, p.$o);
+    }
+    const sc = p.$s;
+    const failScaled = () => {
+      throw __rt.abort_error(new Error(
+        "mires: cannot view " + sc + "-byte non-scalar elements as a byte slice",
+      ));
+    };
+    const refuseView = new Proxy([], {
+      get(_t, prop, receiver) {
+        if (prop === vs) return 1;
+        if (typeof prop === "string" && parseIdx(prop) >= 0) failScaled();
+        return Reflect.get(_t, prop, receiver);
+      },
+      set(_t, prop, value, receiver) {
+        if (typeof prop === "string" && parseIdx(prop) >= 0) failScaled();
+        return Reflect.set(_t, prop, value, receiver);
+      },
+    });
+    globalThis.__rt._pod_view_of.set(refuseView, { buf: p.$b, orig: p });
+    return wrapSlot(refuseView, p.$o);
   }
   const srcBuf = isFieldKey
     ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
@@ -489,6 +619,13 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
       if (typeof prop === "string") {
         const idx = parseIdx(prop);
         if (idx >= 0) {
+          if (readFn.length >= 2 && typeof writeFn === "function") {
+            return readFn(srcBuf[idx], (val) => {
+              const converted = writeFn(val);
+              if (direct) srcBuf[idx] = converted;
+              else globalThis.__rt._put(srcBuf, idx, converted);
+            });
+          }
           return readFn(srcBuf[idx]);
         }
       }
@@ -503,7 +640,12 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
               "mires: cannot write through a read-only POD pointer view",
             ));
           }
-          globalThis.__rt._put(srcBuf, idx, writeFn(value));
+          const converted = writeFn(value);
+          if (direct) {
+            srcBuf[idx] = converted;
+          } else {
+            globalThis.__rt._put(srcBuf, idx, converted);
+          }
           return true;
         }
       }
@@ -519,8 +661,11 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
       return Reflect.has(_t, prop);
     },
   });
-  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
-  return { $b: view, $o: off };
+  globalThis.__rt._pod_view_of.set(
+    view,
+    tag !== undefined ? (isFieldKey ? { buf: srcBuf, tag, orig: p } : { buf: srcBuf, tag }) : { buf: srcBuf },
+  );
+  return wrapSlot(view, off);
 };
 
 // Field-offset layout metadata for `(p as *const Agg).byte_add(offset_of!(...)).cast::<Field>()`

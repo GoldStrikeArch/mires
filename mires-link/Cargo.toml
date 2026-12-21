@@ -14,6 +14,8 @@ name = "mires-link"
 path = "src/main.rs"
 
 [dependencies]
+# Shared configuration enums, canonical EnvKnob registry, and truthiness parsing.
+mires-config = { path = "../mires-config" }
 # The shared wire contract: the object format, JIR-S schema, and options.
 mires-object = { path = "../mires-object" }
 # Consumer-only JIR-R SSA IR, conflict autopsy, and lane reports.

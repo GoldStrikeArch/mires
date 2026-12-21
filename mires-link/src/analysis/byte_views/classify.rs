@@ -1204,22 +1204,32 @@ pub(super) fn classify_cast(
         return None;
     }
 
-    // Equal-size indirect struct/tuple cast with distinct JS field shapes where both sides are
-    // byte-viewable POD layouts (`pod_byte_view` + `pod_unbyte_view`).
-    if from_p != to_p
-        && from_size.is_some()
-        && from_size == to_size
-        && table.is_indirect(from_p)
-        && table.is_indirect(to_p)
+    // Equal-size indirect struct/tuple/slice/nested-ref cast with distinct JS field shapes where
+    // both sides are byte-viewable POD layouts (`pod_byte_view` + `pod_unbyte_view`).
+    let (pun_from, pun_to) = match (value::kind(table, from_p), value::kind(table, to_p)) {
+        (Some(TypeKind::Slice(a)), Some(TypeKind::Slice(b)))
+        | (
+            Some(TypeKind::Reference { pointee: a, .. } | TypeKind::RawPointer { pointee: a, .. }),
+            Some(TypeKind::Reference { pointee: b, .. } | TypeKind::RawPointer { pointee: b, .. }),
+        ) => (table.peeled(*a), table.peeled(*b)),
+        _ => (from_p, to_p),
+    };
+    let pun_from_size = value::size_of(table, pun_from);
+    let pun_to_size = value::size_of(table, pun_to);
+    if pun_from != pun_to
+        && pun_from_size.is_some()
+        && pun_from_size == pun_to_size
+        && table.is_indirect(pun_from)
+        && table.is_indirect(pun_to)
         && crate::lower::js::ptr::cast_aggregate::has_distinct_indirect_field_shape(
-            table, interns, pod_flat, from_p, to_p,
+            table, interns, pod_flat, pun_from, pun_to,
         )
         && crate::lower::js::pod_codec::classify_pod_byte_dag_with_pod_flat(
-            table, interns, from_p, pod_flat,
+            table, interns, pun_from, pod_flat,
         )
         .is_some()
         && crate::lower::js::pod_codec::classify_pod_byte_dag_with_pod_flat(
-            table, interns, to_p, pod_flat,
+            table, interns, pun_to, pod_flat,
         )
         .is_some()
     {

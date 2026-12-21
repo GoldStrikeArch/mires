@@ -11,7 +11,7 @@ use super::ident::{
     sanitize_generic_param_ident, sanitize_param_ident, sanitize_snake_ident,
     sanitize_type_params_with_renames, strip_raw_prefix,
 };
-use super::render::{EmitContext, MethodEmitSpec};
+use super::render::{EmitContext, MethodEmitSpec, ScopeEmitCtx};
 use super::rust_type::{RustType, TypePos};
 use super::scope::ScopeId;
 use super::ts_ops::{
@@ -19,15 +19,58 @@ use super::ts_ops::{
     type_param_ref, unwrap_parens,
 };
 
+/// Whether a class member is attached to an instance (`&self`) or the class constructor (`static`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MemberReceiver {
+    Instance,
+    Static,
+}
+
+impl MemberReceiver {
+    pub(super) const fn from_is_static(is_static: bool) -> Self {
+        if is_static {
+            Self::Static
+        } else {
+            Self::Instance
+        }
+    }
+
+    pub(super) const fn is_static(self) -> bool {
+        matches!(self, Self::Static)
+    }
+}
+
+/// Shared owner context for emitting members inside an `impl` block.
+#[derive(Clone, Copy)]
+pub(super) struct ImplMemberCtx<'a> {
+    pub(super) scope_id: ScopeId<'a>,
+    pub(super) type_params: &'a BTreeSet<String>,
+    pub(super) self_name: &'a str,
+    pub(super) indent: usize,
+}
+
+/// Specification for emitting a class property getter or setter.
+pub(super) struct PropertyAccessorSpec<'a> {
+    pub(super) doc: Option<&'a str>,
+    pub(super) js_name: &'a str,
+    pub(super) ty: &'a TsType,
+    pub(super) optional: bool,
+    pub(super) receiver: MemberReceiver,
+}
+
+/// Specification for emitting a class or interface index signature (`[key: K]: V`).
+pub(super) struct IndexSignatureSpec<'a> {
+    pub(super) doc: Option<&'a str>,
+    pub(super) key_name: &'a str,
+    pub(super) key_type: &'a TsType,
+    pub(super) value_type: &'a TsType,
+    pub(super) readonly: bool,
+}
+
 impl<'a> EmitContext<'a> {
-    pub(super) fn emit_class(
-        &mut self,
-        out: &mut String,
-        cls: &TsClass,
-        scope_id: ScopeId<'_>,
-        js_prefix: Option<&str>,
-        indent: usize,
-    ) {
+    pub(super) fn emit_class(&mut self, out: &mut String, cls: &TsClass, scope: ScopeEmitCtx<'_>) {
+        let scope_id = scope.scope_id;
+        let indent = scope.indent;
         let pad = " ".repeat(indent);
         let rust_name = self
             .program
@@ -35,7 +78,7 @@ impl<'a> EmitContext<'a> {
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| class_rust_ident(&cls.name));
         let js_target = cls.export.js_name(&cls.name);
-        let full_js_name = qualify_js_name(js_prefix, js_target);
+        let full_js_name = qualify_js_name(scope.js_prefix, js_target);
         let (type_param_list, param_renames) = sanitize_type_params_with_renames(&cls.type_params);
         let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
         let generics_decl = format_generics(&type_param_list);
@@ -108,7 +151,12 @@ impl<'a> EmitContext<'a> {
             .collect();
         let mut seen_props: BTreeSet<(bool, String)> = BTreeSet::new();
         let mut impl_body = String::new();
-        let member_indent = indent + 4;
+        let member_owner = ImplMemberCtx {
+            scope_id,
+            type_params: &type_param_set,
+            self_name: &rust_name,
+            indent: indent + 4,
+        };
 
         for member in &renamed_members {
             match member {
@@ -120,10 +168,7 @@ impl<'a> EmitContext<'a> {
                         &mut impl_body,
                         doc.as_deref(),
                         params,
-                        scope_id,
-                        &type_param_set,
-                        &rust_name,
-                        member_indent,
+                        &member_owner,
                         &mut used_methods,
                     );
                 }
@@ -138,15 +183,14 @@ impl<'a> EmitContext<'a> {
                     }
                     self.emit_class_getter(
                         &mut impl_body,
-                        doc.as_deref(),
-                        name,
-                        ty,
-                        false,
-                        *is_static,
-                        scope_id,
-                        &type_param_set,
-                        &rust_name,
-                        member_indent,
+                        &PropertyAccessorSpec {
+                            doc: doc.as_deref(),
+                            js_name: name,
+                            ty,
+                            optional: false,
+                            receiver: MemberReceiver::from_is_static(*is_static),
+                        },
+                        &member_owner,
                         &mut used_methods,
                     );
                 }
@@ -161,15 +205,14 @@ impl<'a> EmitContext<'a> {
                     }
                     self.emit_class_setter(
                         &mut impl_body,
-                        doc.as_deref(),
-                        name,
-                        &param.ty,
-                        param.kind.is_optional(),
-                        *is_static,
-                        scope_id,
-                        &type_param_set,
-                        &rust_name,
-                        member_indent,
+                        &PropertyAccessorSpec {
+                            doc: doc.as_deref(),
+                            js_name: name,
+                            ty: &param.ty,
+                            optional: param.kind.is_optional(),
+                            receiver: MemberReceiver::from_is_static(*is_static),
+                        },
+                        &member_owner,
                         &mut used_methods,
                     );
                 }
@@ -188,33 +231,32 @@ impl<'a> EmitContext<'a> {
                     if !seen_props.insert(key.clone()) {
                         continue;
                     }
+                    let receiver = MemberReceiver::from_is_static(*is_static);
                     if !explicit_getters.contains(&key) {
                         self.emit_class_getter(
                             &mut impl_body,
-                            doc.as_deref(),
-                            name,
-                            ty,
-                            *optional,
-                            *is_static,
-                            scope_id,
-                            &type_param_set,
-                            &rust_name,
-                            member_indent,
+                            &PropertyAccessorSpec {
+                                doc: doc.as_deref(),
+                                js_name: name,
+                                ty,
+                                optional: *optional,
+                                receiver,
+                            },
+                            &member_owner,
                             &mut used_methods,
                         );
                     }
                     if !*readonly && !explicit_setters.contains(&key) {
                         self.emit_class_setter(
                             &mut impl_body,
-                            None,
-                            name,
-                            ty,
-                            *optional,
-                            *is_static,
-                            scope_id,
-                            &type_param_set,
-                            &rust_name,
-                            member_indent,
+                            &PropertyAccessorSpec {
+                                doc: None,
+                                js_name: name,
+                                ty,
+                                optional: *optional,
+                                receiver,
+                            },
+                            &member_owner,
                             &mut used_methods,
                         );
                     }
@@ -239,11 +281,11 @@ impl<'a> EmitContext<'a> {
                             method_type_params: type_params,
                             params,
                             return_type: return_type.as_ref(),
-                            is_static: *is_static,
+                            receiver: MemberReceiver::from_is_static(*is_static),
                             owner_type_params: &type_param_list,
                             owner_name: &rust_name,
                             scope_id,
-                            indent: member_indent,
+                            indent: member_owner.indent,
                         },
                         &mut used_methods,
                     );
@@ -257,15 +299,14 @@ impl<'a> EmitContext<'a> {
                 } => {
                     self.emit_index_signature(
                         &mut impl_body,
-                        doc.as_deref(),
-                        key_name,
-                        key_type,
-                        value_type,
-                        *readonly,
-                        scope_id,
-                        &type_param_set,
-                        &rust_name,
-                        member_indent,
+                        &IndexSignatureSpec {
+                            doc: doc.as_deref(),
+                            key_name,
+                            key_type,
+                            value_type,
+                            readonly: *readonly,
+                        },
+                        &member_owner,
                         &mut used_methods,
                     );
                 }
@@ -282,84 +323,75 @@ impl<'a> EmitContext<'a> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "constructor emission requires explicit class and scope context"
-    )]
     pub(super) fn emit_constructor(
         &mut self,
         out: &mut String,
         doc: Option<&str>,
         params: &[TsParam],
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: &str,
-        indent: usize,
+        owner: &ImplMemberCtx<'_>,
         used_methods: &mut BTreeSet<String>,
     ) {
-        let pad = " ".repeat(indent);
-        let (params_str, is_variadic) =
-            self.format_fn_params(params, scope_id, type_params, Some(self_name));
+        let pad = " ".repeat(owner.indent);
+        let (params_str, is_variadic) = self.format_fn_params(
+            params,
+            owner.scope_id,
+            owner.type_params,
+            Some(owner.self_name),
+        );
         let rust_fn = allocate_unique_fn_ident("new", used_methods);
         let attr = if is_variadic {
             "#[js(variadic, constructor)]"
         } else {
             "#[js(constructor)]"
         };
-        emit_doc_comment(out, doc, indent);
+        emit_doc_comment(out, doc, owner.indent);
         let _ = writeln!(out, "{pad}{attr}");
         let _ = writeln!(out, "{pad}pub fn {rust_fn}({params_str}) -> Self;\n");
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "getter emission requires class, scope, and nullability context"
-    )]
     pub(super) fn emit_class_getter(
         &mut self,
         out: &mut String,
-        doc: Option<&str>,
-        js_name: &str,
-        ty: &TsType,
-        optional: bool,
-        is_static: bool,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: &str,
-        indent: usize,
+        spec: &PropertyAccessorSpec<'_>,
+        owner: &ImplMemberCtx<'_>,
         used_methods: &mut BTreeSet<String>,
     ) {
-        if !is_js_ident(js_name) {
+        if !is_js_ident(spec.js_name) {
             self.sink.warnings.push(format!(
-                "skipped property getter `{self_name}.{js_name}`: not a valid JS identifier"
+                "skipped property getter `{}.{}`: not a valid JS identifier",
+                owner.self_name, spec.js_name
             ));
             return;
         }
-        let pad = " ".repeat(indent);
+        let pad = " ".repeat(owner.indent);
         let mut ret_ty = self
             .program
             .map_type(
-                ty,
+                spec.ty,
                 TypePos::Return,
-                scope_id,
-                type_params,
-                Some(self_name),
+                owner.scope_id,
+                owner.type_params,
+                Some(owner.self_name),
                 Some(&mut self.sink),
             )
             .non_unit_or_js_value();
-        if optional {
+        if spec.optional {
             ret_ty = ret_ty.option_wrap();
         }
-        let nullable = self.program.is_nullable_return(scope_id, &ret_ty);
-        let ret_rendered = self.program.render_type(scope_id, &ret_ty);
-        let rust_fn = allocate_unique_fn_ident(js_name, used_methods);
+        let nullable = self.program.is_nullable_return(owner.scope_id, &ret_ty);
+        let ret_rendered = self.program.render_type(owner.scope_id, &ret_ty);
+        let rust_fn = allocate_unique_fn_ident(spec.js_name, used_methods);
         let raw_rust = strip_raw_prefix(&rust_fn);
 
-        let shape_part = match (is_static, raw_rust == js_name) {
-            (false, true) => "getter".to_owned(),
-            (false, false) => format!("getter = \"{}\"", escape_rust_str(js_name)),
-            (true, true) => "static_getter".to_owned(),
-            (true, false) => format!("static_getter = \"{}\"", escape_rust_str(js_name)),
+        let shape_part = match (spec.receiver, raw_rust == spec.js_name) {
+            (MemberReceiver::Instance, true) => "getter".to_owned(),
+            (MemberReceiver::Instance, false) => {
+                format!("getter = \"{}\"", escape_rust_str(spec.js_name))
+            }
+            (MemberReceiver::Static, true) => "static_getter".to_owned(),
+            (MemberReceiver::Static, false) => {
+                format!("static_getter = \"{}\"", escape_rust_str(spec.js_name))
+            }
         };
         let attr = if nullable {
             format!("#[js(nullable, {shape_part})]")
@@ -367,60 +399,55 @@ impl<'a> EmitContext<'a> {
             format!("#[js({shape_part})]")
         };
 
-        emit_doc_comment(out, doc, indent);
+        emit_doc_comment(out, spec.doc, owner.indent);
         let _ = writeln!(out, "{pad}{attr}");
-        if is_static {
+        if spec.receiver.is_static() {
             let _ = writeln!(out, "{pad}pub fn {rust_fn}() -> {ret_rendered};\n");
         } else {
             let _ = writeln!(out, "{pad}pub fn {rust_fn}(&self) -> {ret_rendered};\n");
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "setter emission requires class, scope, and optionality context"
-    )]
     pub(super) fn emit_class_setter(
         &mut self,
         out: &mut String,
-        doc: Option<&str>,
-        js_name: &str,
-        ty: &TsType,
-        optional: bool,
-        is_static: bool,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: &str,
-        indent: usize,
+        spec: &PropertyAccessorSpec<'_>,
+        owner: &ImplMemberCtx<'_>,
         used_methods: &mut BTreeSet<String>,
     ) {
-        if !is_js_ident(js_name) {
+        if !is_js_ident(spec.js_name) {
             return;
         }
-        let pad = " ".repeat(indent);
+        let pad = " ".repeat(owner.indent);
         let mut param_ty = self.program.map_type(
-            ty,
+            spec.ty,
             TypePos::Param,
-            scope_id,
-            type_params,
-            Some(self_name),
+            owner.scope_id,
+            owner.type_params,
+            Some(owner.self_name),
             Some(&mut self.sink),
         );
-        if optional {
+        if spec.optional {
             param_ty = param_ty.option_wrap();
         }
-        let param_rendered = self.program.render_type(scope_id, &param_ty);
-        let base_snake = strip_raw_prefix(&sanitize_snake_ident(js_name)).to_owned();
+        let param_rendered = self.program.render_type(owner.scope_id, &param_ty);
+        let base_snake = strip_raw_prefix(&sanitize_snake_ident(spec.js_name)).to_owned();
         let rust_fn = allocate_unique_fn_ident(&format!("set_{base_snake}"), used_methods);
-        let attr = if is_static {
-            format!("#[js(static_setter = \"{}\")]", escape_rust_str(js_name))
-        } else {
-            format!("#[js(setter = \"{}\")]", escape_rust_str(js_name))
+        let attr = match spec.receiver {
+            MemberReceiver::Static => {
+                format!(
+                    "#[js(static_setter = \"{}\")]",
+                    escape_rust_str(spec.js_name)
+                )
+            }
+            MemberReceiver::Instance => {
+                format!("#[js(setter = \"{}\")]", escape_rust_str(spec.js_name))
+            }
         };
 
-        emit_doc_comment(out, doc, indent);
+        emit_doc_comment(out, spec.doc, owner.indent);
         let _ = writeln!(out, "{pad}{attr}");
-        if is_static {
+        if spec.receiver.is_static() {
             let _ = writeln!(out, "{pad}pub fn {rust_fn}(value: {param_rendered});\n");
         } else {
             let _ = writeln!(
@@ -506,16 +533,19 @@ impl<'a> EmitContext<'a> {
         if is_variadic {
             attr_parts.push("variadic".to_owned());
         }
-        if spec.is_static {
-            attr_parts.push(format!(
-                "static_method = \"{}\"",
-                escape_rust_str(spec.js_name)
-            ));
-        } else {
-            attr_parts.push(format!("method = \"{}\"", escape_rust_str(spec.js_name)));
+        match spec.receiver {
+            MemberReceiver::Static => {
+                attr_parts.push(format!(
+                    "static_method = \"{}\"",
+                    escape_rust_str(spec.js_name)
+                ));
+            }
+            MemberReceiver::Instance => {
+                attr_parts.push(format!("method = \"{}\"", escape_rust_str(spec.js_name)));
+            }
         }
 
-        let full_params = if spec.is_static {
+        let full_params = if spec.receiver.is_static() {
             params_str
         } else if params_str.is_empty() {
             "&self".to_owned()
@@ -542,48 +572,37 @@ impl<'a> EmitContext<'a> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "index signature emission requires key/value, scope, and owner context"
-    )]
     pub(super) fn emit_index_signature(
         &mut self,
         out: &mut String,
-        doc: Option<&str>,
-        key_name: &str,
-        key_type: &TsType,
-        value_type: &TsType,
-        readonly: bool,
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: &str,
-        indent: usize,
+        spec: &IndexSignatureSpec<'_>,
+        owner: &ImplMemberCtx<'_>,
         used_methods: &mut BTreeSet<String>,
     ) {
-        let pad = " ".repeat(indent);
-        let key_ident = sanitize_param_ident(key_name, 0);
+        let pad = " ".repeat(owner.indent);
+        let key_ident = sanitize_param_ident(spec.key_name, 0);
         let key_ty = self.program.map_type(
-            key_type,
+            spec.key_type,
             TypePos::Param,
-            scope_id,
-            type_params,
-            Some(self_name),
+            owner.scope_id,
+            owner.type_params,
+            Some(owner.self_name),
             Some(&mut self.sink),
         );
-        let key_rendered = self.program.render_type(scope_id, &key_ty);
+        let key_rendered = self.program.render_type(owner.scope_id, &key_ty);
         let val_ret = self
             .program
             .map_type(
-                value_type,
+                spec.value_type,
                 TypePos::Return,
-                scope_id,
-                type_params,
-                Some(self_name),
+                owner.scope_id,
+                owner.type_params,
+                Some(owner.self_name),
                 Some(&mut self.sink),
             )
             .non_unit_or_js_value();
-        let nullable = self.program.is_nullable_return(scope_id, &val_ret);
-        let val_ret_rendered = self.program.render_type(scope_id, &val_ret);
+        let nullable = self.program.is_nullable_return(owner.scope_id, &val_ret);
+        let val_ret_rendered = self.program.render_type(owner.scope_id, &val_ret);
 
         let get_fn = allocate_unique_fn_ident("get_index", used_methods);
         let get_attr = if nullable {
@@ -591,24 +610,24 @@ impl<'a> EmitContext<'a> {
         } else {
             "#[js(index)]"
         };
-        emit_doc_comment(out, doc, indent);
+        emit_doc_comment(out, spec.doc, owner.indent);
         let _ = writeln!(out, "{pad}{get_attr}");
         let _ = writeln!(
             out,
             "{pad}pub fn {get_fn}(&self, {key_ident}: {key_rendered}) -> {val_ret_rendered};\n"
         );
 
-        if !readonly {
+        if !spec.readonly {
             let set_fn = allocate_unique_fn_ident("set_index", used_methods);
             let val_param = self.program.map_type(
-                value_type,
+                spec.value_type,
                 TypePos::Param,
-                scope_id,
-                type_params,
-                Some(self_name),
+                owner.scope_id,
+                owner.type_params,
+                Some(owner.self_name),
                 Some(&mut self.sink),
             );
-            let val_param_rendered = self.program.render_type(scope_id, &val_param);
+            let val_param_rendered = self.program.render_type(owner.scope_id, &val_param);
             let val_ident = if key_ident == "value" { "val" } else { "value" };
             let _ = writeln!(out, "{pad}#[js(index_set)]");
             let _ = writeln!(

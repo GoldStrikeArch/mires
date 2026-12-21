@@ -8,7 +8,9 @@ use std::process::Command;
 use serde::Serialize;
 
 use crate::build;
-use crate::cli::{BuildCliOptions, DoctorCliOptions};
+use crate::cli::{
+    BuildCliOptions, BuildOverrides, CargoSelection, DoctorCliOptions, SharedCompileOptions,
+};
 use crate::error::{MiresError, Result};
 use crate::sysroot::{read_pinned_channel, scrub_cargo_env};
 use crate::toolchain::{
@@ -143,12 +145,20 @@ fn run_project_audit(opts: &DoctorCliOptions, checks: &mut Vec<DoctorCheck>) {
     check_project_health(&manifest_path, checks);
 
     let build_opts = BuildCliOptions {
-        package: opts.package.clone(),
-        manifest_path: Some(manifest_path.clone()),
-        mires_root: opts.mires_root.clone(),
-        dts: Some(true),
-        source_map: Some(false),
-        ..BuildCliOptions::default()
+        cargo: CargoSelection {
+            package: opts.package.clone(),
+            manifest_path: Some(manifest_path.clone()),
+            ..CargoSelection::default()
+        },
+        compile: SharedCompileOptions {
+            mires_root: opts.mires_root.clone(),
+            ..SharedCompileOptions::default()
+        },
+        emit: BuildOverrides {
+            dts: Some(true),
+            source_map: Some(false),
+            ..BuildOverrides::default()
+        },
     };
 
     let artifacts = match build::build_artifacts_for_doctor(&build_opts) {

@@ -61,8 +61,9 @@ pub use events::{
 };
 pub use fetch::{
     delete_json, delete_json_codec, fetch, fetch_with, get_json, get_json_codec, post_json,
-    post_json_codec, put_json, put_json_codec, CacheMode, Credentials, Headers, Method, NoBody,
-    RequestInit, RequestMode, Response, WithBody,
+    post_json_codec, put_json, put_json_codec, BodyMethod, CacheMode, Credentials,
+    CustomBodyMethod, Headers, InvalidBodyMethod, Method, NoBody, RequestInit, RequestMode,
+    Response, WithBody,
 };
 pub use history::{history, on_popstate, History};
 pub use navigator::{navigator, Clipboard, MediaQueryList, Navigator};
@@ -118,8 +119,9 @@ pub mod prelude {
     };
     pub use crate::fetch::{
         delete_json, delete_json_codec, fetch, fetch_with, get_json, get_json_codec, post_json,
-        post_json_codec, put_json, put_json_codec, CacheMode, Credentials, Headers, Method, NoBody,
-        RequestInit, RequestMode, Response, WithBody,
+        post_json_codec, put_json, put_json_codec, BodyMethod, CacheMode, Credentials,
+        CustomBodyMethod, Headers, InvalidBodyMethod, Method, NoBody, RequestInit, RequestMode,
+        Response, WithBody,
     };
     pub use crate::history::{history, on_popstate, History};
     pub use crate::navigator::{navigator, Clipboard, MediaQueryList, Navigator};
@@ -564,7 +566,7 @@ mod tests {
 
         // Transition NoBody -> WithBody preserves headers and enables body builders.
         let transitioned: RequestInit<WithBody> = get_init
-            .method_with_body(Method::Post)
+            .method_with_body(BodyMethod::Post)
             .body_bytes(&[1, 2, 3, 4]);
         assert_eq!(transitioned.headers_list().len(), 2);
 

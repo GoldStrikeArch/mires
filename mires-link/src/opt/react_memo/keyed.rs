@@ -43,8 +43,7 @@ use crate::jir::repr::{
 use crate::lower::js::host::ItemIndex;
 use crate::opt::cfg::Cfg;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::analysis::{
     eq_class_of, is_raw_js_slot_storable, match_react_element_objlit, op_produces_jsx, EqClass,
@@ -311,12 +310,14 @@ pub(super) fn memoize_keyed_lists_with_counts(
         let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &interns.types,
-            |candidate| super::scopes::cleanup_c0_cfg_and_params(candidate).then_some(()),
-            |verified, _| witness::check_all(&[], verified, &interns.types).is_ok(),
-        );
+        let outcome = try_rewrite_func(func_mut, &interns.types, |candidate| {
+            super::scopes::cleanup_c0_cfg_and_params(candidate).then_some((
+                (),
+                Evidence::StructuralOnly(
+                    "React keyed-list CFG/param cleanup; structural SSA transformation",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             *func_mut = updated;
             touched.insert(fn_name.clone());
@@ -464,12 +465,14 @@ pub(super) fn memoize_keyed_lists_with_counts(
         let Some(Ok(func_mut)) = funcs.get_mut(cname) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &interns.types,
-            |candidate| super::scopes::cleanup_c0_cfg_and_params(candidate).then_some(()),
-            |verified, _| witness::check_all(&[], verified, &interns.types).is_ok(),
-        );
+        let outcome = try_rewrite_func(func_mut, &interns.types, |candidate| {
+            super::scopes::cleanup_c0_cfg_and_params(candidate).then_some((
+                (),
+                Evidence::StructuralOnly(
+                    "React keyed-list CFG/param cleanup; structural SSA transformation",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             *func_mut = updated;
             touched.insert(cname.clone());
@@ -693,12 +696,16 @@ pub(super) fn memoize_keyed_lists_with_counts(
         let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &next_interns.types,
-            |candidate| apply_keyed_callee_cache(candidate, &next_interns, heap, &ids, plan),
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+        let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+            apply_keyed_callee_cache(candidate, &next_interns, heap, &ids, plan).map(|()| {
+                (
+                    (),
+                    Evidence::StructuralOnly(
+                        "React keyed callee cache instrumentation; structural SSA transformation",
+                    ),
+                )
+            })
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(fn_name) {
                 item.jir.use_interns(next_interns);
@@ -757,20 +764,17 @@ pub(super) fn memoize_keyed_lists_with_counts(
         let Some(Ok(func_mut)) = funcs.get_mut(&comp_name) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &next_interns.types,
-            |candidate| {
-                apply_list_owners_to_component(
-                    candidate,
-                    &next_interns,
-                    heap,
-                    &ids,
-                    &effective_owners,
-                )
-            },
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+        let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+            apply_list_owners_to_component(candidate, &next_interns, heap, &ids, &effective_owners)
+                .map(|()| {
+                    (
+                        (),
+                        Evidence::StructuralOnly(
+                            "React keyed list-owner frame wrapping; structural SSA transformation",
+                        ),
+                    )
+                })
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(&comp_name) {
                 item.jir.use_interns(next_interns);
@@ -861,12 +865,16 @@ fn instrument_site_fn(
     let Ok(func_mut) = funcs.get_mut(fn_name)? else {
         return None;
     };
-    let outcome = try_rewrite_func(
-        func_mut,
-        &next_interns.types,
-        |candidate| apply_planned_keyed_sites(candidate, &next_interns, heap, &ids, &planned),
-        |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-    );
+    let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+        apply_planned_keyed_sites(candidate, &next_interns, heap, &ids, &planned).map(|()| {
+            (
+                (),
+                Evidence::StructuralOnly(
+                    "React keyed site memoization instrumentation; structural SSA transformation",
+                ),
+            )
+        })
+    });
     if let TxOutcome::Committed { func: updated, .. } = outcome {
         if let Some(item) = table.get_mut(fn_name) {
             item.jir.use_interns(next_interns);

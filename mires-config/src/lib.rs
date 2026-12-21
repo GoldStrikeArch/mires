@@ -2,12 +2,22 @@
 //! Keep IPC and sysroot dependencies optional for compiler consumers.
 
 #[cfg(feature = "serde")]
+mod artifact;
+mod env;
+#[cfg(feature = "serde")]
 mod ipc;
 mod path;
 mod sha256;
 #[cfg(feature = "sysroot")]
 mod sysroot;
 
+#[cfg(feature = "serde")]
+pub use artifact::{
+    Artifact, ArtifactKind, ArtifactManifest, Entry, ReactArtifactReport, ReactComponentReport,
+    ReactComponentRole, ReactPlugin, ReactPluginUsage, ReactRenderer, ReactRendererReason,
+    RuntimeRequirement, ARTIFACT_SCHEMA, REACT_REPORT_SCHEMA,
+};
+pub use env::{parse_env_bool, parse_env_tristate, CacheRule, EnvEffect, EnvKnob, EnvScope};
 #[cfg(feature = "serde")]
 pub use ipc::{BuildJsonOutput, CompileJsonOutput, JsonChunkInfo, IPC_JSON_SCHEMA};
 pub use path::{SafeRelPath, SafeRelPathError};
@@ -21,7 +31,7 @@ pub use sysroot::{
 };
 
 use std::collections::BTreeMap;
-use std::env;
+use std::env as std_env;
 use std::fmt;
 use std::process::Command;
 use std::str::FromStr;
@@ -173,6 +183,123 @@ impl RuntimeMode {
 impl fmt::Display for RuntimeMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// How the runtime shim (`__rt`) is supplied to the linked program.
+///
+/// Only [`RuntimeDelivery::External`] carries a module specifier (`shim_module`); inline and
+/// omitted runtimes cannot carry a dead module specifier.
+///
+/// Variant order (`External`, `Inline`, `None`) is wire-significant for postcard encoding in
+/// `mires-object::opts::Opts`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RuntimeDelivery {
+    /// External runtime shim; in ES module output `__rt` is imported from `shim_module`.
+    External { shim_module: String },
+    /// Minimal runtime shim inlined directly into the emitted program.
+    Inline,
+    /// No runtime shim emitted or imported.
+    None,
+}
+
+impl Default for RuntimeDelivery {
+    fn default() -> Self {
+        Self::External {
+            shim_module: "./shim.js".to_owned(),
+        }
+    }
+}
+
+impl RuntimeDelivery {
+    /// Resolve runtime delivery mode and default shim specifier (`default_shim`) when
+    /// `mode == RuntimeMode::External`.
+    #[must_use]
+    pub fn resolve_with_default(
+        mode: RuntimeMode,
+        shim_module: Option<String>,
+        default_shim: &str,
+    ) -> Self {
+        match mode {
+            RuntimeMode::External => Self::External {
+                shim_module: shim_module.unwrap_or_else(|| default_shim.to_owned()),
+            },
+            RuntimeMode::Inline => Self::Inline,
+            RuntimeMode::None => Self::None,
+        }
+    }
+
+    /// Resolve runtime delivery mode for ES module output, defaulting external shims to
+    /// `"./shim.mjs"`.
+    #[must_use]
+    pub fn resolve_esm(mode: RuntimeMode, shim_module: Option<String>) -> Self {
+        Self::resolve_with_default(mode, shim_module, "./shim.mjs")
+    }
+
+    /// Underlying [`RuntimeMode`] enum variant.
+    #[must_use]
+    pub const fn mode(&self) -> RuntimeMode {
+        match self {
+            Self::External { .. } => RuntimeMode::External,
+            Self::Inline => RuntimeMode::Inline,
+            Self::None => RuntimeMode::None,
+        }
+    }
+
+    /// External shim module specifier when [`Self::External`], otherwise `None`.
+    #[must_use]
+    pub fn shim_module(&self) -> Option<&str> {
+        match self {
+            Self::External { shim_module } => Some(shim_module.as_str()),
+            Self::Inline | Self::None => None,
+        }
+    }
+}
+
+impl fmt::Display for RuntimeDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.mode().as_str())
+    }
+}
+
+/// Returns `true` when `name` can be both a chunk file stem and part of a module specifier.
+#[must_use]
+pub fn is_valid_chunk_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+}
+
+/// Named code-split chunk request (`--chunk <name>:<entry>`).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChunkSpec {
+    /// Output chunk name.
+    pub name: String,
+    /// Exported Rust entry symbol rooted in this chunk.
+    pub entry: String,
+}
+
+impl ChunkSpec {
+    /// Parse a strict `<name>:<entry>` chunk specification, rejecting missing `:` or blank parts.
+    #[must_use]
+    pub fn parse_pair(raw: &str) -> Option<Self> {
+        let (name, entry) = raw.split_once(':')?;
+        if name.trim().is_empty() || entry.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            name: name.to_owned(),
+            entry: entry.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for ChunkSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.name, self.entry)
     }
 }
 
@@ -903,7 +1030,7 @@ fn should_scrub_env_key(name: &str) -> bool {
 /// Remove Cargo, rustc, rustup, and Mires wrapper environment variables that would interfere with
 /// nested toolchain or Cargo invocations.
 pub fn scrub_cargo_env(cmd: &mut Command) {
-    for (key, _) in env::vars_os() {
+    for (key, _) in std_env::vars_os() {
         let name = key.to_string_lossy();
         if should_scrub_env_key(&name) {
             cmd.env_remove(&key);
@@ -925,7 +1052,7 @@ pub fn dylib_filename_for_os(os: &str) -> Option<&'static str> {
 /// Platform-appropriate codegen backend dylib filename for the current host OS.
 #[must_use]
 pub fn current_dylib_filename() -> Option<&'static str> {
-    dylib_filename_for_os(env::consts::OS)
+    dylib_filename_for_os(std_env::consts::OS)
 }
 
 /// Parse the `channel = "..."` entry out of a `rust-toolchain.toml` document.
@@ -1304,7 +1431,7 @@ mod tests {
         assert_eq!(dylib_filename_for_os("plan9"), None);
         assert_eq!(
             current_dylib_filename(),
-            dylib_filename_for_os(env::consts::OS)
+            dylib_filename_for_os(std_env::consts::OS)
         );
     }
 
@@ -1339,7 +1466,7 @@ profile = \"minimal\"
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = env::temp_dir().join(format!(
+        let root = std_env::temp_dir().join(format!(
             "mires-config-sysroot-test-{}-{nanos}",
             std::process::id()
         ));
@@ -1406,7 +1533,7 @@ profile = \"minimal\"
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = env::temp_dir().join(format!(
+        let root = std_env::temp_dir().join(format!(
             "mires-config-key-test-{}-{nanos}",
             std::process::id()
         ));
@@ -1495,9 +1622,25 @@ profile = \"minimal\"
         assert_serde::<CfgSpec>();
         assert_serde::<SafeRelPath>();
         assert_serde::<Sha256Hex>();
+        assert_serde::<RuntimeDelivery>();
+        assert_serde::<ChunkSpec>();
+        assert_serde::<ArtifactKind>();
+        assert_serde::<ArtifactManifest>();
+        assert_serde::<Artifact>();
+        assert_serde::<Entry>();
+        assert_serde::<RuntimeRequirement>();
+        assert_serde::<ReactPlugin>();
+        assert_serde::<ReactPluginUsage>();
+        assert_serde::<ReactArtifactReport>();
+        assert_serde::<ReactComponentReport>();
+        assert_serde::<ReactComponentRole>();
+        assert_serde::<ReactRenderer>();
+        assert_serde::<ReactRendererReason>();
         assert_serde::<JsonChunkInfo>();
         assert_serde::<BuildJsonOutput>();
         assert_serde::<CompileJsonOutput>();
         assert_eq!(IPC_JSON_SCHEMA, 2);
+        assert_eq!(ARTIFACT_SCHEMA, 3);
+        assert_eq!(REACT_REPORT_SCHEMA, 1);
     }
 }

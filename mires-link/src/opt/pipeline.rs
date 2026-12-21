@@ -11,8 +11,8 @@ use crate::jir::repr::{Func, PassResult, VerifiedFunc};
 use crate::jir::TypeTable;
 use crate::opts::Opts;
 
-use super::pass_config::{JirPass, PassConfig, PassGroup};
-use super::witness::{self, Witness, WitnessFaultTarget, WitnessedPass};
+use super::pass_config::{JirPass, PassConfig};
+use super::witness::{self, WitnessBatch, WitnessedPass};
 use super::{dce, partial_escape::PeaStats, range};
 
 #[path = "loop_unroll.rs"]
@@ -113,6 +113,158 @@ struct PipelineCx<'a> {
     mode: PipelineMode,
 }
 
+/// Bitmask of fixpoint passes known to be clean (no-op on the current IR revision).
+///
+/// Maintained automatically by [`PipelineTarget::run_step`]: whenever any mutating step reports
+/// [`PassResult::Changed`], every bit in that step's [`PipelineStep::invalidates_on_change`] mask
+/// is cleared; whenever a fixpoint pass reports [`PassResult::Unchanged`], its own bit in
+/// [`PipelineStep::certifies_on_unchanged`] is set.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CleanMask(u8);
+
+impl CleanMask {
+    const EMPTY: Self = Self(0);
+    const PROMOTE: Self = Self(1 << 0);
+    const DCE: Self = Self(1 << 1);
+    const PEA: Self = Self(1 << 2);
+    const ALL: Self = Self(Self::PROMOTE.0 | Self::DCE.0 | Self::PEA.0);
+
+    #[inline]
+    const fn contains(self, bits: Self) -> bool {
+        (self.0 & bits.0) == bits.0
+    }
+
+    #[inline]
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    fn mark_clean(&mut self, bits: Self) {
+        self.0 |= bits.0;
+    }
+
+    #[inline]
+    fn invalidate(&mut self, bits: Self) {
+        self.0 &= !bits.0;
+    }
+}
+
+/// Canonical per-step identity for [`PipelineTarget::run_step`].
+///
+/// Centralizes the [`JirPass`] diagnostic label, the [`CleanMask`] bits automatically invalidated
+/// on [`PassResult::Changed`], and the [`CleanMask`] bit certified clean on
+/// [`PassResult::Unchanged`], making forgotten manual `*_clean` resets structurally impossible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PipelineStep {
+    HostArgs,
+    PromoteCells,
+    Dce,
+    Pea,
+    UnboxCells,
+    PostRangeSliceForward,
+    SinkPure,
+    SliceIter,
+    SliceForward,
+    Licm,
+    Gvn,
+    BceHoist,
+    Range,
+    LoopUnroll,
+    MemoSlots,
+    DynamicWitness,
+}
+
+impl PipelineStep {
+    const fn jir_pass(self) -> JirPass {
+        match self {
+            Self::HostArgs => JirPass::HostArgs,
+            Self::PromoteCells
+            | Self::Pea
+            | Self::UnboxCells
+            | Self::PostRangeSliceForward
+            | Self::SinkPure => JirPass::Pea,
+            Self::Dce => JirPass::Dce,
+            Self::SliceIter => JirPass::SliceIter,
+            Self::SliceForward => JirPass::SliceForward,
+            Self::Licm => JirPass::Licm,
+            Self::Gvn => JirPass::Gvn,
+            Self::BceHoist => JirPass::BceHoist,
+            Self::Range => JirPass::Range,
+            Self::LoopUnroll => JirPass::LoopUnroll,
+            Self::MemoSlots => JirPass::MemoSlots,
+            Self::DynamicWitness => JirPass::DynamicWitness,
+        }
+    }
+
+    /// Cleanliness bits invalidated automatically whenever this step mutates the function.
+    const fn invalidates_on_change(self) -> CleanMask {
+        match self {
+            // Every optimizing IR rewrite can expose fresh cell promotions, escape-analysis
+            // scalarizations, or dead code.
+            Self::HostArgs
+            | Self::PromoteCells
+            | Self::Dce
+            | Self::Pea
+            | Self::UnboxCells
+            | Self::PostRangeSliceForward
+            | Self::SinkPure
+            | Self::SliceIter
+            | Self::SliceForward
+            | Self::Licm
+            | Self::Gvn
+            | Self::BceHoist
+            | Self::Range
+            | Self::LoopUnroll
+            | Self::MemoSlots => CleanMask::ALL,
+            // Dynamic witness materialization inserts verification trap checks only and does not
+            // expose new optimization opportunities.
+            Self::DynamicWitness => CleanMask::EMPTY,
+        }
+    }
+
+    /// Cleanliness bit certified automatically whenever this fixpoint step leaves the function
+    /// unchanged.
+    const fn certifies_on_unchanged(self) -> CleanMask {
+        match self {
+            Self::PromoteCells => CleanMask::PROMOTE,
+            Self::Dce => CleanMask::DCE,
+            Self::Pea => CleanMask::PEA,
+            Self::HostArgs
+            | Self::UnboxCells
+            | Self::PostRangeSliceForward
+            | Self::SinkPure
+            | Self::SliceIter
+            | Self::SliceForward
+            | Self::Licm
+            | Self::Gvn
+            | Self::BceHoist
+            | Self::Range
+            | Self::LoopUnroll
+            | Self::MemoSlots
+            | Self::DynamicWitness => CleanMask::EMPTY,
+        }
+    }
+}
+
+/// Mutable progress and cleanliness state updated automatically by [`PipelineTarget::run_step`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PipelineState {
+    any_changed: bool,
+    clean: CleanMask,
+}
+
+impl PipelineState {
+    fn record_step(&mut self, step: PipelineStep, changed: bool) {
+        if changed {
+            self.any_changed = true;
+            self.clean.invalidate(step.invalidates_on_change());
+        } else {
+            self.clean.mark_clean(step.certifies_on_unchanged());
+        }
+    }
+}
+
 /// Each step must return ownership of the target before another can mutate it.
 trait PipelineTarget: Sized {
     fn as_func(&self) -> &Func;
@@ -124,8 +276,8 @@ trait PipelineTarget: Sized {
     fn run_step<T>(
         self,
         cx: &PipelineCx<'_>,
-        pass: JirPass,
-        any_changed: &mut bool,
+        step: PipelineStep,
+        state: &mut PipelineState,
         mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
     ) -> Result<(Self, T), Decline>;
 }
@@ -146,8 +298,8 @@ impl<S> PipelineTarget for VerifiedTarget<S> {
     fn run_step<T>(
         self,
         cx: &PipelineCx<'_>,
-        pass: JirPass,
-        any_changed: &mut bool,
+        step: PipelineStep,
+        state: &mut PipelineState,
         mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
     ) -> Result<(Self, T), Decline> {
         let mut changed = false;
@@ -161,9 +313,9 @@ impl<S> PipelineTarget for VerifiedTarget<S> {
                 }
                 res
             },
-            |err| verify_decline(pass, err),
+            |err| verify_decline(step.jir_pass(), err),
         )?;
-        *any_changed |= changed;
+        state.record_step(step, changed);
         Ok((Self(next), out))
     }
 }
@@ -181,17 +333,20 @@ impl PipelineTarget for RawTarget<'_> {
     fn run_step<T>(
         self,
         cx: &PipelineCx<'_>,
-        pass: JirPass,
-        any_changed: &mut bool,
+        step: PipelineStep,
+        state: &mut PipelineState,
         mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
     ) -> Result<(Self, T), Decline> {
         match mutate(self.func) {
-            PassResult::Unchanged(out) => Ok((self, out)),
+            PassResult::Unchanged(out) => {
+                state.record_step(step, false);
+                Ok((self, out))
+            }
             PassResult::Changed(out) => {
-                *any_changed = true;
                 if cx.mode.verifies_steps() {
-                    verified_with_interns(self.func, cx.interns, pass)?;
+                    verified_with_interns(self.func, cx.interns, step.jir_pass())?;
                 }
+                state.record_step(step, true);
                 Ok((self, out))
             }
             PassResult::Abort(err) => Err(err),
@@ -199,46 +354,22 @@ impl PipelineTarget for RawTarget<'_> {
     }
 }
 
-/// Keep the target with its witnesses until the caller finishes the batch. Renumbering the
-/// function before replay would make the recorded IDs ambiguous.
-#[must_use = "witnesses must be verified via finish_and_check before running another pass"]
-struct WitnessedTarget<T: PipelineTarget> {
+/// Runs a single witnessed [`PipelineTarget::run_step`] inside the unified [`WitnessedPass`]
+/// epoch, verifying and flushing all recorded witnesses before releasing `target`.
+fn run_witnessed_step<T: PipelineTarget, Out>(
     target: T,
-    witnesses: Vec<Witness>,
-}
-
-impl<T: PipelineTarget> WitnessedTarget<T> {
-    fn begin(target: T) -> Self {
-        Self {
-            target,
-            witnesses: Vec::new(),
-        }
-    }
-
-    fn run_step<Out>(
-        mut self,
-        cx: &PipelineCx<'_>,
-        pass: JirPass,
-        any_changed: &mut bool,
-        mutate: impl FnOnce(&mut Func, &mut Vec<Witness>) -> PassResult<Out, Decline>,
-    ) -> Result<(Self, Out), Decline> {
-        let witnesses = &mut self.witnesses;
-        let (target, out) = self
-            .target
-            .run_step(cx, pass, any_changed, |func| mutate(func, witnesses))?;
-        Ok((
-            Self {
-                target,
-                witnesses: self.witnesses,
-            },
-            out,
-        ))
-    }
-
-    fn finish_and_check(mut self, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<T, Decline> {
-        checked(&mut self.witnesses, self.target.as_func(), cx, stats)?;
-        Ok(self.target)
-    }
+    cx: &PipelineCx<'_>,
+    step: PipelineStep,
+    state: &mut PipelineState,
+    stats: &mut OptStats,
+    mutate: impl FnOnce(&mut Func, &mut WitnessBatch) -> PassResult<Out, Decline>,
+) -> Result<(T, Out), Decline> {
+    let (epoch, out) = WitnessedPass::begin(target).try_step(|target, witnesses| {
+        target.run_step(cx, step, state, |func| mutate(func, witnesses))
+    })?;
+    let target = epoch
+        .finish_and_check(|witnesses, target| checked(witnesses, target.as_func(), cx, stats))?;
+    Ok((target, out))
 }
 
 /// Runs a single DCE pass inside a witness epoch and flushes its witnesses before returning.
@@ -247,15 +378,23 @@ fn run_dce_step<T: PipelineTarget>(
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options<'_>,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
-    let (epoch, changed) = WitnessedTarget::begin(target).run_step(
+    run_witnessed_step(
+        target,
         cx,
-        JirPass::Dce,
-        any_changed,
+        PipelineStep::Dce,
+        state,
+        stats,
         |func, witnesses| {
             let changed = crate::profile::time("opt.dce", || {
-                dce::run_with_interns(func, cx.table, cx.interns, dce_options, witnesses)
+                dce::run_with_interns(
+                    func,
+                    cx.table,
+                    cx.interns,
+                    dce_options,
+                    &mut witnesses.closed,
+                )
             });
             if changed {
                 PassResult::Changed(true)
@@ -263,9 +402,7 @@ fn run_dce_step<T: PipelineTarget>(
                 PassResult::Unchanged(false)
             }
         },
-    )?;
-    let target = epoch.finish_and_check(cx, stats)?;
-    Ok((target, changed))
+    )
 }
 
 /// Runs typed loop-invariant code motion followed by dominator-tree GVN and cleanup DCE.
@@ -274,10 +411,10 @@ fn run_licm_and_gvn<T: PipelineTarget>(
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options<'_>,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
     let emit_dw = cx.mode.dynamic_witness();
-    let (next, licm_changed) = target.run_step(cx, JirPass::Licm, any_changed, |func| {
+    let (next, licm_changed) = target.run_step(cx, PipelineStep::Licm, state, |func| {
         let changed = crate::profile::time("opt.licm", || {
             super::licm::run_with_dynamic_witness(
                 func,
@@ -294,10 +431,12 @@ fn run_licm_and_gvn<T: PipelineTarget>(
         }
     })?;
     target = next;
-    let (epoch, gvn_changed) = WitnessedTarget::begin(target).run_step(
+    let (next, gvn_changed) = run_witnessed_step(
+        target,
         cx,
-        JirPass::Gvn,
-        any_changed,
+        PipelineStep::Gvn,
+        state,
+        stats,
         |func, witnesses| {
             let changed = crate::profile::time("opt.gvn", || {
                 super::gvn::run_with_dynamic_witness(
@@ -305,7 +444,7 @@ fn run_licm_and_gvn<T: PipelineTarget>(
                     cx.table,
                     Some(cx.interns),
                     cx.effects,
-                    witnesses,
+                    &mut witnesses.closed,
                     emit_dw,
                 )
             });
@@ -316,12 +455,12 @@ fn run_licm_and_gvn<T: PipelineTarget>(
             }
         },
     )?;
-    target = epoch.finish_and_check(cx, stats)?;
+    target = next;
     if licm_changed || gvn_changed {
         stats.ast_dce_changed = true;
     }
     if gvn_changed {
-        let (next, _) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+        let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
         target = next;
     }
     Ok((target, licm_changed || gvn_changed))
@@ -466,10 +605,6 @@ pub fn optimize_for_inline_probe(
 
 /// The passes themselves, over whichever target the caller supplied.
 /// Returns the updated target and whether any pass modified the function.
-#[expect(
-    clippy::too_many_lines,
-    reason = "ordered SSA pass pipeline coordinating PEA/DCE fixpoint, slice/GVN/LICM, bce-hoist, and witnessed range passes"
-)]
 fn run<T: PipelineTarget>(
     mut target: T,
     cx: &PipelineCx<'_>,
@@ -478,13 +613,13 @@ fn run<T: PipelineTarget>(
     let table = cx.table;
     let interns = cx.interns;
     let passes = PassConfig::from_opts(cx.opts);
-    let mut any_changed = false;
+    let mut state = PipelineState::default();
     let dce_options =
         dce::Options::with_policy(passes.ssa_constprop(), passes.jir_pass(JirPass::Dce), None);
     let runs_dce = passes.ast_dce();
     if passes.ssa_host_args() {
         let (next, host_args) =
-            target.run_step(cx, JirPass::HostArgs, &mut any_changed, |func| {
+            target.run_step(cx, PipelineStep::HostArgs, &mut state, |func| {
                 let res = super::host_args::run(func, table, interns);
                 if res.would_lower > 0 {
                     PassResult::Changed(res)
@@ -508,49 +643,35 @@ fn run<T: PipelineTarget>(
     // exposes its inner one to the next round (a `Some((a, b))` merge takes two). The trailing
     // `dce` of the last round is the cleanup the escape analysis counts on: its optimistic
     // per-field parameters are deleted wherever nothing varies.
-    let mut promote_clean = false;
-    let mut dce_clean = false;
-    let mut pea_clean = false;
     for _ in 0..cx.mode.max_pea_rounds() {
         let mut round = false;
-        if runs_pea && target.has_cells() && !promote_clean {
-            let (next, promoted) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
-                let changed = crate::profile::time("opt.promote_cell", || {
-                    super::partial_escape::promote_cell_borrows(func, table)
-                });
-                if changed {
-                    PassResult::Changed(true)
-                } else {
-                    PassResult::Unchanged(false)
-                }
-            })?;
+        if runs_pea && target.has_cells() && !state.clean.contains(CleanMask::PROMOTE) {
+            let (next, promoted) =
+                target.run_step(cx, PipelineStep::PromoteCells, &mut state, |func| {
+                    let changed = crate::profile::time("opt.promote_cell", || {
+                        super::partial_escape::promote_cell_borrows(func, table)
+                    });
+                    if changed {
+                        PassResult::Changed(true)
+                    } else {
+                        PassResult::Unchanged(false)
+                    }
+                })?;
             target = next;
             if promoted {
                 stats.sroa_changed = true;
                 round = true;
-                promote_clean = false;
-                dce_clean = false;
-                pea_clean = false;
-            } else {
-                promote_clean = true;
             }
         }
-        if runs_dce && !dce_clean {
-            let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
+        if runs_dce && !state.clean.contains(CleanMask::DCE) {
+            let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut state)?;
             target = next;
             stats.ast_dce_changed |= changed;
-            if changed {
-                round = true;
-                promote_clean = false;
-                dce_clean = false;
-                pea_clean = false;
-            } else {
-                dce_clean = true;
-            }
+            round |= changed;
         }
-        if runs_pea && !pea_clean {
+        if runs_pea && !state.clean.contains(CleanMask::PEA) {
             let (next, (pea, changed)) =
-                target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
+                target.run_step(cx, PipelineStep::Pea, &mut state, |func| {
                     let pea = crate::profile::time("opt.pea", || {
                         super::partial_escape::run_with_options(
                             func,
@@ -564,7 +685,7 @@ fn run<T: PipelineTarget>(
                             && crate::profile::time("opt.unbox_cells", || {
                                 super::partial_escape::unbox_cells(func, table)
                             }));
-                    if fold_native_map_slot_refs(func, table) {
+                    if super::native_map_fold::fold_native_map_slot_refs(func, table) {
                         changed = true;
                     }
                     if changed {
@@ -582,64 +703,45 @@ fn run<T: PipelineTarget>(
             if changed {
                 stats.sroa_changed = true;
                 round = true;
-                promote_clean = false;
-                dce_clean = false;
-                pea_clean = false;
-            } else {
-                pea_clean = true;
             }
         }
         if !round {
             break;
         }
     }
-    if stats.sroa_changed && runs_dce && !dce_clean {
-        let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
+    if stats.sroa_changed && runs_dce && !state.clean.contains(CleanMask::DCE) {
+        let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut state)?;
         target = next;
         stats.ast_dce_changed |= changed;
-        if changed {
-            pea_clean = false;
-            promote_clean = false;
-        }
     }
 
     if passes.ssa_slice_iter() {
-        let (next, lowered) = run_slice_iter(target, cx, &dce_options, stats, &mut any_changed)?;
+        let (next, _) = run_slice_iter(target, cx, &dce_options, stats, &mut state)?;
         target = next;
-        if lowered {
-            pea_clean = false;
-            promote_clean = false;
-        }
     }
 
     if runs_dce {
-        let (next, forwarded) =
-            run_slice_forward(target, cx, &dce_options, stats, &mut any_changed)?;
+        let (next, _) = run_slice_forward(target, cx, &dce_options, stats, &mut state)?;
         target = next;
-        if forwarded {
-            pea_clean = false;
-            promote_clean = false;
-        }
     }
 
     if cx.mode.runs_gvn_and_range() && passes.ssa_gvn() {
-        let (next, gvn_or_licm_changed) =
-            run_licm_and_gvn(target, cx, &dce_options, stats, &mut any_changed)?;
+        let (next, _) = run_licm_and_gvn(target, cx, &dce_options, stats, &mut state)?;
         target = next;
-        if gvn_or_licm_changed {
-            pea_clean = false;
-            promote_clean = false;
-        }
     }
 
     if cx.mode.runs_gvn_and_range() && passes.ssa_bce_hoist() {
-        let (epoch, versioned) = WitnessedTarget::begin(target).run_step(
+        // Verify `LoopVersioned` structural isomorphism immediately before `range` specializes
+        // the fast clone by deleting bounds checks.
+        let (next, versioned) = run_witnessed_step(
+            target,
             cx,
-            JirPass::BceHoist,
-            &mut any_changed,
+            PipelineStep::BceHoist,
+            &mut state,
+            stats,
             |func, witnesses| {
                 let changed = crate::profile::time("opt.bce_hoist", || {
-                    super::bce_hoist::run(func, table, witnesses)
+                    super::bce_hoist::run(func, table, &mut witnesses.anchored)
                 });
                 if changed {
                     PassResult::Changed(true)
@@ -648,9 +750,7 @@ fn run<T: PipelineTarget>(
                 }
             },
         )?;
-        // Verify `LoopVersioned` structural isomorphism immediately before `range` specializes
-        // the fast clone by deleting bounds checks.
-        target = epoch.finish_and_check(cx, stats)?;
+        target = next;
         if versioned {
             stats.ast_dce_changed = true;
         }
@@ -659,10 +759,15 @@ fn run<T: PipelineTarget>(
     if cx.mode.runs_gvn_and_range() && passes.ssa_range() {
         let mut bce_shadows = Vec::new();
         let emit_bce_shadows = cx.mode.dynamic_witness();
-        let (epoch, range) = WitnessedTarget::begin(target).run_step(
+        // `BoundsRemoved` witnesses name blocks and values of the function as `range` left it;
+        // `run_witnessed_step` checks and consumes the epoch before shadow-check block splitting
+        // or cleanup DCE can renumber `target`.
+        let (next, range) = run_witnessed_step(
+            target,
             cx,
-            JirPass::Range,
-            &mut any_changed,
+            PipelineStep::Range,
+            &mut state,
+            stats,
             |func, witnesses| {
                 let range = crate::profile::time("opt.range", || {
                     range::run_with_dynamic_witnesses(
@@ -682,31 +787,27 @@ fn run<T: PipelineTarget>(
                 }
             },
         )?;
-        // `BoundsRemoved` witnesses name blocks and values of the function as `range` left it;
-        // `finish_and_check` must consume `epoch` by move before shadow-check block splitting or
-        // cleanup DCE can renumber `target`.
-        target = epoch.finish_and_check(cx, stats)?;
+        target = next;
         if !bce_shadows.is_empty() {
-            let (next, _) = target.run_step(cx, JirPass::Range, &mut any_changed, |func| {
-                let emitted = crate::profile::time("opt.dynamic_witness.bce", || {
-                    super::dynamic_witness::materialize_bce_checks(
-                        func,
-                        table,
-                        Some(interns),
-                        &bce_shadows,
-                    )
-                });
-                if emitted {
-                    PassResult::Changed(true)
-                } else {
-                    PassResult::Unchanged(false)
-                }
-            })?;
+            let (next, _) =
+                target.run_step(cx, PipelineStep::DynamicWitness, &mut state, |func| {
+                    let emitted = crate::profile::time("opt.dynamic_witness.bce", || {
+                        super::dynamic_witness::materialize_bce_checks(
+                            func,
+                            table,
+                            Some(interns),
+                            &bce_shadows,
+                        )
+                    });
+                    if emitted {
+                        PassResult::Changed(true)
+                    } else {
+                        PassResult::Unchanged(false)
+                    }
+                })?;
             target = next;
         }
         if range.changed() {
-            pea_clean = false;
-            promote_clean = false;
             stats.asserts_removed += range.asserts_removed;
             stats.range_comparisons_folded += range.comparisons_folded;
         }
@@ -715,72 +816,55 @@ fn run<T: PipelineTarget>(
     // The removed asserts leave their comparisons and length reads dead; this cleanup's own
     // witnesses are payload-only and get their own epoch check.
     if stats.range_changed() && runs_dce {
-        let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
+        let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut state)?;
         target = next;
         if changed {
-            pea_clean = false;
-            promote_clean = false;
             stats.ast_dce_changed = true;
         }
     }
-    if matches!(cx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed))
-        && cx.mode.runs_gvn_and_range()
-        && passes.ssa_dce()
-        && passes.group_enabled(PassGroup::LoopOpt)
-    {
-        let (next, unrolled) = target.run_step(cx, JirPass::Licm, &mut any_changed, |func| {
-            let changed = crate::profile::time("opt.loop_unroll", || loop_unroll::run(func, table));
-            if changed {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
-        })?;
+    if cx.mode.runs_gvn_and_range() && passes.ssa_loop_unroll() {
+        let (next, unrolled) =
+            target.run_step(cx, PipelineStep::LoopUnroll, &mut state, |func| {
+                let changed =
+                    crate::profile::time("opt.loop_unroll", || loop_unroll::run(func, table));
+                if changed {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            })?;
         target = next;
         if unrolled {
             stats.ast_dce_changed = true;
-            pea_clean = false;
-            promote_clean = false;
             if runs_dce {
-                let (next, _) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
+                let (next, _) = run_dce_step(target, cx, &dce_options, stats, &mut state)?;
                 target = next;
             }
             if passes.ssa_gvn() {
-                let (next, _) =
-                    run_licm_and_gvn(target, cx, &dce_options, stats, &mut any_changed)?;
+                let (next, _) = run_licm_and_gvn(target, cx, &dce_options, stats, &mut state)?;
                 target = next;
             }
         }
     }
-    if runs_pea && (!pea_clean || !promote_clean) && target.has_cells() {
-        target = run_post_cell_cleanup(
-            target,
-            cx,
-            runs_dce,
-            &dce_options,
-            promote_clean,
-            pea_clean,
-            stats,
-            &mut any_changed,
-        )?;
+    if runs_pea
+        && !state
+            .clean
+            .contains(CleanMask::PEA.union(CleanMask::PROMOTE))
+        && target.has_cells()
+    {
+        target = run_post_cell_cleanup(target, cx, runs_dce, &dce_options, stats, &mut state)?;
     } else if runs_pea && stats.range_changed() {
-        target = run_post_range_slice_forward(
-            target,
-            cx,
-            runs_dce,
-            &dce_options,
-            stats,
-            &mut any_changed,
-        )?;
+        target =
+            run_post_range_slice_forward(target, cx, runs_dce, &dce_options, stats, &mut state)?;
     }
-    if runs_dce {
-        target = run_memo_slots(target, cx, &dce_options, stats, &mut any_changed)?;
+    if passes.ssa_memo_slots() {
+        target = run_memo_slots(target, cx, &dce_options, stats, &mut state)?;
     }
     if cx.mode.dynamic_witness() {
-        target = run_enum_repr_dynamic_witness(target, cx, &mut any_changed)?;
+        target = run_enum_repr_dynamic_witness(target, cx, &mut state)?;
     }
     if runs_pea && cx.mode.sinks_pure_ops() {
-        let (next, sunk) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
+        let (next, sunk) = target.run_step(cx, PipelineStep::SinkPure, &mut state, |func| {
             let sunk = crate::profile::time("opt.sink_pure", || {
                 super::partial_escape::sink_pure_ops_with_interns(func, table, Some(interns))
             });
@@ -796,7 +880,7 @@ fn run<T: PipelineTarget>(
             stats.sroa_changed = true;
         }
     }
-    Ok((target, any_changed))
+    Ok((target, state.any_changed))
 }
 
 /// Runs lightweight post-`range` slice-view forwarding on cell-free functions where branch folding
@@ -807,24 +891,29 @@ fn run_post_range_slice_forward<T: PipelineTarget>(
     runs_dce: bool,
     dce_options: &dce::Options<'_>,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<T, Decline> {
-    let (next, forwarded) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
-        let changed = crate::profile::time("opt.pea.post_range_slice", || {
-            super::partial_escape::forward_slice_views_post_range(func, cx.table, Some(cx.interns))
-        });
-        if changed {
-            PassResult::Changed(true)
-        } else {
-            PassResult::Unchanged(false)
-        }
-    })?;
+    let (next, forwarded) =
+        target.run_step(cx, PipelineStep::PostRangeSliceForward, state, |func| {
+            let changed = crate::profile::time("opt.pea.post_range_slice", || {
+                super::partial_escape::forward_slice_views_post_range(
+                    func,
+                    cx.table,
+                    Some(cx.interns),
+                )
+            });
+            if changed {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
     target = next;
     if forwarded {
         stats.pea.aux_changed = true;
         stats.sroa_changed = true;
         if runs_dce {
-            let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+            let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, state)?;
             target = next;
             stats.ast_dce_changed |= dce_changed;
         }
@@ -838,10 +927,10 @@ fn run_slice_forward<T: PipelineTarget>(
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options<'_>,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
     let emit_dw = cx.mode.dynamic_witness();
-    let (next, forwarded) = target.run_step(cx, JirPass::SliceForward, any_changed, |func| {
+    let (next, forwarded) = target.run_step(cx, PipelineStep::SliceForward, state, |func| {
         let forwarded = super::slice_forward::run_with_dynamic_witness(
             func,
             cx.table,
@@ -856,7 +945,7 @@ fn run_slice_forward<T: PipelineTarget>(
     })?;
     target = next;
     if forwarded > 0 {
-        let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+        let (next, dce_changed) = run_dce_step(target, cx, dce_options, stats, state)?;
         target = next;
         stats.ast_dce_changed |= dce_changed;
         Ok((target, true))
@@ -869,9 +958,9 @@ fn run_slice_forward<T: PipelineTarget>(
 fn run_enum_repr_dynamic_witness<T: PipelineTarget>(
     target: T,
     cx: &PipelineCx<'_>,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<T, Decline> {
-    let (next, _) = target.run_step(cx, JirPass::Dce, any_changed, |func| {
+    let (next, _) = target.run_step(cx, PipelineStep::DynamicWitness, state, |func| {
         let emitted = crate::profile::time("opt.dynamic_witness.enum_repr", || {
             super::dynamic_witness::materialize_enum_repr_checks(func, cx.table, Some(cx.interns))
         });
@@ -890,9 +979,9 @@ fn run_memo_slots<T: PipelineTarget>(
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options<'_>,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<T, Decline> {
-    let (next, memo_changed) = target.run_step(cx, JirPass::Dce, any_changed, |func| {
+    let (next, memo_changed) = target.run_step(cx, PipelineStep::MemoSlots, state, |func| {
         let changed = crate::profile::time("opt.memo_slots", || {
             super::memo_slots::run(func, cx.table, cx.interns)
         });
@@ -905,7 +994,7 @@ fn run_memo_slots<T: PipelineTarget>(
     target = next;
     if memo_changed {
         stats.ast_dce_changed = true;
-        let (next, _) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+        let (next, _) = run_dce_step(target, cx, dce_options, stats, state)?;
         target = next;
     }
     Ok(target)
@@ -913,23 +1002,17 @@ fn run_memo_slots<T: PipelineTarget>(
 
 /// Runs trailing cell-borrow promotion, cleanup DCE (if promoted), and cell unboxing when late
 /// passes exposed newly unboxed or promotable cells.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "post-cell cleanup threads pipeline context, cleanliness flags, and stats"
-)]
 fn run_post_cell_cleanup<T: PipelineTarget>(
     mut target: T,
     cx: &PipelineCx<'_>,
     runs_dce: bool,
     dce_options: &dce::Options<'_>,
-    promote_clean: bool,
-    mut pea_clean: bool,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<T, Decline> {
     let table = cx.table;
-    if !promote_clean {
-        let (next, promoted) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+    if !state.clean.contains(CleanMask::PROMOTE) {
+        let (next, promoted) = target.run_step(cx, PipelineStep::PromoteCells, state, |func| {
             let changed = crate::profile::time("opt.promote_cell", || {
                 super::partial_escape::promote_cell_borrows(func, table)
             });
@@ -942,9 +1025,8 @@ fn run_post_cell_cleanup<T: PipelineTarget>(
         target = next;
         if promoted {
             stats.sroa_changed = true;
-            pea_clean = false;
             if runs_dce {
-                let (next, changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+                let (next, changed) = run_dce_step(target, cx, dce_options, stats, state)?;
                 target = next;
                 if changed {
                     stats.ast_dce_changed = true;
@@ -952,8 +1034,8 @@ fn run_post_cell_cleanup<T: PipelineTarget>(
             }
         }
     }
-    if !pea_clean {
-        let (next, unboxed) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+    if !state.clean.contains(CleanMask::PEA) {
+        let (next, unboxed) = target.run_step(cx, PipelineStep::UnboxCells, state, |func| {
             let changed = crate::profile::time("opt.unbox_cells", || {
                 super::partial_escape::unbox_cells(func, table)
             });
@@ -978,29 +1060,40 @@ fn run_slice_iter<T: PipelineTarget>(
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options<'_>,
     stats: &mut OptStats,
-    any_changed: &mut bool,
+    state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
-    target.run_step(cx, JirPass::SliceIter, any_changed, |func| {
-        let mut slice_epoch = WitnessedPass::new(func);
-        let lowered =
-            super::slice_iter::run_with_interns(slice_epoch.func_mut(), cx.table, Some(cx.interns));
+    target.run_step(cx, PipelineStep::SliceIter, state, |func| {
+        let mut slice_epoch = WitnessedPass::begin(&mut *func);
+        let lowered = super::slice_iter::run_with_interns(
+            slice_epoch.target_mut(),
+            cx.table,
+            Some(cx.interns),
+        );
         if lowered.is_empty() {
+            let _ = slice_epoch.finish_unchanged();
             return PassResult::Unchanged(false);
         }
         stats.slice_iterator_loops_would_lower += lowered.len() as u32;
         for loop_info in &lowered {
-            slice_epoch.record(loop_info.to_witness());
+            slice_epoch.record_anchored(loop_info.to_witness());
         }
-        // `func` is exclusively borrowed by `slice_epoch` until `finish_and_check` consumes it,
+        // `func` is exclusively owned by `slice_epoch` until `finish_and_check` consumes it,
         // preventing cleanup DCE from renumbering blocks before `SliceCursorLoop` is verified.
-        if let Err(decline) =
-            slice_epoch.finish_and_check(|witnesses, func| checked(witnesses, func, cx, stats))
+        let func = match slice_epoch
+            .finish_and_check(|witnesses, func| checked(witnesses, func, cx, stats))
         {
-            return PassResult::Abort(decline);
-        }
-        let mut dce_epoch = WitnessedPass::new(func);
+            Ok(func) => func,
+            Err(decline) => return PassResult::Abort(decline),
+        };
+        let mut dce_epoch = WitnessedPass::begin(func);
         let (dce_func, dce_witnesses) = dce_epoch.split_mut();
-        if dce::run_with_interns(dce_func, cx.table, cx.interns, dce_options, dce_witnesses) {
+        if dce::run_with_interns(
+            dce_func,
+            cx.table,
+            cx.interns,
+            dce_options,
+            &mut dce_witnesses.closed,
+        ) {
             stats.ast_dce_changed = true;
         }
         if let Err(decline) =
@@ -1015,7 +1108,7 @@ fn run_slice_iter<T: PipelineTarget>(
 /// Runs the independent witness checks over one batch, when they are enabled, and turns a
 /// failure into the `proof.witness` decline.
 fn checked(
-    witnesses: &mut [Witness],
+    witnesses: &mut WitnessBatch,
     func: &Func,
     cx: &PipelineCx<'_>,
     stats: &mut OptStats,
@@ -1026,17 +1119,11 @@ fn checked(
     }
     if cx.mode.injects_fault() {
         if let Some(target) = witness::env_witness_fault() {
-            corrupt_witnesses(witnesses, target);
+            witnesses.corrupt(target);
         }
     }
-    let check_res = witness::check_all_with_effects(
-        witnesses,
-        func,
-        cx.table,
-        Some(cx.interns),
-        cx.facts,
-        cx.effects,
-    );
+    let check_res =
+        witnesses.check_with_effects(func, cx.table, Some(cx.interns), cx.facts, cx.effects);
     if let Err(err) = check_res {
         if witness::strict_zero_failures() {
             eprintln!("[witness] failure: {err:?}");
@@ -1045,44 +1132,6 @@ fn checked(
         return Err(Decline::Proof(ProofDecline::Witness));
     }
     Ok(())
-}
-
-/// Falsifies all witnesses, or only the named witness class, for a transactional fallback test.
-pub(crate) fn corrupt_witnesses(witnesses: &mut [Witness], target: WitnessFaultTarget) {
-    if !target.general && !target.slice_iter {
-        return;
-    }
-    for witness in witnesses.iter_mut() {
-        match witness {
-            Witness::SliceCursorLoop { header, .. } => {
-                if target.slice_iter {
-                    *header = crate::jir::repr::RBlockId(u32::MAX);
-                }
-            }
-            Witness::ConstFold { result, .. } if target.general => {
-                *result = !*result;
-            }
-            Witness::ConstArithFold { result, .. } if target.general => {
-                result.bits ^= 1;
-            }
-            Witness::BranchFold { taken, .. } if target.general => {
-                *taken = crate::jir::repr::RBlockId(u32::MAX);
-            }
-            Witness::BoundsRemoved { block, .. } if target.general => {
-                *block = crate::jir::repr::RBlockId(u32::MAX);
-            }
-            Witness::AlignedPrefix { result, .. } if target.general => {
-                *result = !*result;
-            }
-            Witness::LoopVersioned { fast_header, .. } if target.general => {
-                *fast_header = crate::jir::repr::RBlockId(u32::MAX);
-            }
-            Witness::VtablePicGuard { slot, .. } if target.general => {
-                *slot = 1;
-            }
-            _ => {}
-        }
-    }
 }
 
 fn verify_decline(pass: JirPass, err: mires_object::jir::VerifyError) -> Decline {
@@ -1117,387 +1166,6 @@ fn verified(func: &Func, table: &TypeTable, pass: JirPass) -> Result<(), Decline
     })
 }
 
-/// Rewrites `Deref(SlotReadRef)` -> `SlotReadVal` (for non-cloning values),
-/// `StoreThrough(SlotReadRef, v)` -> `SlotWriteVal` (for in-place writable mutable slots), and
-/// `StoreThrough(SlotReadRef, v)` -> `Insert { map, key, val }` (for unboxed Tier-2 `JsMap`
-/// mutable slots) when no potentially rehashing map op, key-memory mutation, or opaque call
-/// intervenes between `Probe`/`SlotReadRef` and its use.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single pass tracking SlotReadRef and Probe defs, barrier scans, and Deref/StoreThrough folding"
-)]
-fn fold_native_map_slot_refs(func: &mut Func, table: &TypeTable) -> bool {
-    use mires_jir_ssa::repr::{
-        NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapMeta, NativeMapOp, OpKind, Proj,
-        RBlockId, RTerm, Root, ValueId,
-    };
-
-    let has_slot_ref = func.blocks.iter().any(|b| {
-        b.plain_ops.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::NativeMap(m) if matches!(m.action, NativeMapAction::SlotReadRef { .. })
-            )
-        })
-    });
-    if !has_slot_ref {
-        return false;
-    }
-
-    #[derive(Clone, Copy)]
-    struct SlotRefInfo {
-        meta: NativeMapMeta,
-        map: ValueId,
-        slot: ValueId,
-        mutable: bool,
-        def_bb: RBlockId,
-        def_idx: usize,
-    }
-
-    #[derive(Clone)]
-    struct ProbeInfo {
-        map: ValueId,
-        key: NativeMapKey,
-        def_bb: RBlockId,
-        def_idx: usize,
-    }
-
-    let n_vals = func.values.len();
-    let mut infos: Vec<Option<SlotRefInfo>> = vec![None; n_vals];
-    let mut probes: Vec<Option<ProbeInfo>> = vec![None; n_vals];
-    let mut block_has_barrier: Vec<bool> = vec![false; func.blocks.len()];
-    let mut single_pred: Vec<Option<RBlockId>> = vec![None; func.blocks.len()];
-    let mut multi_pred: Vec<bool> = vec![false; func.blocks.len()];
-
-    let op_is_rehash_barrier = |kind: &OpKind| match kind {
-        OpKind::NativeMap(m) => m.action.may_rehash_or_remove(),
-        OpKind::Call { .. }
-        | OpKind::Intrinsic { .. }
-        | OpKind::Host { .. }
-        | OpKind::Drop { .. } => true,
-        _ => false,
-    };
-
-    for (bb_idx, block) in func.blocks.iter().enumerate() {
-        let bb = RBlockId(bb_idx as u32);
-        for (op_idx, op) in block.plain_ops.iter().enumerate() {
-            if op_is_rehash_barrier(&op.kind) {
-                block_has_barrier[bb_idx] = true;
-            }
-            if let (Some(res), OpKind::NativeMap(m)) = (op.result, &op.kind) {
-                match &m.action {
-                    NativeMapAction::SlotReadRef { map, slot, mutable } => {
-                        infos[res.0 as usize] = Some(SlotRefInfo {
-                            meta: m.meta,
-                            map: *map,
-                            slot: *slot,
-                            mutable: *mutable,
-                            def_bb: bb,
-                            def_idx: op_idx,
-                        });
-                    }
-                    NativeMapAction::Probe { map, key } => {
-                        probes[res.0 as usize] = Some(ProbeInfo {
-                            map: *map,
-                            key: key.clone(),
-                            def_bb: bb,
-                            def_idx: op_idx,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if matches!(block.term, RTerm::Invoke { .. }) {
-            block_has_barrier[bb_idx] = true;
-        }
-        block.term.for_each_target(|t| {
-            let ti = t.block.0 as usize;
-            if single_pred[ti].is_none() && !multi_pred[ti] {
-                single_pred[ti] = Some(bb);
-            } else if single_pred[ti] != Some(bb) {
-                single_pred[ti] = None;
-                multi_pred[ti] = true;
-            }
-        });
-    }
-
-    // Propagate SlotRefInfo and ProbeInfo through plain Copy/Move, reborrow `[Deref]`, and
-    // single-predecessor block parameters.
-    for _ in 0..4 {
-        let mut prop = false;
-        for block in &func.blocks {
-            for op in &block.plain_ops {
-                match (op.result, &op.kind) {
-                    (Some(res), OpKind::Copy(src) | OpKind::Move(src)) => {
-                        if infos[res.0 as usize].is_none() {
-                            if let Some(info) = infos[src.0 as usize] {
-                                infos[res.0 as usize] = Some(info);
-                                prop = true;
-                            }
-                        }
-                        if probes[res.0 as usize].is_none() {
-                            if let Some(p) = probes[src.0 as usize].clone() {
-                                probes[res.0 as usize] = Some(p);
-                                prop = true;
-                            }
-                        }
-                    }
-                    (
-                        Some(res),
-                        OpKind::BorrowView {
-                            root: Root::Value(src),
-                            path,
-                            mutable,
-                        },
-                    ) if path.as_slice() == [Proj::Deref] && infos[res.0 as usize].is_none() => {
-                        if let Some(mut info) = infos[src.0 as usize] {
-                            info.mutable &= *mutable;
-                            infos[res.0 as usize] = Some(info);
-                            prop = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for (target, args) in block.term.edges() {
-                if single_pred[target.0 as usize].is_some() {
-                    for (&param, &arg) in func.blocks[target].params.iter().zip(args.iter()) {
-                        if infos[param.0 as usize].is_none() {
-                            if let Some(info) = infos[arg.0 as usize] {
-                                infos[param.0 as usize] = Some(info);
-                                prop = true;
-                            }
-                        }
-                        if probes[param.0 as usize].is_none() {
-                            if let Some(p) = probes[arg.0 as usize].clone() {
-                                probes[param.0 as usize] = Some(p);
-                                prop = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !prop {
-            break;
-        }
-    }
-
-    let op_is_key_mem_barrier = |kind: &OpKind| -> bool {
-        if op_is_rehash_barrier(kind) {
-            return true;
-        }
-        match kind {
-            OpKind::SetField { .. } | OpKind::CellStore { .. } => true,
-            OpKind::StoreThrough { ptr, .. } => infos[ptr.0 as usize].is_none(),
-            _ => false,
-        }
-    };
-
-    let mut block_has_key_mem_barrier: Vec<bool> = vec![false; func.blocks.len()];
-    for (bb_idx, block) in func.blocks.iter().enumerate() {
-        if block_has_barrier[bb_idx]
-            || block
-                .plain_ops
-                .iter()
-                .any(|o| op_is_key_mem_barrier(&o.kind))
-        {
-            block_has_key_mem_barrier[bb_idx] = true;
-        }
-    }
-
-    let path_is_free = |def_bb: RBlockId,
-                        def_idx: usize,
-                        use_bb: RBlockId,
-                        use_idx: usize,
-                        func: &Func,
-                        block_barriers: &[bool],
-                        is_barrier: &dyn Fn(&OpKind) -> bool|
-     -> bool {
-        if def_bb == use_bb {
-            if use_idx <= def_idx {
-                return false;
-            }
-            return !func.blocks[def_bb].plain_ops[def_idx + 1..use_idx]
-                .iter()
-                .any(|o| is_barrier(&o.kind));
-        }
-        if func.blocks[use_bb].plain_ops[..use_idx]
-            .iter()
-            .any(|o| is_barrier(&o.kind))
-        {
-            return false;
-        }
-        let mut cur = use_bb;
-        for _ in 0..4 {
-            let Some(pred) = single_pred[cur.0 as usize] else {
-                return false;
-            };
-            if pred == def_bb {
-                return !func.blocks[def_bb].plain_ops[def_idx + 1..]
-                    .iter()
-                    .any(|o| is_barrier(&o.kind))
-                    && !matches!(func.blocks[def_bb].term, RTerm::Invoke { .. });
-            }
-            if block_barriers[pred.0 as usize] {
-                return false;
-            }
-            cur = pred;
-        }
-        false
-    };
-
-    let mut rewrites: Vec<(RBlockId, usize, OpKind)> = Vec::new();
-    for (bb_idx, block) in func.blocks.iter().enumerate() {
-        let bb = RBlockId(bb_idx as u32);
-        for (op_idx, op) in block.plain_ops.iter().enumerate() {
-            match &op.kind {
-                OpKind::Deref(ptr) => {
-                    let Some(info) = infos[ptr.0 as usize] else {
-                        continue;
-                    };
-                    let Some(res) = op.result else {
-                        continue;
-                    };
-                    let res_ty = func.values[res].ty;
-                    if table.needs_clone(res_ty) {
-                        continue;
-                    }
-                    if path_is_free(
-                        info.def_bb,
-                        info.def_idx,
-                        bb,
-                        op_idx,
-                        func,
-                        &block_has_barrier,
-                        &op_is_rehash_barrier,
-                    ) {
-                        rewrites.push((
-                            bb,
-                            op_idx,
-                            OpKind::NativeMap(Box::new(NativeMapOp {
-                                meta: info.meta,
-                                action: NativeMapAction::SlotReadVal {
-                                    map: info.map,
-                                    slot: info.slot,
-                                },
-                            })),
-                        ));
-                    }
-                }
-                OpKind::StoreThrough { ptr, v } => {
-                    let Some(info) = infos[ptr.0 as usize] else {
-                        continue;
-                    };
-                    if !info.mutable {
-                        continue;
-                    }
-                    let val_is_indirect = info
-                        .meta
-                        .val_ty
-                        .and_then(|t| table.get(table.peeled(t)))
-                        .is_some_and(|d| d.js.is_indirect);
-                    let writable_in_place = info.meta.kind.is_tier1()
-                        || (!val_is_indirect && !info.meta.unboxed_values);
-                    if writable_in_place {
-                        if path_is_free(
-                            info.def_bb,
-                            info.def_idx,
-                            bb,
-                            op_idx,
-                            func,
-                            &block_has_barrier,
-                            &op_is_rehash_barrier,
-                        ) {
-                            rewrites.push((
-                                bb,
-                                op_idx,
-                                OpKind::NativeMap(Box::new(NativeMapOp {
-                                    meta: info.meta,
-                                    action: NativeMapAction::SlotWriteVal {
-                                        map: info.map,
-                                        slot: info.slot,
-                                        val: *v,
-                                    },
-                                })),
-                            ));
-                        }
-                    } else if !info.meta.kind.is_tier1()
-                        && !val_is_indirect
-                        && info.meta.unboxed_values
-                        && !info.meta.preserve_key
-                    {
-                        let Some(probe) = probes[info.slot.0 as usize].as_ref() else {
-                            continue;
-                        };
-                        if probe.map != info.map {
-                            continue;
-                        }
-                        let key_reads_memory = !matches!(
-                            probe.key.kind,
-                            NativeMapKeyKind::Direct { .. } | NativeMapKeyKind::PackedPair { .. }
-                        );
-                        let slot_ok = path_is_free(
-                            info.def_bb,
-                            info.def_idx,
-                            bb,
-                            op_idx,
-                            func,
-                            &block_has_barrier,
-                            &op_is_rehash_barrier,
-                        );
-                        let probe_ok = if key_reads_memory {
-                            path_is_free(
-                                probe.def_bb,
-                                probe.def_idx,
-                                bb,
-                                op_idx,
-                                func,
-                                &block_has_key_mem_barrier,
-                                &op_is_key_mem_barrier,
-                            )
-                        } else {
-                            path_is_free(
-                                probe.def_bb,
-                                probe.def_idx,
-                                bb,
-                                op_idx,
-                                func,
-                                &block_has_barrier,
-                                &op_is_rehash_barrier,
-                            )
-                        };
-                        if slot_ok && probe_ok {
-                            rewrites.push((
-                                bb,
-                                op_idx,
-                                OpKind::NativeMap(Box::new(NativeMapOp {
-                                    meta: info.meta,
-                                    action: NativeMapAction::Insert {
-                                        map: info.map,
-                                        key: probe.key.clone(),
-                                        val: *v,
-                                    },
-                                })),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if rewrites.is_empty() {
-        return false;
-    }
-    for (bb, op_idx, kind) in rewrites {
-        func.blocks[bb].plain_ops[op_idx].kind = kind;
-    }
-    true
-}
-
 /// The carriers a function's values actually use: the policy an already-committed function is
 /// re-verified under after a pass or a plan rewrite.
 pub fn observed_carriers(func: &Func) -> crate::jir::repr::CarrierPolicy {
@@ -1511,6 +1179,62 @@ pub fn observed_carriers(func: &Func) -> crate::jir::repr::CarrierPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_mask_auto_invalidates_on_mutating_steps_and_certifies_fixpoint_unchanged() {
+        let mut state = PipelineState::default();
+        assert!(!state.any_changed);
+        assert_eq!(state.clean, CleanMask::EMPTY);
+
+        // Unchanged fixpoint steps certify only their own bit.
+        state.record_step(PipelineStep::PromoteCells, false);
+        assert!(state.clean.contains(CleanMask::PROMOTE));
+        assert!(!state.clean.contains(CleanMask::DCE));
+        assert!(!state.clean.contains(CleanMask::PEA));
+
+        state.record_step(PipelineStep::Dce, false);
+        state.record_step(PipelineStep::Pea, false);
+        assert_eq!(state.clean, CleanMask::ALL);
+        assert!(!state.any_changed);
+
+        // Dynamic witness emission does not clear optimization cleanliness bits.
+        state.record_step(PipelineStep::DynamicWitness, true);
+        assert!(state.any_changed);
+        assert_eq!(state.clean, CleanMask::ALL);
+
+        // Mutating passes such as `bce_hoist`, `loop_unroll`, and `memo_slots` automatically
+        // invalidate `PROMOTE`, `DCE`, and `PEA`.
+        for step in [
+            PipelineStep::BceHoist,
+            PipelineStep::LoopUnroll,
+            PipelineStep::MemoSlots,
+            PipelineStep::Range,
+            PipelineStep::Licm,
+            PipelineStep::Gvn,
+            PipelineStep::SliceIter,
+            PipelineStep::SliceForward,
+        ] {
+            let mut s = PipelineState {
+                any_changed: false,
+                clean: CleanMask::ALL,
+            };
+            s.record_step(step, false);
+            assert_eq!(s.clean, CleanMask::ALL);
+            s.record_step(step, true);
+            assert!(s.any_changed);
+            assert!(!s.clean.contains(CleanMask::PEA));
+            assert!(!s.clean.contains(CleanMask::PROMOTE));
+            assert!(!s.clean.contains(CleanMask::DCE));
+        }
+
+        // Verify distinct diagnostic labels for `LoopUnroll`, `MemoSlots`, and `DynamicWitness`.
+        assert_eq!(PipelineStep::LoopUnroll.jir_pass(), JirPass::LoopUnroll);
+        assert_eq!(PipelineStep::MemoSlots.jir_pass(), JirPass::MemoSlots);
+        assert_eq!(
+            PipelineStep::DynamicWitness.jir_pass(),
+            JirPass::DynamicWitness
+        );
+    }
 
     #[test]
     fn opt_stats_range_changed_is_derived_from_counters() {

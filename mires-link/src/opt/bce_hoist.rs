@@ -12,9 +12,9 @@
 //!                   +--------> slow_entry -> slow_loop (exact original panic/side-effect semantics)
 //! ```
 //!
-//! Because `if (pure_cond) L_clone else L_orig` is a tautological equivalence, [`Witness::LoopVersioned`]
+//! Because `if (pure_cond) L_clone else L_orig` is a tautological equivalence, [`AnchoredWitness::LoopVersioned`]
 //! verifies guard purity and exact structural isomorphism in its own witness epoch before `range`
-//! specializes `fast_loop` using normal `Witness::BoundsRemoved` proofs.
+//! specializes `fast_loop` using normal `AnchoredWitness::BoundsRemoved` proofs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +31,7 @@ use crate::jir::TypeTable;
 
 use super::cfg::{mask, Cfg};
 use super::dynamic_witness::find_bool_ty;
-use super::witness::Witness;
+use super::witness::AnchoredWitness;
 
 const MAX_LOOP_BLOCKS: usize = 160;
 const MAX_LOOP_OPS: usize = 650;
@@ -120,7 +120,7 @@ fn width_max(bits: u32) -> u128 {
 
 /// Runs witness-verified loop versioning over eligible natural loops in `func`.
 /// Returns `true` iff at least one loop was versioned.
-pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> bool {
+pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<AnchoredWitness>) -> bool {
     if func.blocks.len() <= 1 {
         return false;
     }
@@ -275,7 +275,7 @@ fn version_one_loop(
     bool_ty: TypeId,
     header: RBlockId,
     loop_blocks: &BTreeSet<RBlockId>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<AnchoredWitness>,
 ) -> bool {
     // Require a single outside preheader edge (`Goto` or unique `Switch` arm).
     let Some((preheader_edge, init_args)) =
@@ -533,7 +533,7 @@ fn version_one_loop(
         }
     }
 
-    witnesses.push(Witness::LoopVersioned {
+    witnesses.push(AnchoredWitness::LoopVersioned {
         guard_blocks,
         fast_entry,
         fast_header,
@@ -2072,31 +2072,32 @@ mod tests {
         assert!(run(&mut func, &table, &mut hoist_witnesses));
         func.verify(&table).expect("post-version verifies");
         assert_eq!(hoist_witnesses.len(), 1);
-        witness::check_all(&hoist_witnesses, &func, &table)
+        witness::check_anchored(&hoist_witnesses, &func, &table)
             .expect("LoopVersioned witness verifies");
 
         // Corrupted LoopVersioned witness must be rejected!
         let mut bad = hoist_witnesses.clone();
-        if let Witness::LoopVersioned { fast_header, .. } = &mut bad[0] {
+        if let AnchoredWitness::LoopVersioned { fast_header, .. } = &mut bad[0] {
             *fast_header = RBlockId(u32::MAX);
         }
-        assert!(witness::check_all(&bad, &func, &table).is_err());
+        assert!(witness::check_anchored(&bad, &func, &table).is_err());
 
         // Now run `range`: all 3 bounds checks inside the fast clone must be eliminated with valid
         // witnesses, while the 3 slow-loop checks remain intact!
-        let mut range_witnesses = Vec::new();
+        let mut range_witnesses = witness::WitnessBatch::new();
         let stats = range::run(&mut func, &table, &mut range_witnesses);
         func.verify(&table).expect("post-range verifies");
         assert_eq!(
             stats.asserts_removed, 3,
             "all 3 fast-loop bounds checks must be eliminated (got {stats:?})"
         );
-        witness::check_all(&range_witnesses, &func, &table)
+        range_witnesses
+            .check(&func, &table)
             .expect("all fast-loop BoundsRemoved witnesses verify");
 
         // Verify Smi analysis proves `i_plus_2` and `i_plus_1` inside the fast clone lie in [0, i32::MAX]!
         let smi = range::nonneg_i31_u32_values(&func, &table, &interns, None);
-        let Witness::LoopVersioned { fast_header, .. } = &hoist_witnesses[0] else {
+        let AnchoredWitness::LoopVersioned { fast_header, .. } = &hoist_witnesses[0] else {
             unreachable!();
         };
         let fast_i_plus_2 = func.blocks[*fast_header]
@@ -2337,19 +2338,20 @@ mod tests {
         let mut func = b.finish();
         let mut hoist_witnesses = Vec::new();
         assert!(run(&mut func, &table, &mut hoist_witnesses));
-        witness::check_all(&hoist_witnesses, &func, &table).expect("LoopVersioned verifies");
+        witness::check_anchored(&hoist_witnesses, &func, &table).expect("LoopVersioned verifies");
 
-        let mut range_witnesses = Vec::new();
+        let mut range_witnesses = witness::WitnessBatch::new();
         let stats = range::run(&mut func, &table, &mut range_witnesses);
         assert_eq!(
             stats.asserts_removed, 4,
             "all 3 fast-loop bounds checks plus slow-loop AddSubMonotone must elide (got {stats:?})"
         );
-        witness::check_all(&range_witnesses, &func, &table)
+        range_witnesses
+            .check(&func, &table)
             .expect("inductive loop-header upper bound must certify AddSubMonotone witness");
 
         let smi = range::nonneg_i31_u32_values(&func, &table, &interns, None);
-        let Witness::LoopVersioned { fast_header, .. } = &hoist_witnesses[0] else {
+        let AnchoredWitness::LoopVersioned { fast_header, .. } = &hoist_witnesses[0] else {
             unreachable!();
         };
         let fast_i_plus_2 = func.blocks[*fast_header]
@@ -2552,9 +2554,9 @@ mod tests {
         assert!(run(&mut func, &table, &mut hoist_w));
         func.verify(&table).expect("post-hoist verifies");
         assert_eq!(hoist_w.len(), 1);
-        witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
+        witness::check_anchored(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
         // Single coalesced guard `63 < len` (no headroom guard for const lim = 16).
-        let Witness::LoopVersioned { guard_blocks, .. } = &hoist_w[0] else {
+        let AnchoredWitness::LoopVersioned { guard_blocks, .. } = &hoist_w[0] else {
             unreachable!();
         };
         assert_eq!(
@@ -2563,13 +2565,14 @@ mod tests {
             "strided 0..16 loop should coalesce into 1 guard `Const(63) < len`"
         );
 
-        let mut range_w = Vec::new();
+        let mut range_w = witness::WitnessBatch::new();
         let stats = range::run(&mut func, &table, &mut range_w);
         assert_eq!(
             stats.asserts_removed, 2,
             "both strided fast-loop bounds checks must be eliminated: {stats:?}"
         );
-        witness::check_all(&range_w, &func, &table)
+        range_w
+            .check(&func, &table)
             .expect("strided fast-loop BoundsRemoved witnesses verify");
     }
 
@@ -2704,15 +2707,15 @@ mod tests {
         let mut hoist_w = Vec::new();
         assert!(run(&mut func, &table, &mut hoist_w));
         func.verify(&table).expect("post-hoist verifies");
-        witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
+        witness::check_anchored(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
 
-        let mut range_w = Vec::new();
+        let mut range_w = witness::WitnessBatch::new();
         let stats = range::run(&mut func, &table, &mut range_w);
         assert!(
             stats.asserts_removed >= 3,
             "all 3 backward-offset fast-loop bounds checks must be eliminated: {stats:?}"
         );
-        let Witness::LoopVersioned { block_pairs, .. } = &hoist_w[0] else {
+        let AnchoredWitness::LoopVersioned { block_pairs, .. } = &hoist_w[0] else {
             unreachable!();
         };
         let fast_asserts: usize = block_pairs
@@ -2728,7 +2731,8 @@ mod tests {
             fast_asserts, 0,
             "fast loop must have 0 remaining bounds-check asserts"
         );
-        witness::check_all(&range_w, &func, &table)
+        range_w
+            .check(&func, &table)
             .expect("backward-offset fast-loop BoundsRemoved witnesses verify");
     }
 
@@ -2852,15 +2856,18 @@ mod tests {
             MAX_VERSIONED_LOOPS_PER_FUNC,
             "should version exactly MAX_VERSIONED_LOOPS_PER_FUNC=8 loops"
         );
-        witness::check_all(&hoist_w, &func, &table).expect("all LoopVersioned witnesses verify");
+        witness::check_anchored(&hoist_w, &func, &table)
+            .expect("all LoopVersioned witnesses verify");
 
-        let mut range_w = Vec::new();
+        let mut range_w = witness::WitnessBatch::new();
         let stats = range::run(&mut func, &table, &mut range_w);
         assert_eq!(
             stats.asserts_removed, 10,
             "3-check loop + 7 single-check loops = 10 hoisted checks (not 8!): {stats:?}"
         );
-        witness::check_all(&range_w, &func, &table).expect("all range witnesses verify");
+        range_w
+            .check(&func, &table)
+            .expect("all range witnesses verify");
     }
 
     #[test]
@@ -3069,14 +3076,17 @@ mod tests {
                 run(&mut func, &table, &mut hoist_w),
                 "Family 1 must hoist `(x & 31) + 257 < len`"
             );
-            witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
-            let mut range_w = Vec::new();
+            witness::check_anchored(&hoist_w, &func, &table)
+                .expect("LoopVersioned witness verifies");
+            let mut range_w = witness::WitnessBatch::new();
             let stats = range::run(&mut func, &table, &mut range_w);
             assert_eq!(
                 stats.asserts_removed, 1,
                 "hoisted `(x & 31) + 257 < len` must elide in fast loop: {stats:?}"
             );
-            witness::check_all(&range_w, &func, &table).expect("range witness verifies");
+            range_w
+                .check(&func, &table)
+                .expect("range witness verifies");
         }
     }
 
@@ -3297,14 +3307,17 @@ mod tests {
                 run(&mut func, &table, &mut hoist_w),
                 "Family 2b must hoist r <= len and dist <= i for single-pred Switch min + sub_base"
             );
-            witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
-            let mut range_w = Vec::new();
+            witness::check_anchored(&hoist_w, &func, &table)
+                .expect("LoopVersioned witness verifies");
+            let mut range_w = witness::WitnessBatch::new();
             let stats = range::run(&mut func, &table, &mut range_w);
             assert_eq!(
                 stats.asserts_removed, 2,
                 "both buf[i + h] and buf[(i - dist) + h] checks must elide in fast loop: {stats:?}"
             );
-            witness::check_all(&range_w, &func, &table).expect("all range witnesses verify");
+            range_w
+                .check(&func, &table)
+                .expect("all range witnesses verify");
         }
     }
 }

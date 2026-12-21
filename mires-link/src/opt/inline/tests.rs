@@ -3860,7 +3860,7 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
     use std::borrow::Cow;
 
     fn assert_sync<T: Sync>() {}
-    assert_sync::<InternsPool>();
+    assert_sync::<InternsPool<'static>>();
     assert_sync::<PreImportedCallee>();
 
     fn make_origins(interns: &mut Interns, file: &str) -> OriginTable {
@@ -4129,7 +4129,7 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
 
     let caller_uk = InternsPool::universe_key(&metadata[&JsName::new("f_0".to_owned())]);
     let committed_interns = shared_interns
-        .get(&caller_uk.as_raw())
+        .get(&caller_uk.as_usize())
         .expect("committed caller universe returned in shared_interns");
     assert!(committed_interns.ty(array_ty).is_some());
 

@@ -10,11 +10,14 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{AdtKind, IntRepr, TypeId, TypeKind, TypeTable};
 
+use crate::link::SHIM_NAMESPACE;
 use crate::lower::js::value;
+use crate::ptr::PtrProp;
+use crate::rt_helper::ShimHelper;
 
 use super::{
-    expr, format_int_lit, format_u64_bigint_lit, write_prop_key, write_quoted_bstr,
-    write_quoted_host_str, AssertPlan, Emitter, LocArg,
+    expr, format_int_lit, write_prop_key, write_quoted_bstr, write_quoted_host_str, AssertPlan,
+    Emitter, LocArg, PtrMember,
 };
 
 /// Returns the cleanup landing-pad block for a throwing terminator, matching
@@ -298,25 +301,47 @@ fn plan_acyclic(
     })
 }
 
+/// How a block is positioned within the emitted function body.
+#[derive(Clone, Copy)]
+enum CfgFlow {
+    /// Inside the `while (true) { switch ($bb) { ... } }` trampoline: fallthrough edges jump via
+    /// `$bb = target; break;` and diverging calls emit `return;`.
+    Trampoline,
+    /// Structured acyclic emission (no `$bb` trampoline): fallthrough edges flow straight through,
+    /// and diverging calls emit `return;` only when `diverge_return` is true.
+    Acyclic { diverge_return: bool },
+}
+
+impl CfgFlow {
+    const fn in_trampoline(self) -> bool {
+        matches!(self, Self::Trampoline)
+    }
+
+    const fn diverge_return(self) -> bool {
+        match self {
+            Self::Trampoline => true,
+            Self::Acyclic { diverge_return } => diverge_return,
+        }
+    }
+}
+
 fn emit_block_statements(em: &mut Emitter<'_>, bb: BlockId, indent: &str) -> Option<()> {
-    let block = &em.input.body.blocks[bb];
-    let stmt_base = em.analysis.stmt_bases[bb.0 as usize];
+    let block = &em.input().body.blocks[bb];
+    let stmt_base = em.analysis().stmt_bases[bb.0 as usize];
     for (idx, stmt) in block.statements.iter().enumerate() {
-        let origin = em.input.origins.and_then(|o| o.statement(stmt_base + idx));
+        let origin = em
+            .input()
+            .origins
+            .and_then(|o| o.statement(stmt_base + idx));
         em.record_origin(origin);
         expr::emit_statement(em, indent, stmt)?;
     }
     Some(())
 }
 
-fn emit_chain(
-    em: &mut Emitter<'_>,
-    chain: &[BlockId],
-    indent: &str,
-    diverge_return: bool,
-) -> Option<()> {
+fn emit_chain(em: &mut Emitter<'_>, chain: &[BlockId], indent: &str, flow: CfgFlow) -> Option<()> {
     for &bb in chain {
-        emit_block_contents(em, bb, indent, false, diverge_return)?;
+        emit_block_contents(em, bb, indent, flow)?;
     }
     Some(())
 }
@@ -331,23 +356,26 @@ fn chain_exits_function(body: &FnBody, chain: &[BlockId]) -> bool {
 }
 
 fn emit_acyclic(em: &mut Emitter<'_>, plan: &AcyclicPlan) -> Option<()> {
+    let straight = CfgFlow::Acyclic {
+        diverge_return: false,
+    };
     match plan {
-        AcyclicPlan::Linear(chain) => emit_chain(em, chain, "  ", false),
+        AcyclicPlan::Linear(chain) => emit_chain(em, chain, "  ", straight),
         AcyclicPlan::SingleBranch {
             prefix,
             branch_bb,
             arm_chains,
             join,
         } => {
-            emit_chain(em, prefix, "  ", false)?;
+            emit_chain(em, prefix, "  ", straight)?;
             emit_block_statements(em, *branch_bb, "  ")?;
-            let term_origin = em.input.origins.and_then(|o| o.terminator(*branch_bb));
+            let term_origin = em.input().origins.and_then(|o| o.terminator(*branch_bb));
             em.record_origin(term_origin);
             let Terminator::Switch {
                 discriminant,
                 targets,
                 otherwise,
-            } = &em.input.body.blocks[*branch_bb].terminator
+            } = &em.input().body.blocks[*branch_bb].terminator
             else {
                 return None;
             };
@@ -359,7 +387,7 @@ fn emit_acyclic(em: &mut Emitter<'_>, plan: &AcyclicPlan) -> Option<()> {
                 arm_chains,
                 !join.is_empty(),
             )?;
-            emit_chain(em, join, "  ", false)
+            emit_chain(em, join, "  ", straight)
         }
     }
 }
@@ -372,8 +400,8 @@ fn emit_structured_switch(
     arm_chains: &BTreeMap<BlockId, Vec<BlockId>>,
     has_join: bool,
 ) -> Option<()> {
-    let table = em.input.table;
-    let body = em.input.body;
+    let table = em.input().table;
+    let body = em.input().body;
     let disc = expr::emit_operand(em, "  ", discriminant)?;
     let disc_ty = discriminant.ty;
 
@@ -386,27 +414,30 @@ fn emit_structured_switch(
             .iter()
             .find_map(|&(v, t)| (v == 1).then_some(t))
             .unwrap_or(otherwise);
+        let branch_flow = CfgFlow::Acyclic {
+            diverge_return: has_join,
+        };
         if true_bb == false_bb {
-            return emit_chain(em, &arm_chains[&true_bb], "  ", has_join);
+            return emit_chain(em, &arm_chains[&true_bb], "  ", branch_flow);
         }
         let then_chain = &arm_chains[&true_bb];
         let else_chain = &arm_chains[&false_bb];
         match (then_chain.is_empty(), else_chain.is_empty()) {
             (false, false) => {
                 let _ = writeln!(em.out, "  if ({disc}) {{");
-                emit_chain(em, then_chain, "    ", has_join)?;
+                emit_chain(em, then_chain, "    ", branch_flow)?;
                 em.out.push_str("  } else {\n");
-                emit_chain(em, else_chain, "    ", has_join)?;
+                emit_chain(em, else_chain, "    ", branch_flow)?;
                 em.out.push_str("  }\n");
             }
             (false, true) => {
                 let _ = writeln!(em.out, "  if ({disc}) {{");
-                emit_chain(em, then_chain, "    ", has_join)?;
+                emit_chain(em, then_chain, "    ", branch_flow)?;
                 em.out.push_str("  }\n");
             }
             (true, false) => {
                 let _ = writeln!(em.out, "  if (!({disc})) {{");
-                emit_chain(em, else_chain, "    ", has_join)?;
+                emit_chain(em, else_chain, "    ", branch_flow)?;
                 em.out.push_str("  }\n");
             }
             (true, true) => {}
@@ -422,6 +453,9 @@ fn emit_structured_switch(
     };
 
     let _ = writeln!(em.out, "  switch ({disc}) {{");
+    let switch_arm_flow = CfgFlow::Acyclic {
+        diverge_return: true,
+    };
     let mut i = 0usize;
     while i < targets.len() {
         let target_bb = targets[i].1;
@@ -433,14 +467,14 @@ fn emit_structured_switch(
                 let ((signed, bits), repr) = int_info?;
                 match repr {
                     IntRepr::Number => value::resign(signed, bits, raw).to_string(),
-                    IntRepr::BigInt => format_u64_bigint_lit(signed, bits, raw),
+                    IntRepr::BigInt => em.bigint_lits().format_bits(signed, bits, raw)?,
                 }
             };
             let _ = writeln!(em.out, "    case {lit}:");
             i += 1;
         }
         let chain = &arm_chains[&target_bb];
-        emit_chain(em, chain, "      ", true)?;
+        emit_chain(em, chain, "      ", switch_arm_flow)?;
         if !chain_exits_function(body, chain) {
             em.out.push_str("      break;\n");
         }
@@ -448,7 +482,7 @@ fn emit_structured_switch(
     let def_chain = &arm_chains[&otherwise];
     if !def_chain.is_empty() {
         em.out.push_str("    default:\n");
-        emit_chain(em, def_chain, "      ", true)?;
+        emit_chain(em, def_chain, "      ", switch_arm_flow)?;
         if !chain_exits_function(body, def_chain) {
             em.out.push_str("      break;\n");
         }
@@ -461,15 +495,15 @@ fn emit_structured_switch(
 /// acyclic unwind-free functions, flat `$bb` switch trampoline for loops or unwind cleanup).
 pub(super) fn emit_body(em: &mut Emitter<'_>) -> Option<()> {
     if let Some(plan) = plan_acyclic(
-        em.input.body,
-        em.input.table,
-        em.analysis.has_self_loop,
-        em.analysis.has_unwind_cleanup,
+        em.input().body,
+        em.input().table,
+        em.analysis().has_self_loop,
+        em.analysis().has_unwind_cleanup,
     ) {
         return emit_acyclic(em, &plan);
     }
 
-    let reachable = &em.analysis.reachable;
+    let reachable = &em.analysis().reachable;
     em.out.push_str("  let $bb = 0;\n");
     em.out.push_str("  while (true) {\n");
     em.out.push_str("    switch ($bb) {\n");
@@ -479,7 +513,7 @@ pub(super) fn emit_body(em: &mut Emitter<'_>) -> Option<()> {
     blocks.sort_unstable();
     for bb in blocks {
         let _ = writeln!(em.out, "      case {}:", bb.0);
-        emit_block_contents(em, bb, "        ", true, true)?;
+        emit_block_contents(em, bb, "        ", CfgFlow::Trampoline)?;
     }
 
     em.record_ref("Error");
@@ -494,20 +528,12 @@ fn emit_block_contents(
     em: &mut Emitter<'_>,
     bb: BlockId,
     indent: &str,
-    in_trampoline: bool,
-    diverge_return: bool,
+    flow: CfgFlow,
 ) -> Option<()> {
     emit_block_statements(em, bb, indent)?;
-    let term_origin = em.input.origins.and_then(|o| o.terminator(bb));
+    let term_origin = em.input().origins.and_then(|o| o.terminator(bb));
     em.record_origin(term_origin);
-    emit_terminator(
-        em,
-        bb,
-        &em.input.body.blocks[bb].terminator,
-        indent,
-        in_trampoline,
-        diverge_return,
-    )
+    emit_terminator(em, bb, &em.input().body.blocks[bb].terminator, indent, flow)
 }
 
 fn emit_jump(em: &mut Emitter<'_>, indent: &str, target: BlockId) {
@@ -516,11 +542,12 @@ fn emit_jump(em: &mut Emitter<'_>, indent: &str, target: BlockId) {
 }
 
 fn emit_cleanup_catch(em: &mut Emitter<'_>, indent: &str, cleanup_bb: BlockId) {
-    em.record_rt();
+    let is_abort = em.rt(ShimHelper::IsAbort);
     let _ = writeln!(em.out, "{indent}}} catch ($e) {{");
-    let _ = writeln!(em.out, "{indent}  if (__rt.is_abort($e)) {{ throw $e; }}");
-    if em.input.track_panic_unwind {
-        let _ = writeln!(em.out, "{indent}  __rt.unwind_enter($e);");
+    let _ = writeln!(em.out, "{indent}  if ({is_abort}($e)) {{ throw $e; }}");
+    if em.input().track_panic_unwind {
+        let unwind_enter = em.rt(ShimHelper::UnwindEnter);
+        let _ = writeln!(em.out, "{indent}  {unwind_enter}($e);");
     }
     let _ = writeln!(em.out, "{indent}  $ex = $e;");
     let _ = writeln!(em.out, "{indent}  $bb = {};", cleanup_bb.0);
@@ -533,11 +560,11 @@ fn emit_terminator(
     bb: BlockId,
     term: &Terminator,
     indent: &str,
-    in_trampoline: bool,
-    diverge_return: bool,
+    flow: CfgFlow,
 ) -> Option<()> {
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
+    let in_trampoline = flow.in_trampoline();
 
     match term {
         Terminator::Goto(t)
@@ -549,7 +576,7 @@ fn emit_terminator(
             Some(())
         }
         Terminator::Return => {
-            if table.is_zst(em.input.body.signature.result) {
+            if table.is_zst(em.input().body.signature.result) {
                 let _ = writeln!(em.out, "{indent}return;");
             } else {
                 let name = em.local_name(LocalId(0)).to_owned();
@@ -562,11 +589,11 @@ fn emit_terminator(
             Some(())
         }
         Terminator::Unreachable => {
-            em.record_rt();
+            let abort_error = em.rt(ShimHelper::AbortError);
             em.record_ref("Error");
             let _ = writeln!(
                 em.out,
-                "{indent}throw __rt.abort_error(new Error(\"mires: entered unreachable code\"));"
+                "{indent}throw {abort_error}(new Error(\"mires: entered unreachable code\"));"
             );
             Some(())
         }
@@ -622,7 +649,7 @@ fn emit_terminator(
                         let ((signed, bits), repr) = int_info?;
                         match repr {
                             IntRepr::Number => value::resign(signed, bits, raw).to_string(),
-                            IntRepr::BigInt => format_u64_bigint_lit(signed, bits, raw),
+                            IntRepr::BigInt => em.bigint_lits().format_bits(signed, bits, raw)?,
                         }
                     };
                     let _ = writeln!(em.out, "{indent}  case {lit}:");
@@ -638,15 +665,9 @@ fn emit_terminator(
             let _ = writeln!(em.out, "{indent}break;");
             Some(())
         }
-        Terminator::Call(call) => emit_call_terminator(
-            em,
-            bb,
-            call,
-            cleanup_target(term),
-            indent,
-            in_trampoline,
-            diverge_return,
-        ),
+        Terminator::Call(call) => {
+            emit_call_terminator(em, bb, call, cleanup_target(term), indent, flow)
+        }
         Terminator::Drop {
             place,
             target,
@@ -710,14 +731,13 @@ fn emit_terminator(
             } else {
                 cond
             };
-            let plan = em.analysis.assert_plans.get(&bb)?.clone();
+            let plan = em.analysis().assert_plans.get(&bb)?.clone();
             let _ = writeln!(em.out, "{op_indent}if ({fail_cond}) {{");
             let inner_indent = format!("{op_indent}  ");
             match plan {
                 AssertPlan::Abort(msg) => {
-                    em.record_rt();
-                    em.out.push_str(&inner_indent);
-                    em.out.push_str("__rt.js_abort(");
+                    let js_abort = em.rt(ShimHelper::JsAbort);
+                    let _ = write!(em.out, "{inner_indent}{js_abort}(");
                     write_quoted_host_str(&mut em.out, msg);
                     em.out.push_str(");\n");
                 }
@@ -758,12 +778,12 @@ fn emit_terminator(
             Some(())
         }
         Terminator::UnwindResume | Terminator::UnwindTerminate(TerminateReason::Abi) => {
-            if !em.analysis.has_unwind_cleanup {
+            if !em.analysis().has_unwind_cleanup {
                 return None;
             }
-            if em.input.track_panic_unwind {
-                em.record_rt();
-                let _ = writeln!(em.out, "{indent}__rt.unwind_exit($ex);");
+            if em.input().track_panic_unwind {
+                let unwind_exit = em.rt(ShimHelper::UnwindExit);
+                let _ = writeln!(em.out, "{indent}{unwind_exit}($ex);");
             }
             let _ = writeln!(em.out, "{indent}throw $ex;");
             Some(())
@@ -778,11 +798,12 @@ fn emit_call_terminator(
     call: &Call,
     cleanup_bb: Option<BlockId>,
     indent: &str,
-    in_trampoline: bool,
-    diverge_return: bool,
+    flow: CfgFlow,
 ) -> Option<()> {
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
+    let in_trampoline = flow.in_trampoline();
+    let diverge_return = flow.diverge_return();
 
     if matches!(call.callee, Callee::Nop) {
         if let Some(target) = call.target {
@@ -797,17 +818,7 @@ fn emit_call_terminator(
 
     if let Callee::Intrinsic { name, types, .. } = &call.callee {
         let iname = interns.str(*name)?;
-        return emit_intrinsic_call(
-            em,
-            bb,
-            call,
-            iname,
-            types,
-            indent,
-            in_trampoline,
-            diverge_return,
-            cleanup_bb,
-        );
+        return emit_intrinsic_call(em, bb, call, iname, types, indent, flow);
     }
 
     let op_indent_owned;
@@ -826,7 +837,7 @@ fn emit_call_terminator(
     for arg in &call.arguments {
         args.push(expr::emit_operand(em, op_indent, arg)?);
     }
-    if let Some(loc_arg) = em.analysis.call_loc_plans.get(&bb).cloned() {
+    if let Some(loc_arg) = em.analysis().call_loc_plans.get(&bb).cloned() {
         args.push(emit_loc_arg(em, &loc_arg)?);
     }
 
@@ -843,21 +854,26 @@ fn emit_call_terminator(
         }
         Callee::Indirect { function, .. } => {
             let func = expr::emit_operand(em, op_indent, function)?;
-            format!("({func})({})", args.join(", "))
+            let resolve_addr = em.rt(ShimHelper::ResolveAddr);
+            format!("({resolve_addr}({func}, 1))({})", args.join(", "))
         }
         Callee::Runtime { member, .. } => {
             let member_name = interns.str(*member)?;
             em.record_rt();
-            format!("__rt.{member_name}({})", args.join(", "))
+            format!("{SHIM_NAMESPACE}.{member_name}({})", args.join(", "))
         }
         Callee::Virtual { slot, .. } => {
             let mut iter = args.into_iter();
             let recv = iter.next()?;
             let r = expr::materialize_if_needed(em, op_indent, recv);
             let mut vargs = Vec::with_capacity(iter.len() + 1);
-            vargs.push(format!("{r}.$p"));
+            vargs.push(PtrMember(&r, PtrProp::Ptr).to_string());
             vargs.extend(iter);
-            format!("{r}.$m[{slot}]({})", vargs.join(", "))
+            format!(
+                "{}[{slot}]({})",
+                PtrMember(&r, PtrProp::Meta),
+                vargs.join(", ")
+            )
         }
         Callee::Nop | Callee::Intrinsic { .. } => return None,
     };
@@ -886,10 +902,6 @@ fn emit_call_terminator(
     Some(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal terminator helper emitting screened Callee::Intrinsic calls"
-)]
 fn emit_intrinsic_call(
     em: &mut Emitter<'_>,
     bb: BlockId,
@@ -897,11 +909,15 @@ fn emit_intrinsic_call(
     name: &str,
     types: &[TypeId],
     indent: &str,
-    in_trampoline: bool,
-    diverge_return: bool,
-    cleanup_bb: Option<BlockId>,
+    flow: CfgFlow,
 ) -> Option<()> {
-    let table = em.input.table;
+    let table = em.input().table;
+    let in_trampoline = flow.in_trampoline();
+    let diverge_return = flow.diverge_return();
+    let cleanup_bb = match call.unwind {
+        Unwind::Cleanup(target) => Some(target),
+        _ => None,
+    };
     let op_indent_owned;
     let op_indent = if cleanup_bb.is_some() {
         if !in_trampoline {
@@ -923,29 +939,29 @@ fn emit_intrinsic_call(
         | "prefetch_write_instruction" => None,
         "forget" => Some("undefined".to_owned()),
         "abort" | "abort_immediate" => {
-            em.record_rt();
+            let js_abort = em.rt(ShimHelper::JsAbort);
             let _ = writeln!(
                 em.out,
-                "{op_indent}__rt.js_abort(\"mires: `abort` intrinsic\");"
+                "{op_indent}{js_abort}(\"mires: `abort` intrinsic\");"
             );
             None
         }
         "unreachable" => {
-            em.record_rt();
+            let abort_error = em.rt(ShimHelper::AbortError);
             em.record_ref("Error");
             let _ = writeln!(
                 em.out,
-                "{op_indent}throw __rt.abort_error(new Error(\"mires: entered unreachable code\"));"
+                "{op_indent}throw {abort_error}(new Error(\"mires: entered unreachable code\"));"
             );
             None
         }
         "assert_inhabited" => {
             let ty = *types.first()?;
             if value::is_uninhabited(table, ty) {
-                em.record_rt();
+                let js_abort = em.rt(ShimHelper::JsAbort);
                 let _ = writeln!(
                     em.out,
-                    "{op_indent}__rt.js_abort(\"attempted to instantiate uninhabited type\");"
+                    "{op_indent}{js_abort}(\"attempted to instantiate uninhabited type\");"
                 );
             }
             None
@@ -980,13 +996,13 @@ fn emit_intrinsic_call(
             let ty = *types.first()?;
             let bytes = value::size_of(table, ty)?;
             let repr = table.int_repr(call.destination.ty);
-            Some(format_int_lit(repr, i128::from(bytes)))
+            Some(format_int_lit(em.bigint_lits(), repr, i128::from(bytes))?)
         }
         "align_of" => {
             let ty = *types.first()?;
             let align = value::align_of(table, ty)?;
             let repr = table.int_repr(call.destination.ty);
-            Some(format_int_lit(repr, i128::from(align)))
+            Some(format_int_lit(em.bigint_lits(), repr, i128::from(align))?)
         }
         "variant_count" => {
             let ty = *types.first()?;
@@ -998,7 +1014,7 @@ fn emit_intrinsic_call(
                 _ => 1,
             };
             let repr = table.int_repr(call.destination.ty);
-            Some(format_int_lit(repr, count as i128))
+            Some(format_int_lit(em.bigint_lits(), repr, count as i128)?)
         }
         "needs_drop" => {
             let ty = *types.first()?;
@@ -1006,7 +1022,7 @@ fn emit_intrinsic_call(
             Some(if needs { "true" } else { "false" }.to_owned())
         }
         "caller_location" => {
-            let loc_arg = em.analysis.call_loc_plans.get(&bb)?.clone();
+            let loc_arg = em.analysis().call_loc_plans.get(&bb)?.clone();
             Some(emit_loc_arg(em, &loc_arg)?)
         }
         _ => return None,
@@ -1041,17 +1057,16 @@ pub(super) fn emit_loc_arg(em: &mut Emitter<'_>, loc: &LocArg) -> Option<String>
 }
 
 fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<String> {
-    let keys = em.analysis.location_keys.as_ref()?;
-    let file = em.input.interns.str(fact.file).unwrap_or("");
+    let keys = em.analysis().location_keys.as_ref()?;
+    let file = em.input().interns.str(fact.file).unwrap_or("");
     let line = fact.line;
     let column = fact.col + 1;
 
     let mut file_lit = String::new();
     let encoded = crate::lower::bstr::byte_string(file);
     write_quoted_bstr(&mut file_lit, &encoded);
-    let file_expr = if keys.file_is_mut_str || em.input.fat_str {
-        em.record_rt();
-        format!("__rt.bstr_bytes({file_lit})")
+    let file_expr = if keys.file_is_mut_str || em.input().fat_str {
+        em.rt_call(ShimHelper::BstrBytes, &file_lit)
     } else {
         file_lit
     };

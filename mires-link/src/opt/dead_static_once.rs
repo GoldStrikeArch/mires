@@ -21,6 +21,7 @@ use mires_object::jir::types::{
     AdtKind, EnumTagLayout, FieldKey, TypeDescriptor, TypeKind, TypeTable,
 };
 
+use crate::analysis::intrinsic::IntrinsicId;
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -30,8 +31,7 @@ use crate::jir::repr::{
 use crate::lower::js::host::ItemIndex;
 use crate::opt::dce;
 use crate::opt::dynamic_witness::{self, StaticFoldShadowSite};
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 use crate::opts::Opts;
 use crate::plan::flat_i64_array::compute_post_o_ir_live_set;
 
@@ -206,10 +206,6 @@ fn extract_scalar_static_init(
         }
     }
     None
-}
-
-fn is_atomic_load_intrinsic(name: &str) -> bool {
-    name == "atomic_load" || name.starts_with("atomic_load_")
 }
 
 fn is_thin_ptr_ty(types: &TypeTable, ty: TypeId) -> bool {
@@ -942,7 +938,7 @@ fn eval_reader_op(
             let [p] = args.as_slice() else {
                 return None;
             };
-            if !interns.str(*name).is_some_and(is_atomic_load_intrinsic)
+            if IntrinsicId::try_from_interns(interns, *name) != Some(IntrinsicId::AtomicLoad)
                 || !matches!(abs[*p], ReaderAbsVal::StaticPtr)
             {
                 return None;
@@ -1154,10 +1150,7 @@ fn try_fold_static_read_op(
             let [p] = args.as_slice() else {
                 return None;
             };
-            if !interns
-                .str(*intr_name)
-                .is_some_and(is_atomic_load_intrinsic)
-            {
+            if IntrinsicId::try_from_interns(interns, *intr_name) != Some(IntrinsicId::AtomicLoad) {
                 return None;
             }
             let s = ptr_static[*p].as_ref()?;
@@ -1702,116 +1695,117 @@ fn fold_never_written_scalar_statics(
             continue;
         };
         let emit_dw = dynamic_witness::enabled();
-        let outcome = try_rewrite_func(
-            func,
-            &interns.types,
-            |candidate| {
-                let mut shadow_sites: Vec<StaticFoldShadowSite> = Vec::new();
-                for read in &live_reads {
-                    match read.site {
-                        StaticReadSite::PlainOp { block, op_idx } => {
-                            let op = &mut candidate.blocks[block].plain_ops[op_idx];
-                            let orig_kind = std::mem::replace(
-                                &mut op.kind,
-                                OpKind::Const(ConstTree::Scalar {
-                                    bits: read.bits,
-                                    bytes: read.bytes,
-                                }),
-                            );
-                            if emit_dw {
-                                if let Some(res) = op.result {
-                                    let res_def = candidate.values[res];
-                                    if res_def.carrier == Carrier::Baseline
-                                        && dynamic_witness::is_checkable_scalar_ty(
-                                            &interns.types,
-                                            res_def.ty,
-                                        )
-                                    {
-                                        shadow_sites.push(StaticFoldShadowSite {
-                                            block,
-                                            anchor_val: res,
-                                            live_read_kind: orig_kind,
-                                            expected: res,
-                                            ty: res_def.ty,
-                                            origin: op.origin,
-                                        });
-                                    }
+        let outcome = try_rewrite_func(func, &interns.types, |candidate| {
+            let mut shadow_sites: Vec<StaticFoldShadowSite> = Vec::new();
+            for read in &live_reads {
+                match read.site {
+                    StaticReadSite::PlainOp { block, op_idx } => {
+                        let op = &mut candidate.blocks[block].plain_ops[op_idx];
+                        let orig_kind = std::mem::replace(
+                            &mut op.kind,
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: read.bits,
+                                bytes: read.bytes,
+                            }),
+                        );
+                        if emit_dw {
+                            if let Some(res) = op.result {
+                                let res_def = candidate.values[res];
+                                if res_def.carrier == Carrier::Baseline
+                                    && dynamic_witness::is_checkable_scalar_ty(
+                                        &interns.types,
+                                        res_def.ty,
+                                    )
+                                {
+                                    shadow_sites.push(StaticFoldShadowSite {
+                                        block,
+                                        anchor_val: res,
+                                        live_read_kind: orig_kind,
+                                        expected: res,
+                                        ty: res_def.ty,
+                                        origin: op.origin,
+                                    });
                                 }
                             }
                         }
-                        StaticReadSite::InvokeTerm { block } => {
-                            let blk = &mut candidate.blocks[block];
-                            if let RTerm::Invoke { op, normal, .. } = &blk.term {
-                                let target = normal.clone();
-                                let orig_kind = emit_dw.then(|| op.kind.clone());
-                                let origin = op.origin;
-                                let res_opt = op.result;
-                                if let Some(res) = res_opt {
-                                    blk.plain_ops.push(Op {
-                                        result: Some(res),
+                    }
+                    StaticReadSite::InvokeTerm { block } => {
+                        let blk = &mut candidate.blocks[block];
+                        if let RTerm::Invoke { op, normal, .. } = &blk.term {
+                            let target = normal.clone();
+                            let orig_kind = emit_dw.then(|| op.kind.clone());
+                            let origin = op.origin;
+                            let res_opt = op.result;
+                            if let Some(res) = res_opt {
+                                blk.plain_ops.push(Op {
+                                    result: Some(res),
+                                    origin,
+                                    kind: OpKind::Const(ConstTree::Scalar {
+                                        bits: read.bits,
+                                        bytes: read.bytes,
+                                    }),
+                                });
+                            }
+                            blk.term = RTerm::Goto(target);
+                            if let (Some(live_read_kind), Some(res)) = (orig_kind, res_opt) {
+                                let res_def = candidate.values[res];
+                                if res_def.carrier == Carrier::Baseline
+                                    && dynamic_witness::is_checkable_scalar_ty(
+                                        &interns.types,
+                                        res_def.ty,
+                                    )
+                                {
+                                    shadow_sites.push(StaticFoldShadowSite {
+                                        block,
+                                        anchor_val: res,
+                                        live_read_kind,
+                                        expected: res,
+                                        ty: res_def.ty,
                                         origin,
-                                        kind: OpKind::Const(ConstTree::Scalar {
-                                            bits: read.bits,
-                                            bytes: read.bytes,
-                                        }),
                                     });
-                                }
-                                blk.term = RTerm::Goto(target);
-                                if let (Some(live_read_kind), Some(res)) = (orig_kind, res_opt) {
-                                    let res_def = candidate.values[res];
-                                    if res_def.carrier == Carrier::Baseline
-                                        && dynamic_witness::is_checkable_scalar_ty(
-                                            &interns.types,
-                                            res_def.ty,
-                                        )
-                                    {
-                                        shadow_sites.push(StaticFoldShadowSite {
-                                            block,
-                                            anchor_val: res,
-                                            live_read_kind,
-                                            expected: res,
-                                            ty: res_def.ty,
-                                            origin,
-                                        });
-                                    }
                                 }
                             }
                         }
                     }
                 }
-                if !shadow_sites.is_empty() {
-                    let _ = dynamic_witness::materialize_static_fold_checks(
-                        candidate,
-                        &interns.types,
-                        Some(interns),
-                        shadow_sites,
-                    );
-                }
-                let is_pure_proj = |callee: &RCallee| -> bool {
-                    let RCallee::Direct { link_name, .. } = callee else {
-                        return false;
-                    };
-                    interns
-                        .str(*link_name)
-                        .is_some_and(|s| pure_projectors.contains(s))
-                };
-                let dce_opts = dce::Options {
-                    pure_call: (!pure_projectors.is_empty())
-                        .then_some(&is_pure_proj as &dyn Fn(&RCallee) -> bool),
-                    ..dce::Options::default()
-                };
-                let mut witnesses = Vec::new();
-                let _ = dce::run_with_interns(
+            }
+            if !shadow_sites.is_empty() {
+                let _ = dynamic_witness::materialize_static_fold_checks(
                     candidate,
                     &interns.types,
-                    interns,
-                    &dce_opts,
-                    &mut witnesses,
+                    Some(interns),
+                    shadow_sites,
                 );
-                Some(witnesses)
-            },
-            |verified, witnesses| witness::check_all(witnesses, verified, &interns.types).is_ok(),
-        );
+            }
+            let is_pure_proj = |callee: &RCallee| -> bool {
+                let RCallee::Direct { link_name, .. } = callee else {
+                    return false;
+                };
+                interns
+                    .str(*link_name)
+                    .is_some_and(|s| pure_projectors.contains(s))
+            };
+            let dce_opts = dce::Options {
+                pure_call: (!pure_projectors.is_empty())
+                    .then_some(&is_pure_proj as &dyn Fn(&RCallee) -> bool),
+                ..dce::Options::default()
+            };
+            let mut witnesses = Vec::new();
+            let _ = dce::run_with_interns(
+                candidate,
+                &interns.types,
+                interns,
+                &dce_opts,
+                &mut witnesses,
+            );
+            Some((
+                (),
+                Evidence::closed_or_structural(
+                    witnesses,
+                    "constant static read folding with dead-op DCE produced no fold witnesses",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             *func = updated;
             touched.insert(fname);
@@ -2847,177 +2841,178 @@ fn optimize_js_once_cells(
         let Some(Ok(func)) = funcs.get_mut(&fname) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func,
-            &interns.types,
-            |candidate| {
-                // Collect plain op deletions by block so indices don't shift mid-loop.
-                let mut delete_plain: BTreeMap<RBlockId, BTreeSet<usize>> = BTreeMap::new();
-                let mut shadow_sites: Vec<StaticFoldShadowSite> = Vec::new();
-                for (cell, act) in &live_actions {
-                    match act {
-                        OnceRewriteAction::DeletePlainOp(bi, oi) => {
-                            if emit_dw && checked_cells.contains(cell) {
-                                continue;
-                            }
-                            let op = &mut candidate.blocks[*bi].plain_ops[*oi];
-                            if let Some(res) = op.result {
-                                if interns.types.is_zst(candidate.values[res].ty) {
-                                    op.kind = OpKind::Const(ConstTree::Unit);
-                                } else {
-                                    // Replace producer/dead call with a dummy pure scalar zero /
-                                    // `Const(Unit)` only when unused after sibling edits; mark for
-                                    // removal if unused, else replace with `Const(Scalar)` so
-                                    // downstream dead chains sweep cleanly in DCE.
-                                    delete_plain.entry(*bi).or_default().insert(*oi);
-                                }
+        let outcome = try_rewrite_func(func, &interns.types, |candidate| {
+            // Collect plain op deletions by block so indices don't shift mid-loop.
+            let mut delete_plain: BTreeMap<RBlockId, BTreeSet<usize>> = BTreeMap::new();
+            let mut shadow_sites: Vec<StaticFoldShadowSite> = Vec::new();
+            for (cell, act) in &live_actions {
+                match act {
+                    OnceRewriteAction::DeletePlainOp(bi, oi) => {
+                        if emit_dw && checked_cells.contains(cell) {
+                            continue;
+                        }
+                        let op = &mut candidate.blocks[*bi].plain_ops[*oi];
+                        if let Some(res) = op.result {
+                            if interns.types.is_zst(candidate.values[res].ty) {
+                                op.kind = OpKind::Const(ConstTree::Unit);
                             } else {
+                                // Replace producer/dead call with a dummy pure scalar zero /
+                                // `Const(Unit)` only when unused after sibling edits; mark for
+                                // removal if unused, else replace with `Const(Scalar)` so
+                                // downstream dead chains sweep cleanly in DCE.
                                 delete_plain.entry(*bi).or_default().insert(*oi);
                             }
+                        } else {
+                            delete_plain.entry(*bi).or_default().insert(*oi);
                         }
-                        OnceRewriteAction::ElideInvokeToGoto(bi) => {
-                            if emit_dw && checked_cells.contains(cell) {
-                                continue;
-                            }
-                            let block = &mut candidate.blocks[*bi];
-                            if let RTerm::Invoke { op, normal, .. } = &block.term {
-                                let target = normal.clone();
-                                if let Some(res) = op.result {
-                                    if interns.types.is_zst(candidate.values[res].ty) {
-                                        block.plain_ops.push(Op {
-                                            result: Some(res),
-                                            origin: op.origin,
-                                            kind: OpKind::Const(ConstTree::Unit),
-                                        });
-                                    } else {
-                                        // Materialize a dummy zero value for the soon-to-be-dead
-                                        // `once` handle so intermediate `Copy`/`Erase` ops verify
-                                        // before DCE sweeps them.
-                                        let size = interns
-                                            .types
-                                            .get(candidate.values[res].ty)
-                                            .and_then(|d| d.layout.size())
-                                            .and_then(|s| u8::try_from(s).ok())
-                                            .filter(|&s| matches!(s, 1 | 2 | 4 | 8 | 16))
-                                            .unwrap_or(4);
-                                        block.plain_ops.push(Op {
-                                            result: Some(res),
-                                            origin: op.origin,
-                                            kind: OpKind::Const(ConstTree::Scalar {
-                                                bits: 0,
-                                                bytes: size,
-                                            }),
-                                        });
-                                    }
-                                }
-                                block.term = RTerm::Goto(target);
-                            }
+                    }
+                    OnceRewriteAction::ElideInvokeToGoto(bi) => {
+                        if emit_dw && checked_cells.contains(cell) {
+                            continue;
                         }
-                        OnceRewriteAction::ReplaceConstScalar {
-                            block,
-                            op_idx,
-                            bits,
-                            bytes,
-                        } => {
-                            let op = &mut candidate.blocks[*block].plain_ops[*op_idx];
-                            let orig_kind = std::mem::replace(
-                                &mut op.kind,
-                                OpKind::Const(ConstTree::Scalar {
-                                    bits: *bits,
-                                    bytes: *bytes,
-                                }),
-                            );
-                            if emit_dw {
-                                if let Some(res) = op.result {
-                                    let res_def = candidate.values[res];
-                                    if res_def.carrier == Carrier::Baseline
-                                        && dynamic_witness::is_checkable_scalar_ty(
-                                            &interns.types,
-                                            res_def.ty,
-                                        )
-                                    {
-                                        shadow_sites.push(StaticFoldShadowSite {
-                                            block: *block,
-                                            anchor_val: res,
-                                            live_read_kind: orig_kind,
-                                            expected: res,
-                                            ty: res_def.ty,
-                                            origin: op.origin,
-                                        });
-                                    }
+                        let block = &mut candidate.blocks[*bi];
+                        if let RTerm::Invoke { op, normal, .. } = &block.term {
+                            let target = normal.clone();
+                            if let Some(res) = op.result {
+                                if interns.types.is_zst(candidate.values[res].ty) {
+                                    block.plain_ops.push(Op {
+                                        result: Some(res),
+                                        origin: op.origin,
+                                        kind: OpKind::Const(ConstTree::Unit),
+                                    });
+                                } else {
+                                    // Materialize a dummy zero value for the soon-to-be-dead
+                                    // `once` handle so intermediate `Copy`/`Erase` ops verify
+                                    // before DCE sweeps them.
+                                    let size = interns
+                                        .types
+                                        .get(candidate.values[res].ty)
+                                        .and_then(|d| d.layout.size())
+                                        .and_then(|s| u8::try_from(s).ok())
+                                        .filter(|&s| matches!(s, 1 | 2 | 4 | 8 | 16))
+                                        .unwrap_or(4);
+                                    block.plain_ops.push(Op {
+                                        result: Some(res),
+                                        origin: op.origin,
+                                        kind: OpKind::Const(ConstTree::Scalar {
+                                            bits: 0,
+                                            bytes: size,
+                                        }),
+                                    });
                                 }
                             }
+                            block.term = RTerm::Goto(target);
                         }
-                        OnceRewriteAction::ReplaceHostMarker {
-                            block,
-                            op_idx,
-                            is_undefined,
-                        } => {
-                            let target_sec = if *is_undefined {
-                                "mires.host.undefined"
-                            } else {
-                                "mires.host.null"
-                            };
-                            let sec_idx = interns.strings.iter().position(|s| s == target_sec)?;
-                            let sec_id = mires_object::jir::StrId(sec_idx as u32);
-                            let op = &mut candidate.blocks[*block].plain_ops[*op_idx];
-                            if let OpKind::Call { args, semantic, .. } = &mut op.kind {
-                                args.clear();
-                                *semantic = CallSemantic::Host(HostPayload::Marker {
-                                    section: sec_id,
-                                    def: DefinitionId {
-                                        crate_id: 0,
-                                        local_hash: 0,
-                                    },
-                                    helpers: Vec::new(),
-                                });
+                    }
+                    OnceRewriteAction::ReplaceConstScalar {
+                        block,
+                        op_idx,
+                        bits,
+                        bytes,
+                    } => {
+                        let op = &mut candidate.blocks[*block].plain_ops[*op_idx];
+                        let orig_kind = std::mem::replace(
+                            &mut op.kind,
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: *bits,
+                                bytes: *bytes,
+                            }),
+                        );
+                        if emit_dw {
+                            if let Some(res) = op.result {
+                                let res_def = candidate.values[res];
+                                if res_def.carrier == Carrier::Baseline
+                                    && dynamic_witness::is_checkable_scalar_ty(
+                                        &interns.types,
+                                        res_def.ty,
+                                    )
+                                {
+                                    shadow_sites.push(StaticFoldShadowSite {
+                                        block: *block,
+                                        anchor_val: res,
+                                        live_read_kind: orig_kind,
+                                        expected: res,
+                                        ty: res_def.ty,
+                                        origin: op.origin,
+                                    });
+                                }
                             }
                         }
                     }
+                    OnceRewriteAction::ReplaceHostMarker {
+                        block,
+                        op_idx,
+                        is_undefined,
+                    } => {
+                        let target_sec = if *is_undefined {
+                            "mires.host.undefined"
+                        } else {
+                            "mires.host.null"
+                        };
+                        let sec_idx = interns.strings.iter().position(|s| s == target_sec)?;
+                        let sec_id = mires_object::jir::StrId(sec_idx as u32);
+                        let op = &mut candidate.blocks[*block].plain_ops[*op_idx];
+                        if let OpKind::Call { args, semantic, .. } = &mut op.kind {
+                            args.clear();
+                            *semantic = CallSemantic::Host(HostPayload::Marker {
+                                section: sec_id,
+                                def: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 0,
+                                },
+                                helpers: Vec::new(),
+                            });
+                        }
+                    }
                 }
-                for (bi, indices) in delete_plain {
-                    let block = &mut candidate.blocks[bi];
-                    for &oi in indices.iter().rev() {
-                        if let Some(res) = block.plain_ops[oi].result {
-                            // Keep a pure placeholder const so any trailing dead `Copy`/`Erase`
-                            // ops verify cleanly until DCE sweeps the whole dead chain.
-                            let size = interns
-                                .types
-                                .get(candidate.values[res].ty)
-                                .and_then(|d| d.layout.size())
-                                .and_then(|s| u8::try_from(s).ok())
-                                .filter(|&s| matches!(s, 1 | 2 | 4 | 8 | 16));
-                            if let Some(bytes) = size {
-                                block.plain_ops[oi].kind =
-                                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes });
-                            } else {
-                                block.plain_ops.remove(oi);
-                            }
+            }
+            for (bi, indices) in delete_plain {
+                let block = &mut candidate.blocks[bi];
+                for &oi in indices.iter().rev() {
+                    if let Some(res) = block.plain_ops[oi].result {
+                        // Keep a pure placeholder const so any trailing dead `Copy`/`Erase`
+                        // ops verify cleanly until DCE sweeps the whole dead chain.
+                        let size = interns
+                            .types
+                            .get(candidate.values[res].ty)
+                            .and_then(|d| d.layout.size())
+                            .and_then(|s| u8::try_from(s).ok())
+                            .filter(|&s| matches!(s, 1 | 2 | 4 | 8 | 16));
+                        if let Some(bytes) = size {
+                            block.plain_ops[oi].kind =
+                                OpKind::Const(ConstTree::Scalar { bits: 0, bytes });
                         } else {
                             block.plain_ops.remove(oi);
                         }
+                    } else {
+                        block.plain_ops.remove(oi);
                     }
                 }
-                if !shadow_sites.is_empty() {
-                    let _ = dynamic_witness::materialize_static_fold_checks(
-                        candidate,
-                        &interns.types,
-                        Some(interns),
-                        shadow_sites,
-                    );
-                }
-                let mut witnesses = Vec::new();
-                let _ = dce::run_with_interns(
+            }
+            if !shadow_sites.is_empty() {
+                let _ = dynamic_witness::materialize_static_fold_checks(
                     candidate,
                     &interns.types,
-                    interns,
-                    &dce::Options::default(),
-                    &mut witnesses,
+                    Some(interns),
+                    shadow_sites,
                 );
-                Some(witnesses)
-            },
-            |verified, witnesses| witness::check_all(witnesses, verified, &interns.types).is_ok(),
-        );
+            }
+            let mut witnesses = Vec::new();
+            let _ = dce::run_with_interns(
+                candidate,
+                &interns.types,
+                interns,
+                &dce::Options::default(),
+                &mut witnesses,
+            );
+            Some((
+                    (),
+                    Evidence::closed_or_structural(
+                        witnesses,
+                        "once-constant map/property folding with dead-op DCE produced no fold witnesses",
+                    ),
+                ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             *func = updated;
             touched.insert(fname);
@@ -3326,49 +3321,50 @@ fn apply_symbol_once_promotion(
     interns: &Interns,
     init_sec_id: mires_object::jir::StrId,
 ) -> bool {
-    let outcome = try_rewrite_func(
-        func,
-        &interns.types,
-        |candidate| {
-            let mut elided_invoke = false;
-            for site in sites {
-                match *site {
-                    SymbolOnceSite::PlainOp { block, op_idx } => {
-                        let op = candidate.blocks[block].plain_ops.get_mut(op_idx)?;
-                        if !rewrite_once_op_to_init(op, init_sec_id) {
-                            return None;
-                        }
-                    }
-                    SymbolOnceSite::InvokeTerm { block } => {
-                        let blk = &mut candidate.blocks[block];
-                        let old_term = std::mem::replace(&mut blk.term, RTerm::Unreachable);
-                        let RTerm::Invoke { op, normal, .. } = old_term else {
-                            return None;
-                        };
-                        let mut plain_op = op.into_op();
-                        if !rewrite_once_op_to_init(&mut plain_op, init_sec_id) {
-                            return None;
-                        }
-                        blk.plain_ops.push(plain_op);
-                        blk.term = RTerm::Goto(normal);
-                        elided_invoke = true;
+    let outcome = try_rewrite_func(func, &interns.types, |candidate| {
+        let mut elided_invoke = false;
+        for site in sites {
+            match *site {
+                SymbolOnceSite::PlainOp { block, op_idx } => {
+                    let op = candidate.blocks[block].plain_ops.get_mut(op_idx)?;
+                    if !rewrite_once_op_to_init(op, init_sec_id) {
+                        return None;
                     }
                 }
+                SymbolOnceSite::InvokeTerm { block } => {
+                    let blk = &mut candidate.blocks[block];
+                    let old_term = std::mem::replace(&mut blk.term, RTerm::Unreachable);
+                    let RTerm::Invoke { op, normal, .. } = old_term else {
+                        return None;
+                    };
+                    let mut plain_op = op.into_op();
+                    if !rewrite_once_op_to_init(&mut plain_op, init_sec_id) {
+                        return None;
+                    }
+                    blk.plain_ops.push(plain_op);
+                    blk.term = RTerm::Goto(normal);
+                    elided_invoke = true;
+                }
             }
-            let mut witnesses = Vec::new();
-            if elided_invoke {
-                let _ = dce::run_with_interns(
-                    candidate,
-                    &interns.types,
-                    interns,
-                    &dce::Options::default(),
-                    &mut witnesses,
-                );
-            }
-            Some(witnesses)
-        },
-        |verified, witnesses| witness::check_all(witnesses, verified, &interns.types).is_ok(),
-    );
+        }
+        let mut witnesses = Vec::new();
+        if elided_invoke {
+            let _ = dce::run_with_interns(
+                candidate,
+                &interns.types,
+                interns,
+                &dce::Options::default(),
+                &mut witnesses,
+            );
+        }
+        Some((
+                (),
+                Evidence::closed_or_structural(
+                    witnesses,
+                    "Symbol.for js_once->js_init promotion with optional dead-op DCE produced no fold witnesses",
+                ),
+            ))
+    });
     if let TxOutcome::Committed { func: updated, .. } = outcome {
         *func = updated;
         true

@@ -8,6 +8,7 @@ use mires::{
 
 js_bindings! {
     /// An opaque browser `Storage` handle (`localStorage` or `sessionStorage`).
+    #[js(ts = "Storage")]
     pub type Storage;
 
     impl Storage {

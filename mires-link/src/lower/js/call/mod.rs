@@ -46,7 +46,8 @@ use mires_jsast::ptr;
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{
-    CallSemantic, CastKind, DropGlue, ItemId, StandardOperation, UnaryOp,
+    CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId, StandardOperation,
+    UnaryOp,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -67,7 +68,7 @@ pub enum Lowered {
     /// description and must be cached rather than assigned as a JavaScript object.
     Virtual(Vec<Stmt>, Expr),
     /// The statements run, then `1` is the lowered 64-bit integer `(lo, hi)` pair.
-    Pair(Vec<Stmt>, (Expr, Expr)),
+    Pair(Vec<Stmt>, super::i64_pair::I64PairExpr),
     /// The statements are the whole lowering; the op has no value.
     Done(Vec<Stmt>),
 }
@@ -228,10 +229,15 @@ impl JsCx<'_> {
             RCallee::Runtime { member, .. } => {
                 self.emit_runtime_call(op, *member, effective_args, arguments)
             }
-            RCallee::Indirect { function, .. } => Ok(Lowered::value(jsast::call(
-                self.expr_of(*function)?,
-                arguments,
-            ))),
+            RCallee::Indirect { function, .. } => {
+                let mut callee_expr = self.expr_of(*function)?;
+                if self.has_int_to_ptr() && !self.is_known_callable_fn_ptr(*function, &callee_expr)
+                {
+                    callee_expr =
+                        shim_call(ShimHelper::ResolveAddr, vec![callee_expr, jsast::num(1)]);
+                }
+                Ok(Lowered::value(jsast::call(callee_expr, arguments)))
+            }
             RCallee::Virtual { slot, receiver } => self.emit_virtual_call_with_op(
                 Some(op),
                 *slot,
@@ -243,6 +249,48 @@ impl JsCx<'_> {
             ),
             RCallee::Nop => unreachable!("handled above"),
         }
+    }
+
+    fn is_known_callable_fn_ptr(&self, mut function: ValueId, expr: &Expr) -> bool {
+        if matches!(expr, Expr::Arrow { .. }) {
+            return true;
+        }
+        if let Expr::Call(callee, _) = expr {
+            if super::ast_util::rt_shim_member(callee) == Some(ShimHelper::ResolveAddr) {
+                return true;
+            }
+        }
+        for _ in 0..8 {
+            let Some(def) = self.def_of(function) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => function = *src,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v,
+                    from,
+                    ..
+                } => {
+                    if matches!(
+                        value::kind(self.table, self.table.peeled(*from)),
+                        Some(
+                            mires_object::jir::types::TypeKind::FnDef { .. }
+                                | mires_object::jir::types::TypeKind::Closure { .. }
+                        )
+                    ) {
+                        return true;
+                    }
+                    function = *v;
+                }
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(_),
+                    ..
+                }) => return true,
+                _ => break,
+            }
+        }
+        false
     }
 
     fn try_lower_special_call(
@@ -1030,7 +1078,7 @@ impl JsCx<'_> {
         let mut owned_virtual_receiver = false;
         for (position, arg) in args.iter().enumerate() {
             if i64_positions.contains(&position) {
-                let (lo, hi) = self.pair_of(*arg)?;
+                let (lo, hi) = self.pair_of(*arg)?.into_pair();
                 arguments.extend([lo, hi]);
                 continue;
             }
@@ -1179,9 +1227,12 @@ impl JsCx<'_> {
             if op.result.is_none() {
                 return Ok(Lowered::Done(vec![jsast::expr_stmt(call)]));
             }
-            let (bind_lo, lo) = self.temp(call);
-            let (bind_hi, hi) = self.temp(jsast::id(emit::spill_name_of(spills, 1)));
-            return Ok(Lowered::Pair(vec![bind_lo, bind_hi], (lo, hi)));
+            let (bind_lo, lo) = self.temp_var(call);
+            let (bind_hi, hi) = self.temp_var(jsast::id(emit::spill_name_of(spills, 1)));
+            return Ok(Lowered::Pair(
+                vec![bind_lo, bind_hi],
+                super::i64_pair::I64PairExpr::from_names(lo, hi),
+            ));
         }
         let fields = tagged.map_or_else(
             || {

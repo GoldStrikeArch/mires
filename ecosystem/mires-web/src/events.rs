@@ -57,48 +57,51 @@ js_bindings! {
     /// checked downcasts into [`MouseEvent`], [`PointerEvent`], [`KeyboardEvent`],
     /// [`InputEvent`], [`FocusEvent`], [`WheelEvent`], [`DragEvent`], [`TouchEvent`],
     /// [`CustomEvent`], and [`MessageEvent`].
+    #[js(ts = "Event")]
     pub type Event;
 
     /// An opaque browser `MouseEvent` handle.
-    #[js(extends = Event)]
+    #[js(ts = "MouseEvent", extends = Event)]
     pub type MouseEvent;
 
     /// An opaque browser `PointerEvent` handle.
-    #[js(extends(MouseEvent, Event))]
+    #[js(ts = "PointerEvent", extends(MouseEvent, Event))]
     pub type PointerEvent;
 
     /// An opaque browser `KeyboardEvent` handle.
-    #[js(extends = Event)]
+    #[js(ts = "KeyboardEvent", extends = Event)]
     pub type KeyboardEvent;
 
     /// An opaque browser `InputEvent` handle.
-    #[js(extends = Event)]
+    #[js(ts = "InputEvent", extends = Event)]
     pub type InputEvent;
 
     /// An opaque browser `FocusEvent` handle.
-    #[js(extends = Event)]
+    #[js(ts = "FocusEvent", extends = Event)]
     pub type FocusEvent;
 
     /// An opaque browser `WheelEvent` handle.
-    #[js(extends(MouseEvent, Event))]
+    #[js(ts = "WheelEvent", extends(MouseEvent, Event))]
     pub type WheelEvent;
 
     /// An opaque browser `DragEvent` handle.
-    #[js(extends(MouseEvent, Event))]
+    #[js(ts = "DragEvent", extends(MouseEvent, Event))]
     pub type DragEvent;
 
     /// An opaque browser `Touch` contact point handle.
+    #[js(ts = "Touch")]
     pub type Touch;
 
     /// An opaque browser `TouchList` handle.
+    #[js(ts = "TouchList")]
     pub type TouchList;
 
     /// An opaque browser `TouchEvent` handle.
-    #[js(extends = Event)]
+    #[js(ts = "TouchEvent", extends = Event)]
     pub type TouchEvent;
 
     /// An opaque browser `CustomEvent` handle.
-    #[js(extends = Event)]
+    #[js(ts = "CustomEvent", extends = Event)]
     pub type CustomEvent;
 
     #[js(rename_all = "camelCase")]

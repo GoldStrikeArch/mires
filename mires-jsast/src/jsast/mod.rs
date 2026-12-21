@@ -21,6 +21,7 @@
 mod ast;
 mod build;
 mod print;
+mod prop;
 mod visit;
 
 #[cfg(test)]
@@ -29,4 +30,5 @@ mod tests;
 pub use ast::*;
 pub use build::*;
 pub use print::*;
+pub use prop::*;
 pub use visit::*;

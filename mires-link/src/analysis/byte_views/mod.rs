@@ -367,7 +367,7 @@ impl ScalarView {
 
 pub(super) fn bv_debug_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("MIRES_BV_DEBUG").is_some())
+    *ENABLED.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::BvDebug))
 }
 
 fn collect_roots_and_non_jir_targets<F: std::borrow::Borrow<Func>>(

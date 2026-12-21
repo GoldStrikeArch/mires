@@ -27,12 +27,14 @@ pub(super) fn verify_func(
     table: &TypeTable,
     sigs: Option<&SigTable>,
     carriers: CarrierPolicy,
+    allows_spills: bool,
 ) -> Result<(), VerifyError> {
     let mut verifier = Verifier {
         func,
         table,
         sigs,
         carriers,
+        allows_spills,
         defs: Defs::empty(),
         doms: VerifyDom::Single,
         ty_cache: [None; TY_CACHE_LEN],
@@ -461,6 +463,7 @@ struct Verifier<'a> {
     table: &'a TypeTable,
     sigs: Option<&'a SigTable>,
     carriers: CarrierPolicy,
+    allows_spills: bool,
     defs: Defs,
     doms: VerifyDom,
     ty_cache: [Option<&'a TypeDescriptor>; TY_CACHE_LEN],
@@ -1205,6 +1208,15 @@ impl<'a> Verifier<'a> {
                 define(*param, DefSite::param(block_id), &mut defs)?;
             }
             for (position, op) in block.plain_ops.iter().enumerate() {
+                if !self.allows_spills
+                    && matches!(op.kind, OpKind::SpillRead(_) | OpKind::SpillWrite { .. })
+                {
+                    return Err(Self::err(format!(
+                        "op {position} of b{} ({}) is not allowed before ABI rewriting",
+                        block_id.0,
+                        op_name(&op.kind)
+                    )));
+                }
                 check_produces(block_id, position, op)?;
                 if let Some(result) = op.result {
                     define(result, DefSite::op(block_id, position), &mut defs)?;
@@ -1680,11 +1692,18 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
+                if !self.allows_spills {
+                    return Err(Self::err(format!(
+                        "op {position} of b{} ({}) is not allowed before ABI rewriting",
+                        block.0,
+                        op_name(&op.kind)
+                    )));
+                }
+            }
             OpKind::Const(_)
             | OpKind::Host { .. }
             | OpKind::Assert { .. }
-            | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. }
             | OpKind::NativeMap(_) => {}
         }
         Ok(())

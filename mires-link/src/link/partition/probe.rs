@@ -62,8 +62,7 @@ pub(super) fn run_stage1_fat_str_probe<F>(
 where
     F: Fn(&LinkItem) -> PartitionId,
 {
-    let str_prov_debug =
-        std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+    let str_prov_debug = crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug);
     let Some(plan) =
         plan_stage1_probe_targets(table, reachable, &opts.roots, thin_scan, &part_id_of)
     else {
@@ -670,7 +669,7 @@ where
     if selected_sinks.is_empty() {
         return None;
     }
-    if std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
+    if crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug) {
         eprintln!(
             "[probe-debug] total_sinks={} selected={}",
             graph.sink_indices.len(),

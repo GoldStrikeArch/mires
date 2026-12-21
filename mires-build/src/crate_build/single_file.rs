@@ -12,13 +12,13 @@ use crate::{BuildError, ModuleFormat, PanicFmt, PanicMode, Profile, Result, Runt
 
 use super::crate_spec::ArtifactManifestFile;
 use super::publish::{
-    load_artifact_manifest, parse_ipc_json, validate_relative_module_path,
-    write_single_file_rust_module_rel,
+    load_artifact_manifest, parse_ipc_json, validate_relative_module_path, write_rust_module_rel,
+    RustModuleSource,
 };
 use super::toolchain::{
     collect_included_asset_paths, collect_sibling_mod_rs_files, locate_cargo_mires, SkipEnv,
 };
-use super::{CommonBuildSpec, SKIP_BUILD_ENV};
+use super::{BuildOutcome, CargoMiresRun, CommonBuildSpec, InvocationContext};
 
 /// Artifacts emitted by [`SingleFile::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +51,21 @@ impl SingleFileArtifacts {
     /// emitted.
     #[must_use]
     pub fn manifest(&self) -> Option<ArtifactManifestFile> {
-        Some(ArtifactManifestFile {
-            path: self.manifest_path.clone()?,
-            json: self.manifest_json.clone()?,
-        })
+        ArtifactManifestFile::from_parts(self.manifest_path.as_ref(), self.manifest_json.as_ref())
+    }
+
+    pub(super) fn as_rust_module_source(&self) -> RustModuleSource<'_> {
+        RustModuleSource {
+            out_dir: &self.out_dir,
+            program: &self.program,
+            source_map: self.source_map.as_deref(),
+            runtime: self.runtime.as_deref(),
+            chunks: &[],
+            extra_files: &[],
+            external_imports: &[],
+            manifest_path: self.manifest_path.as_deref(),
+            manifest_json: self.manifest_json.as_deref(),
+        }
     }
 }
 
@@ -186,7 +197,28 @@ impl SingleFile {
     }
 
     /// Compile the standalone `.rs` file via `cargo-mires compile --message-format=json`,
+    /// returning a typed [`BuildOutcome`] distinguishing a real compiled bundle
+    /// ([`BuildOutcome::Built`]) from compilable stub artifacts ([`BuildOutcome::Stub`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if builder options are invalid (escaping output name, unsupported edition,
+    /// invalid cfg, or conflicting `RuntimeMode::Inline` + `shim_module`), if `OUT_DIR` is unset
+    /// (and [`out_dir`](Self::out_dir) was not called), if the input `.rs` file is missing, if
+    /// `cargo-mires` cannot be located (unless [`optional`](Self::optional) is enabled), if
+    /// `cargo-mires compile` fails, or if its JSON output cannot be parsed.
+    pub fn build_outcome(self) -> Result<BuildOutcome<SingleFileArtifacts>> {
+        let skip_env = SkipEnv::from_process();
+        self.build_outcome_with_env_locator_and_sink(&skip_env, locate_cargo_mires, &mut |line| {
+            println!("{line}")
+        })
+    }
+
+    /// Compile the standalone `.rs` file via `cargo-mires compile --message-format=json`,
     /// emit Cargo rerun/check-cfg directives, and return the emitted artifacts.
+    ///
+    /// Prefer [`build_outcome`](Self::build_outcome) when distinguishing real builds from stubs
+    /// explicitly via [`BuildOutcome`].
     ///
     /// # Errors
     ///
@@ -196,22 +228,19 @@ impl SingleFile {
     /// `cargo-mires` cannot be located, if `cargo-mires compile` fails, or if its JSON output
     /// cannot be parsed.
     pub fn build(self) -> Result<SingleFileArtifacts> {
-        let skip_env = SkipEnv::from_process();
-        self.build_with_env_and_locator(&skip_env, locate_cargo_mires)
+        self.build_outcome().map(BuildOutcome::into_artifacts)
     }
 
     /// Compile the standalone `.rs` file when `cargo-mires` is available (and not skipped),
     /// returning `Ok(None)` with a `cargo:warning` and a stub file when the toolchain is absent
     /// or skipped via `MIRES_SKIP_BUILD`.
     pub fn build_if_available(self) -> Result<Option<SingleFileArtifacts>> {
-        let artifacts = self.optional(true).build()?;
-        if artifacts.is_stub {
-            Ok(None)
-        } else {
-            Ok(Some(artifacts))
-        }
+        self.optional(true)
+            .build_outcome()
+            .map(BuildOutcome::into_built)
     }
 
+    #[cfg(test)]
     pub(super) fn build_with_env_and_locator<F>(
         self,
         skip_env: &SkipEnv,
@@ -223,12 +252,27 @@ impl SingleFile {
         self.build_with_env_locator_and_sink(skip_env, locate, &mut |line| println!("{line}"))
     }
 
+    #[cfg(test)]
     pub(super) fn build_with_env_locator_and_sink<F, E>(
         self,
         skip_env: &SkipEnv,
         locate: F,
         emit: &mut E,
     ) -> Result<SingleFileArtifacts>
+    where
+        F: FnOnce(Option<&Path>) -> Result<PathBuf>,
+        E: FnMut(String),
+    {
+        self.build_outcome_with_env_locator_and_sink(skip_env, locate, emit)
+            .map(BuildOutcome::into_artifacts)
+    }
+
+    pub(super) fn build_outcome_with_env_locator_and_sink<F, E>(
+        self,
+        skip_env: &SkipEnv,
+        locate: F,
+        emit: &mut E,
+    ) -> Result<BuildOutcome<SingleFileArtifacts>>
     where
         F: FnOnce(Option<&Path>) -> Result<PathBuf>,
         E: FnMut(String),
@@ -247,13 +291,15 @@ impl SingleFile {
             for directive in self.common.skip_env_rerun_directives() {
                 emit(directive);
             }
-            return self.write_stub_artifacts(
-                &out_dir,
-                validated_output_name.as_ref(),
-                rust_module.as_ref(),
-                embed_source_map,
-                "MIRES_SKIP_BUILD",
-            );
+            return self
+                .write_stub_artifacts(
+                    &out_dir,
+                    validated_output_name.as_ref(),
+                    rust_module.as_ref(),
+                    embed_source_map,
+                    "MIRES_SKIP_BUILD",
+                )
+                .map(BuildOutcome::Stub);
         }
 
         for directive in self.rerun_directives(toolchain_root.as_deref()) {
@@ -279,70 +325,47 @@ impl SingleFile {
             }
         }
 
-        let cargo_mires = match locate(toolchain_root.as_deref()) {
-            Ok(bin) => bin,
-            Err(BuildError::CargoMiresMissing { .. }) if self.common.optional => {
-                emit("cargo:rerun-if-env-changed=PATH".to_owned());
-                emit("cargo:rerun-if-env-changed=CARGO_HOME".to_owned());
-                emit(format!(
-                    "cargo:warning=mires-build: cargo-mires not found; emitting stub artifacts for \
-                     {} (install `cargo-mires` or set {SKIP_BUILD_ENV}=1 to silence)",
-                    self.input.display()
-                ));
-                return self.write_stub_artifacts(
-                    &out_dir,
-                    validated_output_name.as_ref(),
-                    rust_module.as_ref(),
-                    embed_source_map,
-                    "cargo-mires not found",
-                );
-            }
-            Err(err) => return Err(err),
-        };
         let out_path =
             self.resolved_output_path_validated(&out_dir, validated_output_name.as_ref());
-        let args = self.build_args_with_edition(
-            &out_path,
-            profile,
-            validated_edition,
-            toolchain_root.as_deref(),
-        );
-        let stdout = match self.common.run_cargo_mires(&cargo_mires, &args) {
-            Ok(out) => out,
-            Err(err)
-                if self.common.optional && CommonBuildSpec::is_missing_toolchain_error(&err) =>
-            {
-                emit(format!(
-                    "cargo:warning=mires-build: Mires toolchain not set up yet; emitting stub artifacts for \
-                     {} (run `cargo mires setup` or set {SKIP_BUILD_ENV}=1 to silence)",
-                    self.input.display()
-                ));
-                return self.write_stub_artifacts(
-                    &out_dir,
-                    validated_output_name.as_ref(),
-                    rust_module.as_ref(),
-                    embed_source_map,
-                    "Mires toolchain not set up",
-                );
-            }
-            Err(err) => {
-                if let BuildError::CargoMires { stderr, .. } = &err {
-                    eprint!("{stderr}");
-                    emit(format!(
-                        "cargo::error=mires-build: cargo-mires compile failed for {}",
-                        self.input.display()
-                    ));
-                }
-                return Err(err);
+        let invocation = InvocationContext {
+            toolchain_root: toolchain_root.as_deref(),
+            target_label: &self.input,
+            error_context: "cargo-mires compile failed for",
+        };
+        let stdout = match self.common.invoke_cargo_mires_or_stub(
+            &invocation,
+            locate,
+            || {
+                self.build_args_with_edition(
+                    &out_path,
+                    profile,
+                    validated_edition,
+                    toolchain_root.as_deref(),
+                )
+            },
+            emit,
+        )? {
+            CargoMiresRun::Succeeded(out) => out,
+            CargoMiresRun::Stubbed(reason) => {
+                return self
+                    .write_stub_artifacts(
+                        &out_dir,
+                        validated_output_name.as_ref(),
+                        rust_module.as_ref(),
+                        embed_source_map,
+                        reason,
+                    )
+                    .map(BuildOutcome::Stub);
             }
         };
         let parsed = parse_ipc_json(&stdout, |parsed: &CompileJsonOutput| parsed.schema)?;
         let mut artifacts = build_single_file_artifacts_from_json(parsed)?;
         if let Some(rel) = &rust_module {
-            let module_path = write_single_file_rust_module_rel(&artifacts, rel, embed_source_map)?;
+            let module_path =
+                write_rust_module_rel(&artifacts.as_rust_module_source(), rel, embed_source_map)?;
             artifacts.rust_module = Some(module_path);
         }
-        Ok(artifacts)
+        Ok(BuildOutcome::Built(artifacts))
     }
 
     fn write_stub_artifacts(
@@ -377,7 +400,8 @@ impl SingleFile {
             is_stub: true,
         };
         if let Some(rel) = rust_module {
-            let module_path = write_single_file_rust_module_rel(&artifacts, rel, embed_source_map)?;
+            let module_path =
+                write_rust_module_rel(&artifacts.as_rust_module_source(), rel, embed_source_map)?;
             artifacts.rust_module = Some(module_path);
         }
         Ok(artifacts)

@@ -792,17 +792,22 @@ impl<'a> JsCx<'a> {
             } => {
                 let idx_var = self.alloc_temp();
                 let idx_id = jsast::id(idx_var.clone());
-                let lo_fast = jsast::index(w2_view(ShimHelper::W2I32), idx_id.clone());
-                let hi_fast = jsast::index(
-                    w2_view(ShimHelper::W2I32),
-                    jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+                let pair = super::super::i64_pair::I64PairExpr::new(
+                    super::super::i64_pair::Int32Expr::int32_array_elem(
+                        w2_view(ShimHelper::W2I32),
+                        idx_id.clone(),
+                    ),
+                    super::super::i64_pair::Int32Expr::int32_array_elem(
+                        w2_view(ShimHelper::W2I32),
+                        jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+                    ),
                 );
                 let fast = sequenced_vec(
                     vec![jsast::assign(
                         jsast::AssignTarget::ident(idx_var),
                         idx_shift(3),
                     )],
-                    super::super::i64_pair::pack_bigint(signed, lo_fast, hi_fast),
+                    pair.into_bigint(signed).into_expr(),
                 );
                 let slow = shim_call(
                     if signed {
@@ -3366,10 +3371,9 @@ impl<'a> JsCx<'a> {
         );
         let fast = match bits {
             16 | 32 => le_byte_load_32(&buf_id, &off_id, 0, bits, signed, true, false),
-            64 => {
-                let (lo, hi) = le_byte_load_64_pair(&buf_id, &off_id, true);
-                super::super::i64_pair::pack_bigint(signed, lo, hi)
-            }
+            64 => le_byte_load_64_pair(&buf_id, &off_id, true)
+                .into_bigint(signed)
+                .into_expr(),
             _ => return None,
         };
         let slow_slot = self.apply_slow_unscale_steps(
@@ -3470,7 +3474,9 @@ impl<'a> JsCx<'a> {
             may_raw_alloc,
         );
         let fast = if bits == 64 {
-            let (lo_e, hi_e) = super::super::i64_pair::unpack_bigint_exprs(v.clone());
+            let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v.clone())
+                .unpack_to_pair()
+                .into_pair();
             let (bl, lo_id) = self.temp(lo_e);
             let (bh, hi_id) = self.temp(hi_e);
             let mut body = vec![bl, bh];
@@ -4464,33 +4470,46 @@ pub(in super::super) fn le_byte_load_32(
             }
         }
         32 => {
-            let b0 = byte_at(0, mask_bytes);
-            let b1 = byte_at(1, mask_bytes);
-            let b2 = byte_at(2, mask_bytes);
-            let b3 = byte_at(3, false);
-            let lo16 = jsast::binary(
-                BinOp::BitOr,
-                b0,
-                jsast::binary(BinOp::Shl, b1, jsast::num(8)),
-            );
-            let lo24 = jsast::binary(
-                BinOp::BitOr,
-                lo16,
-                jsast::binary(BinOp::Shl, b2, jsast::num(16)),
-            );
-            let raw = jsast::binary(
-                BinOp::BitOr,
-                lo24,
-                jsast::binary(BinOp::Shl, b3, jsast::num(24)),
-            );
+            let raw = le_byte_load_i32(buf, off, base_k, mask_bytes);
             if signed || int32_only {
-                raw
+                raw.into_expr()
             } else {
-                jsast::u32_wrap(raw)
+                raw.into_u32_expr()
             }
         }
         _ => unreachable!("le_byte_load_32 only accepts 16 or 32 bits, got {bits}"),
     }
+}
+
+fn le_byte_load_i32(
+    buf: &Expr,
+    off: &Expr,
+    base_k: u64,
+    mask_bytes: bool,
+) -> super::super::i64_pair::Int32Expr {
+    let byte_at = |k: u64, mask: bool| {
+        let idx = jsast::index(buf.clone(), offset_plus(off, base_k + k));
+        if mask {
+            jsast::binary(BinOp::BitAnd, idx, jsast::num(255))
+        } else {
+            idx
+        }
+    };
+    let b0 = byte_at(0, mask_bytes);
+    let b1 = byte_at(1, mask_bytes);
+    let b2 = byte_at(2, mask_bytes);
+    let b3 = byte_at(3, false);
+    let lo16 = jsast::binary(
+        BinOp::BitOr,
+        b0,
+        jsast::binary(BinOp::Shl, b1, jsast::num(8)),
+    );
+    let lo24 = jsast::binary(
+        BinOp::BitOr,
+        lo16,
+        jsast::binary(BinOp::Shl, b2, jsast::num(16)),
+    );
+    super::super::i64_pair::Int32Expr::bit_or(lo24, jsast::binary(BinOp::Shl, b3, jsast::num(24)))
 }
 
 /// Inline little-endian bitwise load of a 64-bit integer as signed-`Int32` `(lo, hi)` pair.
@@ -4498,10 +4517,10 @@ pub(in super::super) fn le_byte_load_64_pair(
     buf: &Expr,
     off: &Expr,
     mask_bytes: bool,
-) -> (Expr, Expr) {
-    (
-        le_byte_load_32(buf, off, 0, 32, true, mask_bytes, true),
-        le_byte_load_32(buf, off, 4, 32, true, mask_bytes, true),
+) -> super::super::i64_pair::I64PairExpr {
+    super::super::i64_pair::I64PairExpr::new(
+        le_byte_load_i32(buf, off, 0, mask_bytes),
+        le_byte_load_i32(buf, off, 4, mask_bytes),
     )
 }
 

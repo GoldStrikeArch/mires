@@ -8,11 +8,11 @@ use crate::blob::Blob;
 
 js_bindings! {
     /// An opaque browser `URL` handle.
-    #[js(js_name = "URL")]
+    #[js(ts = "URL", js_name = "URL")]
     pub type Url;
 
     /// An opaque browser `URLSearchParams` handle.
-    #[js(js_name = "URLSearchParams")]
+    #[js(ts = "URLSearchParams", js_name = "URLSearchParams")]
     pub type UrlSearchParams;
 
     #[js(rename_all = "camelCase")]

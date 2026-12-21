@@ -1,13 +1,15 @@
 //! Free-function `#[js_export]` expansion and shared wrapper parameter/return preparation.
 
-use mires_marker_abi::export::{try_encode_default_export, EXPORT_OUT_SECTION};
+use mires_marker_abi::export::{try_encode_default_export, ExportSection, EXPORT_OUT_SECTION};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
     spanned::Spanned, FnArg, GenericArgument, Ident, ItemFn, Pat, PathArguments, ReturnType, Type,
 };
 
-use crate::attr_common::{rt_support_path, strip_raw_ident, unwrap_type_group, unwrap_type_parens};
+use crate::attr_common::{
+    extract_cfg_attrs, rt_support_path, strip_raw_ident, unwrap_type_group, unwrap_type_parens,
+};
 
 use super::attrs::{validate_js_export_ident, FnExportKind, FnExportNaming, FnExportSpec};
 use super::class::substitute_self_type;
@@ -477,11 +479,6 @@ pub(super) fn resolve_fn_export_name(spec: &FnExportSpec, fn_ident: &Ident) -> s
             validate_js_export_ident(&resolved, fn_ident.span())?;
             resolved
         }
-        FnExportNaming::RustIdent => {
-            let resolved = strip_raw_ident(fn_ident);
-            validate_js_export_ident(&resolved, fn_ident.span())?;
-            resolved
-        }
     };
     if spec.is_default {
         try_encode_default_export(&local_name).map_err(|err| syn::Error::new(fn_ident.span(), err))
@@ -494,100 +491,140 @@ pub(super) fn resolve_fn_export_name(spec: &FnExportSpec, fn_ident: &Ident) -> s
 pub(super) fn expand_export_fn(spec: FnExportSpec, function: ItemFn) -> syn::Result<TokenStream> {
     let js_name = resolve_fn_export_name(&spec, &function.sig.ident)?;
     let rt = rt_support_path(spec.crate_path.as_ref());
+    let cfg_attrs = extract_cfg_attrs(&function.attrs);
 
     match spec.kind {
         FnExportKind::Async { section } => {
-            validate_export_fn_signature(&function.sig, false)?;
-            reject_non_lifetime_generics(&function.sig.generics, "`async fn` exports")?;
-
-            let export_section = section.encode();
-            let prepared =
-                prepare_wrapper_params(function.sig.inputs.iter(), &rt, ParamMode::Async, None)?;
-            let prepared_ret =
-                prepare_wrapper_return(&function.sig.output, &rt, ParamMode::Async, None)?;
-            let fn_ident = &function.sig.ident;
-            let ret_ty = &prepared_ret.wrapper_ret_ty;
-            let wrapper_params = &prepared.wrapper_params;
-            let call_args = &prepared.call_args;
-            let awaited = prepared_ret
-                .wrap
-                .apply(quote! { #fn_ident(#(#call_args),*).await }, &rt);
-            let docs = doc_attrs(&function.attrs);
-
-            Ok(quote! {
-                #[allow(
-                    clippy::needless_pass_by_value,
-                    reason = "JavaScript boundary exports take owned arguments by value"
-                )]
-                #function
-
-                #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-                const _: () = {
-                    #[cfg(mires)]
-                    const _: () = {
-                        #[unsafe(link_section = #EXPORT_OUT_SECTION)]
-                        #[inline(never)]
-                        fn __mires_export_out(value: #ret_ty) -> #rt::JsValue {
-                            let _ = ::core::mem::ManuallyDrop::new(value);
-                            #rt::JsValue::undefined()
-                        }
-
-                        #(#docs)*
-                        #[unsafe(export_name = #js_name)]
-                        #[unsafe(link_section = #export_section)]
-                        fn __mires_export(#(#wrapper_params),*) -> #rt::TypedPromise<#ret_ty> {
-                            #rt::TypedPromise::from_raw_future(async move {
-                                ::core::result::Result::Ok(__mires_export_out(#awaited))
-                            })
-                        }
-                    };
-                };
-            })
+            emit_async_export_fn(&js_name, &section, &rt, &cfg_attrs, &function)
         }
-        FnExportKind::Sync { section, raw } => {
-            validate_export_fn_signature(&function.sig, false)?;
-            reject_non_lifetime_generics(&function.sig.generics, "functions")?;
-            let mode = if raw { ParamMode::Raw } else { ParamMode::Sync };
-            let prepared = prepare_wrapper_params(function.sig.inputs.iter(), &rt, mode, None)?;
-            let prepared_ret = prepare_wrapper_return(&function.sig.output, &rt, mode, None)?;
-            let fn_ident = &function.sig.ident;
-            let generics = &function.sig.generics;
-            let where_clause = &function.sig.generics.where_clause;
-            let ret_output = &prepared_ret.wrapper_output;
-            let wrapper_params = &prepared.wrapper_params;
-            let call_args = &prepared.call_args;
-            let body_expr = prepared_ret
-                .wrap
-                .apply(quote! { #fn_ident(#(#call_args),*) }, &rt);
-            let docs = doc_attrs(&function.attrs);
-            let section_attr = match section {
-                Some(sec) => {
-                    let literal = sec.encode();
-                    quote! { #[unsafe(link_section = #literal)] }
-                }
-                None => quote! {},
-            };
-
-            Ok(quote! {
-                #[allow(
-                    clippy::needless_pass_by_value,
-                    reason = "JavaScript boundary exports take owned arguments by value"
-                )]
-                #function
-
-                #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-                const _: () = {
-                    #[cfg(mires)]
-                    const _: () = {
-                        #(#docs)*
-                        #[unsafe(export_name = #js_name)]
-                        #section_attr
-                        fn __mires_export #generics (#(#wrapper_params),*) #ret_output #where_clause {
-                            #body_expr
-                        }
-                    };
-                };
-            })
+        FnExportKind::Raw { chunk } => {
+            let section = chunk.map(|name| ExportSection::Chunk {
+                name,
+                marshal: false,
+            });
+            emit_sync_export_fn(
+                &js_name,
+                ParamMode::Raw,
+                section.as_ref(),
+                &rt,
+                &cfg_attrs,
+                &function,
+            )
         }
+        FnExportKind::Sync { section } => emit_sync_export_fn(
+            &js_name,
+            ParamMode::Sync,
+            Some(&section),
+            &rt,
+            &cfg_attrs,
+            &function,
+        ),
     }
+}
+
+fn emit_async_export_fn(
+    js_name: &str,
+    section: &ExportSection,
+    rt: &TokenStream,
+    cfg_attrs: &[TokenStream],
+    function: &ItemFn,
+) -> syn::Result<TokenStream> {
+    validate_export_fn_signature(&function.sig, false)?;
+    reject_non_lifetime_generics(&function.sig.generics, "`async fn` exports")?;
+
+    let export_section = section.encode();
+    let prepared = prepare_wrapper_params(function.sig.inputs.iter(), rt, ParamMode::Async, None)?;
+    let prepared_ret = prepare_wrapper_return(&function.sig.output, rt, ParamMode::Async, None)?;
+    let fn_ident = &function.sig.ident;
+    let ret_ty = &prepared_ret.wrapper_ret_ty;
+    let wrapper_params = &prepared.wrapper_params;
+    let call_args = &prepared.call_args;
+    let awaited = prepared_ret
+        .wrap
+        .apply(quote! { #fn_ident(#(#call_args),*).await }, rt);
+    let docs = doc_attrs(&function.attrs);
+
+    Ok(quote! {
+        #[allow(
+            clippy::needless_pass_by_value,
+            reason = "JavaScript boundary exports take owned arguments by value"
+        )]
+        #function
+
+        #(#cfg_attrs)*
+        #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
+        const _: () = {
+            #[cfg(mires)]
+            const _: () = {
+                #[unsafe(link_section = #EXPORT_OUT_SECTION)]
+                #[inline(never)]
+                fn __mires_export_out(value: #ret_ty) -> #rt::JsValue {
+                    let _ = ::core::mem::ManuallyDrop::new(value);
+                    #rt::JsValue::undefined()
+                }
+
+                #(#docs)*
+                #[unsafe(export_name = #js_name)]
+                #[unsafe(link_section = #export_section)]
+                fn __mires_export(#(#wrapper_params),*) -> #rt::TypedPromise<#ret_ty> {
+                    #rt::TypedPromise::from_raw_future(async move {
+                        ::core::result::Result::Ok(__mires_export_out(#awaited))
+                    })
+                }
+            };
+        };
+    })
+}
+
+fn emit_sync_export_fn(
+    js_name: &str,
+    mode: ParamMode,
+    section: Option<&ExportSection>,
+    rt: &TokenStream,
+    cfg_attrs: &[TokenStream],
+    function: &ItemFn,
+) -> syn::Result<TokenStream> {
+    validate_export_fn_signature(&function.sig, false)?;
+    reject_non_lifetime_generics(&function.sig.generics, "functions")?;
+    let prepared = prepare_wrapper_params(function.sig.inputs.iter(), rt, mode, None)?;
+    let prepared_ret = prepare_wrapper_return(&function.sig.output, rt, mode, None)?;
+    let fn_ident = &function.sig.ident;
+    let generics = &function.sig.generics;
+    let where_clause = &function.sig.generics.where_clause;
+    let ret_output = &prepared_ret.wrapper_output;
+    let wrapper_params = &prepared.wrapper_params;
+    let call_args = &prepared.call_args;
+    let body_expr = prepared_ret
+        .wrap
+        .apply(quote! { #fn_ident(#(#call_args),*) }, rt);
+    let docs = doc_attrs(&function.attrs);
+    let section_attr = match section {
+        Some(sec) => {
+            let literal = sec.encode();
+            quote! { #[unsafe(link_section = #literal)] }
+        }
+        None => quote! {},
+    };
+
+    Ok(quote! {
+        #[allow(
+            clippy::needless_pass_by_value,
+            reason = "JavaScript boundary exports take owned arguments by value"
+        )]
+        #function
+
+        #(#cfg_attrs)*
+        #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
+        const _: () = {
+            #[cfg(mires)]
+            const _: () = {
+                #(#docs)*
+                #[unsafe(export_name = #js_name)]
+                #section_attr
+                fn __mires_export #generics (#(#wrapper_params),*) #ret_output #where_clause {
+                    #body_expr
+                }
+            };
+        };
+    })
 }

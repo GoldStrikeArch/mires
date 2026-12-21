@@ -9,8 +9,7 @@
 //! any cross-partition fact is missing).
 
 use std::borrow::{Borrow, Cow};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::jir::hash::{Hash128, Hasher128};
@@ -31,8 +30,9 @@ use mires_object::opts::DiscoverChunks;
 use crate::analysis::type_escape::{
     body_mentioned_types, descriptor_escape_flags, for_each_child_type, is_js_boundary_item,
     is_root_or_js_boundary_item, transparent_step, visit_reachable_types, ChildTypeMode,
-    InternsKey, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
+    TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
 };
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{JsName, LinkItem};
 use crate::opt::pass_config::PassConfig;
 use crate::opts::Opts;
@@ -40,11 +40,11 @@ use crate::plan::names::find_suffixed;
 use crate::plan::pod_flat::{
     check_local_universe_completeness, descriptors_structurally_agree, is_raw_alloc_symbol,
     is_synthesized_opaque, PodFlatElem, PodFlatFieldKind, PodFlatPlan, PodReinterpKind,
-    POD_FLAT_LOWERING_READY,
 };
 use crate::plan::smi_fields::{
     is_bad_smi_cast_global, SmiEscapeSink, SmiFuncScanner, SmiScanState,
 };
+use crate::ptr_key::InternsKey;
 
 use super::analyze::single_non_zst_field_local;
 use super::apply::rewrite_subset_interns;
@@ -57,84 +57,6 @@ use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
 pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 3;
-
-const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Clone, Copy, Default)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
-    }
-}
-
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            self.mix(tail);
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        self.mix(i as u64);
-        self.mix((i >> 64) as u64);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-/// Lookup-only deterministic hash map (never iterated for ordered output; materialized into sorted
-/// `BTreeMap`/`Vec` before any ordered traversal).
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-/// Lookup-only deterministic hash set (never iterated for ordered output; materialized into sorted
-/// `BTreeSet`/`Vec` before any ordered traversal).
-type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 /// One step of a `ConstTree::StaticField` / `StaticSlice` path with crate-local `StrId`s resolved
 /// to plain field names.
@@ -359,14 +281,14 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 struct WireTypePool {
-    index_of: FastMap<TypeId, u32>,
+    index_of: LookupMap<TypeId, u32>,
     extra: Vec<TypeId>,
     base_len: u32,
 }
 
 impl WireTypePool {
     fn from_descriptors(descriptors: &[TypeDescriptor]) -> Self {
-        let mut index_of = FastMap::with_capacity_and_hasher(descriptors.len(), FastBuildHasher);
+        let mut index_of = LookupMap::with_capacity(descriptors.len());
         for (idx, desc) in descriptors.iter().enumerate() {
             index_of.insert(desc.id, idx as u32);
         }
@@ -946,11 +868,11 @@ struct PartitionScanner<'a, S, I, D> {
     drop_glue_by_ty: &'a BTreeMap<TypeId, D>,
     opts: &'a Opts,
     empty_global: BTreeMap<TypeId, TypeDescriptor>,
-    seen_interns: FastSet<InternsKey>,
+    seen_interns: LookupSet<InternsKey<'a>>,
     interns_list: Vec<&'a Interns>,
-    seen_sig_interns: FastSet<InternsKey>,
+    seen_sig_interns: LookupSet<InternsKey<'a>>,
     sig_interns_list: Vec<&'a Interns>,
-    ref_visited_by_interns: FastMap<InternsKey, FastSet<TypeId>>,
+    ref_visited_by_interns: LookupMap<InternsKey<'a>, LookupSet<TypeId>>,
     referenced_types: BTreeSet<TypeId>,
     descriptors: BTreeMap<TypeId, TypeDescriptor>,
     direct_flags: BTreeMap<TypeId, TypeEscapeFlags>,
@@ -996,11 +918,11 @@ where
             drop_glue_by_ty,
             opts,
             empty_global: BTreeMap::new(),
-            seen_interns: FastSet::default(),
+            seen_interns: LookupSet::new(),
             interns_list: Vec::new(),
-            seen_sig_interns: FastSet::default(),
+            seen_sig_interns: LookupSet::new(),
             sig_interns_list: Vec::new(),
-            ref_visited_by_interns: FastMap::default(),
+            ref_visited_by_interns: LookupMap::new(),
             referenced_types: BTreeSet::new(),
             descriptors: BTreeMap::new(),
             direct_flags: BTreeMap::new(),
@@ -2667,7 +2589,7 @@ where
         worklist.extend(self.pod_flat_disqualified.iter().copied());
         worklist.extend(self.pod_flat_boundary_seeds.iter().copied());
 
-        let mut map_entry_by_val: FastMap<TypeId, Vec<TypeId>> = FastMap::default();
+        let mut map_entry_by_val: LookupMap<TypeId, Vec<TypeId>> = LookupMap::new();
         for &(val_ty, opt_ty) in all_map_entry_options {
             map_entry_by_val.entry(val_ty).or_default().push(opt_ty);
         }
@@ -2714,7 +2636,7 @@ where
             .filter(|interns| !self.seen_interns.contains(&InternsKey::of(interns)))
             .collect();
         if !extra_sig_interns.is_empty() {
-            let mut visited_sig: FastSet<TypeId> = FastSet::default();
+            let mut visited_sig: LookupSet<TypeId> = LookupSet::new();
             let mut sig_stack: Vec<TypeId> = self.closure_seeds.keys().copied().collect();
             while let Some(ty) = sig_stack.pop() {
                 if !visited_sig.insert(ty) {
@@ -2941,9 +2863,8 @@ fn check_needed_universe_completeness(
         Some(ty)
     };
 
-    let mut complete: FastMap<TypeId, bool> =
-        FastMap::with_capacity_and_hasher(needed.len(), FastBuildHasher);
-    let mut visiting: FastSet<TypeId> = FastSet::default();
+    let mut complete: LookupMap<TypeId, bool> = LookupMap::with_capacity(needed.len());
+    let mut visiting: LookupSet<TypeId> = LookupSet::new();
     let mut stack: Vec<Frame> = Vec::new();
 
     for &root in needed {
@@ -3137,17 +3058,16 @@ fn debug_assert_flag_bits_match() {
 struct DenseTypeGraph<'a> {
     ids: Vec<TypeId>,
     descs: Vec<Cow<'a, TypeDescriptor>>,
-    id_to_idx: FastMap<TypeId, u32>,
+    id_to_idx: LookupMap<TypeId, u32>,
 }
 
 impl<'a> DenseTypeGraph<'a> {
-    fn from_merged(raw: FastMap<TypeId, &'a TypeDescriptor>) -> Self {
-        let mut entries: Vec<(TypeId, &'a TypeDescriptor)> = raw.into_iter().collect();
-        entries.sort_unstable_by_key(|&(id, _)| id);
+    fn from_merged(raw: LookupMap<TypeId, &'a TypeDescriptor>) -> Self {
+        let entries: Vec<(TypeId, &'a TypeDescriptor)> = raw.into_sorted_vec();
         let n = entries.len();
         let mut ids = Vec::with_capacity(n);
         let mut descs = Vec::with_capacity(n);
-        let mut id_to_idx = FastMap::with_capacity_and_hasher(n, FastBuildHasher);
+        let mut id_to_idx = LookupMap::with_capacity(n);
         for (idx, (id, desc)) in entries.into_iter().enumerate() {
             ids.push(id);
             descs.push(Cow::Borrowed(desc));
@@ -3317,8 +3237,8 @@ impl<'a> DenseTypeGraph<'a> {
 struct DenseAudit {
     flags: Vec<u16>,
     closure_done: Vec<u16>,
-    extra_flags: FastMap<TypeId, u16>,
-    extra_closure_done: FastMap<TypeId, u16>,
+    extra_flags: LookupMap<TypeId, u16>,
+    extra_closure_done: LookupMap<TypeId, u16>,
 }
 
 impl DenseAudit {
@@ -3326,8 +3246,8 @@ impl DenseAudit {
         Self {
             flags: vec![0; n],
             closure_done: vec![0; n],
-            extra_flags: FastMap::default(),
-            extra_closure_done: FastMap::default(),
+            extra_flags: LookupMap::new(),
+            extra_closure_done: LookupMap::new(),
         }
     }
 
@@ -3377,7 +3297,7 @@ fn lookup_static_field_next_dense(
     peeled: TypeId,
     wanted: &str,
     graph: &DenseTypeGraph<'_>,
-    static_field_names: &FastMap<TypeId, FastMap<u32, &str>>,
+    static_field_names: &LookupMap<TypeId, LookupMap<u32, &str>>,
 ) -> Option<TypeId> {
     let desc = graph.get(peeled)?;
     let fields = match &desc.kind {
@@ -3414,11 +3334,11 @@ fn lookup_static_field_next_dense(
 
 fn apply_static_path_for_enum_dense(
     fact: &StaticPathFact,
-    static_defs: &FastMap<&str, TypeId>,
-    static_field_names: &FastMap<TypeId, FastMap<u32, &str>>,
+    static_defs: &LookupMap<&str, TypeId>,
+    static_field_names: &LookupMap<TypeId, LookupMap<u32, &str>>,
     graph: &DenseTypeGraph<'_>,
     audit: &mut DenseAudit,
-    closure_seeds: &mut FastMap<TypeId, u16>,
+    closure_seeds: &mut LookupMap<TypeId, u16>,
 ) {
     let Some(&s_ty) = static_defs.get(fact.target_static.as_str()) else {
         return;
@@ -3456,8 +3376,8 @@ fn apply_static_path_for_enum_dense(
 
 fn apply_static_path_for_pod_dense(
     fact: &StaticPathFact,
-    static_defs: &FastMap<&str, TypeId>,
-    static_field_names: &FastMap<TypeId, FastMap<u32, &str>>,
+    static_defs: &LookupMap<&str, TypeId>,
+    static_field_names: &LookupMap<TypeId, LookupMap<u32, &str>>,
     graph: &DenseTypeGraph<'_>,
     pod_disq: &mut [bool],
     pod_boundary_seeds: &mut Vec<TypeId>,
@@ -3518,25 +3438,25 @@ fn apply_static_path_for_pod_dense(
 
 #[derive(Default)]
 struct MergedReprFacts<'a> {
-    descriptors: FastMap<TypeId, &'a TypeDescriptor>,
-    direct_flags: FastMap<TypeId, u32>,
-    peeled_direct_flags: FastMap<TypeId, u32>,
-    closure_seeds: FastMap<TypeId, u32>,
-    fn_sig_edges: FastMap<TypeId, FastSet<TypeId>>,
-    cast_pairs: FastSet<(TypeId, TypeId)>,
-    smi_high_bit_structs: FastSet<TypeId>,
-    smi_bad_fields: FastSet<(TypeId, u32)>,
-    deferred_smi_casts: FastSet<(bool, TypeId, TypeId)>,
-    deferred_const_aggregates: FastSet<(TypeId, u32)>,
-    map_entry_options: FastSet<(TypeId, TypeId)>,
-    map_stored_dest_tys: FastSet<(bool, TypeId)>,
+    descriptors: LookupMap<TypeId, &'a TypeDescriptor>,
+    direct_flags: LookupMap<TypeId, u32>,
+    peeled_direct_flags: LookupMap<TypeId, u32>,
+    closure_seeds: LookupMap<TypeId, u32>,
+    fn_sig_edges: LookupMap<TypeId, LookupSet<TypeId>>,
+    cast_pairs: LookupSet<(TypeId, TypeId)>,
+    smi_high_bit_structs: LookupSet<TypeId>,
+    smi_bad_fields: LookupSet<(TypeId, u32)>,
+    deferred_smi_casts: LookupSet<(bool, TypeId, TypeId)>,
+    deferred_const_aggregates: LookupSet<(TypeId, u32)>,
+    map_entry_options: LookupSet<(TypeId, TypeId)>,
+    map_stored_dest_tys: LookupSet<(bool, TypeId)>,
     conservative_pod_flat: bool,
-    pod_disqualified: FastSet<TypeId>,
-    pod_boundary_seeds: FastSet<TypeId>,
-    pod_reinterp_ops: FastSet<(u8, TypeId, TypeId)>,
+    pod_disqualified: LookupSet<TypeId>,
+    pod_boundary_seeds: LookupSet<TypeId>,
+    pod_reinterp_ops: LookupSet<(u8, TypeId, TypeId)>,
     any_discovered_chunk: bool,
     taken_sentinel_names: BTreeSet<&'a str>,
-    enum_key_shapes: FastMap<TypeId, u8>,
+    enum_key_shapes: LookupMap<TypeId, u8>,
     any_deferred_sig: bool,
     any_static_paths: bool,
 }
@@ -3560,25 +3480,25 @@ impl<'a> MergedReprFacts<'a> {
         let closure_cap = sum_closure.min(desc_cap);
         let fn_sig_cap = sum_fn_sig.min(desc_cap);
         Self {
-            descriptors: FastMap::with_capacity_and_hasher(desc_cap, FastBuildHasher),
-            direct_flags: FastMap::with_capacity_and_hasher(direct_cap, FastBuildHasher),
-            peeled_direct_flags: FastMap::default(),
-            closure_seeds: FastMap::with_capacity_and_hasher(closure_cap, FastBuildHasher),
-            fn_sig_edges: FastMap::with_capacity_and_hasher(fn_sig_cap, FastBuildHasher),
-            cast_pairs: FastSet::default(),
-            smi_high_bit_structs: FastSet::default(),
-            smi_bad_fields: FastSet::default(),
-            deferred_smi_casts: FastSet::default(),
-            deferred_const_aggregates: FastSet::default(),
-            map_entry_options: FastSet::default(),
-            map_stored_dest_tys: FastSet::default(),
+            descriptors: LookupMap::with_capacity(desc_cap),
+            direct_flags: LookupMap::with_capacity(direct_cap),
+            peeled_direct_flags: LookupMap::new(),
+            closure_seeds: LookupMap::with_capacity(closure_cap),
+            fn_sig_edges: LookupMap::with_capacity(fn_sig_cap),
+            cast_pairs: LookupSet::new(),
+            smi_high_bit_structs: LookupSet::new(),
+            smi_bad_fields: LookupSet::new(),
+            deferred_smi_casts: LookupSet::new(),
+            deferred_const_aggregates: LookupSet::new(),
+            map_entry_options: LookupSet::new(),
+            map_stored_dest_tys: LookupSet::new(),
             conservative_pod_flat: skip_pod_flat,
-            pod_disqualified: FastSet::default(),
-            pod_boundary_seeds: FastSet::default(),
-            pod_reinterp_ops: FastSet::default(),
+            pod_disqualified: LookupSet::new(),
+            pod_boundary_seeds: LookupSet::new(),
+            pod_reinterp_ops: LookupSet::new(),
             any_discovered_chunk: false,
             taken_sentinel_names: BTreeSet::new(),
-            enum_key_shapes: FastMap::default(),
+            enum_key_shapes: LookupMap::new(),
             any_deferred_sig: false,
             any_static_paths: false,
         }
@@ -3673,9 +3593,10 @@ impl<'a> MergedReprFacts<'a> {
         // Order-independent associative reduction: `self` precedes `other` in slice order so the
         // earliest descriptor wins on key collision, matching sequential `facts` order exactly.
         if !skip_pod_flat {
-            self.pod_disqualified.extend(other.pod_disqualified);
+            self.pod_disqualified
+                .extend_from_set(other.pod_disqualified);
         }
-        for (id, desc) in other.descriptors {
+        for (id, desc) in other.descriptors.into_sorted_vec() {
             match self.descriptors.entry(id) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     if !skip_pod_flat {
@@ -3693,56 +3614,43 @@ impl<'a> MergedReprFacts<'a> {
                 }
             }
         }
-        for (ty, bits) in other.direct_flags {
-            *self.direct_flags.entry(ty).or_insert(0) |= bits;
-        }
-        for (ty, bits) in other.peeled_direct_flags {
-            *self.peeled_direct_flags.entry(ty).or_insert(0) |= bits;
-        }
-        for (ty, bits) in other.closure_seeds {
-            *self.closure_seeds.entry(ty).or_insert(0) |= bits;
-        }
-        for (fn_ty, children) in other.fn_sig_edges {
-            match self.fn_sig_edges.entry(fn_ty) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let dst = entry.get_mut();
-                    if dst.len() < children.len() {
-                        let old = std::mem::replace(dst, children);
-                        dst.extend(old);
-                    } else {
-                        dst.extend(children);
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(children);
-                }
-            }
-        }
-        self.cast_pairs.extend(other.cast_pairs);
-        self.smi_high_bit_structs.extend(other.smi_high_bit_structs);
-        self.smi_bad_fields.extend(other.smi_bad_fields);
-        self.deferred_smi_casts.extend(other.deferred_smi_casts);
+        self.direct_flags
+            .merge_from(other.direct_flags, |dst, bits| *dst |= bits);
+        self.peeled_direct_flags
+            .merge_from(other.peeled_direct_flags, |dst, bits| *dst |= bits);
+        self.closure_seeds
+            .merge_from(other.closure_seeds, |dst, bits| *dst |= bits);
+        self.fn_sig_edges
+            .merge_from(other.fn_sig_edges, |dst, children| {
+                dst.extend_from_set(children);
+            });
+        self.cast_pairs.extend_from_set(other.cast_pairs);
+        self.smi_high_bit_structs
+            .extend_from_set(other.smi_high_bit_structs);
+        self.smi_bad_fields.extend_from_set(other.smi_bad_fields);
+        self.deferred_smi_casts
+            .extend_from_set(other.deferred_smi_casts);
         self.deferred_const_aggregates
-            .extend(other.deferred_const_aggregates);
-        self.map_entry_options.extend(other.map_entry_options);
-        self.map_stored_dest_tys.extend(other.map_stored_dest_tys);
+            .extend_from_set(other.deferred_const_aggregates);
+        self.map_entry_options
+            .extend_from_set(other.map_entry_options);
+        self.map_stored_dest_tys
+            .extend_from_set(other.map_stored_dest_tys);
         self.conservative_pod_flat |= other.conservative_pod_flat;
         if !skip_pod_flat {
-            self.pod_boundary_seeds.extend(other.pod_boundary_seeds);
-            self.pod_reinterp_ops.extend(other.pod_reinterp_ops);
+            self.pod_boundary_seeds
+                .extend_from_set(other.pod_boundary_seeds);
+            self.pod_reinterp_ops
+                .extend_from_set(other.pod_reinterp_ops);
         }
         self.any_discovered_chunk |= other.any_discovered_chunk;
         self.taken_sentinel_names.extend(other.taken_sentinel_names);
-        for (ty, shape) in other.enum_key_shapes {
-            self.enum_key_shapes
-                .entry(ty)
-                .and_modify(|prev| {
-                    if *prev != shape {
-                        *prev = 0;
-                    }
-                })
-                .or_insert(shape);
-        }
+        self.enum_key_shapes
+            .merge_from(other.enum_key_shapes, |prev, shape| {
+                if *prev != shape {
+                    *prev = 0;
+                }
+            });
         self.any_deferred_sig |= other.any_deferred_sig;
         self.any_static_paths |= other.any_static_paths;
     }
@@ -3858,17 +3766,16 @@ fn apply_global_descriptor_pins_dense(graph: &DenseTypeGraph<'_>, audit: &mut De
 }
 
 struct DenseFnSigEdges {
-    dense: FastMap<u32, Vec<TypeId>>,
-    extra: FastMap<TypeId, Vec<TypeId>>,
+    dense: LookupMap<u32, Vec<TypeId>>,
+    extra: LookupMap<TypeId, Vec<TypeId>>,
 }
 
 impl DenseFnSigEdges {
-    fn from_merged(graph: &DenseTypeGraph<'_>, raw: FastMap<TypeId, FastSet<TypeId>>) -> Self {
-        let mut dense: FastMap<u32, Vec<TypeId>> =
-            FastMap::with_capacity_and_hasher(raw.len(), FastBuildHasher);
-        let mut extra: FastMap<TypeId, Vec<TypeId>> = FastMap::default();
-        for (fn_ty, children) in raw {
-            let list: Vec<TypeId> = children.into_iter().collect();
+    fn from_merged(graph: &DenseTypeGraph<'_>, raw: LookupMap<TypeId, LookupSet<TypeId>>) -> Self {
+        let mut dense: LookupMap<u32, Vec<TypeId>> = LookupMap::with_capacity(raw.len());
+        let mut extra: LookupMap<TypeId, Vec<TypeId>> = LookupMap::new();
+        for (fn_ty, children) in raw.into_sorted_vec() {
+            let list: Vec<TypeId> = children.into_sorted_vec();
             if let Some(idx) = graph.idx_of(fn_ty) {
                 dense.insert(idx, list);
             } else {
@@ -3884,12 +3791,12 @@ impl DenseFnSigEdges {
 fn propagate_closure_seeds_dense(
     graph: &DenseTypeGraph<'_>,
     fn_sig_edges: &DenseFnSigEdges,
-    seeds: &FastMap<TypeId, u16>,
+    seeds: &LookupMap<TypeId, u16>,
     audit: &mut DenseAudit,
 ) {
     let mut stack: Vec<(u32, u16)> = Vec::with_capacity(seeds.len());
     let mut extra_stack: Vec<(TypeId, u16)> = Vec::new();
-    for (&ty, &bits) in seeds {
+    for (&ty, &bits) in seeds.sorted_entries() {
         if bits == 0 {
             continue;
         }
@@ -3977,10 +3884,10 @@ fn propagate_closure_seeds_dense(
 
 fn exclude_boundary_host_hashmap_entry_options_dense(
     graph: &DenseTypeGraph<'_>,
-    map_entry_options: &FastSet<(TypeId, TypeId)>,
+    map_entry_options: &LookupSet<(TypeId, TypeId)>,
     audit: &mut DenseAudit,
 ) {
-    let mut val_tys: FastSet<TypeId> = FastSet::default();
+    let mut val_tys: LookupSet<TypeId> = LookupSet::new();
     for (idx, &done) in audit.closure_done.iter().enumerate() {
         if (done & BITS_BOUNDARY_WALK) == 0 {
             continue;
@@ -3999,7 +3906,7 @@ fn exclude_boundary_host_hashmap_entry_options_dense(
         return;
     }
 
-    for &(val_ty, opt_ty) in map_entry_options {
+    for &(val_ty, opt_ty) in map_entry_options.sorted_refs() {
         if val_tys.contains(&val_ty) {
             let peeled = graph.peel(opt_ty);
             audit.mark_direct(graph, peeled, BIT_UNLOWERED_REF);
@@ -4033,17 +3940,19 @@ fn exclude_boundary_host_hashmap_entry_options_dense(
 fn select_smi_fields_via_subset(
     graph: &DenseTypeGraph<'_>,
     audit: &DenseAudit,
-    high_bit_structs: FastSet<TypeId>,
-    bad_fields: FastSet<(TypeId, u32)>,
+    high_bit_structs: LookupSet<TypeId>,
+    bad_fields: LookupSet<(TypeId, u32)>,
 ) -> BTreeSet<(TypeId, u32)> {
     if high_bit_structs.is_empty() {
         return BTreeSet::new();
     }
+    let high_bit_sorted = high_bit_structs.into_sorted_vec();
+    let bad_fields_sorted = bad_fields.into_sorted_vec();
     let subset_types = graph.collect_subset_btree(
-        high_bit_structs
+        high_bit_sorted
             .iter()
             .copied()
-            .chain(bad_fields.iter().map(|&(ty, _)| ty)),
+            .chain(bad_fields_sorted.iter().map(|&(ty, _)| ty)),
     );
     let mut subset_audit = TypeEscapeAudit::default();
     for &ty in subset_types.keys() {
@@ -4052,17 +3961,18 @@ fn select_smi_fields_via_subset(
             subset_audit.mark_direct(ty, bits_to_flags(u32::from(bits)));
         }
     }
-    let smi = SmiScanState::from_parts_peeled(high_bit_structs, bad_fields, &subset_types);
+    let smi = SmiScanState::from_parts_peeled(high_bit_sorted, bad_fields_sorted, &subset_types);
     smi.select(&subset_types, &subset_audit)
 }
 
 fn select_split_i64_fields_dense(
     graph: &DenseTypeGraph<'_>,
     audit: &DenseAudit,
-    bad_fields: &FastSet<(TypeId, u32)>,
+    bad_fields: &LookupSet<(TypeId, u32)>,
 ) -> BTreeSet<(TypeId, u32)> {
-    let peeled_bad: FastSet<(TypeId, u32)> = bad_fields
-        .iter()
+    let peeled_bad: LookupSet<(TypeId, u32)> = bad_fields
+        .sorted_refs()
+        .into_iter()
         .map(|&(ty, field)| (graph.peel(ty), field))
         .collect();
     let mut out = BTreeSet::new();
@@ -4126,9 +4036,9 @@ fn select_split_i64_fields_dense(
 fn select_newtype_erasures_dense(
     graph: &DenseTypeGraph<'_>,
     audit: &DenseAudit,
-    cast_pairs: &FastSet<(TypeId, TypeId)>,
+    cast_pairs: &LookupSet<(TypeId, TypeId)>,
 ) -> BTreeMap<TypeId, TransparentField> {
-    let mut cands: FastMap<TypeId, TransparentField> = FastMap::default();
+    let mut cands: LookupMap<TypeId, TransparentField> = LookupMap::new();
     let pinned_mask = BITS_ENUM_PINNED | BIT_NEWTYPE_PINNED;
 
     for idx in 0..graph.len() {
@@ -4196,8 +4106,8 @@ fn select_newtype_erasures_dense(
     }
 
     let cyclic: Vec<TypeId> = cands
-        .keys()
-        .copied()
+        .sorted_keys()
+        .into_iter()
         .filter(|&start| {
             let mut cur = start;
             let mut seen = TypeCycleGuard::default();
@@ -4220,10 +4130,10 @@ fn select_newtype_erasures_dense(
     }
 
     if !cast_pairs.is_empty() && !cands.is_empty() {
-        let mut expanded_pairs: FastSet<(TypeId, TypeId)> =
-            FastSet::with_capacity_and_hasher(cast_pairs.len() * 2, FastBuildHasher);
+        let mut expanded_pairs: LookupSet<(TypeId, TypeId)> =
+            LookupSet::with_capacity(cast_pairs.len() * 2);
         let mut pair_worklist: Vec<(TypeId, TypeId)> = Vec::with_capacity(cast_pairs.len());
-        for &(a, b) in cast_pairs {
+        for &(a, b) in cast_pairs.sorted_refs() {
             if expanded_pairs.insert((a, b)) {
                 pair_worklist.push((a, b));
             }
@@ -4308,6 +4218,7 @@ fn select_newtype_erasures_dense(
             })
         };
         let active_pairs: Vec<(TypeId, TypeId)> = expanded_pairs
+            .into_sorted_vec()
             .into_iter()
             .filter(|&(a, b)| cands.contains_key(&a) || cands.contains_key(&b))
             .collect();
@@ -4328,9 +4239,7 @@ fn select_newtype_erasures_dense(
         }
     }
 
-    let mut out: Vec<(TypeId, TransparentField)> = cands.into_iter().collect();
-    out.sort_unstable_by_key(|&(id, _)| id);
-    out.into_iter().collect()
+    cands.into_btree_map()
 }
 
 #[derive(Clone, Copy)]
@@ -4995,7 +4904,7 @@ fn effective_direct_immutable_dense(
 fn select_enum_reprs_dense(
     sentinel_candidate: Option<JsName>,
     err_box_candidate: Option<JsName>,
-    enum_key_shapes: &FastMap<TypeId, u8>,
+    enum_key_shapes: &LookupMap<TypeId, u8>,
     graph: &DenseTypeGraph<'_>,
     audit: &DenseAudit,
 ) -> EnumReprPlan {
@@ -5304,9 +5213,8 @@ pub fn solve_repr_plans_from_partition_facts(
         return (EnumReprPlan::default(), PodFlatPlan::default());
     }
 
-    let skip_pod_flat = !POD_FLAT_LOWERING_READY
-        || !PassConfig::from_opts(opts).pod_flat()
-        || facts.iter().any(|p| p.conservative_pod_flat);
+    let skip_pod_flat =
+        !PassConfig::from_opts(opts).pod_flat() || facts.iter().any(|p| p.conservative_pod_flat);
 
     let (
         mut graph,
@@ -5366,20 +5274,20 @@ pub fn solve_repr_plans_from_partition_facts(
 
     let (audit, static_defs, static_field_names) = crate::profile::time("repr_solve.audit", || {
         let mut audit = DenseAudit::new(graph.len());
-        let mut closure_seeds: FastMap<TypeId, u16> =
-            FastMap::with_capacity_and_hasher(merged_closure_seeds.len(), FastBuildHasher);
-        for (ty, bits) in merged_closure_seeds {
+        let mut closure_seeds: LookupMap<TypeId, u16> =
+            LookupMap::with_capacity(merged_closure_seeds.len());
+        for (ty, bits) in merged_closure_seeds.into_sorted_vec() {
             let b = wire_bits_to_u16(bits);
             if b != 0 {
                 *closure_seeds.entry(ty).or_insert(0) |= b;
             }
         }
-        for (ty, bits) in merged_direct_flags {
+        for (ty, bits) in merged_direct_flags.into_sorted_vec() {
             audit.mark_direct(&graph, ty, wire_bits_to_u16(bits));
         }
 
         // Resolve deferred `mires.map.{try_get,try_get_mut,values}` stored-enum exclusions.
-        for (is_values, dest_ty) in map_stored_dest_tys {
+        for (is_values, dest_ty) in map_stored_dest_tys.into_sorted_vec() {
             let stored_ty = if is_values {
                 slice_of_ref_pointee_dense(&graph, dest_ty)
             } else {
@@ -5395,12 +5303,13 @@ pub fn solve_repr_plans_from_partition_facts(
 
         // Resolve deferred Smi casts that missed a descriptor locally (via minimal subset map).
         if !deferred_smi_casts.is_empty() {
+            let deferred_smi_casts_sorted = deferred_smi_casts.into_sorted_vec();
             let smi_cast_types = graph.collect_subset_btree(
-                deferred_smi_casts
+                deferred_smi_casts_sorted
                     .iter()
                     .flat_map(|&(_, from_ty, to_ty)| [from_ty, to_ty]),
             );
-            for (is_transmute, from_ty, to_ty) in deferred_smi_casts {
+            for (is_transmute, from_ty, to_ty) in deferred_smi_casts_sorted {
                 if is_bad_smi_cast_global(is_transmute, from_ty, to_ty, &smi_cast_types) {
                     *closure_seeds.entry(from_ty).or_insert(0) |= BIT_TRANSMUTED;
                     *closure_seeds.entry(to_ty).or_insert(0) |= BIT_TRANSMUTED;
@@ -5409,15 +5318,15 @@ pub fn solve_repr_plans_from_partition_facts(
         }
 
         // Resolve deferred `ConstTree::Aggregate` newtype-shape checks.
-        let mut peeled_direct_flags: FastMap<TypeId, u16> =
-            FastMap::with_capacity_and_hasher(merged_peeled_direct_flags.len(), FastBuildHasher);
-        for (ty, bits) in merged_peeled_direct_flags {
+        let mut peeled_direct_flags: LookupMap<TypeId, u16> =
+            LookupMap::with_capacity(merged_peeled_direct_flags.len());
+        for (ty, bits) in merged_peeled_direct_flags.into_sorted_vec() {
             let b = wire_bits_to_u16(bits);
             if b != 0 {
                 *peeled_direct_flags.entry(ty).or_insert(0) |= b;
             }
         }
-        for (ty, field_count) in deferred_const_aggregates {
+        for (ty, field_count) in deferred_const_aggregates.into_sorted_vec() {
             let peeled = graph.peel(ty);
             let valid_erased_newtype = graph.get(peeled).is_some_and(|desc| {
                 matches!(
@@ -5441,8 +5350,8 @@ pub fn solve_repr_plans_from_partition_facts(
 
         // Build static-path lookup maps once if any partition observed a `StaticField`/`StaticSlice`.
         let (static_defs, static_field_names) = if any_static_paths {
-            let mut defs: FastMap<&str, TypeId> = FastMap::default();
-            let mut fnames: FastMap<TypeId, FastMap<u32, &str>> = FastMap::default();
+            let mut defs: LookupMap<&str, TypeId> = LookupMap::new();
+            let mut fnames: LookupMap<TypeId, LookupMap<u32, &str>> = LookupMap::new();
             for &part in facts {
                 for (name, ty) in &part.static_defs {
                     defs.entry(name.as_str()).or_insert(*ty);
@@ -5468,14 +5377,14 @@ pub fn solve_repr_plans_from_partition_facts(
             }
             (defs, fnames)
         } else {
-            (FastMap::default(), FastMap::default())
+            (LookupMap::new(), LookupMap::new())
         };
 
         for &ty in extra_excluded {
             *closure_seeds.entry(ty).or_insert(0) |= BIT_UNLOWERED_REF;
         }
         apply_global_descriptor_pins_dense(&graph, &mut audit);
-        for (ty, bits) in peeled_direct_flags {
+        for (ty, bits) in peeled_direct_flags.into_sorted_vec() {
             audit.mark_direct(&graph, ty, bits);
             let peeled = graph.peel(ty);
             audit.mark_direct(&graph, peeled, bits);
@@ -5555,8 +5464,8 @@ pub fn solve_repr_plans_from_partition_facts(
 }
 
 struct StaticLookup<'a> {
-    defs: &'a FastMap<&'a str, TypeId>,
-    field_names: &'a FastMap<TypeId, FastMap<u32, &'a str>>,
+    defs: &'a LookupMap<&'a str, TypeId>,
+    field_names: &'a LookupMap<TypeId, LookupMap<u32, &'a str>>,
 }
 
 /// Conservative structural superset pre-filter mirroring `pod_flat::classify_all_structural` over
@@ -5761,10 +5670,10 @@ fn solve_pod_flat_from_merged_dense(
     enum_audit: &DenseAudit,
     fn_sig_edges: &DenseFnSigEdges,
     static_lookup: Option<StaticLookup<'_>>,
-    pod_disqualified_raw: FastSet<TypeId>,
-    pod_boundary_seeds_raw: FastSet<TypeId>,
+    pod_disqualified_raw: LookupSet<TypeId>,
+    pod_boundary_seeds_raw: LookupSet<TypeId>,
     extra_excluded: &BTreeSet<TypeId>,
-    pod_reinterp_ops_raw: FastSet<(u8, TypeId, TypeId)>,
+    pod_reinterp_ops_raw: LookupSet<(u8, TypeId, TypeId)>,
 ) -> PodFlatPlan {
     let n = graph.len();
     let is_superset_cand = classify_pod_flat_superset_dense(graph, enum_audit);
@@ -5774,14 +5683,14 @@ fn solve_pod_flat_from_merged_dense(
     }
 
     let mut pod_disq: Vec<bool> = vec![false; n];
-    for ty in pod_disqualified_raw {
+    for ty in pod_disqualified_raw.into_sorted_vec() {
         if let Some(idx) = graph.idx_of(ty) {
             pod_disq[idx as usize] = true;
         }
     }
     let mut boundary_seeds: Vec<TypeId> =
         Vec::with_capacity(pod_boundary_seeds_raw.len() + extra_excluded.len());
-    boundary_seeds.extend(pod_boundary_seeds_raw);
+    boundary_seeds.extend(pod_boundary_seeds_raw.into_sorted_vec());
     boundary_seeds.extend(extra_excluded.iter().copied());
 
     if let Some(lookup) = static_lookup {
@@ -5801,7 +5710,7 @@ fn solve_pod_flat_from_merged_dense(
 
     // Single-pass dense `BOUNDARY_WALK` closure over `graph` + `fn_sig_edges`.
     let mut pod_boundary_reached: Vec<bool> = vec![false; n];
-    let mut extra_boundary_reached: FastSet<TypeId> = FastSet::default();
+    let mut extra_boundary_reached: LookupSet<TypeId> = LookupSet::new();
     let mut stack: Vec<u32> = Vec::with_capacity(boundary_seeds.len());
     let mut extra_stack: Vec<TypeId> = Vec::new();
     for ty in boundary_seeds {
@@ -5871,9 +5780,10 @@ fn solve_pod_flat_from_merged_dense(
     // only candidate-relevant descriptors.
     let mut relevant_reinterp: Vec<(PodReinterpKind, TypeId, TypeId)> = Vec::new();
     if !pod_reinterp_ops_raw.is_empty() {
+        let pod_reinterp_ops_sorted = pod_reinterp_ops_raw.into_sorted_vec();
         let mut visited: Vec<bool> = vec![false; n];
         let mut fstack: Vec<u32> = Vec::new();
-        for &(_, a, b) in &pod_reinterp_ops_raw {
+        for &(_, a, b) in &pod_reinterp_ops_sorted {
             for ty in [a, b] {
                 if let Some(idx) = graph.idx_of(ty) {
                     if !visited[idx as usize] {
@@ -5883,7 +5793,7 @@ fn solve_pod_flat_from_merged_dense(
                 }
             }
         }
-        let mut rev_edges: FastMap<u32, Vec<u32>> = FastMap::default();
+        let mut rev_edges: LookupMap<u32, Vec<u32>> = LookupMap::new();
         let mut rqueue: Vec<u32> = Vec::new();
         let mut reaches_cand: Vec<bool> = vec![false; n];
         while let Some(idx) = fstack.pop() {
@@ -5916,7 +5826,7 @@ fn solve_pod_flat_from_merged_dense(
                 .idx_of(ty)
                 .is_some_and(|idx| reaches_cand[idx as usize])
         };
-        for (k, a, b) in pod_reinterp_ops_raw {
+        for (k, a, b) in pod_reinterp_ops_sorted {
             if touches_cand(a) || touches_cand(b) {
                 relevant_reinterp.push((
                     PodReinterpKind::from_u8(k)
@@ -5963,15 +5873,15 @@ fn solve_pod_flat_from_merged_dense(
 
 fn resolve_deferred_sig_and_opaque_markers_dense(
     facts: &[&PartitionReprFacts],
-    closure_seeds: &mut FastMap<TypeId, u16>,
+    closure_seeds: &mut LookupMap<TypeId, u16>,
 ) {
-    let mut item_sigs: FastMap<Hash128, &ItemSigFact> = FastMap::default();
+    let mut item_sigs: LookupMap<Hash128, &ItemSigFact> = LookupMap::new();
     for &part in facts {
         for sig in &part.item_signatures {
             item_sigs.entry(sig.name_hash).or_insert(sig);
         }
     }
-    let seed_sig = |sig: &ItemSigFact, bits: u16, seeds: &mut FastMap<TypeId, u16>| {
+    let seed_sig = |sig: &ItemSigFact, bits: u16, seeds: &mut LookupMap<TypeId, u16>| {
         for &arg in &sig.args {
             *seeds.entry(arg).or_insert(0) |= bits;
         }
@@ -5979,8 +5889,8 @@ fn resolve_deferred_sig_and_opaque_markers_dense(
     };
     let fail_closed_marker = |fallback_types: &[TypeId],
                               fallback_helpers: &[Hash128],
-                              item_sigs: &FastMap<Hash128, &ItemSigFact>,
-                              seeds: &mut FastMap<TypeId, u16>| {
+                              item_sigs: &LookupMap<Hash128, &ItemSigFact>,
+                              seeds: &mut LookupMap<TypeId, u16>| {
         for &ty in fallback_types {
             *seeds.entry(ty).or_insert(0) |= BIT_HOST_BOUNDARY;
         }

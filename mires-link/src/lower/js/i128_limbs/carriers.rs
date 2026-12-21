@@ -31,12 +31,12 @@ impl I128LimbsExpr {
 
     #[inline]
     #[must_use]
-    pub fn from_array([l0, l1, l2, l3]: [Expr; 4]) -> Self {
+    pub fn from_names([l0, l1, l2, l3]: [impl Into<String>; 4]) -> Self {
         Self([
-            Int32Expr::from_i32(l0),
-            Int32Expr::from_i32(l1),
-            Int32Expr::from_i32(l2),
-            Int32Expr::from_i32(l3),
+            Int32Expr::ident(l0),
+            Int32Expr::ident(l1),
+            Int32Expr::ident(l2),
+            Int32Expr::ident(l3),
         ])
     }
 
@@ -126,12 +126,7 @@ impl I128LimbsExpr {
             return Self([pair.lo, pair.hi, sign.clone(), sign]);
         }
         let hi = pair.hi.materialize(cx, stmts);
-        let sign = Int32Expr::from_i32(jsast::binary(
-            JsBinOp::Shr,
-            hi.as_expr().clone(),
-            jsast::num(31.0),
-        ))
-        .materialize(cx, stmts);
+        let sign = Int32Expr::shr(hi.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
         Self([pair.lo, hi, sign.clone(), sign])
     }
 
@@ -160,12 +155,7 @@ impl I128LimbsExpr {
             return Self([lo, sign.clone(), sign.clone(), sign]);
         }
         let lo = lo.materialize(cx, stmts);
-        let sign = Int32Expr::from_i32(jsast::binary(
-            JsBinOp::Shr,
-            lo.as_expr().clone(),
-            jsast::num(31.0),
-        ))
-        .materialize(cx, stmts);
+        let sign = Int32Expr::shr(lo.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
         Self([lo, sign.clone(), sign.clone(), sign])
     }
 
@@ -185,6 +175,13 @@ impl I128LimbsExpr {
         let l2 = as_int32(jsast::binary(JsBinOp::Shr, s.clone(), jsast::bigint(64u32)));
         let l3 = as_int32(jsast::binary(JsBinOp::Shr, s, jsast::bigint(96u32)));
         Self([l0, l1, l2, l3])
+    }
+
+    /// Materializes `src` if non-trivial and unpacks it into signed-`Int32` limbs.
+    #[must_use]
+    pub fn unpack_bigint_stmts(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, src: BigIntExpr) -> Self {
+        let trivial = src.materialize(cx, stmts);
+        Self::unpack_bigint(trivial)
     }
 
     /// Packs normalized signed-`Int32` limbs `[l0, l1, l2, l3]` into a canonical 128-bit `BigInt`,
@@ -240,37 +237,12 @@ impl I128LimbsExpr {
     }
 }
 
-pub fn literal_limbs(raw: u128) -> [Expr; 4] {
-    I128LimbsExpr::literal(raw).into_array()
-}
-
-pub fn materialize_limbs(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, limbs: [Expr; 4]) -> [Expr; 4] {
-    I128LimbsExpr::from_array(limbs)
-        .materialize(cx, stmts)
-        .into_array()
-}
-
-pub fn pack_bigint(signed: bool, limbs: [Expr; 4]) -> Expr {
-    I128LimbsExpr::from_array(limbs)
-        .into_bigint(signed)
-        .into_expr()
-}
-
-pub fn unpack_bigint_exprs(src: Expr) -> [Expr; 4] {
-    I128LimbsExpr::unpack_bigint(BigIntExpr::from_bigint(src)).into_array()
-}
-
-pub fn unpack_bigint_stmts(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, src: Expr) -> [Expr; 4] {
-    let trivial = BigIntExpr::from_bigint(src).materialize(cx, stmts);
-    I128LimbsExpr::unpack_bigint(trivial).into_array()
-}
-
 /// Assigns 4 limbs into `dst` without clobbering any lane still read by another lane's RHS.
 ///
 /// Uses Kahn topological ordering for pure expressions (zero temps on DAG updates such as shifts,
 /// additions, and straight copies, minimal temps on swap/rotation cycles), and preserves strict
 /// left-to-right side-effect evaluation order whenever any RHS contains a call.
-pub fn emit_assign_limbs_typed(
+pub fn emit_assign_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     dst: [&str; 4],
@@ -349,15 +321,6 @@ pub fn emit_assign_limbs_typed(
     }
 }
 
-pub fn emit_assign_limbs(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    dst: [&str; 4],
-    limbs: [Expr; 4],
-) {
-    emit_assign_limbs_typed(cx, stmts, dst, I128LimbsExpr::from_array(limbs));
-}
-
 pub(super) fn discard_effect(stmts: &mut Vec<Stmt>, expr: Expr) {
     if !jsast::is_droppable(&expr) {
         stmts.push(Stmt::ExprStmt(expr));
@@ -371,13 +334,5 @@ pub(super) fn discard_i32_effect(stmts: &mut Vec<Stmt>, expr: Int32Expr) {
 pub(super) fn discard_limbs_effects(stmts: &mut Vec<Stmt>, limbs: I128LimbsExpr) {
     for lane in limbs.0 {
         discard_i32_effect(stmts, lane);
-    }
-}
-
-pub(super) fn keep_effect_i32(dropped: Expr, val: Int32Expr) -> Int32Expr {
-    if jsast::is_droppable(&dropped) {
-        val
-    } else {
-        Int32Expr::from_i32(jsast::seq(vec![dropped, val.into_expr()]))
     }
 }

@@ -1,282 +1,18 @@
 //! The linker-owned deployment graph. Paths are relative to the manifest, and SHA-256
 //! checksums bind packaging to the exact programs, maps, and declarations the linker emitted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 pub use mires_config::{
-    SafeRelPath as ArtifactPath, SafeRelPathError as ArtifactPathError, Sha256Hex, Sha256HexError,
+    Artifact, ArtifactKind, ArtifactManifest, Entry, EntryKind, ReactArtifactReport,
+    ReactComponentReport, ReactComponentRole, ReactPlugin, ReactPluginUsage, ReactRenderer,
+    ReactRendererReason, RuntimeRequirement, SafeRelPath as ArtifactPath,
+    SafeRelPathError as ArtifactPathError, Sha256Hex, Sha256HexError, ARTIFACT_SCHEMA,
+    REACT_REPORT_SCHEMA,
 };
-pub use mires_object::artifact::{EntryKind, ARTIFACT_SCHEMA};
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactManifest {
-    pub schema: u32,
-    pub object_format: u16,
-    pub jir_schema: u16,
-    pub semantic_policy: String,
-    pub syntax_ceiling: String,
-    pub entries: BTreeMap<String, Entry>,
-    pub artifacts: BTreeMap<String, Artifact>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub react: Option<ReactArtifactReport>,
-}
-
-pub const REACT_REPORT_SCHEMA: u32 = 1;
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReactArtifactReport {
-    pub schema: u32,
-    pub browser_dom_only: bool,
-    pub templates_synthesized: u32,
-    pub custom_hooks_memoized: u32,
-    pub callbacks_stabilized: u32,
-    pub zero_copy_slots: u32,
-    pub scalar_states_unboxed: u32,
-    pub plugins: ReactPluginUsage,
-    pub components: Vec<ReactComponentReport>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReactPluginUsage {
-    pub ctx: bool,
-    pub portal: bool,
-    pub extra_hooks: bool,
-    pub child: bool,
-    pub svg: bool,
-    pub style: bool,
-    pub bool_attr: bool,
-    pub templates: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReactComponentRole {
-    ExportedRoot,
-    InternalChild,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReactRenderer {
-    DirectDom,
-    HybridDom,
-    ReactVdom,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReactRendererReason {
-    ForcedReactAttr,
-    UnsupportedHook,
-    ErrorOrSuspense,
-    UnsafeForeignComponent,
-    ReturnsForeignComponent,
-    WritesForeignToProps,
-    UnprovidedContext,
-    NoHostElements,
-    SmallForeignIsland,
-    ContainsForeignComponent,
-    NotReachedByDomIsland,
-    HookRewriteRolledBack,
-    MissingAnalysisFacts,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReactComponentReport {
-    pub name: String,
-    pub role: ReactComponentRole,
-    pub renderer: ReactRenderer,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<ReactRendererReason>,
-    pub memo_scopes: u32,
-    pub keyed_lists: u32,
-    pub templates: u32,
-    pub callbacks_stabilized: u32,
-    pub direct_hooks: bool,
-}
-
-impl ReactComponentRole {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ExportedRoot => "exported-root",
-            Self::InternalChild => "internal-child",
-        }
-    }
-}
-
-impl ReactRenderer {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DirectDom => "direct-dom",
-            Self::HybridDom => "hybrid-dom",
-            Self::ReactVdom => "react-vdom",
-        }
-    }
-}
-
-impl ReactRendererReason {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ForcedReactAttr => "forced-react-attr",
-            Self::UnsupportedHook => "unsupported-hook",
-            Self::ErrorOrSuspense => "error-or-suspense",
-            Self::UnsafeForeignComponent => "unsafe-foreign-component",
-            Self::ReturnsForeignComponent => "returns-foreign-component",
-            Self::WritesForeignToProps => "writes-foreign-to-props",
-            Self::UnprovidedContext => "unprovided-context",
-            Self::NoHostElements => "no-host-elements",
-            Self::SmallForeignIsland => "small-foreign-island",
-            Self::ContainsForeignComponent => "contains-foreign-component",
-            Self::NotReachedByDomIsland => "not-reached-by-dom-island",
-            Self::HookRewriteRolledBack => "hook-rewrite-rolled-back",
-            Self::MissingAnalysisFacts => "missing-analysis-facts",
-        }
-    }
-}
-
-impl ReactArtifactReport {
-    #[must_use]
-    pub fn to_json_string(&self) -> Option<String> {
-        serde_json::to_string(self).ok()
-    }
-
-    #[must_use]
-    pub fn to_json_pretty(&self) -> Option<String> {
-        serde_json::to_string_pretty(self).ok()
-    }
-
-    #[must_use]
-    pub fn format_table(&self) -> String {
-        use std::fmt::Write as _;
-
-        let mut out = String::new();
-        let active_plugins: Vec<&'static str> = [
-            (self.plugins.ctx, "ctx"),
-            (self.plugins.portal, "portal"),
-            (self.plugins.extra_hooks, "extra-hooks"),
-            (self.plugins.child, "child"),
-            (self.plugins.svg, "svg"),
-            (self.plugins.style, "style"),
-            (self.plugins.bool_attr, "bool-attr"),
-            (self.plugins.templates, "templates"),
-        ]
-        .into_iter()
-        .filter_map(|(enabled, name)| enabled.then_some(name))
-        .collect();
-        let plugins_str = if active_plugins.is_empty() {
-            "none".to_owned()
-        } else {
-            active_plugins.join(", ")
-        };
-        let _ = writeln!(
-            out,
-            "React optimization report (browser_dom_only={}, templates={}, custom_hooks={}, callbacks={}, zero_copy={}, scalar_unboxed={}, plugins=[{}]):",
-            self.browser_dom_only,
-            self.templates_synthesized,
-            self.custom_hooks_memoized,
-            self.callbacks_stabilized,
-            self.zero_copy_slots,
-            self.scalar_states_unboxed,
-            plugins_str,
-        );
-        if self.components.is_empty() {
-            out.push_str("  (no React components discovered)\n");
-            return out;
-        }
-        let name_width = self
-            .components
-            .iter()
-            .map(|c| c.name.len())
-            .max()
-            .unwrap_or(9)
-            .max(9);
-        let _ = writeln!(
-            out,
-            "  {:<name_width$}  {:<14}  {:<10}  {:>6}  {:>5}  {:>4}  {:>4}  {:>6}  reason",
-            "component", "role", "renderer", "scopes", "keyed", "tpls", "cbs", "direct"
-        );
-        for c in &self.components {
-            let reason = c.reason.map_or("-", ReactRendererReason::as_str);
-            let direct = if c.direct_hooks { "yes" } else { "no" };
-            let _ = writeln!(
-                out,
-                "  {:<name_width$}  {:<14}  {:<10}  {:>6}  {:>5}  {:>4}  {:>4}  {:>6}  {reason}",
-                c.name,
-                c.role.as_str(),
-                c.renderer.as_str(),
-                c.memo_scopes,
-                c.keyed_lists,
-                c.templates,
-                c.callbacks_stabilized,
-                direct,
-            );
-        }
-        out
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    pub kind: EntryKind,
-    pub program: String,
-    /// Exported root name to stable Rust item identity (or `export:<name>` for legacy objects).
-    pub roots: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ArtifactKind {
-    Program,
-    SourceMap,
-    Declarations,
-    Runtime,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Artifact {
-    pub kind: ArtifactKind,
-    pub bytes: u64,
-    pub sha256: Sha256Hex,
-    /// Compiler-generated imports. A local artifact path binds a cross-chunk edge; `None`
-    /// declares an external module which the final packager must resolve and attest.
-    pub imports: BTreeMap<String, Option<String>>,
-    pub source_map: Option<String>,
-    pub declarations: Option<String>,
-    pub items: BTreeSet<String>,
-    pub exports: BTreeSet<String>,
-    pub runtime: Option<RuntimeRequirement>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuntimeRequirement {
-    /// `None` for script output, whose runtime is supplied in the same realm by its loader.
-    pub module: Option<String>,
-    /// The canonical runtime source used by the compiler's helper-closure analysis.
-    /// This is not the hash of an application's external runtime provider module.
-    pub source_sha256: String,
-    pub direct: BTreeSet<String>,
-    pub closure: BTreeSet<String>,
-    /// Host members supplied by the application, outside the canonical runtime.
-    pub external: BTreeSet<String>,
-    /// Filled by packaging after binding canonical helpers to verified provider bytes.
-    /// Script loaders still have to supply any `external` members.
-    pub artifact: Option<String>,
-}
 
 /// Computes the canonical lowercase hexadecimal SHA-256 digest of `bytes`.
 #[must_use]
@@ -290,23 +26,6 @@ pub fn manifest_path(program: &Path) -> PathBuf {
     let mut path = program.as_os_str().to_os_string();
     path.push(".artifacts.json");
     PathBuf::from(path)
-}
-
-impl Artifact {
-    #[must_use]
-    pub fn new(kind: ArtifactKind, bytes: &[u8]) -> Self {
-        Self {
-            kind,
-            bytes: bytes.len() as u64,
-            sha256: Sha256Hex::digest(bytes),
-            imports: BTreeMap::new(),
-            source_map: None,
-            declarations: None,
-            items: BTreeSet::new(),
-            exports: BTreeSet::new(),
-            runtime: None,
-        }
-    }
 }
 
 /// Proof-carrying wrapper around an [`ArtifactManifest`] that has passed structural, schema,
@@ -474,48 +193,6 @@ impl VerifiedManifest {
     #[must_use]
     pub fn into_inner(self) -> ArtifactManifest {
         self.manifest.into_inner()
-    }
-}
-
-impl ArtifactManifest {
-    pub fn read(path: &Path) -> io::Result<Self> {
-        ValidatedManifest::read(path).map(ValidatedManifest::into_inner)
-    }
-
-    pub fn write(&self, path: &Path) -> io::Result<()> {
-        validate_manifest_ref(self)?;
-        write_validated_manifest(self, path)
-    }
-
-    /// Validates this manifest and wraps it in a proof-carrying [`ValidatedManifest`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::InvalidData`] if validation fails.
-    pub fn into_validated(self) -> io::Result<ValidatedManifest> {
-        ValidatedManifest::validate(self)
-    }
-
-    /// Checks schema and graph structure without requiring external modules to be installed.
-    pub fn validate(&self) -> io::Result<()> {
-        validate_manifest_ref(self)
-    }
-
-    /// Revalidates compiler-owned bytes before packaging. This does not attest external
-    /// imports, bundled output, or browser behavior; those remain packaging obligations.
-    pub fn verify(&self, directory: &Path) -> io::Result<()> {
-        validate_manifest_ref(self)?;
-        verify_validated_manifest(self, directory).map(|_| ())
-    }
-
-    /// Unique compiler-owned resources reachable from an entry, including debug/declaration
-    /// edges. A transfer policy may omit these metadata resources when they are not deployed.
-    pub fn reachable(&self, entry: &str) -> io::Result<BTreeSet<String>> {
-        validate_manifest_ref(self)?;
-        Ok(reachable_validated_paths(self, entry)?
-            .into_iter()
-            .map(ArtifactPath::into_string)
-            .collect())
     }
 }
 
@@ -694,6 +371,7 @@ fn reachable_validated_paths(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -903,7 +581,28 @@ mod tests {
         let encoded = serde_json::to_string(validated.manifest()).expect("encode react");
         let decoded: ArtifactManifest = serde_json::from_str(&encoded).expect("decode react");
         assert_eq!(decoded.react, with_react.react);
-        let table = decoded.react.as_ref().unwrap().format_table();
+        let react_report = decoded.react.as_ref().unwrap();
+        assert_eq!(
+            react_report.to_json_string().unwrap(),
+            serde_json::to_string(react_report).unwrap()
+        );
+        assert_eq!(
+            react_report.to_json_pretty().unwrap(),
+            serde_json::to_string_pretty(react_report).unwrap()
+        );
+        let empty_report = ReactArtifactReport {
+            schema: REACT_REPORT_SCHEMA,
+            ..ReactArtifactReport::default()
+        };
+        assert_eq!(
+            empty_report.to_json_string().unwrap(),
+            serde_json::to_string(&empty_report).unwrap()
+        );
+        assert_eq!(
+            empty_report.to_json_pretty().unwrap(),
+            serde_json::to_string_pretty(&empty_report).unwrap()
+        );
+        let table = react_report.format_table();
         assert!(table.contains("App") && table.contains("direct-dom"));
         assert!(table.contains("InteropPanel") && table.contains("forced-react-attr"));
 

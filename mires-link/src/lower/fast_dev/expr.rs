@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 
 use crate::lower::js::value::{self, TAG};
+use crate::ptr::PtrProp;
+use crate::rt_helper::ShimHelper;
 use mires_object::jir::semantic::{
     AggregateKind, BinaryOp, BorrowKind, CastKind, ConstTree, Constant, GlobalReference, LocalId,
     Operand, OperandKind, Place, Projection, Rvalue, Statement, StatementKind, UnaryOp,
@@ -13,8 +15,8 @@ use mires_object::jir::types::{
 };
 
 use super::{
-    format_int_lit, format_u64_bigint_lit, write_f64_literal, write_prop_access, write_prop_key,
-    write_quoted_bstr, write_quoted_host_str, Emitter,
+    format_fat_slice, format_int_lit, format_slot, write_f64_literal, write_prop_access,
+    write_prop_key, write_quoted_bstr, write_quoted_host_str, Emitter, PtrMember, PtrSlotElem,
 };
 
 /// A lowered JavaScript storage location produced by walking a JIR-S [`Place`].
@@ -52,7 +54,7 @@ pub(super) enum JsPlace {
 }
 
 pub(super) fn fresh_container_expr(em: &mut Emitter<'_>, ty: TypeId) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     let peeled = table.peeled(ty);
     match table.get(peeled)?.kind {
         TypeKind::Adt {
@@ -116,12 +118,14 @@ fn read_local_expr(em: &Emitter<'_>, local: LocalId) -> String {
     }
 }
 
+type ParentSlot = (String, FieldKey, u64);
+
 /// Extra place metadata needed solely by `emit_raw_ptr_place` to match `place.rs::raw_view`.
 enum PlaceRawMeta {
     Plain,
     ObjectValue,
     Field {
-        parent_slot: Option<(String, FieldKey, u64)>,
+        parent_slot: Option<ParentSlot>,
         owned_slot: bool,
         field_offset: u64,
         parent_size: u64,
@@ -134,14 +138,32 @@ pub(super) fn walk_place(em: &mut Emitter<'_>, indent: &str, place: &Place) -> O
     walk_place_meta(em, indent, place).map(|(p, _)| p)
 }
 
+fn step_field_base(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    cur: JsPlace,
+    was_downcast: bool,
+    key: FieldKey,
+    offset: u64,
+) -> Option<(Option<ParentSlot>, String)> {
+    match cur {
+        JsPlace::Slot(ptr) | JsPlace::IndirectSlot(ptr) if !was_downcast && offset > 0 => {
+            let p = materialize_if_needed(em, indent, ptr);
+            let elem = PtrSlotElem(&p).to_string();
+            Some((Some((p, key, offset)), elem))
+        }
+        other => Some((None, read_js_place(em, indent, &other)?)),
+    }
+}
+
 fn walk_place_meta(
     em: &mut Emitter<'_>,
     indent: &str,
     place: &Place,
 ) -> Option<(JsPlace, PlaceRawMeta)> {
-    let table = em.input.table;
-    let interns = em.input.interns;
-    let decl = em.input.body.locals.get(place.local)?;
+    let table = em.input().table;
+    let interns = em.input().interns;
+    let decl = em.input().body.locals.get(place.local)?;
     let mut cur_ty = decl.ty;
     let mut cur_variant: Option<u32> = None;
     let (mut cur, mut meta) = if table.is_zst(cur_ty) {
@@ -184,7 +206,7 @@ fn walk_place_meta(
                 if table.is_zst(pointee) {
                     cur = JsPlace::Unit;
                 } else if value::is_str(table, pointee) {
-                    if super::is_fat_str_ptr(table, em.input.fat_str, ptr_ty) {
+                    if super::is_fat_str_ptr(table, em.input().fat_str, ptr_ty) {
                         cur = JsPlace::FatStr {
                             ptr: ptr_expr,
                             mutable: value::is_mutable_ptr(table, ptr_ty),
@@ -243,18 +265,8 @@ fn walk_place_meta(
                     }
                     FieldKey::Name(id) => {
                         let key = interns.str(id)?.to_owned();
-                        let (parent_slot, base) = match cur {
-                            JsPlace::Slot(ptr) | JsPlace::IndirectSlot(ptr)
-                                if !was_downcast && fd.offset > 0 =>
-                            {
-                                let p = materialize_if_needed(em, indent, ptr);
-                                (
-                                    Some((p.clone(), fd.key, fd.offset)),
-                                    format!("{p}.$b[{p}.$o]"),
-                                )
-                            }
-                            other => (None, read_js_place(em, indent, &other)?),
-                        };
+                        let (parent_slot, base) =
+                            step_field_base(em, indent, cur, was_downcast, fd.key, fd.offset)?;
                         cur = JsPlace::Prop { base, key };
                         meta = PlaceRawMeta::Field {
                             parent_slot,
@@ -264,18 +276,8 @@ fn walk_place_meta(
                         };
                     }
                     FieldKey::Index(i) => {
-                        let (parent_slot, base) = match cur {
-                            JsPlace::Slot(ptr) | JsPlace::IndirectSlot(ptr)
-                                if !was_downcast && fd.offset > 0 =>
-                            {
-                                let p = materialize_if_needed(em, indent, ptr);
-                                (
-                                    Some((p.clone(), fd.key, fd.offset)),
-                                    format!("{p}.$b[{p}.$o]"),
-                                )
-                            }
-                            other => (None, read_js_place(em, indent, &other)?),
-                        };
+                        let (parent_slot, base) =
+                            step_field_base(em, indent, cur, was_downcast, fd.key, fd.offset)?;
                         cur = JsPlace::Index {
                             base,
                             idx: i.to_string(),
@@ -324,15 +326,17 @@ fn walk_place_meta(
                 match cur {
                     JsPlace::FatSlice { ptr, .. } => {
                         let s = materialize_if_needed(em, indent, ptr);
+                        let s_off = PtrMember(&s, PtrProp::Off);
+                        let s_len = PtrMember(&s, PtrProp::Len);
                         let off = if from_end {
-                            format!("{s}.$o + ({s}.$l - {offset})")
+                            format!("{s_off} + ({s_len} - {offset})")
                         } else if offset == 0 {
-                            format!("{s}.$o")
+                            s_off.to_string()
                         } else {
-                            format!("{s}.$o + {offset}")
+                            format!("{s_off} + {offset}")
                         };
                         cur = JsPlace::Index {
-                            base: format!("{s}.$b"),
+                            base: PtrMember(&s, PtrProp::Buf).to_string(),
                             idx: off,
                         };
                     }
@@ -353,22 +357,24 @@ fn walk_place_meta(
                     return None;
                 };
                 let s = materialize_if_needed(em, indent, ptr);
+                let s_off = PtrMember(&s, PtrProp::Off);
+                let s_len = PtrMember(&s, PtrProp::Len);
                 let new_off = if from == 0 {
-                    format!("{s}.$o")
+                    s_off.to_string()
                 } else {
-                    format!("{s}.$o + {from}")
+                    format!("{s_off} + {from}")
                 };
                 let new_len = if from_end {
                     let sub = from.checked_add(to)?;
                     if sub == 0 {
-                        format!("{s}.$l")
+                        s_len.to_string()
                     } else {
-                        format!("{s}.$l - {sub}")
+                        format!("{s_len} - {sub}")
                     }
                 } else {
                     to.checked_sub(from)?.to_string()
                 };
-                let sub_expr = format!("{{ $b: {s}.$b, $o: {new_off}, $l: {new_len} }}");
+                let sub_expr = format_fat_slice(PtrMember(&s, PtrProp::Buf), new_off, new_len);
                 cur = JsPlace::FatSlice {
                     ptr: sub_expr,
                     elem_ty,
@@ -393,9 +399,9 @@ fn step_index(
     match base_place {
         JsPlace::FatSlice { ptr, .. } => {
             let s = materialize_if_needed(em, indent, ptr);
-            let off = format!("{s}.$o + {idx_expr}");
+            let off = format!("{} + {idx_expr}", PtrMember(&s, PtrProp::Off));
             Some(JsPlace::Index {
-                base: format!("{s}.$b"),
+                base: PtrMember(&s, PtrProp::Buf).to_string(),
                 idx: off,
             })
         }
@@ -422,14 +428,14 @@ pub(super) fn read_js_place(em: &mut Emitter<'_>, indent: &str, place: &JsPlace)
         JsPlace::Index { base, idx } => format!("{base}[{idx}]"),
         JsPlace::Slot(ptr) | JsPlace::IndirectSlot(ptr) => {
             let p = materialize_if_needed(em, indent, ptr.clone());
-            format!("{p}.$b[{p}.$o]")
+            PtrSlotElem(&p).to_string()
         }
         JsPlace::ByteSlot { ptr, signed } => {
-            em.record_rt();
+            let read_byte = em.rt(ShimHelper::ReadByte);
             if *signed {
-                format!("__rt.read_byte({ptr}, true)")
+                format!("{read_byte}({ptr}, true)")
             } else {
-                format!("__rt.read_byte({ptr})")
+                format!("{read_byte}({ptr})")
             }
         }
         JsPlace::IndirectDeref(ptr)
@@ -448,7 +454,7 @@ pub(super) fn emit_write_place(
     place: &Place,
     rhs: String,
 ) -> Option<()> {
-    let table = em.input.table;
+    let table = em.input().table;
     if table.is_zst(place.ty) {
         if !is_pure_zst_rhs(&rhs) {
             let _ = writeln!(em.out, "{indent}{rhs};");
@@ -486,21 +492,26 @@ pub(super) fn emit_write_js_place(
         }
         JsPlace::Slot(ptr) => {
             let p = materialize_if_needed(em, indent, ptr.clone());
-            let _ = writeln!(em.out, "{indent}{p}.$b[{p}.$o] = {rhs};");
+            let _ = writeln!(em.out, "{indent}{} = {rhs};", PtrSlotElem(&p));
         }
         JsPlace::IndirectSlot(ptr) => {
             let p = materialize_if_needed(em, indent, ptr.clone());
-            em.record_rt();
-            let _ = writeln!(em.out, "{indent}__rt._put({p}.$b, {p}.$o, {rhs});");
+            let put = em.rt(ShimHelper::Put);
+            let _ = writeln!(
+                em.out,
+                "{indent}{put}({}, {}, {rhs});",
+                PtrMember(&p, PtrProp::Buf),
+                PtrMember(&p, PtrProp::Off)
+            );
         }
         JsPlace::ByteSlot { ptr, .. } => {
-            em.record_rt();
-            let _ = writeln!(em.out, "{indent}__rt.write_byte({ptr}, {rhs});");
+            let write_byte = em.rt(ShimHelper::WriteByte);
+            let _ = writeln!(em.out, "{indent}{write_byte}({ptr}, {rhs});");
         }
         JsPlace::IndirectDeref(ptr) => {
             // Preserve JS object identity through `&mut T` writes in `dev`.
-            em.record_rt();
-            let _ = writeln!(em.out, "{indent}__rt.overwrite({ptr}, {rhs});");
+            let overwrite = em.rt(ShimHelper::Overwrite);
+            let _ = writeln!(em.out, "{indent}{overwrite}({ptr}, {rhs});");
         }
         JsPlace::Unit => {
             if !is_pure_zst_rhs(&rhs) {
@@ -522,7 +533,7 @@ pub(super) fn emit_borrow_place(
     place: &Place,
     mutable: bool,
 ) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     if table.is_zst(place.ty) {
         return Some("undefined".to_owned());
     }
@@ -534,15 +545,14 @@ pub(super) fn emit_borrow_place(
             mutable: src_mut,
         } => {
             if mutable {
-                em.record_rt();
                 if src_mut {
-                    Some(format!("__rt.byte_slice_ref({ptr})"))
+                    Some(em.rt_call(ShimHelper::ByteSliceRef, &ptr))
                 } else {
-                    Some(format!("__rt.byte_slice_ref(__rt.detach_str_memo({ptr}))"))
+                    let detached = em.rt_call(ShimHelper::DetachStrMemo, &ptr);
+                    Some(em.rt_call(ShimHelper::ByteSliceRef, detached))
                 }
-            } else if em.input.fat_str {
-                em.record_rt();
-                Some(format!("__rt.byte_slice_ref({ptr})"))
+            } else if em.input().fat_str {
+                Some(em.rt_call(ShimHelper::ByteSliceRef, &ptr))
             } else {
                 None
             }
@@ -556,11 +566,11 @@ pub(super) fn emit_borrow_place(
                 signed,
             }) = table.get(table.peeled(elem_ty)).map(|d| &d.kind)
             {
-                em.record_rt();
+                let byte_slice_ref = em.rt(ShimHelper::ByteSliceRef);
                 if *signed {
-                    return Some(format!("__rt.byte_slice_ref({ptr}, true)"));
+                    return Some(format!("{byte_slice_ref}({ptr}, true)"));
                 }
-                return Some(format!("__rt.byte_slice_ref({ptr})"));
+                return Some(format!("{byte_slice_ref}({ptr})"));
             }
             Some(ptr)
         }
@@ -577,26 +587,26 @@ pub(super) fn emit_borrow_place(
                     if field_offset > 0 || parent_slot.is_some() {
                         match other {
                             JsPlace::Prop { base, key } => {
-                                em.record_rt();
+                                let track_field = em.rt(ShimHelper::TrackField);
                                 let mut key_expr = String::new();
                                 write_quoted_host_str(&mut key_expr, &key);
                                 return Some(match parent_slot {
                                     Some((ps, _, _)) => format!(
-                                        "__rt._track_field({base}, {key_expr}, {field_offset}, {parent_size}, {ps})"
+                                        "{track_field}({base}, {key_expr}, {field_offset}, {parent_size}, {ps})"
                                     ),
                                     None => format!(
-                                        "__rt._track_field({base}, {key_expr}, {field_offset}, {parent_size})"
+                                        "{track_field}({base}, {key_expr}, {field_offset}, {parent_size})"
                                     ),
                                 });
                             }
                             JsPlace::Index { base, idx } => {
-                                em.record_rt();
+                                let track_field = em.rt(ShimHelper::TrackField);
                                 return Some(match parent_slot {
                                     Some((ps, _, _)) => format!(
-                                        "__rt._track_field({base}, {idx}, {field_offset}, {parent_size}, {ps})"
+                                        "{track_field}({base}, {idx}, {field_offset}, {parent_size}, {ps})"
                                     ),
                                     None => format!(
-                                        "__rt._track_field({base}, {idx}, {field_offset}, {parent_size})"
+                                        "{track_field}({base}, {idx}, {field_offset}, {parent_size})"
                                     ),
                                 });
                             }
@@ -608,13 +618,12 @@ pub(super) fn emit_borrow_place(
             }
             // Direct (non-indirect) place -> Slot `{ $b, $o }`.
             match other {
-                JsPlace::BoxedLocal(name) => Some(format!("{{ $b: {name}, $o: 0 }}")),
+                JsPlace::BoxedLocal(name) => Some(format_slot(name, 0)),
                 JsPlace::Prop { base, key } => {
-                    let mut out = String::with_capacity(base.len() + key.len() + 44);
-                    out.push_str("{ $b: ");
-                    out.push_str(&base);
-                    out.push_str(", $o: ");
-                    write_quoted_host_str(&mut out, &key);
+                    let mut key_expr = String::new();
+                    write_quoted_host_str(&mut key_expr, &key);
+                    let mut out =
+                        format!("{{ {}: {base}, {}: {key_expr}", PtrProp::Buf, PtrProp::Off);
                     if let PlaceRawMeta::Field {
                         field_offset,
                         parent_size,
@@ -622,14 +631,18 @@ pub(super) fn emit_borrow_place(
                     } = meta
                     {
                         if field_offset > 0 {
-                            use std::fmt::Write as _;
-                            let _ = write!(out, ", $bo: {field_offset}, $ps: {parent_size}");
+                            let _ = write!(
+                                out,
+                                ", {}: {field_offset}, {}: {parent_size}",
+                                PtrProp::ByteOff,
+                                PtrProp::PrefixStride
+                            );
                         }
                     }
                     out.push_str(" }");
                     Some(out)
                 }
-                JsPlace::Index { base, idx } => Some(format!("{{ $b: {base}, $o: {idx} }}")),
+                JsPlace::Index { base, idx } => Some(format_slot(base, idx)),
                 JsPlace::Slot(ptr) | JsPlace::ByteSlot { ptr, .. } => Some(ptr),
                 JsPlace::Local(_) | JsPlace::IndirectDeref(_) | JsPlace::IndirectSlot(_) => None,
                 JsPlace::FatSlice { .. }
@@ -650,7 +663,7 @@ pub(super) fn emit_raw_ptr_place(
     place: &Place,
     mutable: bool,
 ) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     if table.is_zst(place.ty) {
         return Some("undefined".to_owned());
     }
@@ -660,16 +673,14 @@ pub(super) fn emit_raw_ptr_place(
             if mutable {
                 return None;
             }
-            em.record_rt();
-            Some(format!("__rt.bstr_bytes({expr})"))
+            Some(em.rt_call(ShimHelper::BstrBytes, &expr))
         }
         JsPlace::FatStr {
             ptr,
             mutable: src_mut,
         } => {
             if mutable && !src_mut {
-                em.record_rt();
-                Some(format!("__rt.detach_str_memo({ptr})"))
+                Some(em.rt_call(ShimHelper::DetachStrMemo, &ptr))
             } else {
                 Some(ptr)
             }
@@ -680,7 +691,7 @@ pub(super) fn emit_raw_ptr_place(
         | JsPlace::ByteSlot { ptr, .. }
         | JsPlace::IndirectSlot(ptr) => Some(ptr),
         JsPlace::Unit => Some("undefined".to_owned()),
-        JsPlace::BoxedLocal(name) => Some(format!("{{ $b: {name}, $o: 0 }}")),
+        JsPlace::BoxedLocal(name) => Some(format_slot(name, 0)),
         other => {
             if !value::is_slot_pointee(table, place.ty) {
                 return read_js_place(em, indent, &other);
@@ -688,18 +699,16 @@ pub(super) fn emit_raw_ptr_place(
             match meta {
                 PlaceRawMeta::ObjectValue => {
                     let val = read_js_place(em, indent, &other)?;
-                    em.record_rt();
-                    Some(format!("__rt.box({val})"))
+                    Some(em.rt_call(ShimHelper::Box, &val))
                 }
                 PlaceRawMeta::Field {
                     parent_slot: Some((ps, key, offset)),
                     ..
                 } => {
-                    em.record_rt();
                     let key_expr = match key {
                         FieldKey::Name(id) => {
                             let mut s = String::new();
-                            write_quoted_host_str(&mut s, em.input.interns.str(id)?);
+                            write_quoted_host_str(&mut s, em.input().interns.str(id)?);
                             s
                         }
                         FieldKey::Index(i) => i.to_string(),
@@ -712,9 +721,8 @@ pub(super) fn emit_raw_ptr_place(
                     } else {
                         0
                     };
-                    Some(format!(
-                        "__rt.field_ptr({ps}, {key_expr}, {mode}, {offset})"
-                    ))
+                    let field_ptr = em.rt(ShimHelper::FieldPtr);
+                    Some(format!("{field_ptr}({ps}, {key_expr}, {mode}, {offset})"))
                 }
                 PlaceRawMeta::Field {
                     owned_slot: true,
@@ -723,15 +731,21 @@ pub(super) fn emit_raw_ptr_place(
                     ..
                 } if table.is_indirect(place.ty) => match other {
                     JsPlace::Prop { base, key } => {
-                        let mut out = String::with_capacity(base.len() + key.len() + 48);
-                        out.push_str("{ $b: ");
-                        out.push_str(&base);
-                        out.push_str(", $o: ");
-                        write_quoted_host_str(&mut out, &key);
-                        out.push_str(", $f: 1");
+                        let mut key_expr = String::new();
+                        write_quoted_host_str(&mut key_expr, &key);
+                        let mut out = format!(
+                            "{{ {}: {base}, {}: {key_expr}, {}: 1",
+                            PtrProp::Buf,
+                            PtrProp::Off,
+                            PtrProp::FieldOwned
+                        );
                         if field_offset > 0 {
-                            use std::fmt::Write as _;
-                            let _ = write!(out, ", $bo: {field_offset}, $ps: {parent_size}");
+                            let _ = write!(
+                                out,
+                                ", {}: {field_offset}, {}: {parent_size}",
+                                PtrProp::ByteOff,
+                                PtrProp::PrefixStride
+                            );
                         }
                         out.push_str(" }");
                         Some(out)
@@ -739,30 +753,35 @@ pub(super) fn emit_raw_ptr_place(
                     JsPlace::Index { base, idx } => {
                         if field_offset > 0 {
                             Some(format!(
-                                "{{ $b: {base}, $o: {idx}, $f: 1, $bo: {field_offset}, $ps: {parent_size} }}"
+                                "{{ {}: {base}, {}: {idx}, {}: 1, {}: {field_offset}, {}: {parent_size} }}",
+                                PtrProp::Buf,
+                                PtrProp::Off,
+                                PtrProp::FieldOwned,
+                                PtrProp::ByteOff,
+                                PtrProp::PrefixStride
                             ))
                         } else {
-                            Some(format!("{{ $b: {base}, $o: {idx}, $f: 1 }}"))
+                            Some(format!(
+                                "{{ {}: {base}, {}: {idx}, {}: 1 }}",
+                                PtrProp::Buf,
+                                PtrProp::Off,
+                                PtrProp::FieldOwned
+                            ))
                         }
                     }
                     _ => None,
                 },
                 _ => match other {
                     JsPlace::Prop { base, key } => {
-                        let mut out = String::with_capacity(base.len() + key.len() + 20);
-                        out.push_str("{ $b: ");
-                        out.push_str(&base);
-                        out.push_str(", $o: ");
-                        write_quoted_host_str(&mut out, &key);
-                        out.push_str(" }");
-                        Some(out)
+                        let mut key_expr = String::new();
+                        write_quoted_host_str(&mut key_expr, &key);
+                        Some(format_slot(base, key_expr))
                     }
-                    JsPlace::Index { base, idx } => Some(format!("{{ $b: {base}, $o: {idx} }}")),
+                    JsPlace::Index { base, idx } => Some(format_slot(base, idx)),
                     JsPlace::Local(name) | JsPlace::IndirectDeref(name)
                         if table.is_indirect(place.ty) =>
                     {
-                        em.record_rt();
-                        Some(format!("__rt.box({name})"))
+                        Some(em.rt_call(ShimHelper::Box, &name))
                     }
                     _ => None,
                 },
@@ -773,7 +792,7 @@ pub(super) fn emit_raw_ptr_place(
 
 /// Evaluates an [`Operand`] to a JavaScript expression.
 pub(super) fn emit_operand(em: &mut Emitter<'_>, indent: &str, op: &Operand) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     match &op.kind {
         OperandKind::Copy(place) => {
             if table.is_zst(op.ty) {
@@ -810,8 +829,8 @@ fn emit_clone_expr(
     if depth > super::MAX_CLONE_DEPTH {
         return None;
     }
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
     if !table.needs_clone(ty) {
         return Some(val);
     }
@@ -999,11 +1018,11 @@ pub(super) fn emit_constant(
 }
 
 pub(super) fn emit_string_literal(em: &mut Emitter<'_>, text: &str) -> String {
-    if em.input.fat_str {
-        em.record_rt();
+    if em.input().fat_str {
+        let bstr_bytes = em.rt(ShimHelper::BstrBytes);
         let encoded = crate::lower::bstr::byte_string(text);
         let mut out = String::with_capacity(encoded.len() + 18);
-        out.push_str("__rt.bstr_bytes(");
+        let _ = write!(out, "{bstr_bytes}(");
         write_quoted_bstr(&mut out, &encoded);
         out.push(')');
         return out;
@@ -1023,8 +1042,8 @@ fn emit_const_tree(
     if depth > super::MAX_CONST_DEPTH {
         return None;
     }
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
     let desc = table.get(ty)?;
 
     if let Some(inner) = desc.js.transparent {
@@ -1178,7 +1197,7 @@ fn emit_const_tree(
                 if table.is_indirect(pointee) {
                     Some(name)
                 } else {
-                    Some(format!("{{ $b: {name}, $o: 0 }}"))
+                    Some(format_slot(name, 0))
                 }
             }
             GlobalReference::Type(_) => Some(offset.to_string()),
@@ -1196,12 +1215,12 @@ fn emit_const_tree(
             TypeKind::RawPointer {
                 pointee,
                 mutable: false,
-            } if em.input.fat_str && value::is_str(table, pointee) => {
+            } if em.input().fat_str && value::is_str(table, pointee) => {
                 emit_const_tree(em, inner, ty, depth + 1)
             }
             _ => None,
         },
-        ConstTree::Slice(elems) if elems.is_empty() => Some("{ $b: [], $o: 0, $l: 0 }".to_owned()),
+        ConstTree::Slice(elems) if elems.is_empty() => Some(format_fat_slice("[]", 0, 0)),
         _ => None,
     }
 }
@@ -1210,8 +1229,8 @@ fn emit_scalar_bits(em: &mut Emitter<'_>, bits: u128, ty: TypeId, depth: usize) 
     if depth > super::MAX_CONST_DEPTH {
         return None;
     }
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
     let desc = table.get(ty)?;
     if let Some(inner) = desc.js.transparent {
         return emit_scalar_bits(em, bits, inner.ty, depth + 1);
@@ -1224,7 +1243,7 @@ fn emit_scalar_bits(em: &mut Emitter<'_>, bits: u128, ty: TypeId, depth: usize) 
         TypeKind::Char => Some((bits as u32).to_string()),
         TypeKind::Integer { width, signed } => match width.int_repr() {
             IntRepr::Number => Some(value::resign(*signed, width.bits(), bits).to_string()),
-            IntRepr::BigInt => Some(format_u64_bigint_lit(*signed, width.bits(), bits)),
+            IntRepr::BigInt => em.bigint_lits().format_bits(*signed, width.bits(), bits),
         },
         TypeKind::Float(FloatWidth::F32) => {
             let raw = bits as u32;
@@ -1268,7 +1287,7 @@ fn emit_scalar_bits(em: &mut Emitter<'_>, bits: u128, ty: TypeId, depth: usize) 
         } => {
             if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(ty) {
                 let discr = value::resign(signed, width.bits(), bits);
-                return Some(format_int_lit(width.int_repr(), discr));
+                return format_int_lit(em.bigint_lits(), width.int_repr(), discr);
             }
             if let EnumTagLayout::Direct(width) = tag_layout {
                 let idx = variants
@@ -1378,14 +1397,14 @@ pub(super) fn emit_enum_value(
     variant: u32,
     fields: Vec<(String, String)>,
 ) -> Option<String> {
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
     let peeled = table.peeled(ty);
     let repr = table.enum_repr(peeled)?;
     match repr {
         EnumRepr::Number { width, .. } => {
             let discr = table.logical_discriminant(peeled, variant)?;
-            Some(format_int_lit(width.int_repr(), discr))
+            format_int_lit(em.bigint_lits(), width.int_repr(), discr)
         }
         EnumRepr::Tag { fieldless: true } => {
             let vdesc = table.variants(peeled).get(variant as usize)?;
@@ -1442,7 +1461,7 @@ fn mask_expr(em: &mut Emitter<'_>, repr: IntRepr, signed: bool, bits: u32, expr:
 }
 
 fn mask_ty_expr(em: &mut Emitter<'_>, ty: TypeId, expr: String) -> String {
-    let table = em.input.table;
+    let table = em.input().table;
     match table.int_info(ty) {
         Some((signed, bits)) => mask_expr(em, table.int_repr(ty), signed, bits, expr),
         None => expr,
@@ -1460,7 +1479,7 @@ fn scalar_int_repr(table: &TypeTable, ty: TypeId) -> IntRepr {
 }
 
 fn float_round(em: &mut Emitter<'_>, ty: TypeId, expr: String) -> String {
-    if value::float_bits(em.input.table, ty) == Some(32) {
+    if value::float_bits(em.input().table, ty) == Some(32) {
         em.record_ref("Math");
         format!("Math.fround({expr})")
     } else {
@@ -1474,8 +1493,8 @@ pub(super) fn emit_rvalue(
     rvalue: &Rvalue,
     dest_ty: TypeId,
 ) -> Option<String> {
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
 
     match rvalue {
         Rvalue::Use(op) | Rvalue::WrapUnsafeBinder(op) => emit_operand(em, indent, op),
@@ -1542,10 +1561,10 @@ pub(super) fn emit_rvalue(
                     let pointee = value::pointee_of(table, operand.ty)?;
                     let pt = table.peeled(pointee);
                     match &table.get(pt)?.kind {
-                        TypeKind::Slice(_) => Some(format!("({v}).$l")),
+                        TypeKind::Slice(_) => Some(format!("({v}).{}", PtrProp::Len)),
                         TypeKind::Str => {
-                            if super::is_fat_str_ptr(table, em.input.fat_str, operand.ty) {
-                                Some(format!("({v}).$l"))
+                            if super::is_fat_str_ptr(table, em.input().fat_str, operand.ty) {
+                                Some(format!("({v}).{}", PtrProp::Len))
                             } else {
                                 Some(format!("({v}).length"))
                             }
@@ -1665,12 +1684,11 @@ pub(super) fn emit_rvalue(
 }
 
 fn emit_ref_value_to_raw(em: &mut Emitter<'_>, pointee: TypeId, value: String) -> String {
-    let table = em.input.table;
+    let table = em.input().table;
     if !value::is_slot_pointee(table, pointee) || !table.is_indirect(pointee) {
         return value;
     }
-    em.record_rt();
-    format!("__rt.box({value})")
+    em.rt_call(ShimHelper::Box, &value)
 }
 
 fn scalar_view_kind(table: &TypeTable, ty: TypeId) -> Option<String> {
@@ -1694,11 +1712,14 @@ fn emit_fat_str_cast(
     to_ty: TypeId,
     v: String,
 ) -> Option<String> {
-    match super::classify_fat_str_cast(em.input.table, em.input.fat_str, from_ty, to_ty)? {
+    match super::classify_fat_str_cast(em.input().table, em.input().fat_str, from_ty, to_ty)? {
         super::FatStrCast::Identity => Some(v),
         super::FatStrCast::DataSlot => {
             let p = materialize_if_needed(em, indent, v);
-            Some(format!("{{ $b: {p}.$b, $o: {p}.$o }}"))
+            Some(format_slot(
+                PtrMember(&p, PtrProp::Buf),
+                PtrMember(&p, PtrProp::Off),
+            ))
         }
     }
 }
@@ -1711,7 +1732,7 @@ fn emit_ptr_to_ptr(
     mut v: String,
     from_is_ref_in_transmute: bool,
 ) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     if super::is_any_str_ptr(table, from_ty) || super::is_any_str_ptr(table, to_ty) {
         return emit_fat_str_cast(em, indent, from_ty, to_ty, v);
     }
@@ -1763,30 +1784,30 @@ fn emit_ptr_to_ptr(
     if table.is_zst(to) {
         if let Some(TypeKind::Slice(elem)) = value::kind(table, from) {
             if table.is_zst(*elem) {
-                return Some(format!("({v}).$b"));
+                return Some(format!("({v}).{}", PtrProp::Buf));
             }
             return None;
         }
         let size = value::size_of(table, from)?;
         if table.is_indirect(from) {
-            em.record_rt();
+            let erase_indirect = em.rt(ShimHelper::EraseIndirect);
             if size > 1 {
-                return Some(format!("__rt.erase_indirect({v}, {size})"));
+                return Some(format!("{erase_indirect}({v}, {size})"));
             }
-            return Some(format!("__rt.erase_indirect({v})"));
+            return Some(format!("{erase_indirect}({v})"));
         }
         if size > 1 {
-            em.record_rt();
+            let erase = em.rt(ShimHelper::Erase);
             if let Some(kind) = scalar_view_kind(table, from_pt) {
-                return Some(format!("__rt.erase({v}, {size}, {kind})"));
+                return Some(format!("{erase}({v}, {size}, {kind})"));
             }
-            return Some(format!("__rt.erase({v}, {size})"));
+            return Some(format!("{erase}({v}, {size})"));
         }
         return Some(v);
     }
     if table.is_zst(from) {
         let size = value::size_of(table, to)?;
-        em.record_rt();
+        let thin = em.rt(ShimHelper::Thin);
         let signed_byte = matches!(
             value::kind(table, to),
             Some(TypeKind::Integer {
@@ -1795,9 +1816,9 @@ fn emit_ptr_to_ptr(
             })
         );
         if signed_byte {
-            return Some(format!("__rt.thin({v}, {size}, true)"));
+            return Some(format!("{thin}({v}, {size}, true)"));
         }
-        return Some(format!("__rt.thin({v}, {size})"));
+        return Some(format!("{thin}({v}, {size})"));
     }
     None
 }
@@ -1809,7 +1830,7 @@ fn emit_transmute(
     to_ty: TypeId,
     v: String,
 ) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     let from = table.peeled(from_ty);
     let to = table.peeled(to_ty);
     if from_ty == to_ty || from == to {
@@ -1888,7 +1909,7 @@ fn emit_transmute(
         });
     }
     if let Some((to_signed, 32)) = table.int_info(to) {
-        em.record_rt();
+        let addr_fn = em.rt(ShimHelper::Addr);
         let addr = match value::pointee_of(table, from) {
             Some(pointee) => {
                 let raw = if !value::is_raw(table, from) {
@@ -1897,9 +1918,9 @@ fn emit_transmute(
                     v
                 };
                 let stride = super::ptr_addr_stride(table, pointee);
-                format!("__rt.addr({raw}, {stride})")
+                format!("{addr_fn}({raw}, {stride})")
             }
-            None => format!("__rt.addr({v}, 1)"),
+            None => format!("{addr_fn}({v}, 1)"),
         };
         return Some(mask_expr(em, IntRepr::Number, to_signed, 32, addr));
     }
@@ -1925,11 +1946,11 @@ fn emit_transmute(
                 signed,
             }) = value::kind(table, table.peeled(*elem))
             {
-                em.record_rt();
+                let byte_slice_ref = em.rt(ShimHelper::ByteSliceRef);
                 return Some(if *signed {
-                    format!("__rt.byte_slice_ref({out}, true)")
+                    format!("{byte_slice_ref}({out}, true)")
                 } else {
-                    format!("__rt.byte_slice_ref({out})")
+                    format!("{byte_slice_ref}({out})")
                 });
             }
         }
@@ -1944,7 +1965,7 @@ fn emit_cast(
     operand: &Operand,
     to_ty: TypeId,
 ) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     let from_ty = operand.ty;
     match kind {
         CastKind::PointerCoercion => {
@@ -1958,7 +1979,7 @@ fn emit_cast(
                     },
                     TypeKind::FnPtr { .. },
                 ) => {
-                    let name = em.input.interns.str(inst.link_name)?.to_owned();
+                    let name = em.input().interns.str(inst.link_name)?.to_owned();
                     em.record_ref(&name);
                     Some(name)
                 }
@@ -1974,7 +1995,7 @@ fn emit_cast(
                         (value::kind(table, *src_pt), value::kind(table, *dst_pt))
                     {
                         let v = emit_operand(em, indent, operand)?;
-                        return Some(format!("{{ $b: {v}, $o: 0, $l: {length} }}"));
+                        return Some(format_fat_slice(v, 0, length));
                     }
                     None
                 }
@@ -1993,7 +2014,7 @@ fn emit_cast(
                     if let Some(TypeKind::Array { element, .. }) = value::kind(table, *src_pt) {
                         if table.peeled(*element) == table.peeled(*dst_pt) {
                             let p = materialize_if_needed(em, indent, v);
-                            return Some(format!("{{ $b: {p}.$b[{p}.$o], $o: 0 }}"));
+                            return Some(format_slot(PtrSlotElem(&p), 0));
                         }
                     }
                     None
@@ -2018,8 +2039,7 @@ fn emit_cast(
             let v = emit_operand(em, indent, operand)?;
             if table.int_repr(from_ty) == IntRepr::BigInt {
                 if value::float_bits(table, to_ty) == Some(32) {
-                    em.record_rt();
-                    return Some(format!("__rt.i2f32_big({v})"));
+                    return Some(em.rt_call(ShimHelper::I2f32Big, &v));
                 }
                 em.record_ref("Number");
                 return Some(format!("Number({v})"));
@@ -2029,19 +2049,20 @@ fn emit_cast(
         CastKind::FloatToInt => {
             let v = emit_operand(em, indent, operand)?;
             let (signed, bits) = table.int_info(to_ty)?;
-            em.record_rt();
             match table.int_repr(to_ty) {
                 IntRepr::BigInt => {
+                    let f2i_big = em.rt(ShimHelper::F2iBig);
                     let s = if signed { "true" } else { "false" };
-                    Some(format!("__rt.f2i_big({v}, {bits}, {s})"))
+                    Some(format!("{f2i_big}({v}, {bits}, {s})"))
                 }
                 IntRepr::Number => {
+                    let f2i = em.rt(ShimHelper::F2i);
                     let (min, max): (i64, u64) = if signed {
                         (-(1i64 << (bits - 1)), (1u64 << (bits - 1)) - 1)
                     } else {
                         (0, (1u64 << bits) - 1)
                     };
-                    Some(format!("__rt.f2i({v}, {min}, {max})"))
+                    Some(format!("{f2i}({v}, {min}, {max})"))
                 }
             }
         }
@@ -2054,7 +2075,11 @@ fn emit_cast(
             let to_repr = table.int_repr(to_ty);
             if value::is_bool(table, from_ty) {
                 return Some(match to_repr {
-                    IntRepr::BigInt => format!("({v} ? 1n : 0n)"),
+                    IntRepr::BigInt => {
+                        let one = em.bigint_lits().format_signed(1)?;
+                        let zero = em.bigint_lits().format_signed(0)?;
+                        format!("({v} ? {one} : {zero})")
+                    }
                     IntRepr::Number => format!("({v} ? 1 : 0)"),
                 });
             }
@@ -2095,7 +2120,7 @@ fn emit_binary(
     right: &Operand,
     dest_ty: TypeId,
 ) -> Option<String> {
-    let table = em.input.table;
+    let table = em.input().table;
     let l = emit_operand(em, indent, left)?;
     let r = emit_operand(em, indent, right)?;
     let ty = left.ty;
@@ -2106,7 +2131,7 @@ fn emit_binary(
             let find_var = |wanted: &str| -> Option<String> {
                 let idx = variants
                     .iter()
-                    .position(|v| value::variant_name(em.input.interns, v) == wanted)?;
+                    .position(|v| value::variant_name(em.input().interns, v) == wanted)?;
                 emit_enum_value(em, dest_ty, idx as u32, Vec::new())
             };
             let less = find_var("Less")?;
@@ -2199,7 +2224,8 @@ fn emit_binary(
                         em.record_ref("BigInt");
                         format!("BigInt({r})")
                     };
-                    format!("(({r_big}) & {}n)", bits - 1)
+                    let mask_lit = em.bigint_lits().format_signed(i128::from(bits - 1))?;
+                    format!("(({r_big}) & {mask_lit})")
                 }
                 IntRepr::Number => {
                     let r_num = if rhs_repr == IntRepr::BigInt {
@@ -2294,13 +2320,20 @@ fn emit_binary(
             }
             let lv = materialize_if_needed(em, indent, l);
             let rv = materialize_if_needed(em, indent, r);
+            let buf = PtrMember(&lv, PtrProp::Buf);
+            let off = PtrMember(&lv, PtrProp::Off);
             if size == 1 {
+                let scale = PtrMember(&lv, PtrProp::Scale);
                 Some(format!(
-                    "({rv} === 0 ? {lv} : {{ $b: {lv}.$b, $o: {lv}.$o + {rv}, $s: {lv}.$s }})"
+                    "({rv} === 0 ? {lv} : {{ {}: {buf}, {}: {off} + {rv}, {}: {scale} }})",
+                    PtrProp::Buf,
+                    PtrProp::Off,
+                    PtrProp::Scale
                 ))
             } else {
                 Some(format!(
-                    "({rv} === 0 ? {lv} : {{ $b: {lv}.$b, $o: {lv}.$o + {rv} }})"
+                    "({rv} === 0 ? {lv} : {})",
+                    format_slot(buf, format_args!("{off} + {rv}"))
                 ))
             }
         }
@@ -2313,18 +2346,18 @@ fn emit_discriminant(
     place: &Place,
     discr_ty: TypeId,
 ) -> Option<String> {
-    let table = em.input.table;
-    let interns = em.input.interns;
+    let table = em.input().table;
+    let interns = em.input().interns;
     let ty = place.ty;
     let discr_repr = table.int_repr(discr_ty);
 
     // Transparent wrapper struct/single-variant enum always has discriminant 0.
     if table.transparent_field(ty).is_some() {
-        return Some(format_int_lit(discr_repr, 0));
+        return format_int_lit(em.bigint_lits(), discr_repr, 0);
     }
     let peeled = table.peeled(ty);
     let Some(repr) = table.enum_repr(peeled) else {
-        return Some(format_int_lit(discr_repr, 0));
+        return format_int_lit(em.bigint_lits(), discr_repr, 0);
     };
 
     let variants = table.variants(peeled);
@@ -2351,7 +2384,7 @@ fn emit_discriminant(
             EnumRepr::Number { width, .. } => width.int_repr(),
             _ => discr_repr,
         };
-        return Some(format_int_lit(eff_repr, discr));
+        return format_int_lit(em.bigint_lits(), eff_repr, discr);
     }
 
     let js_place = walk_place(em, indent, place)?;
@@ -2369,7 +2402,7 @@ fn emit_discriminant(
             let mut iter = variants.iter().enumerate();
             let last_idx = variants.len().checked_sub(1)?;
             let last_discr = table.logical_discriminant(peeled, last_idx as u32)?;
-            let mut chain = format_int_lit(discr_repr, last_discr);
+            let mut chain = format_int_lit(em.bigint_lits(), discr_repr, last_discr)?;
             let mut prefix: Vec<(String, String)> = Vec::with_capacity(last_idx);
             for (i, vdesc) in &mut iter {
                 if i == last_idx {
@@ -2378,7 +2411,10 @@ fn emit_discriminant(
                 let mut tag_lit = String::new();
                 write_quoted_host_str(&mut tag_lit, value::variant_name(interns, vdesc));
                 let discr = table.logical_discriminant(peeled, i as u32)?;
-                prefix.push((tag_lit, format_int_lit(discr_repr, discr)));
+                prefix.push((
+                    tag_lit,
+                    format_int_lit(em.bigint_lits(), discr_repr, discr)?,
+                ));
             }
             for (tag_lit, discr_lit) in prefix.into_iter().rev() {
                 chain = format!("({t} === {tag_lit} ? {discr_lit} : {chain})");
@@ -2390,12 +2426,12 @@ fn emit_discriminant(
 }
 
 pub(super) fn emit_statement(em: &mut Emitter<'_>, indent: &str, stmt: &Statement) -> Option<()> {
-    let table = em.input.table;
+    let table = em.input().table;
     match &stmt.kind {
         StatementKind::Nop | StatementKind::StorageDead(_) | StatementKind::Assume(_) => Some(()),
         StatementKind::StorageLive(local) => {
-            if em.analysis.needs_fresh_container[*local] {
-                let ty = em.input.body.locals[*local].ty;
+            if em.analysis().needs_fresh_container[*local] {
+                let ty = em.input().body.locals[*local].ty;
                 let init = fresh_container_expr(em, ty)?;
                 let name = em.local_name(*local).to_owned();
                 let _ = writeln!(em.out, "{indent}{name} = {init};");
@@ -2412,19 +2448,19 @@ pub(super) fn emit_statement(em: &mut Emitter<'_>, indent: &str, stmt: &Statemen
             match repr {
                 EnumRepr::Number { width, .. } => {
                     let discr = table.logical_discriminant(peeled, *variant)?;
-                    let lit = format_int_lit(width.int_repr(), discr);
+                    let lit = format_int_lit(em.bigint_lits(), width.int_repr(), discr)?;
                     emit_write_place(em, indent, place, lit)
                 }
                 EnumRepr::Tag { fieldless: true } => {
                     let vdesc = table.variants(peeled).get(*variant as usize)?;
                     let mut lit = String::new();
-                    write_quoted_host_str(&mut lit, value::variant_name(em.input.interns, vdesc));
+                    write_quoted_host_str(&mut lit, value::variant_name(em.input().interns, vdesc));
                     emit_write_place(em, indent, place, lit)
                 }
                 EnumRepr::Tag { fieldless: false } => {
                     let vdesc = table.variants(peeled).get(*variant as usize)?;
                     let mut tag = String::new();
-                    write_quoted_host_str(&mut tag, value::variant_name(em.input.interns, vdesc));
+                    write_quoted_host_str(&mut tag, value::variant_name(em.input().interns, vdesc));
                     let js_place = walk_place(em, indent, place)?;
                     let is_fieldless_var = vdesc
                         .fields
@@ -2432,7 +2468,7 @@ pub(super) fn emit_statement(em: &mut Emitter<'_>, indent: &str, stmt: &Statemen
                         .all(|f| matches!(f.key, FieldKey::Transparent) || table.is_zst(f.ty));
                     if is_fieldless_var
                         && place.projection.is_empty()
-                        && !em.analysis.indirect_borrowed[place.local]
+                        && !em.analysis().indirect_borrowed[place.local]
                     {
                         emit_write_js_place(em, indent, &js_place, format!("{{ {TAG}: {tag} }}"))
                     } else {

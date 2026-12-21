@@ -1,7 +1,8 @@
 use super::*;
+use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{
-    AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, HostPayload,
+    AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload,
 };
 use mires_object::jir::types::{AdtKind, SigAbi, TypeKind};
 use mires_object::jir::verify::VerifyErrorKind;
@@ -1367,4 +1368,925 @@ fn verifier_fast_paths_preserve_all_edge_case_invariants() {
             .expect_err("rethrow on normal path with no pending exception must fail");
         assert!(err.message.contains("pending exception"), "{err}");
     }
+}
+
+#[test]
+fn op_slot_and_op_loc_layout_ordering_and_bounds() {
+    assert_eq!(std::mem::size_of::<OpSlot>(), 4);
+    assert_eq!(std::mem::size_of::<OpLoc>(), 8);
+
+    let p0 = OpSlot::plain(0);
+    let p1 = OpSlot::plain(1);
+    let p_max = OpSlot::plain((u32::MAX - 1) as usize);
+    let inv = OpSlot::invoke();
+
+    assert_eq!(OpSlot::try_plain(0), Some(p0));
+    assert_eq!(OpSlot::try_plain((u32::MAX - 1) as usize), Some(p_max));
+    assert_eq!(OpSlot::try_plain(u32::MAX as usize), None);
+
+    assert_eq!(p0.kind(), OpSlotKind::Plain(0));
+    assert_eq!(p0.plain_index(), Some(0));
+    assert!(!p0.is_invoke());
+
+    assert_eq!(inv.kind(), OpSlotKind::Invoke);
+    assert_eq!(inv.plain_index(), None);
+    assert!(inv.is_invoke());
+
+    assert!(p0 < p1);
+    assert!(p1 < p_max);
+    assert!(p_max < inv);
+    assert!(OpSlotKind::Plain(0) < OpSlotKind::Plain(1));
+    assert!(OpSlotKind::Plain(usize::MAX) < OpSlotKind::Invoke);
+
+    let b0_p0 = OpLoc::plain(RBlockId(0), 0);
+    let b0_p1 = OpLoc::plain(RBlockId(0), 1);
+    let b0_inv = OpLoc::invoke(RBlockId(0));
+    let b1_p0 = OpLoc::plain(RBlockId(1), 0);
+
+    assert!(!b0_p0.is_invoke());
+    assert_eq!(b0_p0.plain_index(), Some(0));
+    assert!(b0_inv.is_invoke());
+    assert_eq!(b0_inv.plain_index(), None);
+
+    assert!(b0_p0 < b0_p1);
+    assert!(b0_p1 < b0_inv);
+    assert!(b0_inv < b1_p0);
+
+    assert_eq!(format!("{p0:?}"), "OpSlot::Plain(0)");
+    assert_eq!(format!("{inv:?}"), "OpSlot::Invoke");
+}
+
+#[test]
+#[should_panic(expected = "OpSlot plain index")]
+fn op_slot_plain_rejects_u32_max() {
+    let _ = OpSlot::plain(u32::MAX as usize);
+}
+
+#[test]
+fn defs_compute_func_op_and_ops_with_loc() {
+    const I32: TypeId = TypeId(1);
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 303,
+        },
+        instantiation: 0,
+    };
+    let sig = Signature {
+        arguments: vec![I32],
+        result: I32,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+
+    let mut b = FuncBuilder::new(item, sig);
+    let b0 = FuncBuilder::ENTRY;
+    let p0 = b.param(I32, OriginId(1));
+    let c0 = b.cell(I32, false, OriginId(2));
+    let v_const = b.op(
+        b0,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        I32,
+        OriginId(3),
+    );
+    b.effect(b0, OpKind::CellAlloc(c0), OriginId(4));
+
+    let b1 = b.block();
+    let b2 = b.block();
+    let b3 = b.block();
+    let b4 = b.block();
+
+    let p_norm0 = b.block_param(b1, I32, OriginId(5));
+    let p_norm1 = b.block_param(b1, I32, OriginId(6));
+    let v_inv = b.invoke_op(
+        b0,
+        ThrowingOpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![p0],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        I32,
+        OriginId(7),
+        BlockTarget::new(b1, vec![p0, v_const]),
+        BlockTarget::bare(b2),
+    );
+
+    let v_copy = b.op(b1, OpKind::Copy(v_inv), I32, OriginId(8));
+    b.terminate(b1, RTerm::Return(Some(v_copy)));
+
+    b.invoke_effect(
+        b2,
+        ThrowingOpKind::Drop {
+            root: Root::Cell(c0),
+            path: Vec::new(),
+            glue: DropGlue::Dynamic,
+        },
+        OriginId(9),
+        BlockTarget::bare(b3),
+        BlockTarget::bare(b4),
+    );
+    b.terminate(b3, RTerm::Return(Some(p0)));
+    b.terminate(b4, RTerm::Throw(None));
+
+    // Unbound value slot (never defined by any param or op).
+    let v_undef = b.value(I32, OriginId(10));
+
+    let mut func = b.finish();
+
+    // `Defs::compute` across params, plain ops, invoke ops, and unbound values.
+    let defs = Defs::compute(&func);
+    assert_eq!(defs.len(), func.values.len());
+    assert!(!defs.is_empty());
+
+    assert_eq!(
+        defs.get(p0),
+        Some(DefSite::Param {
+            block: b0,
+            index: 0,
+        })
+    );
+    assert_eq!(defs.block(p0), Some(b0));
+    assert_eq!(defs.op_loc(p0), None);
+    assert!(defs.is_param(p0));
+    assert_eq!(defs.get(p0).unwrap().as_param(), Some((b0, 0)));
+
+    assert_eq!(
+        defs.get(p_norm0),
+        Some(DefSite::Param {
+            block: b1,
+            index: 0,
+        })
+    );
+    assert_eq!(
+        defs.get(p_norm1),
+        Some(DefSite::Param {
+            block: b1,
+            index: 1,
+        })
+    );
+    assert_eq!(defs.get(p_norm1).unwrap().as_param(), Some((b1, 1)));
+    assert!(defs.is_param(p_norm1));
+
+    let loc_const = OpLoc::plain(b0, 0);
+    let loc_alloc = OpLoc::plain(b0, 1);
+    let loc_inv = OpLoc::invoke(b0);
+    let loc_copy = OpLoc::plain(b1, 0);
+    let loc_drop = OpLoc::invoke(b2);
+
+    assert_eq!(defs.get(v_const), Some(DefSite::Op(loc_const)));
+    assert_eq!(defs.op_loc(v_const), Some(loc_const));
+    assert_eq!(defs.block(v_const), Some(b0));
+    assert!(!defs.is_param(v_const));
+    assert_eq!(defs.get(v_const).unwrap().as_param(), None);
+
+    assert_eq!(defs.get(v_inv), Some(DefSite::Op(loc_inv)));
+    assert_eq!(defs.op_loc(v_inv), Some(loc_inv));
+    assert_eq!(defs.block(v_inv), Some(b0));
+    assert!(!defs.is_param(v_inv));
+
+    assert_eq!(defs.get(v_copy), Some(DefSite::Op(loc_copy)));
+    assert_eq!(defs.op_loc(v_copy), Some(loc_copy));
+    assert_eq!(defs.block(v_copy), Some(b1));
+
+    assert_eq!(defs.get(v_undef), None);
+    assert_eq!(defs.op_loc(v_undef), None);
+    assert_eq!(defs.block(v_undef), None);
+    assert!(!defs.is_param(v_undef));
+
+    let oob_val = ValueId(999);
+    assert_eq!(defs.get(oob_val), None);
+    assert_eq!(defs.op_loc(oob_val), None);
+    assert_eq!(defs.block(oob_val), None);
+    assert!(!defs.is_param(oob_val));
+
+    assert_eq!(defs.as_slice().len(), func.values.len());
+    assert_eq!(defs.as_slice()[v_inv.index()], Some(DefSite::Op(loc_inv)));
+    assert!(defs.get(p0).unwrap() < defs.get(v_const).unwrap());
+
+    // `Func::op` / `Func::plain_op` valid and out-of-bounds lookups.
+    let op_const = func.op(loc_const).expect("plain op 0 exists");
+    assert!(!op_const.is_invoke());
+    assert_eq!(op_const.result(), Some(v_const));
+    assert_eq!(op_const.origin(), OriginId(3));
+    assert_eq!(op_const.as_plain(), Some(&func.blocks[b0].plain_ops[0]));
+    assert_eq!(op_const.as_invoke(), None);
+    assert_eq!(op_const.as_throwing(), None);
+    assert_eq!(func.plain_op(loc_const), Some(op_const.as_op()));
+
+    let op_inv = func.op(loc_inv).expect("invoke op exists");
+    assert!(op_inv.is_invoke());
+    assert_eq!(op_inv.result(), Some(v_inv));
+    assert_eq!(op_inv.origin(), OriginId(7));
+    assert_eq!(op_inv.as_plain(), None);
+    assert!(op_inv.as_invoke().is_some());
+    assert!(matches!(
+        op_inv.as_throwing(),
+        Some(ThrowingOpRef::Call { .. })
+    ));
+    assert_eq!(func.plain_op(loc_inv), None);
+
+    // Out-of-bounds plain slot, invoke slot on non-invoke block, out-of-bounds block.
+    assert_eq!(func.op(OpLoc::plain(b0, 2)), None);
+    assert_eq!(func.plain_op(OpLoc::plain(b0, 2)), None);
+    assert_eq!(func.op(OpLoc::invoke(b1)), None);
+    assert_eq!(func.plain_op(OpLoc::invoke(b1)), None);
+    assert_eq!(func.op(OpLoc::plain(RBlockId(99), 0)), None);
+    assert_eq!(func.op(OpLoc::invoke(RBlockId(99))), None);
+
+    // `RBlock::ops_with_loc` and `Func::ops_with_loc` iteration order (forward and reverse).
+    let b0_iter = func.block(b0).ops_with_loc(b0);
+    assert_eq!(b0_iter.len(), 3);
+    let b0_locs: Vec<(OpLoc, bool, Option<ValueId>)> = b0_iter
+        .map(|(loc, op)| (loc, op.is_invoke(), op.result()))
+        .collect();
+    assert_eq!(
+        b0_locs,
+        vec![
+            (loc_const, false, Some(v_const)),
+            (loc_alloc, false, None),
+            (loc_inv, true, Some(v_inv)),
+        ]
+    );
+    let b0_rev: Vec<OpLoc> = func
+        .block(b0)
+        .ops_with_loc(b0)
+        .rev()
+        .map(|(loc, _)| loc)
+        .collect();
+    assert_eq!(b0_rev, vec![loc_inv, loc_alloc, loc_const]);
+    assert_eq!(func.block(b3).ops_with_loc(b3).len(), 0);
+
+    let all_locs: Vec<(OpLoc, bool, Option<ValueId>)> = func
+        .ops_with_loc()
+        .map(|(loc, op)| (loc, op.is_invoke(), op.result()))
+        .collect();
+    assert_eq!(
+        all_locs,
+        vec![
+            (loc_const, false, Some(v_const)),
+            (loc_alloc, false, None),
+            (loc_inv, true, Some(v_inv)),
+            (loc_copy, false, Some(v_copy)),
+            (loc_drop, true, None),
+        ]
+    );
+    let all_locs_rev: Vec<OpLoc> = func.ops_with_loc().rev().map(|(loc, _)| loc).collect();
+    assert_eq!(
+        all_locs_rev,
+        vec![loc_drop, loc_copy, loc_inv, loc_alloc, loc_const]
+    );
+
+    // `Func::op_mut` mutates plain and invoke ops in place and returns `None` out of bounds.
+    *func.op_mut(loc_const).unwrap().origin_mut() = OriginId(33);
+    *func.op_mut(loc_inv).unwrap().origin_mut() = OriginId(77);
+    assert_eq!(func.op(loc_const).unwrap().origin(), OriginId(33));
+    assert_eq!(func.op(loc_inv).unwrap().origin(), OriginId(77));
+    assert!(func.op_mut(OpLoc::invoke(b1)).is_none());
+    assert!(func.op_mut(OpLoc::plain(RBlockId(99), 0)).is_none());
+}
+
+fn verified_test_env() -> (Interns, ItemId, Signature, TypeId) {
+    use mires_object::jir::semantic::InlineHint;
+    use mires_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+
+    let mut interns = Interns::new();
+    let i32_ty = TypeId(1);
+    interns.intern_type(TypeDescriptor {
+        id: i32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: i32_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 404,
+        },
+        instantiation: 0,
+    };
+    let sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            spread: None,
+            caller_location: false,
+            inline: InlineHint::None,
+        },
+        arguments: vec![i32_ty],
+        result: i32_ty,
+    };
+    (interns, item, sig, i32_ty)
+}
+
+fn simple_const_func(item: ItemId, sig: Signature, i32_ty: TypeId, bits: u128) -> Func {
+    let mut b = FuncBuilder::new(item, sig);
+    let _p0 = b.param(i32_ty, OriginId(0));
+    let c0 = b.cell(i32_ty, false, OriginId(0));
+    b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c0), OriginId(0));
+    let v = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+        i32_ty,
+        OriginId(0),
+    );
+    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+    b.finish()
+}
+
+#[test]
+fn carrier_policy_union_superset_and_carrier_commit_tokens() {
+    let base = CarrierPolicy::BASELINE;
+    let fmt = base.with(Carrier::FmtKernel);
+    let nbox = base.with(Carrier::NativeBox);
+    let nmap = base.with(Carrier::NativeMap);
+    let combined = fmt.union(nbox);
+
+    assert!(base.contains(Carrier::Baseline));
+    assert!(!base.contains(Carrier::FmtKernel));
+    assert!(fmt.contains(Carrier::FmtKernel));
+    assert!(combined.allows(Carrier::Baseline));
+    assert!(combined.allows(Carrier::FmtKernel));
+    assert!(combined.allows(Carrier::NativeBox));
+    assert!(!combined.allows(Carrier::NativeMap));
+
+    assert!(combined.is_superset_of(base));
+    assert!(combined.is_superset_of(fmt));
+    assert!(combined.is_superset_of(nbox));
+    assert!(combined.is_superset_of(combined));
+    assert!(!fmt.is_superset_of(combined));
+    assert!(!combined.is_superset_of(nmap));
+
+    let c_fmt = CarrierCommit::allowing(Carrier::FmtKernel);
+    assert_eq!(c_fmt.policy(), fmt);
+    let c_both = c_fmt.with(Carrier::NativeBox);
+    assert_eq!(c_both.policy(), combined);
+    let c_union = CarrierCommit::new(fmt).union(CarrierCommit::allowing(Carrier::NativeMap));
+    assert_eq!(c_union.policy(), fmt.union(nmap));
+}
+
+#[test]
+fn try_commit_carriers_widens_only_authorized_and_only_when_dirty() {
+    let (interns, item, sig, i32_ty) = verified_test_env();
+    let func = simple_const_func(item, sig, i32_ty, 7);
+    let vf: VerifiedFunc<PreAbi> = func
+        .into_verified_with_interns(&interns)
+        .expect("baseline PreAbi func verifies");
+    assert_eq!(vf.carrier_policy(), CarrierPolicy::BASELINE);
+
+    // Read-only closure leaves dirty=false and does NOT widen carrier_policy.
+    let (vf, observed, changed) = vf
+        .try_commit_carriers(
+            &interns.types,
+            CarrierCommit::allowing(Carrier::FmtKernel),
+            |fm| {
+                assert!(!fm.is_dirty());
+                fm.values.len()
+            },
+        )
+        .expect("no-op commit succeeds");
+    assert_eq!(observed, 2);
+    assert!(!changed);
+    assert_eq!(vf.carrier_policy(), CarrierPolicy::BASELINE);
+
+    // Mutating to an unauthorized carrier fails verification even with a CarrierCommit.
+    let wrong_carrier = vf.clone().try_commit_carriers(
+        &interns.types,
+        CarrierCommit::allowing(Carrier::FmtKernel),
+        |fm| {
+            fm.value_mut(ValueId(1)).carrier = Carrier::NativeBox;
+        },
+    );
+    assert!(
+        wrong_carrier.is_err(),
+        "CarrierCommit for FmtKernel must reject NativeBox",
+    );
+
+    // Mutating to an authorized carrier succeeds and widens policy monotonically.
+    let (vf, (), changed) = vf
+        .try_commit_carriers(
+            &interns.types,
+            CarrierCommit::allowing(Carrier::NativeBox),
+            |fm| {
+                fm.value_mut(ValueId(1)).carrier = Carrier::NativeBox;
+            },
+        )
+        .expect("authorized NativeBox commit verifies");
+    assert!(changed);
+    assert_eq!(
+        vf.carrier_policy(),
+        CarrierPolicy::BASELINE.with(Carrier::NativeBox)
+    );
+
+    // Subsequent commit with a different carrier preserves previously committed carriers via union.
+    let (vf, (), changed) = vf
+        .try_commit_carriers_with_interns(
+            &interns,
+            CarrierCommit::allowing(Carrier::NativeMap),
+            |fm| {
+                fm.value_mut(ValueId(0)).carrier = Carrier::NativeMap;
+            },
+        )
+        .expect("union commit preserves NativeBox and adds NativeMap");
+    assert!(changed);
+    assert_eq!(
+        vf.carrier_policy(),
+        CarrierPolicy::BASELINE
+            .with(Carrier::NativeBox)
+            .with(Carrier::NativeMap)
+    );
+
+    // Invalid IR mutation under an authorized commit still fails verification.
+    let bad_ir = vf.try_commit_carriers_with_interns(
+        &interns,
+        CarrierCommit::allowing(Carrier::FmtKernel),
+        |fm| {
+            *fm.term_mut(RBlockId(0)) = RTerm::Return(Some(ValueId(999)));
+        },
+    );
+    assert!(bad_ir.is_err());
+}
+
+#[test]
+fn decision_apply_checked_and_run_plan_enforce_zero_trust_invariants() {
+    let (mut interns, item, sig, i32_ty) = verified_test_env();
+    let fn_sig_id = interns.intern_sig(mires_object::jir::types::SigDescriptor {
+        inputs: vec![i32_ty, i32_ty],
+        output: i32_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let fn_ptr_ty = TypeId(2);
+    interns.intern_type(mires_object::jir::types::TypeDescriptor {
+        id: fn_ptr_ty,
+        name: None,
+        kind: TypeKind::FnPtr { sig: fn_sig_id },
+        layout: mires_object::jir::types::LayoutFacts::unknown(true),
+        js: mires_object::jir::types::JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: fn_ptr_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let vf: VerifiedFunc<PreAbi> = simple_const_func(item, sig, i32_ty, 10)
+        .into_verified_with_interns(&interns)
+        .expect("valid PreAbi func verifies");
+
+    // `Decision::Skip` returns `(self, out)` untouched without invoking `apply`.
+    let (vf, tag) = vf
+        .run_plan(
+            &interns.types,
+            |func| {
+                assert_eq!(func.blocks.len(), 1);
+                Decision::<&str, u128>::Skip("skipped")
+            },
+            |_func, _plan| panic!("apply must not run on Decision::Skip"),
+        )
+        .expect("Decision::Skip succeeds");
+    assert_eq!(tag, "skipped");
+    assert_eq!(vf.carrier_policy(), CarrierPolicy::BASELINE);
+
+    // `Decision::Rewrite` applies plan and unconditionally re-verifies under `self.policy`.
+    let (vf, bits) = vf
+        .run_plan_with_interns(
+            &interns,
+            |_func| Decision::Rewrite(42u128),
+            |func, new_bits| {
+                func.blocks[RBlockId(0)].plain_ops[1].kind = OpKind::Const(ConstTree::Scalar {
+                    bits: new_bits,
+                    bytes: 4,
+                });
+                new_bits
+            },
+        )
+        .expect("valid Decision::Rewrite verifies");
+    assert_eq!(bits, 42);
+    assert_eq!(
+        vf.blocks[RBlockId(0)].plain_ops[1].kind,
+        OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })
+    );
+
+    // Ordinary `apply_checked` / `run_plan` cannot widen `CarrierPolicy`.
+    let widened_err = vf
+        .clone()
+        .apply_checked(&interns.types, Carrier::NativeBox, |func, c| {
+            func.values[ValueId(1)].carrier = c;
+        })
+        .expect_err("apply_checked must reject unauthorized carrier widening");
+    assert_eq!(widened_err.0.values[ValueId(1)].carrier, Carrier::NativeBox);
+    assert!(
+        widened_err.1.message.contains("carrier"),
+        "{}",
+        widened_err.1
+    );
+
+    // Invalid rewrite returns both the failing `Func` and `VerifyError`.
+    let invalid_err = vf
+        .clone()
+        .run_plan(
+            &interns.types,
+            |_| Decision::Rewrite(ValueId(999)),
+            |func, bad_v| {
+                func.blocks[RBlockId(0)].term = RTerm::Return(Some(bad_v));
+            },
+        )
+        .expect_err("invalid rewrite must fail verification");
+    assert_eq!(
+        invalid_err.0.blocks[RBlockId(0)].term,
+        RTerm::Return(Some(ValueId(999)))
+    );
+    assert!(invalid_err.1.message.contains("v999"), "{}", invalid_err.1);
+
+    // `apply_checked_with_interns` catches indirect call signature arity mismatch.
+    let sig_mismatch = vf
+        .apply_checked_with_interns(&interns, (), |func, ()| {
+            let fn_v = func.push_value(fn_ptr_ty, Carrier::Baseline, OriginId(0));
+            let res_v = func.push_value(i32_ty, Carrier::Baseline, OriginId(0));
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: Some(fn_v),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Address(1)),
+            });
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: Some(res_v),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fn_v,
+                        signature: fn_ptr_ty,
+                    },
+                    args: vec![ValueId(0)], // signature expects 2 args!
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            });
+            func.blocks[RBlockId(0)].term = RTerm::Return(Some(res_v));
+        })
+        .expect_err("apply_checked_with_interns must check indirect sigs");
+    assert!(
+        sig_mismatch.1.message.contains("signature expects 2"),
+        "{}",
+        sig_mismatch.1
+    );
+}
+
+#[test]
+fn func_mut_and_rblock_mut_track_every_mutation_and_subpass() {
+    let (interns, item, sig, i32_ty) = verified_test_env();
+    let vf: VerifiedFunc<PreAbi> = simple_const_func(item, sig, i32_ty, 5)
+        .into_verified_with_interns(&interns)
+        .expect("valid PreAbi func verifies");
+
+    // 1. Read-only access (including `block_mut`, `get_block_mut`, and out-of-bounds/missing
+    //    mut lookups) leaves `dirty == false`.
+    let (vf, (), changed) = vf
+        .try_pass_tracked_with_interns(&interns, |fm| {
+            assert_eq!(fm.as_func().blocks.len(), 1);
+            assert_eq!(fm.values.len(), 2);
+            assert!(!fm.is_dirty());
+            assert!(fm.op_mut(OpLoc::plain(RBlockId(0), 99)).is_none());
+            assert!(fm.op_mut(OpLoc::invoke(RBlockId(0))).is_none());
+            assert!(fm.get_block_mut(RBlockId(99)).is_none());
+            {
+                let mut blk = fm.block_mut(RBlockId(0));
+                assert_eq!(blk.as_block().plain_ops.len(), 2);
+                assert!(!blk.is_dirty());
+                assert!(blk.invoke_op_mut().is_none());
+                assert!(blk.op_mut(99).is_none());
+                assert!(blk.op_at_mut(OpSlot::invoke()).is_none());
+                assert!(!blk.is_dirty());
+            }
+            assert!(!fm.is_dirty());
+        })
+        .expect("read-only tracked pass succeeds");
+    assert!(!changed);
+
+    // 2. Every mutating accessor marks dirty; mutating to invalid IR ALWAYS fails verification
+    //    even if the closure claims nothing changed (`false`).
+    let sneaky_err = vf
+        .clone()
+        .try_pass_tracked(&interns.types, |fm| {
+            *fm.block_mut(RBlockId(0)).term_mut() = RTerm::Return(Some(ValueId(999)));
+            assert!(fm.is_dirty());
+            false // pass tries to claim "unchanged", but FuncMut forces re-verification!
+        })
+        .expect_err("dirty FuncMut must re-verify unconditionally");
+    assert!(sneaky_err.message.contains("v999"), "{sneaky_err}");
+
+    // 3. Unauthorized carrier mutation through `FuncMut` fails verification.
+    let carrier_err = vf
+        .clone()
+        .try_pass_tracked(&interns.types, |fm| {
+            fm.value_mut(ValueId(1)).carrier = Carrier::FmtKernel;
+        })
+        .expect_err("try_pass_tracked must never widen CarrierPolicy");
+    assert!(carrier_err.message.contains("carrier"), "{carrier_err}");
+
+    // 4. Exercise remaining mutating accessors on `FuncMut` and `RBlockMut` via `FuncMut::track`.
+    let mut raw = vf.as_func().clone();
+    let check_dirty = |mutate: fn(&mut FuncMut<'_>)| {
+        let mut copy = raw.clone();
+        let ((), dirty) = FuncMut::track(&mut copy, |fm| {
+            assert!(!fm.is_dirty());
+            mutate(fm);
+            assert!(fm.is_dirty());
+        });
+        assert!(dirty);
+    };
+    check_dirty(|fm| {
+        let _ = fm.raw_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.item_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.sig_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.blocks_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.values_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.value_mut(ValueId(0));
+    });
+    check_dirty(|fm| {
+        let _ = fm.cells_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.cell_mut(CellId(0));
+    });
+    check_dirty(|fm| {
+        let _ = fm.params_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.push_value(TypeId(1), Carrier::Baseline, OriginId(0));
+    });
+    check_dirty(|fm| {
+        assert!(fm.op_mut(OpLoc::plain(RBlockId(0), 0)).is_some());
+    });
+    check_dirty(|fm| {
+        let _ = fm.plain_ops_mut(RBlockId(0));
+    });
+    check_dirty(|fm| {
+        let _ = fm.term_mut(RBlockId(0));
+    });
+    check_dirty(|fm| {
+        fm.mark_dirty();
+    });
+    check_dirty(|fm| {
+        let _ = fm.block_mut(RBlockId(0)).raw_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.block_mut(RBlockId(0)).params_mut();
+    });
+    check_dirty(|fm| {
+        let _ = fm.block_mut(RBlockId(0)).plain_ops_mut();
+    });
+    check_dirty(|fm| {
+        assert!(fm.block_mut(RBlockId(0)).op_mut(0).is_some());
+    });
+    check_dirty(|fm| {
+        assert!(fm
+            .block_mut(RBlockId(0))
+            .op_at_mut(OpSlot::plain(0))
+            .is_some());
+    });
+    check_dirty(|fm| {
+        let _ = fm.block_mut(RBlockId(0)).all_ops_mut();
+    });
+    check_dirty(|fm| {
+        fm.block_mut(RBlockId(0)).visit_values_mut(|_| {});
+    });
+
+    // 5. `track_subpass` isolates per-round dirty status and propagates upward even on panic.
+    let ((), outer_dirty) = FuncMut::track(&mut raw, |fm| {
+        let ((), r0_dirty) = fm.track_subpass(|sub| {
+            let _ = sub.blocks.len();
+        });
+        assert!(!r0_dirty);
+        assert!(!fm.is_dirty());
+
+        let ((), r1_dirty) = fm.track_subpass(|sub| {
+            sub.plain_ops_mut(RBlockId(0))[1].kind =
+                OpKind::Const(ConstTree::Scalar { bits: 88, bytes: 4 });
+        });
+        assert!(r1_dirty);
+        assert!(fm.is_dirty());
+
+        let ((), r2_dirty) = fm.track_subpass(|sub| {
+            let _ = sub.values.len();
+        });
+        assert!(!r2_dirty);
+        assert!(fm.is_dirty());
+    });
+    assert!(outer_dirty);
+
+    let mut unwind_raw = vf.as_func().clone();
+    let ((), unwind_dirty) = FuncMut::track(&mut unwind_raw, |fm| {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = fm.track_subpass(|sub| {
+                sub.mark_dirty();
+                panic!("simulated subpass panic");
+            });
+        }));
+        assert!(res.is_err());
+        assert!(
+            fm.is_dirty(),
+            "RAII PropagateDirty guard must propagate dirty flag across unwind",
+        );
+    });
+    assert!(unwind_dirty);
+}
+
+#[test]
+fn spill_ops_rejected_in_pre_abi_and_allowed_in_abi_rewritten() {
+    const {
+        assert!(!PreAbi::ALLOWS_SPILLS);
+        assert!(AbiRewritten::ALLOWS_SPILLS);
+        assert!(AnyStage::ALLOWS_SPILLS);
+    }
+
+    let (interns, item, sig, i32_ty) = verified_test_env();
+    let slot1 = SpillSlot::new(1).expect("slot 1 is non-zero");
+
+    // 1. Function with `SpillWrite` + `SpillRead` fails `PreAbi` entry across all constructors.
+    let mut spill_b = FuncBuilder::new(item, sig.clone());
+    let p0 = spill_b.param(i32_ty, OriginId(0));
+    spill_b.effect(
+        FuncBuilder::ENTRY,
+        OpKind::SpillWrite {
+            index: slot1,
+            v: p0,
+        },
+        OriginId(0),
+    );
+    let r = spill_b.op(
+        FuncBuilder::ENTRY,
+        OpKind::SpillRead(slot1),
+        i32_ty,
+        OriginId(0),
+    );
+    spill_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+    let spill_func = spill_b.finish();
+
+    let err = spill_func
+        .clone()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect_err("PreAbi must reject SpillWrite/SpillRead");
+    assert!(
+        err.message.contains("not allowed before ABI rewriting"),
+        "{err}"
+    );
+    assert!(spill_func
+        .clone()
+        .into_verified_with_interns::<PreAbi>(&interns)
+        .is_err());
+    assert!(spill_func
+        .clone()
+        .try_into_verified_with_interns::<PreAbi>(&interns)
+        .is_err());
+    assert!(spill_func
+        .clone()
+        .into_verified_carriers::<PreAbi>(&interns.types, CarrierPolicy::BASELINE)
+        .is_err());
+    assert!(spill_func
+        .clone()
+        .into_verified_carriers_with_interns::<PreAbi>(&interns, CarrierPolicy::BASELINE)
+        .is_err());
+    assert!(spill_func
+        .verify_stage::<PreAbi>(&interns.types, CarrierPolicy::BASELINE)
+        .is_err());
+    // Stage-agnostic `Func::verify` and `AnyStage` accept valid spill ops.
+    assert!(spill_func.verify(&interns.types).is_ok());
+    assert!(spill_func.into_verified::<AnyStage>(&interns.types).is_ok());
+
+    // 2. `SpillRead` alone and `SpillWrite` hidden in an unreachable block are also rejected in `PreAbi`.
+    let mut unreachable_spill = FuncBuilder::new(item, sig.clone());
+    let up0 = unreachable_spill.param(i32_ty, OriginId(0));
+    let dead = unreachable_spill.block();
+    unreachable_spill.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(up0)));
+    let dead_r = unreachable_spill.op(dead, OpKind::SpillRead(slot1), i32_ty, OriginId(0));
+    unreachable_spill.terminate(dead, RTerm::Return(Some(dead_r)));
+    let err = unreachable_spill
+        .finish()
+        .into_verified::<PreAbi>(&interns.types)
+        .expect_err("PreAbi must reject SpillRead even in an unreachable block");
+    assert!(err.message.contains("SpillRead"), "{err}");
+
+    // 3. Valid `PreAbi` function rejects inserting spill ops through any PreAbi pass.
+    let pre: VerifiedFunc<PreAbi> = simple_const_func(item, sig, i32_ty, 1)
+        .into_verified_with_interns(&interns)
+        .expect("clean PreAbi func verifies");
+
+    assert!(pre
+        .clone()
+        .try_pass_tracked_with_interns(&interns, |fm| {
+            fm.plain_ops_mut(RBlockId(0)).push(Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::SpillWrite {
+                    index: slot1,
+                    v: ValueId(0),
+                },
+            });
+        })
+        .is_err());
+    assert!(pre
+        .clone()
+        .apply_checked(&interns.types, (), |func, ()| {
+            let sr = func.push_value(i32_ty, Carrier::Baseline, OriginId(0));
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: Some(sr),
+                origin: OriginId(0),
+                kind: OpKind::SpillRead(slot1),
+            });
+            func.blocks[RBlockId(0)].term = RTerm::Return(Some(sr));
+        })
+        .is_err());
+
+    // 4. Transitioning to `AbiRewritten` via `try_rewrite_to_abi_with_interns` allows valid
+    //    `SpillWrite` + `SpillRead`, and subsequent `AbiRewritten` & `AnyStage` passes accept them.
+    let (abi, ()) = pre
+        .try_rewrite_to_abi_with_interns(&interns, |func| {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::SpillWrite {
+                    index: slot1,
+                    v: ValueId(0),
+                },
+            });
+            let sr = func.push_value(i32_ty, Carrier::Baseline, OriginId(0));
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: Some(sr),
+                origin: OriginId(0),
+                kind: OpKind::SpillRead(slot1),
+            });
+            func.blocks[RBlockId(0)].term = RTerm::Return(Some(sr));
+        })
+        .expect("AbiRewritten accepts valid SpillWrite + SpillRead");
+
+    // Subsequent tracked pass on `AbiRewritten` keeps valid spill ops verified.
+    let (abi, (), changed) = abi
+        .try_pass_tracked_with_interns(&interns, |fm| {
+            fm.plain_ops_mut(RBlockId(0))[1].kind =
+                OpKind::Const(ConstTree::Scalar { bits: 9, bytes: 4 });
+        })
+        .expect("AbiRewritten tracked pass preserves spill legality");
+    assert!(changed);
+
+    // Invalid `SpillWrite` operand still fails verification in `AbiRewritten`.
+    let bad_spill = abi.clone().try_pass_tracked(&interns.types, |fm| {
+        fm.plain_ops_mut(RBlockId(0)).push(Op {
+            result: None,
+            origin: OriginId(0),
+            kind: OpKind::SpillWrite {
+                index: slot1,
+                v: ValueId(999),
+            },
+        });
+    });
+    assert!(bad_spill.is_err());
+
+    // Erasing `AbiRewritten` (with spills) to `AnyStage` stays verifiable on later passes.
+    let erased: VerifiedFunc<AnyStage> = abi.erase_stage();
+    let (_, (), changed) = erased
+        .try_pass_tracked_with_interns(&interns, |fm| {
+            fm.plain_ops_mut(RBlockId(0))[1].kind =
+                OpKind::Const(ConstTree::Scalar { bits: 11, bytes: 4 });
+        })
+        .expect("erased AbiRewritten with spills remains valid under AnyStage");
+    assert!(changed);
 }

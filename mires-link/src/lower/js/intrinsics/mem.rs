@@ -942,47 +942,51 @@ pub(super) fn lower_scalar_compare_eq(
     prelude.push(bind_res);
 
     let mut inner_stmts = Vec::new();
-    let mut extract_buf_off =
-        |expr: Expr, outer_prelude: &mut Vec<Stmt>, inner: &mut Vec<Stmt>| -> (Expr, Expr) {
-            if let Expr::Object(ref entries) = expr {
-                if entries.iter().all(|(_, v)| jsast::is_droppable(v)) {
-                    let buf_opt = entries
-                        .iter()
-                        .find(|(k, _)| k == ptr::BUF)
-                        .map(|(_, v)| v.clone());
-                    let off_opt = entries
-                        .iter()
-                        .find(|(k, _)| k == ptr::OFF)
-                        .map(|(_, v)| v.clone());
-                    if let (Some(buf_e), Some(off_e)) = (buf_opt, off_opt) {
-                        let buf = if matches!(buf_e, Expr::Ident(_)) {
-                            buf_e
-                        } else {
-                            let (b, id) = cx.temp(buf_e);
-                            inner.push(b);
-                            id
-                        };
-                        let off = if matches!(off_e, Expr::Ident(_) | Expr::Num(_)) {
-                            off_e
-                        } else {
-                            let (b, id) = cx.temp(off_e);
-                            inner.push(b);
-                            id
-                        };
-                        return (buf, off);
-                    }
+    let mut extract_buf_off = |expr: Expr,
+                               outer_prelude: &mut Vec<Stmt>,
+                               inner: &mut Vec<Stmt>|
+     -> super::super::ptr::SlotParts {
+        if let Expr::Object(ref entries) = expr {
+            if entries.iter().all(|(_, v)| jsast::is_droppable(v)) {
+                let buf_opt = entries
+                    .iter()
+                    .find(|(k, _)| k == ptr::BUF)
+                    .map(|(_, v)| v.clone());
+                let off_opt = entries
+                    .iter()
+                    .find(|(k, _)| k == ptr::OFF)
+                    .map(|(_, v)| v.clone());
+                if let (Some(buf_e), Some(off_e)) = (buf_opt, off_opt) {
+                    let buf = if matches!(buf_e, Expr::Ident(_)) {
+                        buf_e
+                    } else {
+                        let (b, id) = cx.temp(buf_e);
+                        inner.push(b);
+                        id
+                    };
+                    let off = if matches!(off_e, Expr::Ident(_) | Expr::Num(_)) {
+                        off_e
+                    } else {
+                        let (b, id) = cx.temp(off_e);
+                        inner.push(b);
+                        id
+                    };
+                    return super::super::ptr::SlotParts::new(buf, off);
                 }
             }
-            let p = cx.bind_temp_if_needed(expr, outer_prelude);
-            let (bind_b, buf) = cx.temp(ptr::slot_buf(p.clone()));
-            let (bind_o, off) = cx.temp(ptr::slot_off(p));
-            inner.push(bind_b);
-            inner.push(bind_o);
-            (buf, off)
-        };
+        }
+        let p = cx.bind_temp_if_needed(expr, outer_prelude);
+        let (bind_b, buf) = cx.temp(ptr::slot_buf(p.clone()));
+        let (bind_o, off) = cx.temp(ptr::slot_off(p));
+        inner.push(bind_b);
+        inner.push(bind_o);
+        super::super::ptr::SlotParts::new(buf, off)
+    };
 
-    let (ab, ao) = extract_buf_off(src_a_expr, &mut prelude, &mut inner_stmts);
-    let (bb, bo) = extract_buf_off(src_b_expr, &mut prelude, &mut inner_stmts);
+    let super::super::ptr::SlotParts { buf: ab, off: ao } =
+        extract_buf_off(src_a_expr, &mut prelude, &mut inner_stmts);
+    let super::super::ptr::SlotParts { buf: bb, off: bo } =
+        extract_buf_off(src_b_expr, &mut prelude, &mut inner_stmts);
     if dynamic_witness::enabled() {
         let a_ok = jsast::binary(
             BinOp::And,

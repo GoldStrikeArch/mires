@@ -395,11 +395,10 @@ fn classify_pod_at(
                 length: *length,
             })
         }
-        TypeKind::Tuple(elems) => {
-            if elems.is_empty() {
-                return Some(PodNode::Zst);
-            }
-            if desc.js.fields.len() != elems.len() {
+        TypeKind::Tuple(elems)
+        | TypeKind::Closure { upvars: elems, .. }
+        | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+            if elems.is_empty() || desc.js.fields.len() != elems.len() {
                 return None;
             }
             let mut fields = Vec::with_capacity(elems.len());
@@ -412,7 +411,12 @@ fn classify_pod_at(
                     return None;
                 }
                 let idx = match fdesc.key {
-                    FieldKey::Index(idx) => idx,
+                    FieldKey::Index(idx) => {
+                        if (idx as usize) >= elems.len() {
+                            return None;
+                        }
+                        idx
+                    }
                     _ => i as u32,
                 };
                 let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
@@ -1909,7 +1913,9 @@ impl<'a> PodByteDagBuilder<'a> {
                 ]);
                 self.push_node(peeled, node)
             }
-            TypeKind::Tuple(elems) => {
+            TypeKind::Tuple(elems)
+            | TypeKind::Closure { upvars: elems, .. }
+            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
                 if elems.is_empty() || desc.js.fields.len() != elems.len() {
                     return None;
                 }
@@ -1920,7 +1926,12 @@ impl<'a> PodByteDagBuilder<'a> {
                     }
                     let fsize = value::size_of(self.table, fdesc.ty)?;
                     let idx = match fdesc.key {
-                        FieldKey::Index(idx) => idx,
+                        FieldKey::Index(idx) => {
+                            if (idx as usize) >= elems.len() {
+                                return None;
+                            }
+                            idx
+                        }
                         _ => i as u32,
                     };
                     live.push((fdesc.offset, idx, fdesc.ty, fsize));
@@ -2021,6 +2032,8 @@ pub(crate) fn classify_pod_byte_dag_with_pod_flat(
             kind: AdtKind::Struct { .. },
             ..
         } | TypeKind::Tuple(_)
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. }
     ) {
         return None;
     }
@@ -2189,7 +2202,9 @@ impl<'a> PodElemDagBuilder<'a> {
                 ]);
                 self.push_node(peeled, node)
             }
-            TypeKind::Tuple(elems) => {
+            TypeKind::Tuple(elems)
+            | TypeKind::Closure { upvars: elems, .. }
+            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
                 if elems.is_empty() || desc.js.fields.len() != elems.len() {
                     return None;
                 }
@@ -2200,7 +2215,12 @@ impl<'a> PodElemDagBuilder<'a> {
                     }
                     let fsize = value::size_of(self.table, fdesc.ty)?;
                     let idx = match fdesc.key {
-                        FieldKey::Index(idx) => idx,
+                        FieldKey::Index(idx) => {
+                            if (idx as usize) >= elems.len() {
+                                return None;
+                            }
+                            idx
+                        }
                         _ => i as u32,
                     };
                     live.push((fdesc.offset, idx, fdesc.ty, fsize));
@@ -2338,6 +2358,8 @@ pub(crate) fn classify_pod_elem_dag_with_pod_flat(
             kind: AdtKind::Struct { .. },
             ..
         } | TypeKind::Tuple(_)
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. }
     ) {
         return None;
     }
@@ -2439,7 +2461,12 @@ pub(crate) fn classify_pod_elem_dag_auto_with_pod_flat(
             TypeKind::Array { element, length } if *length > 0 => {
                 cur = table.peeled(*element);
             }
-            TypeKind::Tuple(_) => {
+            TypeKind::Tuple(elems)
+            | TypeKind::Closure { upvars: elems, .. }
+            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+                if desc.js.fields.len() != elems.len() {
+                    return None;
+                }
                 let first = desc
                     .js
                     .fields
@@ -2517,7 +2544,12 @@ pub(crate) fn classify_common_pod_elem_dags(
             TypeKind::Array { element, length } if *length > 0 => {
                 cur = table.peeled(*element);
             }
-            TypeKind::Tuple(_) => {
+            TypeKind::Tuple(elems)
+            | TypeKind::Closure { upvars: elems, .. }
+            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+                if desc.js.fields.len() != elems.len() {
+                    return None;
+                }
                 let first = desc
                     .js
                     .fields
@@ -3624,5 +3656,500 @@ mod tests {
             jsast::id("y"),
         ));
         assert_eq!(eq_js, "x.every(($e, $i) => $e === y[$i])");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds closure/coroutine-closure JIR type table covering positive and fail-closed DAG cases"
+    )]
+    fn closure_and_coroutine_closure_pod_dags_match_tuples_and_fail_closed() {
+        use mires_object::jir::types::{AdtMeta, RepresentationCandidate, TransparentField};
+
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(100);
+        let u8_ty = TypeId(101);
+        let u32_ty = TypeId(102);
+        let u64_ty = TypeId(103);
+        let string_ty = TypeId(104);
+        let sig_ty = TypeId(105);
+        let maybe_sig_ty = TypeId(106);
+        let maybe_u32_ty = TypeId(107);
+        let maybe_u8_ty = TypeId(108);
+        let byte_sig_ty = TypeId(109);
+        let maybe_byte_sig_ty = TypeId(110);
+
+        let clos_sig_ty = TypeId(111);
+        let clos_zst_sig_ty = TypeId(112);
+        let coro_sig_ty = TypeId(113);
+        let clos_u32_ty = TypeId(114);
+        let clos_u8_ty = TypeId(115);
+        let clos_byte_sig_ty = TypeId(116);
+        let clos_pair_u32_ty = TypeId(117);
+        let struct_pair_u32_ty = TypeId(118);
+
+        let clos_malformed_fields_ty = TypeId(119);
+        let clos_oob_idx_ty = TypeId(120);
+        let clos_padded_ty = TypeId(121);
+        let clos_offset4_ty = TypeId(122);
+        let clos_hetero_ty = TypeId(123);
+        let clos_empty_nonzero_ty = TypeId(124);
+
+        let mut d_unit = mk_base(unit_ty.0, TypeKind::Tuple(Vec::new()), 0);
+        d_unit.js.is_indirect = true;
+        interns.intern_type(d_unit);
+        interns.intern_type(mk_int(u8_ty.0, false, 8));
+        interns.intern_type(mk_int(u32_ty.0, false, 32));
+        interns.intern_type(mk_int(u64_ty.0, false, 64));
+
+        let s_string = interns.intern_str("String");
+        let mut d_string = mk_base(
+            string_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::String,
+                    ..AdtMeta::default()
+                },
+            },
+            12,
+        );
+        d_string.js.is_indirect = true;
+        interns.intern_type(d_string);
+
+        let s_sig = interns.intern_str("Sig");
+        let f_value = interns.intern_str("value");
+        let f_label = interns.intern_str("label");
+        let sig_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_value),
+                ty: u32_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_label),
+                ty: string_ty,
+                offset: 4,
+            },
+        ];
+        let mut d_sig = mk_base(
+            sig_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_sig,
+                    fields: sig_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+        );
+        d_sig.js.is_indirect = true;
+        d_sig.js.fields = sig_fields;
+        interns.intern_type(d_sig);
+
+        let s_bsig = interns.intern_str("ByteSig");
+        let f_a = interns.intern_str("a");
+        let f_b = interns.intern_str("b");
+        let bsig_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_a),
+                ty: u8_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_b),
+                ty: u8_ty,
+                offset: 1,
+            },
+        ];
+        let mut d_bsig = mk_base(
+            byte_sig_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_bsig,
+                    fields: bsig_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            2,
+        );
+        d_bsig.js.is_indirect = true;
+        d_bsig.js.fields = bsig_fields;
+        interns.intern_type(d_bsig);
+
+        let s_pair = interns.intern_str("PairU32");
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_a),
+                ty: u32_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_b),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ];
+        let mut d_pair = mk_base(
+            struct_pair_u32_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_pair,
+                    fields: pair_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        d_pair.js.is_indirect = true;
+        d_pair.js.fields = pair_fields;
+        interns.intern_type(d_pair);
+
+        let mk_maybe_uninit = |id: TypeId, inner: TypeId, size: u64, hash: u64, name| {
+            let mut d = mk_base(
+                id.0,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: vec![inner],
+                    kind: AdtKind::Union {
+                        name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: inner,
+                            offset: 0,
+                        }],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                size,
+            );
+            d.js.is_indirect = false;
+            d.js.crosses_transparent_union = true;
+            d.js.transparent = Some(TransparentField {
+                field: 0,
+                ty: inner,
+            });
+            d.js.peeled = inner;
+            d
+        };
+        let s_mu = interns.intern_str("MaybeUninit");
+        interns.intern_type(mk_maybe_uninit(maybe_sig_ty, sig_ty, 16, 10, s_mu));
+        interns.intern_type(mk_maybe_uninit(maybe_u32_ty, u32_ty, 4, 11, s_mu));
+        interns.intern_type(mk_maybe_uninit(maybe_u8_ty, u8_ty, 1, 12, s_mu));
+        interns.intern_type(mk_maybe_uninit(maybe_byte_sig_ty, byte_sig_ty, 2, 13, s_mu));
+
+        let mk_closure = |id: TypeId,
+                          hash: u64,
+                          upvars: Vec<TypeId>,
+                          fields: Vec<FieldDescriptor>,
+                          size: u64| {
+            let mut d = mk_base(
+                id.0,
+                TypeKind::Closure {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: hash,
+                    },
+                    upvars,
+                    fn_pointer_shim: None,
+                },
+                size,
+            );
+            d.js.is_indirect = true;
+            d.js.fields = fields;
+            d
+        };
+
+        interns.intern_type(mk_closure(
+            clos_sig_ty,
+            1,
+            vec![maybe_sig_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_sig_ty,
+                offset: 0,
+            }],
+            16,
+        ));
+        interns.intern_type(mk_closure(
+            clos_zst_sig_ty,
+            2,
+            vec![unit_ty, maybe_sig_ty],
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: unit_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: maybe_sig_ty,
+                    offset: 0,
+                },
+            ],
+            16,
+        ));
+        let mut d_coro = mk_base(
+            coro_sig_ty.0,
+            TypeKind::CoroutineClosure {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 3,
+                },
+                upvars: vec![maybe_sig_ty],
+            },
+            16,
+        );
+        d_coro.js.is_indirect = true;
+        d_coro.js.fields = vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: maybe_sig_ty,
+            offset: 0,
+        }];
+        interns.intern_type(d_coro);
+        interns.intern_type(mk_closure(
+            clos_u32_ty,
+            4,
+            vec![maybe_u32_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_u32_ty,
+                offset: 0,
+            }],
+            4,
+        ));
+        interns.intern_type(mk_closure(
+            clos_u8_ty,
+            5,
+            vec![maybe_u8_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_u8_ty,
+                offset: 0,
+            }],
+            1,
+        ));
+        interns.intern_type(mk_closure(
+            clos_byte_sig_ty,
+            6,
+            vec![maybe_byte_sig_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_byte_sig_ty,
+                offset: 0,
+            }],
+            2,
+        ));
+        interns.intern_type(mk_closure(
+            clos_pair_u32_ty,
+            7,
+            vec![u32_ty, u32_ty],
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: u32_ty,
+                    offset: 4,
+                },
+            ],
+            8,
+        ));
+
+        // Adversarial / malformed descriptors.
+        interns.intern_type(mk_closure(
+            clos_malformed_fields_ty,
+            20,
+            vec![maybe_sig_ty],
+            Vec::new(),
+            16,
+        ));
+        interns.intern_type(mk_closure(
+            clos_oob_idx_ty,
+            21,
+            vec![maybe_sig_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(5),
+                ty: maybe_sig_ty,
+                offset: 0,
+            }],
+            16,
+        ));
+        interns.intern_type(mk_closure(
+            clos_padded_ty,
+            22,
+            vec![maybe_sig_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_sig_ty,
+                offset: 0,
+            }],
+            24,
+        ));
+        interns.intern_type(mk_closure(
+            clos_offset4_ty,
+            23,
+            vec![maybe_sig_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_sig_ty,
+                offset: 4,
+            }],
+            20,
+        ));
+        interns.intern_type(mk_closure(
+            clos_hetero_ty,
+            24,
+            vec![u32_ty, u64_ty],
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: u64_ty,
+                    offset: 4,
+                },
+            ],
+            12,
+        ));
+        interns.intern_type(mk_closure(
+            clos_empty_nonzero_ty,
+            25,
+            Vec::new(),
+            Vec::new(),
+            4,
+        ));
+
+        // 1. Single-capture Closure & CoroutineClosure over non-POD indirect Sig.
+        let (cnt, dag) = classify_pod_elem_dag(&interns.types, &interns, clos_sig_ty, sig_ty, true)
+            .expect("Closure([MaybeUninit<Sig>]) elem DAG");
+        assert_eq!(cnt, 1);
+        assert_eq!(jsast::expr_to_string(&dag), "[5, [\"t\", 1, [0, 0, 0, 1]]]");
+
+        let (cnt_coro, dag_coro) =
+            classify_pod_elem_dag(&interns.types, &interns, coro_sig_ty, sig_ty, true)
+                .expect("CoroutineClosure([MaybeUninit<Sig>]) elem DAG");
+        assert_eq!(cnt_coro, 1);
+        assert_eq!(
+            jsast::expr_to_string(&dag_coro),
+            "[5, [\"t\", 1, [0, 0, 0, 1]]]"
+        );
+
+        // 2. Multi-upvar Closure with ZST + 1 live upvar preserves arity 2 and index 1.
+        let (cnt_zst, dag_zst) =
+            classify_pod_elem_dag(&interns.types, &interns, clos_zst_sig_ty, sig_ty, true)
+                .expect("Closure([(), MaybeUninit<Sig>]) elem DAG");
+        assert_eq!(cnt_zst, 1);
+        assert_eq!(
+            jsast::expr_to_string(&dag_zst),
+            "[5, [\"t\", 2, [0, 1, 0, 1]]]"
+        );
+
+        // 3. Direct scalar closure (`u32`, `u8`) + byte/auto/common DAGs.
+        let (cnt_u32, dag_u32) =
+            classify_pod_elem_dag(&interns.types, &interns, clos_u32_ty, u32_ty, true)
+                .expect("Closure([MaybeUninit<u32>]) elem DAG");
+        assert_eq!(cnt_u32, 1);
+        assert_eq!(
+            jsast::expr_to_string(&dag_u32),
+            "[0, [\"t\", 1, [0, 0, 0, 1]]]"
+        );
+        assert!(matches!(
+            classify_pod(&interns.types, &interns, clos_u8_ty, ThinPtrPolicy::Forbid),
+            Some(PodNode::Tuple { arity: 1, .. })
+        ));
+        let (bkind, bsz, bdag) = classify_pod_byte_dag(&interns.types, &interns, clos_byte_sig_ty)
+            .expect("Closure([MaybeUninit<ByteSig>]) byte DAG");
+        assert_eq!(bkind, PodByteKind::HomogeneousBytes);
+        assert_eq!(bsz, 2);
+        assert!(
+            jsast::expr_to_string(&bdag).contains("[\"t\", 1, [0, 0, 1, 2]]"),
+            "unexpected byte DAG: {}",
+            jsast::expr_to_string(&bdag)
+        );
+        let (auto_leaf, auto_cnt, _) =
+            classify_pod_elem_dag_auto(&interns.types, &interns, clos_pair_u32_ty)
+                .expect("Closure([u32, u32]) auto elem DAG");
+        assert_eq!((auto_leaf, auto_cnt), (u32_ty, 2));
+        let (fc, _, tc, _) = classify_common_pod_elem_dags(
+            &interns.types,
+            &interns,
+            struct_pair_u32_ty,
+            clos_pair_u32_ty,
+        )
+        .expect("PairU32 vs Closure([u32, u32]) common elem DAG");
+        assert_eq!((fc, tc), (2, 2));
+
+        // 4. Fail-closed checks for malformed/mismatched closures.
+        for bad in [
+            clos_malformed_fields_ty,
+            clos_oob_idx_ty,
+            clos_padded_ty,
+            clos_offset4_ty,
+            clos_hetero_ty,
+            clos_empty_nonzero_ty,
+        ] {
+            assert!(
+                classify_pod_elem_dag(&interns.types, &interns, bad, sig_ty, true).is_none(),
+                "malformed/mismatched closure {bad:?} must fail closed in classify_pod_elem_dag"
+            );
+        }
+        for bad in [
+            clos_malformed_fields_ty,
+            clos_oob_idx_ty,
+            clos_empty_nonzero_ty,
+        ] {
+            assert!(
+                classify_pod(&interns.types, &interns, bad, ThinPtrPolicy::Forbid).is_none(),
+                "malformed closure {bad:?} must fail closed in classify_pod"
+            );
+        }
+        assert!(
+            classify_pod_byte_dag(&interns.types, &interns, clos_malformed_fields_ty).is_none()
+        );
+        assert!(classify_pod_byte_dag(&interns.types, &interns, clos_oob_idx_ty).is_none());
+        assert!(
+            classify_pod_elem_dag_auto(&interns.types, &interns, clos_malformed_fields_ty)
+                .is_none()
+        );
+        assert!(classify_common_pod_elem_dags(
+            &interns.types,
+            &interns,
+            clos_malformed_fields_ty,
+            struct_pair_u32_ty,
+        )
+        .is_none());
     }
 }

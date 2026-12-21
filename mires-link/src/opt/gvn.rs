@@ -17,14 +17,16 @@
 //! 3. **Dominated-Guard Propagation**: tracks exact values established by single-predecessor
 //!    `RTerm::Switch` edges and `plain_ops` `OpKind::Assert` guards (plus boolean `UnaryOp::Not`
 //!    and integer complementary comparisons) to fold dominated redundant `RTerm::Switch`
-//!    terminators into `RTerm::Goto` with [`Witness::BranchFold`] evidence.
+//!    terminators into `RTerm::Goto` with [`ClosedWitness::BranchFold`] evidence.
 //!
 //! Replaced ops are left for `opt::dce` to sweep and compact, preserving value numbering until
 //! cleanup. No moved or in-place-mutated value is ever recorded or substituted, guaranteeing
 //! `Func::verify` preservation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hash;
+
+use crate::fast_hash::LookupMap;
 
 use crate::analysis::effects::{
     classify_pure_js_string_op, is_js_string_ty, PureJsStringOp, Purity as EffectsPurity,
@@ -47,79 +49,7 @@ use mires_object::index_vec::IndexVec;
 
 use super::cfg::{mask, mask_bits, Cfg};
 use super::dynamic_witness::{self, ActualSource, EmitReadSpec, GvnShadowSite, WitnessPass};
-use super::witness::{IntBytes, Witness};
-
-const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Clone, Copy, Default)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
-    }
-}
-
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            self.mix(tail);
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+use super::witness::{ClosedWitness, IntBytes};
 
 pub(super) const FLAG_EXCLUDED: u8 = 1 << 0;
 pub(super) const FLAG_MUTATED: u8 = 1 << 1;
@@ -325,7 +255,7 @@ pub fn run(func: &mut Func, table: &TypeTable, effects: Option<&EffectsSummaries
 
 /// Runs GVN, pure-load CSE, and dominated-guard propagation over `func` in place, consulting
 /// `interns` and interprocedural `effects` for read-only calls/intrinsics and recording
-/// [`Witness::BranchFold`] for any folded dominated `Switch`.
+/// [`ClosedWitness::BranchFold`] for any folded dominated `Switch`.
 #[cfg_attr(
     not(test),
     expect(
@@ -338,7 +268,7 @@ pub fn run_with_interns_and_effects(
     table: &TypeTable,
     interns: Option<&Interns>,
     effects: Option<&EffectsSummaries>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
     run_with_dynamic_witness(
         func,
@@ -356,7 +286,7 @@ pub(crate) fn run_with_dynamic_witness(
     table: &TypeTable,
     interns: Option<&Interns>,
     effects: Option<&EffectsSummaries>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     emit_dynamic_witness: bool,
 ) -> bool {
     if func.blocks.is_empty() || !has_gvn_work(func, table) {
@@ -484,7 +414,7 @@ pub(crate) fn run_with_dynamic_witness(
 
 /// Undo-logged scoped hash map with O(1) `clear` and exact LIFO rollback.
 struct ScopedMap<K, V> {
-    map: FastMap<K, V>,
+    map: LookupMap<K, V>,
     undo: Vec<Undo<K, V>>,
     record_undo: bool,
 }
@@ -493,13 +423,13 @@ enum Undo<K, V> {
     Insert(K),
     Replace(K, V),
     Remove(K, V),
-    Clear(FastMap<K, V>),
+    Clear(LookupMap<K, V>),
 }
 
 impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
     fn new(record_undo: bool) -> Self {
         Self {
-            map: FastMap::with_hasher(FastBuildHasher),
+            map: LookupMap::new(),
             undo: Vec::new(),
             record_undo,
         }
@@ -538,17 +468,9 @@ impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
             self.map.retain(|k, v| keep(k, v));
             return;
         }
-        let to_remove: Vec<K> = self
-            .map
-            .iter()
-            .filter(|&(k, v)| !keep(k, v))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in to_remove {
-            if let Some(prev) = self.map.remove(&key) {
-                self.undo.push(Undo::Remove(key, prev));
-            }
-        }
+        let undo = &mut self.undo;
+        self.map
+            .retain_with_removed_unordered(keep, |key, prev| undo.push(Undo::Remove(key, prev)));
     }
 
     fn clear(&mut self) {
@@ -557,7 +479,7 @@ impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
                 self.map.clear();
                 return;
             }
-            let saved = std::mem::replace(&mut self.map, FastMap::with_hasher(FastBuildHasher));
+            let saved = std::mem::take(&mut self.map);
             self.undo.push(Undo::Clear(saved));
         }
     }
@@ -2039,7 +1961,7 @@ impl GvnState<'_> {
         }
     }
 
-    fn process_block(&mut self, func: &mut Func, bb: RBlockId, witnesses: &mut Vec<Witness>) {
+    fn process_block(&mut self, func: &mut Func, bb: RBlockId, witnesses: &mut Vec<ClosedWitness>) {
         let mut pending_dead_stores = PendingStores::new();
         let plain_len = func.blocks[bb].plain_ops.len();
         for idx in 0..plain_len {
@@ -2653,7 +2575,7 @@ impl GvnState<'_> {
         &self,
         func: &Func,
         bb: RBlockId,
-    ) -> Option<(RBlockId, Vec<ValueId>, Witness)> {
+    ) -> Option<(RBlockId, Vec<ValueId>, ClosedWitness)> {
         if self.shadow_blocks.contains(&bb) {
             return None;
         }
@@ -2678,7 +2600,7 @@ impl GvnState<'_> {
             .find(|case| mask(case.value, bytes.as_u8()) == value)
             .map(|case| (case.target.block, case.target.args.clone()))
             .unwrap_or_else(|| (default.block, default.args.clone()));
-        let witness = Witness::BranchFold {
+        let witness = ClosedWitness::BranchFold {
             scrut: bits,
             bytes,
             cases: cases
@@ -3675,27 +3597,27 @@ mod tests {
         let mut func = build_reloaded_slice_bounds_func();
         func.verify(&table).expect("initial func verifies");
 
-        let mut witnesses = Vec::new();
+        let mut witnesses = witness::WitnessBatch::new();
         assert!(run_with_interns_and_effects(
             &mut func,
             &table,
             None,
             None,
-            &mut witnesses
+            &mut witnesses.closed
         ));
         func.verify(&table).expect("post-GVN func verifies");
         assert!(dce::run_with(
             &mut func,
             &table,
             &dce::Options::default(),
-            &mut witnesses
+            &mut witnesses.closed
         ));
         func.verify(&table).expect("post-DCE func verifies");
 
         let range_stats = range::run(&mut func, &table, &mut witnesses);
         assert_eq!(range_stats.asserts_removed, 1);
         func.verify(&table).expect("post-range func verifies");
-        witness::check_all(&witnesses, &func, &table).expect("all witnesses check");
+        witnesses.check(&func, &table).expect("all witnesses check");
     }
 
     #[test]
@@ -3983,7 +3905,7 @@ mod tests {
             );
             assert_eq!(witnesses.len(), 1);
             func.verify(&table).expect("folded func verifies");
-            witness::check_all(&witnesses, &func, &table).expect("BranchFold witness checks");
+            witness::check_closed(&witnesses, &table).expect("BranchFold witness checks");
         }
     }
 
@@ -5632,7 +5554,7 @@ mod tests {
                 &mut witnesses
             ));
             after.verify(table).expect("post verify");
-            witness::check_all(&witnesses, &after, table).expect("witnesses check");
+            witness::check_closed(&witnesses, table).expect("witnesses check");
 
             let store_count = after.blocks[e]
                 .plain_ops
@@ -6348,8 +6270,7 @@ mod tests {
             &mut witnesses,
         ));
         func.verify(&interns.types).expect("post-GVN verifies");
-        witness::check_all_with_interns(&witnesses, &func, &interns.types, Some(interns), None)
-            .expect("GVN BranchFold witness verifies");
+        witness::check_closed(&witnesses, &interns.types).expect("GVN BranchFold witness verifies");
 
         // Inner redundant `i < s.len()` switch must fold directly into `Goto(hit_bb)`.
         assert_eq!(

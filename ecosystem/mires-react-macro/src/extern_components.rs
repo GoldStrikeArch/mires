@@ -13,6 +13,11 @@ use syn::{
     Signature, Token, Type, Visibility,
 };
 
+use crate::props_common::{
+    strip_raw_ident, unwrap_type_group, ParamSlot, ParsedGenerics, PropShape, RenameProps,
+    MAX_INLINE_OBJ_ENTRIES,
+};
+
 /// Expands `mires_react::extern_components! { ... }`.
 pub(crate) fn expand_extern_components(input: TokenStream) -> syn::Result<TokenStream> {
     let block: ExternComponentsBlock = syn::parse2(input)?;
@@ -21,12 +26,6 @@ pub(crate) fn expand_extern_components(input: TokenStream) -> syn::Result<TokenS
         out.extend(emit_extern_component(&block, item)?);
     }
     Ok(out)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RenameProps {
-    CamelCase,
-    None,
 }
 
 struct ExternComponentsBlock {
@@ -40,7 +39,7 @@ struct ExternComponentItem {
     doc_attrs: Vec<Attribute>,
     vis: Visibility,
     sig: Signature,
-    generics: ExternGenerics,
+    generics: ParsedGenerics,
     js_attr: ComponentJsAttr,
     mixins: Vec<PropsMixin>,
     params: Vec<ExternPropParam>,
@@ -52,116 +51,35 @@ enum PropsMixin {
     Svg,
 }
 
-struct ExternGenerics {
-    type_params: Vec<syn::TypeParam>,
-    const_params: Vec<syn::ConstParam>,
-    where_preds: Vec<syn::WherePredicate>,
+enum JsExportName {
+    Default,
+    Named(LitStr),
 }
 
-impl ExternGenerics {
-    fn from_syn(generics: &syn::Generics) -> syn::Result<Self> {
-        let mut type_params = Vec::new();
-        let mut const_params = Vec::new();
-        let mut where_preds: Vec<syn::WherePredicate> = Vec::new();
-        for param in &generics.params {
-            match param {
-                syn::GenericParam::Lifetime(lt) => {
-                    return Err(syn::Error::new(
-                        lt.span(),
-                        "`extern_components!` does not support lifetime parameters on component \
-                         declarations; use elided lifetimes on individual prop types like `Option<&str>`",
-                    ));
-                }
-                syn::GenericParam::Type(tp) => {
-                    let mut cleaned = tp.clone();
-                    cleaned.eq_token = None;
-                    cleaned.default = None;
-                    if !cleaned.bounds.is_empty() {
-                        let ident = &cleaned.ident;
-                        let bounds = &cleaned.bounds;
-                        where_preds.push(syn::parse_quote!(#ident: #bounds));
-                        cleaned.colon_token = None;
-                        cleaned.bounds.clear();
-                    }
-                    type_params.push(cleaned);
-                }
-                syn::GenericParam::Const(cp) => {
-                    let mut cleaned = cp.clone();
-                    cleaned.eq_token = None;
-                    cleaned.default = None;
-                    const_params.push(cleaned);
-                }
-            }
-        }
-        if let Some(w) = &generics.where_clause {
-            where_preds.extend(w.predicates.iter().cloned());
-        }
-        Ok(Self {
-            type_params,
-            const_params,
-            where_preds,
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.type_params.is_empty() && self.const_params.is_empty()
-    }
-
-    fn decl_tokens(&self) -> TokenStream {
-        if self.is_empty() {
-            return quote! {};
-        }
-        let tps = &self.type_params;
-        let cps = &self.const_params;
-        quote! { <#(#tps,)* #(#cps),*> }
-    }
-
-    fn where_clause_tokens(&self) -> TokenStream {
-        if self.where_preds.is_empty() {
-            return quote! {};
-        }
-        let preds = &self.where_preds;
-        quote! { where #(#preds,)* }
-    }
-
-    fn phantom_ty(&self) -> TokenStream {
-        let t_ids = self.type_params.iter().map(|t| &t.ident);
-        quote! { ::core::marker::PhantomData<fn() -> (#(#t_ids,)*)> }
-    }
-
-    fn builder_decl_tokens(&self, req_type_params: &[&Ident]) -> TokenStream {
-        if self.is_empty() && req_type_params.is_empty() {
-            return quote! {};
-        }
-        let tps = &self.type_params;
-        let cps = &self.const_params;
-        quote! { <#(#tps,)* #(#req_type_params,)* #(#cps),*> }
-    }
-
-    fn builder_args_tokens(&self, req_args: &[TokenStream]) -> TokenStream {
-        if self.is_empty() && req_args.is_empty() {
-            return quote! {};
-        }
-        let t_ids = self.type_params.iter().map(|t| &t.ident);
-        let c_ids = self.const_params.iter().map(|c| &c.ident);
-        quote! { <#(#t_ids,)* #(#req_args,)* #(#c_ids),*> }
-    }
+enum JsSourceOverride {
+    Module(LitStr),
+    Global,
 }
 
 #[derive(Default)]
 struct ComponentJsAttr {
-    name: Option<(Span, LitStr)>,
-    default: Option<Span>,
-    module: Option<(Span, LitStr)>,
-    global: Option<Span>,
-    rename_props: Option<(Span, RenameProps)>,
+    export_name: Option<(Span, JsExportName)>,
+    source: Option<JsSourceOverride>,
+    rename_props: Option<RenameProps>,
 }
 
 struct ExternPropParam {
     ident: Ident,
-    ty: Type,
-    option_inner: Option<Type>,
+    shape: PropShape,
     js_rename: Option<String>,
+}
+
+impl ExternPropParam {
+    fn js_key(&self, rename_mode: RenameProps) -> String {
+        self.js_rename
+            .clone()
+            .unwrap_or_else(|| map_prop_key(&strip_raw_ident(&self.ident), rename_mode))
+    }
 }
 
 impl Parse for ExternComponentsBlock {
@@ -212,7 +130,7 @@ impl Parse for ExternComponentsBlock {
                                 "duplicate `rename_props` header in `extern_components!`",
                             ));
                         }
-                        rename_props = Some(parse_rename_props_lit(&lit)?);
+                        rename_props = Some(RenameProps::parse_lit(&lit)?);
                     }
                     other => {
                         return Err(syn::Error::new(
@@ -235,20 +153,6 @@ impl Parse for ExternComponentsBlock {
             rename_props: rename_props.unwrap_or(RenameProps::CamelCase),
             items,
         })
-    }
-}
-
-fn parse_rename_props_lit(lit: &LitStr) -> syn::Result<RenameProps> {
-    match lit.value().as_str() {
-        "camelCase" => Ok(RenameProps::CamelCase),
-        "snake_case" | "none" => Ok(RenameProps::None),
-        other => Err(syn::Error::new(
-            lit.span(),
-            format!(
-                "unknown `rename_props` value `{other}`; expected `\"camelCase\"`, \
-                 `\"snake_case\"`, or `\"none\"`"
-            ),
-        )),
     }
 }
 
@@ -283,7 +187,11 @@ impl Parse for ExternComponentItem {
                 "`extern_components!` does not support `extern` ABI declarations",
             ));
         }
-        let generics = ExternGenerics::from_syn(&sig.generics)?;
+        let generics = ParsedGenerics::from_syn(
+            &sig.generics,
+            "`extern_components!` does not support lifetime parameters on component \
+             declarations; use elided lifetimes on individual prop types like `Option<&str>`",
+        )?;
         if let ReturnType::Type(_, ret_ty) = &sig.output {
             if !is_element_type(ret_ty) {
                 return Err(syn::Error::new(
@@ -372,12 +280,10 @@ impl Parse for ExternComponentItem {
                         ));
                     }
                     let js_rename = parse_param_js_rename(&pat_ty.attrs)?;
-                    let ty = (*pat_ty.ty).clone();
-                    let option_inner = option_inner_type(&ty).cloned();
+                    let shape = PropShape::from_type((*pat_ty.ty).clone(), None);
                     params.push(ExternPropParam {
                         ident,
-                        ty,
-                        option_inner,
+                        shape,
                         js_rename,
                     });
                 }
@@ -497,7 +403,7 @@ impl Parse for JsAttrEntry {
             "rename_props" => {
                 input.parse::<Token![=]>()?;
                 let lit: LitStr = input.parse()?;
-                Ok(Self::RenameProps(key.span(), parse_rename_props_lit(&lit)?))
+                Ok(Self::RenameProps(key.span(), RenameProps::parse_lit(&lit)?))
             }
             other => Err(syn::Error::new(
                 key.span(),
@@ -512,65 +418,93 @@ impl Parse for JsAttrEntry {
 
 impl Parse for ComponentJsAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut out = Self::default();
+        let mut export_name: Option<(Span, JsExportName)> = None;
+        let mut module: Option<(Span, LitStr)> = None;
+        let mut global: Option<Span> = None;
+        let mut rename_props: Option<RenameProps> = None;
+
         for entry in Punctuated::<JsAttrEntry, Token![,]>::parse_terminated(input)? {
             match entry {
-                JsAttrEntry::Name(span, lit) => {
-                    if out.name.is_some() {
+                JsAttrEntry::Name(span, lit) => match &export_name {
+                    Some((_, JsExportName::Named(_))) => {
                         return Err(syn::Error::new(span, "duplicate `name` in `#[js(...)]`"));
                     }
-                    out.name = Some((span, lit));
-                }
-                JsAttrEntry::Default(span) => {
-                    if out.default.is_some() {
+                    Some((_, JsExportName::Default)) => {
+                        return Err(syn::Error::new(
+                            span,
+                            "cannot combine `name = \"..\"` and `default` in `#[js(...)]`",
+                        ));
+                    }
+                    None => export_name = Some((span, JsExportName::Named(lit))),
+                },
+                JsAttrEntry::Default(span) => match &export_name {
+                    Some((_, JsExportName::Default)) => {
                         return Err(syn::Error::new(span, "duplicate `default` in `#[js(...)]`"));
                     }
-                    out.default = Some(span);
-                }
+                    Some((name_span, JsExportName::Named(_))) => {
+                        return Err(syn::Error::new(
+                            *name_span,
+                            "cannot combine `name = \"..\"` and `default` in `#[js(...)]`",
+                        ));
+                    }
+                    None => export_name = Some((span, JsExportName::Default)),
+                },
                 JsAttrEntry::Module(span, lit) => {
-                    if out.module.is_some() {
+                    if module.is_some() {
                         return Err(syn::Error::new(span, "duplicate `module` in `#[js(...)]`"));
                     }
-                    out.module = Some((span, lit));
+                    module = Some((span, lit));
                 }
                 JsAttrEntry::Global(span) => {
-                    if out.global.is_some() {
+                    if global.is_some() {
                         return Err(syn::Error::new(span, "duplicate `global` in `#[js(...)]`"));
                     }
-                    out.global = Some(span);
+                    global = Some(span);
                 }
                 JsAttrEntry::RenameProps(span, mode) => {
-                    if out.rename_props.is_some() {
+                    if rename_props.is_some() {
                         return Err(syn::Error::new(
                             span,
                             "duplicate `rename_props` in `#[js(...)]`",
                         ));
                     }
-                    out.rename_props = Some((span, mode));
+                    rename_props = Some(mode);
                 }
             }
         }
-        if let (Some((name_span, _)), Some(_)) = (&out.name, &out.default) {
-            return Err(syn::Error::new(
-                *name_span,
-                "cannot combine `name = \"..\"` and `default` in `#[js(...)]`",
-            ));
-        }
-        if let (Some(g_span), Some((_, mod_lit))) = (&out.global, &out.module) {
+
+        if let (Some(g_span), Some((_, mod_lit))) = (global, &module) {
             if !mod_lit.value().is_empty() {
                 return Err(syn::Error::new(
-                    *g_span,
+                    g_span,
                     "cannot combine `global` with a non-empty `module = \"..\"`",
                 ));
             }
         }
-        if let (Some(def_span), Some(_)) = (&out.default, &out.global) {
+        if let (Some((def_span, JsExportName::Default)), Some(_)) = (&export_name, global) {
             return Err(syn::Error::new(
                 *def_span,
                 "`#[js(default)]` requires an ES module import and cannot be combined with `global`",
             ));
         }
-        Ok(out)
+
+        let source = if global.is_some() {
+            Some(JsSourceOverride::Global)
+        } else if let Some((_, mod_lit)) = module {
+            if mod_lit.value().is_empty() {
+                Some(JsSourceOverride::Global)
+            } else {
+                Some(JsSourceOverride::Module(mod_lit))
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            export_name,
+            source,
+            rename_props,
+        })
     }
 }
 
@@ -632,32 +566,27 @@ fn resolve_component_binding(
     raw_name: &str,
     getter_ident: &Ident,
 ) -> syn::Result<TokenStream> {
-    let source = if item.js_attr.global.is_some() {
-        ResolvedSource::Global
-    } else if let Some((_, mod_lit)) = &item.js_attr.module {
-        if mod_lit.value().is_empty() {
-            ResolvedSource::Global
-        } else {
-            ResolvedSource::Module(mod_lit.value())
-        }
-    } else if let Some(block_mod) = &block.module {
-        ResolvedSource::Module(block_mod.value())
-    } else {
-        ResolvedSource::Global
+    let source = match &item.js_attr.source {
+        Some(JsSourceOverride::Global) => ResolvedSource::Global,
+        Some(JsSourceOverride::Module(mod_lit)) => ResolvedSource::Module(mod_lit.value()),
+        None => match &block.module {
+            Some(block_mod) => ResolvedSource::Module(block_mod.value()),
+            None => ResolvedSource::Global,
+        },
     };
 
-    let js_export_name = if let Some(def_span) = item.js_attr.default {
-        if !matches!(source, ResolvedSource::Module(_)) {
-            return Err(syn::Error::new(
-                def_span,
-                "`#[js(default)]` requires a `module = \"..\"` specifier on the block or item",
-            ));
+    let js_export_name = match &item.js_attr.export_name {
+        Some((def_span, JsExportName::Default)) => {
+            if !matches!(source, ResolvedSource::Module(_)) {
+                return Err(syn::Error::new(
+                    *def_span,
+                    "`#[js(default)]` requires a `module = \"..\"` specifier on the block or item",
+                ));
+            }
+            String::from("default")
         }
-        String::from("default")
-    } else if let Some((_, name_lit)) = &item.js_attr.name {
-        name_lit.value()
-    } else {
-        raw_name.to_owned()
+        Some((_, JsExportName::Named(name_lit))) => name_lit.value(),
+        None => raw_name.to_owned(),
     };
 
     Ok(match &source {
@@ -677,31 +606,76 @@ fn resolve_component_binding(
     })
 }
 
-const MAX_INLINE_OBJ_ENTRIES: usize = 12;
-
 struct ExternBuilderLayout<'a> {
+    item: &'a ExternComponentItem,
+    raw_name: &'a str,
+    rename_mode: RenameProps,
     builder: &'a Ident,
     missing: &'a Ident,
     set: &'a Ident,
-    generics: &'a ExternGenerics,
-    req_slots: &'a [Option<usize>],
-    opt_slots: &'a [Option<usize>],
-    req_fields: &'a [(Ident, String)],
-    opt_fields: &'a [(Ident, String)],
-    req_type_params: &'a [Ident],
+    slot_trait: &'a Ident,
+    slots: &'a [ParamSlot],
     phantom_inits: &'a [TokenStream],
 }
 
+impl ExternBuilderLayout<'_> {
+    fn generics(&self) -> &ParsedGenerics {
+        &self.item.generics
+    }
+
+    fn has_required(&self) -> bool {
+        self.slots.iter().any(ParamSlot::is_required)
+    }
+
+    fn req_type_params(&self) -> impl Iterator<Item = &Ident> {
+        self.slots.iter().filter_map(ParamSlot::required_type_param)
+    }
+
+    fn builder_decl_generics(&self) -> TokenStream {
+        self.generics().builder_decl_tokens(self.req_type_params())
+    }
+
+    fn builder_self_args(&self) -> TokenStream {
+        self.generics()
+            .builder_args_tokens(self.req_type_params().map(|tp| quote! { #tp }))
+    }
+
+    fn required_entries(&self) -> impl Iterator<Item = (&ExternPropParam, usize, Ident, &Ident)> {
+        self.item
+            .params
+            .iter()
+            .zip(self.slots)
+            .filter_map(|(param, slot)| match slot {
+                ParamSlot::Required {
+                    slot_idx,
+                    type_param,
+                    ..
+                } => Some((param, *slot_idx, slot.extern_storage_field(), type_param)),
+                ParamSlot::Optional { .. } => None,
+            })
+    }
+
+    fn optional_entries(&self) -> impl Iterator<Item = (&ExternPropParam, Ident)> {
+        self.item
+            .params
+            .iter()
+            .zip(self.slots)
+            .filter_map(|(param, slot)| match slot {
+                ParamSlot::Optional { .. } => Some((param, slot.extern_storage_field())),
+                ParamSlot::Required { .. } => None,
+            })
+    }
+}
+
 fn emit_extern_builder_setters(
-    item: &ExternComponentItem,
-    rename_mode: RenameProps,
     layout: &ExternBuilderLayout<'_>,
 ) -> (Vec<TokenStream>, Vec<TokenStream>) {
+    let item = layout.item;
     let builder_ident = layout.builder;
     let missing_ident = layout.missing;
     let set_ident = layout.set;
     let cfg_attrs = &item.cfg_attrs;
-    let where_clause = layout.generics.where_clause_tokens();
+    let where_clause = layout.generics().where_clause_tokens();
     let has_explicit_class = item
         .params
         .iter()
@@ -709,145 +683,134 @@ fn emit_extern_builder_setters(
     let mut required_impls = Vec::new();
     let mut optional_methods = Vec::new();
 
-    for (idx, param) in item.params.iter().enumerate() {
+    for (param, slot) in item.params.iter().zip(layout.slots) {
         let field_ident = &param.ident;
         let raw_prop = strip_raw_ident(field_ident);
-        let js_key = param
-            .js_rename
-            .clone()
-            .unwrap_or_else(|| map_prop_key(&raw_prop, rename_mode));
+        let js_key = param.js_key(layout.rename_mode);
         let lit_setter = format_ident!("__mires_lit_{raw_prop}");
         let emit_class_alias = raw_prop == "class_name" && !has_explicit_class;
 
-        if let Some(target_slot) = layout.req_slots[idx] {
-            let other_type_params: Vec<&Ident> = layout
-                .req_type_params
-                .iter()
-                .enumerate()
-                .filter(|(slot, _)| *slot != target_slot)
-                .map(|(_, tp)| tp)
-                .collect();
-            let impl_generics = layout.generics.builder_decl_tokens(&other_type_params);
-            let self_req_args: Vec<TokenStream> = layout
-                .req_type_params
-                .iter()
-                .enumerate()
-                .map(|(slot, tp)| {
-                    if slot == target_slot {
-                        quote! { #missing_ident }
-                    } else {
-                        quote! { #tp }
-                    }
-                })
-                .collect();
-            let self_ty_args = layout.generics.builder_args_tokens(&self_req_args);
-            let next_req_args: Vec<TokenStream> = layout
-                .req_type_params
-                .iter()
-                .enumerate()
-                .map(|(slot, tp)| {
-                    if slot == target_slot {
-                        quote! { #set_ident }
-                    } else {
-                        quote! { #tp }
-                    }
-                })
-                .collect();
-            let next_ty_args = layout.generics.builder_args_tokens(&next_req_args);
+        match (slot, &param.shape) {
+            (
+                ParamSlot::Required {
+                    slot_idx: target_slot,
+                    ..
+                },
+                PropShape::Required(ty),
+            ) => {
+                let other_type_params: Vec<&Ident> = layout
+                    .required_entries()
+                    .filter(|(_, s, _, _)| *s != *target_slot)
+                    .map(|(_, _, _, tp)| tp)
+                    .collect();
+                let impl_generics = layout.generics().builder_decl_tokens(other_type_params);
+                let self_ty_args =
+                    layout
+                        .generics()
+                        .builder_args_tokens(layout.required_entries().map(|(_, s, _, tp)| {
+                            if s == *target_slot {
+                                quote! { #missing_ident }
+                            } else {
+                                quote! { #tp }
+                            }
+                        }));
+                let next_ty_args =
+                    layout
+                        .generics()
+                        .builder_args_tokens(layout.required_entries().map(|(_, s, _, tp)| {
+                            if s == *target_slot {
+                                quote! { #set_ident }
+                            } else {
+                                quote! { #tp }
+                            }
+                        }));
 
-            let setter_methods = emit_required_prop_methods(
-                field_ident,
-                &lit_setter,
-                &js_key,
-                &param.ty,
-                target_slot,
-                layout,
-                &next_ty_args,
-            );
-            let class_alias_methods = if emit_class_alias {
-                let class_ident = Ident::new("class", field_ident.span());
-                let class_lit = format_ident!("__mires_lit_class", span = field_ident.span());
-                emit_required_prop_methods(
-                    &class_ident,
-                    &class_lit,
+                let setter_methods = emit_required_prop_methods(
+                    field_ident,
+                    &lit_setter,
                     &js_key,
-                    &param.ty,
-                    target_slot,
+                    ty,
+                    *target_slot,
                     layout,
                     &next_ty_args,
-                )
-            } else {
-                quote! {}
-            };
-            required_impls.push(quote! {
-                #(#cfg_attrs)*
-                impl #impl_generics #builder_ident #self_ty_args #where_clause {
-                    #setter_methods
-                    #class_alias_methods
-                }
-            });
-        } else if let (Some(opt_slot), Some(inner_ty)) =
-            (layout.opt_slots[idx], &param.option_inner)
-        {
-            let opt_field = &layout.opt_fields[opt_slot].0;
-            let has_generics = !layout.generics.is_empty();
-            optional_methods.push(emit_optional_prop_methods(
-                field_ident,
-                &lit_setter,
-                &js_key,
-                opt_field,
-                inner_ty,
-                has_generics,
-            ));
-            if emit_class_alias {
-                let class_ident = Ident::new("class", field_ident.span());
-                let class_lit = format_ident!("__mires_lit_class", span = field_ident.span());
-                optional_methods.push(emit_optional_prop_methods(
-                    &class_ident,
-                    &class_lit,
-                    &js_key,
-                    opt_field,
-                    inner_ty,
-                    has_generics,
-                ));
+                );
+                let class_alias_methods = if emit_class_alias {
+                    let class_ident = Ident::new("class", field_ident.span());
+                    let class_lit = format_ident!("__mires_lit_class", span = field_ident.span());
+                    emit_required_prop_methods(
+                        &class_ident,
+                        &class_lit,
+                        &js_key,
+                        ty,
+                        *target_slot,
+                        layout,
+                        &next_ty_args,
+                    )
+                } else {
+                    quote! {}
+                };
+                required_impls.push(quote! {
+                    #(#cfg_attrs)*
+                    impl #impl_generics #builder_ident #self_ty_args #where_clause {
+                        #setter_methods
+                        #class_alias_methods
+                    }
+                });
             }
+            (ParamSlot::Optional { .. }, PropShape::Optional { inner, .. }) => {
+                let opt_field = slot.extern_storage_field();
+                let target = OptionalStoreTarget::Slot {
+                    field: &opt_field,
+                    js_key: &js_key,
+                };
+                let kind = classify_optional_prop(inner, !layout.generics().is_empty());
+                optional_methods.push(emit_optional_setter(
+                    field_ident,
+                    &lit_setter,
+                    &target,
+                    &kind,
+                ));
+                if emit_class_alias {
+                    let class_ident = Ident::new("class", field_ident.span());
+                    let class_lit = format_ident!("__mires_lit_class", span = field_ident.span());
+                    optional_methods.push(emit_optional_setter(
+                        &class_ident,
+                        &class_lit,
+                        &target,
+                        &kind,
+                    ));
+                }
+            }
+            _ => unreachable!("extern_components! params only use Required or Optional shapes"),
         }
     }
 
     (required_impls, optional_methods)
 }
 
-fn emit_extern_spread_method(
-    req_type_params: &[Ident],
-    req_fields: &[(Ident, String)],
-    opt_fields: &[(Ident, String)],
-    slot_trait_ident: &Ident,
-) -> TokenStream {
-    let req_spread_flushes: Vec<TokenStream> = req_type_params
-        .iter()
-        .zip(req_fields)
-        .map(|(tp, (fid, js_key))| {
-            quote! {
-                if <#tp as #slot_trait_ident>::SET {
-                    ::mires_react::__private::prop_set(&__mires_obj, #js_key, self.#fid);
-                }
+fn emit_extern_spread_method(layout: &ExternBuilderLayout<'_>) -> TokenStream {
+    let slot_trait_ident = layout.slot_trait;
+    let req_spread_flushes = layout.required_entries().map(|(p, _, fid, tp)| {
+        let js_key = p.js_key(layout.rename_mode);
+        quote! {
+            if <#tp as #slot_trait_ident>::SET {
+                ::mires_react::__private::prop_set(&__mires_obj, #js_key, self.#fid);
             }
-        })
-        .collect();
-    let opt_spread_flushes: Vec<TokenStream> = opt_fields
-        .iter()
-        .map(|(fid, js_key)| {
-            quote! {
-                if let ::core::option::Option::Some(__mires_ov) = self.#fid {
-                    ::mires_react::__private::prop_set(&__mires_obj, #js_key, __mires_ov);
-                }
+        }
+    });
+    let opt_spread_flushes = layout.optional_entries().map(|(p, fid)| {
+        let js_key = p.js_key(layout.rename_mode);
+        quote! {
+            if let ::core::option::Option::Some(__mires_ov) = self.#fid {
+                ::mires_react::__private::prop_set(&__mires_obj, #js_key, __mires_ov);
             }
-        })
-        .collect();
-    let spread_where = if req_type_params.is_empty() {
-        quote! {}
+        }
+    });
+    let spread_where = if layout.has_required() {
+        let req_tps = layout.req_type_params();
+        quote! { where #(#req_tps: #slot_trait_ident,)* }
     } else {
-        quote! { where #(#req_type_params: #slot_trait_ident,)* }
+        quote! {}
     };
     quote! {
         #[doc(hidden)]
@@ -916,11 +879,7 @@ fn emit_extern_component(
     let is_generic = !generics.is_empty();
     let user_decl_gen = generics.decl_tokens();
     let where_clause = generics.where_clause_tokens();
-
-    let rename_mode = item
-        .js_attr
-        .rename_props
-        .map_or(block.rename_props, |(_, mode)| mode);
+    let rename_mode = item.js_attr.rename_props.unwrap_or(block.rename_props);
 
     let getter_ident = format_ident!("__mires_ext_get_{raw_name}");
     let builder_ident = format_ident!("__MiresExtBuilder_{raw_name}");
@@ -929,84 +888,39 @@ fn emit_extern_component(
     let slot_trait_ident = format_ident!("__MiresExtSlot_{raw_name}");
     let bindings_block = resolve_component_binding(block, item, &raw_name, &getter_ident)?;
 
-    // Assign typestate generic parameters and builder storage fields to required/optional props.
-    let mut req_slots: Vec<Option<usize>> = Vec::with_capacity(item.params.len());
-    let mut opt_slots: Vec<Option<usize>> = Vec::with_capacity(item.params.len());
-    let mut req_type_params: Vec<Ident> = Vec::new();
-    let mut req_fields: Vec<(Ident, String)> = Vec::new();
-    let mut opt_fields: Vec<(Ident, String)> = Vec::new();
+    let slots = ParamSlot::build_slots(item.params.iter().map(|p| (&p.ident, &p.shape)));
     let mut explicit_rust_names: BTreeSet<String> = BTreeSet::new();
     let mut explicit_js_keys: BTreeSet<String> = BTreeSet::new();
     for p in &item.params {
-        let raw_prop = strip_raw_ident(&p.ident);
-        let js_key = p
-            .js_rename
-            .clone()
-            .unwrap_or_else(|| map_prop_key(&raw_prop, rename_mode));
-        explicit_rust_names.insert(raw_prop);
-        explicit_js_keys.insert(js_key.clone());
-        if p.option_inner.is_some() {
-            let slot = opt_fields.len();
-            opt_fields.push((format_ident!("__mires_o{slot}"), js_key));
-            req_slots.push(None);
-            opt_slots.push(Some(slot));
-        } else {
-            let slot = req_type_params.len();
-            req_type_params.push(format_ident!("__MiresReq{slot}"));
-            req_fields.push((format_ident!("__mires_r{slot}"), js_key));
-            req_slots.push(Some(slot));
-            opt_slots.push(None);
-        }
+        explicit_rust_names.insert(strip_raw_ident(&p.ident));
+        explicit_js_keys.insert(p.js_key(rename_mode));
     }
     if explicit_rust_names.contains("class_name") {
         explicit_rust_names.insert(String::from("class"));
     }
 
-    let marker_structs = emit_extern_marker_structs(
-        item,
-        &raw_name,
-        vis,
-        cfg_attrs,
-        &missing_ident,
-        &set_ident,
-        &slot_trait_ident,
-        &req_slots,
-    );
-
-    let req_tp_refs: Vec<&Ident> = req_type_params.iter().collect();
-    let builder_decl_generics = generics.builder_decl_tokens(&req_tp_refs);
-    let req_arg_tokens: Vec<TokenStream> =
-        req_type_params.iter().map(|tp| quote! { #tp }).collect();
-    let builder_self_args = generics.builder_args_tokens(&req_arg_tokens);
-
-    let builder_req_field_decls: Vec<TokenStream> = req_fields
+    let mut builder_phantom_fields: Vec<TokenStream> = slots
         .iter()
-        .map(|(fid, _)| quote! { #fid: ::mires_react::__private::mires::JsValue })
-        .collect();
-    let builder_opt_field_decls: Vec<TokenStream> = opt_fields
-        .iter()
-        .map(|(fid, _)| quote! { #fid: ::core::option::Option<::mires_react::__private::mires::JsValue> })
-        .collect();
-    let builder_req_inits: Vec<TokenStream> = req_fields
-        .iter()
-        .map(|(fid, _)| quote! { #fid: ::mires_react::__private::mires::JsValue::undefined() })
-        .collect();
-    let builder_opt_inits: Vec<TokenStream> = opt_fields
-        .iter()
-        .map(|(fid, _)| quote! { #fid: ::core::option::Option::None })
-        .collect();
-    let mut builder_phantom_fields: Vec<TokenStream> = req_type_params
-        .iter()
-        .enumerate()
-        .map(|(slot, tp)| {
-            let fid = format_ident!("__mires_req_{slot}");
-            quote! { #fid: ::core::marker::PhantomData<#tp> }
+        .filter_map(|slot| match slot {
+            ParamSlot::Required {
+                slot_idx,
+                type_param,
+                ..
+            } => {
+                let fid = format_ident!("__mires_req_{slot_idx}");
+                Some(quote! { #fid: ::core::marker::PhantomData<#type_param> })
+            }
+            ParamSlot::Optional { .. } => None,
         })
         .collect();
-    let mut builder_phantom_inits: Vec<TokenStream> = (0..req_type_params.len())
-        .map(|slot| {
-            let fid = format_ident!("__mires_req_{slot}");
-            quote! { #fid: ::core::marker::PhantomData }
+    let mut builder_phantom_inits: Vec<TokenStream> = slots
+        .iter()
+        .filter_map(|slot| match slot {
+            ParamSlot::Required { slot_idx, .. } => {
+                let fid = format_ident!("__mires_req_{slot_idx}");
+                Some(quote! { #fid: ::core::marker::PhantomData })
+            }
+            ParamSlot::Optional { .. } => None,
         })
         .collect();
     if is_generic {
@@ -1015,59 +929,53 @@ fn emit_extern_component(
         builder_phantom_inits.push(quote! { __mires_type_marker: ::core::marker::PhantomData });
     }
 
-    let missing_args: Vec<TokenStream> = req_type_params
-        .iter()
-        .map(|_| quote! { #missing_ident })
-        .collect();
-    let init_builder_args = generics.builder_args_tokens(&missing_args);
-    let init_builder_ty = quote! { #builder_ident #init_builder_args };
-
     let layout = ExternBuilderLayout {
+        item,
+        raw_name: &raw_name,
+        rename_mode,
         builder: &builder_ident,
         missing: &missing_ident,
         set: &set_ident,
-        generics,
-        req_slots: &req_slots,
-        opt_slots: &opt_slots,
-        req_fields: &req_fields,
-        opt_fields: &opt_fields,
-        req_type_params: &req_type_params,
+        slot_trait: &slot_trait_ident,
+        slots: &slots,
         phantom_inits: &builder_phantom_inits,
     };
-    let (required_impls, optional_methods) =
-        emit_extern_builder_setters(item, rename_mode, &layout);
+
+    let marker_structs = emit_extern_marker_structs(&layout);
+    let builder_decl_generics = layout.builder_decl_generics();
+    let builder_self_args = layout.builder_self_args();
+
+    let builder_req_field_decls: Vec<TokenStream> = layout
+        .required_entries()
+        .map(|(_, _, fid, _)| quote! { #fid: ::mires_react::__private::mires::JsValue })
+        .collect();
+    let builder_opt_field_decls: Vec<TokenStream> = layout
+        .optional_entries()
+        .map(|(_, fid)| quote! { #fid: ::core::option::Option<::mires_react::__private::mires::JsValue> })
+        .collect();
+    let builder_req_inits: Vec<TokenStream> = layout
+        .required_entries()
+        .map(
+            |(_, _, fid, _)| quote! { #fid: ::mires_react::__private::mires::JsValue::undefined() },
+        )
+        .collect();
+    let builder_opt_inits: Vec<TokenStream> = layout
+        .optional_entries()
+        .map(|(_, fid)| quote! { #fid: ::core::option::Option::None })
+        .collect();
+
+    let init_builder_args =
+        generics.builder_args_tokens(layout.req_type_params().map(|_| quote! { #missing_ident }));
+    let init_builder_ty = quote! { #builder_ident #init_builder_args };
+
+    let (required_impls, optional_methods) = emit_extern_builder_setters(&layout);
     let mixin_methods = emit_mixin_prop_methods(
         &item.mixins,
         &mut explicit_rust_names,
         &mut explicit_js_keys,
     );
-
-    let spread_method = emit_extern_spread_method(
-        &req_type_params,
-        &req_fields,
-        &opt_fields,
-        &slot_trait_ident,
-    );
-
-    let shared_impl = quote! {
-        #(#cfg_attrs)*
-        impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
-            #spread_method
-            #(#optional_methods)*
-            #(#mixin_methods)*
-        }
-    };
-
-    let build_impl = emit_extern_build_impl(
-        item,
-        &raw_name,
-        cfg_attrs,
-        &builder_decl_generics,
-        &builder_self_args,
-        &where_clause,
-        &layout,
-    );
-
+    let spread_method = emit_extern_spread_method(&layout);
+    let build_impl = emit_extern_build_impl(&layout);
     let render_methods = emit_extern_render_methods(&getter_ident);
 
     Ok(quote! {
@@ -1092,7 +1000,13 @@ fn emit_extern_component(
         }
 
         #(#required_impls)*
-        #shared_impl
+
+        #(#cfg_attrs)*
+        impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
+            #spread_method
+            #(#optional_methods)*
+            #(#mixin_methods)*
+        }
 
         #build_impl
 
@@ -1155,50 +1069,41 @@ fn emit_extern_component(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "marker struct emission receives item, visibility, cfg attrs, and marker identifiers"
-)]
-fn emit_extern_marker_structs(
-    item: &ExternComponentItem,
-    raw_name: &str,
-    vis: &syn::Visibility,
-    cfg_attrs: &[Attribute],
-    missing_ident: &Ident,
-    set_ident: &Ident,
-    slot_trait_ident: &Ident,
-    req_slots: &[Option<usize>],
-) -> TokenStream {
-    if !req_slots.iter().any(Option::is_some) {
+fn emit_extern_marker_structs(layout: &ExternBuilderLayout<'_>) -> TokenStream {
+    if !layout.has_required() {
         return quote! {};
     }
-    let mut req_traits = Vec::new();
-    for (idx, param) in item.params.iter().enumerate() {
-        if req_slots[idx].is_some() {
-            let prop_raw = strip_raw_ident(&param.ident);
-            let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
-            let diag_msg =
-                format!("missing required prop `{prop_raw}` on component `<{raw_name} />`");
-            let diag_label = format!("pass `{prop_raw}={{...}}` to `<{raw_name} />`");
-            req_traits.push(quote! {
-                #(#cfg_attrs)*
-                #[doc(hidden)]
-                #[diagnostic::on_unimplemented(
-                    message = #diag_msg,
-                    label = #diag_label
-                )]
-                #[allow(
-                    non_camel_case_types,
-                    dead_code,
-                    reason = "diagnostic marker trait for missing required external component prop"
-                )]
-                #vis trait #trait_ident {}
+    let vis = &layout.item.vis;
+    let cfg_attrs = &layout.item.cfg_attrs;
+    let raw_name = layout.raw_name;
+    let missing_ident = layout.missing;
+    let set_ident = layout.set;
+    let slot_trait_ident = layout.slot_trait;
 
-                #(#cfg_attrs)*
-                impl #trait_ident for #set_ident {}
-            });
+    let req_traits = layout.required_entries().map(|(param, _, _, _)| {
+        let prop_raw = strip_raw_ident(&param.ident);
+        let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
+        let diag_msg = format!("missing required prop `{prop_raw}` on component `<{raw_name} />`");
+        let diag_label = format!("pass `{prop_raw}={{...}}` to `<{raw_name} />`");
+        quote! {
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            #[diagnostic::on_unimplemented(
+                message = #diag_msg,
+                label = #diag_label
+            )]
+            #[allow(
+                non_camel_case_types,
+                dead_code,
+                reason = "diagnostic marker trait for missing required external component prop"
+            )]
+            #vis trait #trait_ident {}
+
+            #(#cfg_attrs)*
+            impl #trait_ident for #set_ident {}
         }
-    }
+    });
+
     quote! {
         #(#cfg_attrs)*
         #[doc(hidden)]
@@ -1243,36 +1148,40 @@ fn emit_extern_marker_structs(
     }
 }
 
-fn emit_extern_build_impl(
-    item: &ExternComponentItem,
-    raw_name: &str,
-    cfg_attrs: &[Attribute],
-    builder_decl_generics: &TokenStream,
-    builder_self_args: &TokenStream,
-    where_clause: &TokenStream,
-    layout: &ExternBuilderLayout<'_>,
-) -> TokenStream {
+fn emit_extern_build_impl(layout: &ExternBuilderLayout<'_>) -> TokenStream {
     let builder_ident = layout.builder;
-    let inline_count = layout.req_fields.len().min(MAX_INLINE_OBJ_ENTRIES);
+    let cfg_attrs = &layout.item.cfg_attrs;
+    let builder_decl_generics = layout.builder_decl_generics();
+    let builder_self_args = layout.builder_self_args();
+    let where_clause = layout.generics().where_clause_tokens();
+
+    let req_fields: Vec<(Ident, String)> = layout
+        .required_entries()
+        .map(|(p, _, fid, _)| (fid, p.js_key(layout.rename_mode)))
+        .collect();
+    let opt_fields: Vec<(Ident, String)> = layout
+        .optional_entries()
+        .map(|(p, fid)| (fid, p.js_key(layout.rename_mode)))
+        .collect();
+
+    let inline_count = req_fields.len().min(MAX_INLINE_OBJ_ENTRIES);
     let obj_fn = format_ident!("obj{inline_count}");
-    let inline_obj_args = layout.req_fields[..inline_count]
+    let inline_obj_args = req_fields[..inline_count]
         .iter()
         .flat_map(|(fid, js_key)| [quote! { #js_key }, quote! { self.#fid }]);
-    let overflow_req_sets = layout.req_fields[inline_count..]
-        .iter()
-        .map(|(fid, js_key)| {
-            quote! {
-                ::mires_react::__private::prop_set(&__mires_props, #js_key, self.#fid);
-            }
-        });
-    let opt_sets = layout.opt_fields.iter().map(|(fid, js_key)| {
+    let overflow_req_sets = req_fields[inline_count..].iter().map(|(fid, js_key)| {
+        quote! {
+            ::mires_react::__private::prop_set(&__mires_props, #js_key, self.#fid);
+        }
+    });
+    let opt_sets = opt_fields.iter().map(|(fid, js_key)| {
         quote! {
             if let ::core::option::Option::Some(__mires_ov) = self.#fid {
                 ::mires_react::__private::prop_set(&__mires_props, #js_key, __mires_ov);
             }
         }
     });
-    let build_none_branch = if layout.req_fields.is_empty() && layout.opt_fields.is_empty() {
+    let build_none_branch = if req_fields.is_empty() && opt_fields.is_empty() {
         quote! {
             let __mires_props = match self.__mires_extra_obj {
                 ::core::option::Option::Some(__mires_ex) => __mires_ex,
@@ -1300,40 +1209,30 @@ fn emit_extern_build_impl(
         }
     };
 
-    if !layout.req_type_params.is_empty() {
-        let mut where_preds = Vec::new();
-        for (idx, param) in item.params.iter().enumerate() {
-            if let Some(slot) = layout.req_slots[idx] {
-                let tp = &layout.req_type_params[slot];
-                let prop_raw = strip_raw_ident(&param.ident);
-                let trait_ident = format_ident!("__MiresExtProp_{raw_name}_{prop_raw}");
-                where_preds.push(quote! { #tp: #trait_ident });
-            }
-        }
+    let build_where = if layout.has_required() {
+        let where_preds = layout.required_entries().map(|(param, _, _, tp)| {
+            let prop_raw = strip_raw_ident(&param.ident);
+            let trait_ident = format_ident!("__MiresExtProp_{}_{prop_raw}", layout.raw_name);
+            quote! { #tp: #trait_ident }
+        });
         quote! {
-            #(#cfg_attrs)*
-            impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
-                #[doc(hidden)]
-                #[inline(always)]
-                #[allow(dead_code, reason = "called by rsx! macro expansion")]
-                pub fn build(self) -> (::mires_react::__private::mires::JsObject, bool)
-                where
-                    #(#where_preds,)*
-                {
-                    #build_body
-                }
-            }
+            where
+                #(#where_preds,)*
         }
     } else {
-        quote! {
-            #(#cfg_attrs)*
-            impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
-                #[doc(hidden)]
-                #[inline(always)]
-                #[allow(dead_code, reason = "called by rsx! macro expansion")]
-                pub fn build(self) -> (::mires_react::__private::mires::JsObject, bool) {
-                    #build_body
-                }
+        quote! {}
+    };
+
+    quote! {
+        #(#cfg_attrs)*
+        impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, reason = "called by rsx! macro expansion")]
+            pub fn build(self) -> (::mires_react::__private::mires::JsObject, bool)
+            #build_where
+            {
+                #build_body
             }
         }
     }
@@ -1419,6 +1318,40 @@ fn emit_extern_render_methods(getter_ident: &Ident) -> TokenStream {
     }
 }
 
+struct SetterMethodSpec<'a> {
+    method_ident: &'a Ident,
+    fn_generics: TokenStream,
+    receiver: TokenStream,
+    param_ty: TokenStream,
+    ret_ty: TokenStream,
+    where_clause: TokenStream,
+    reason: &'static str,
+    body: TokenStream,
+}
+
+fn emit_setter_method(spec: SetterMethodSpec<'_>) -> TokenStream {
+    let SetterMethodSpec {
+        method_ident,
+        fn_generics,
+        receiver,
+        param_ty,
+        ret_ty,
+        where_clause,
+        reason,
+        body,
+    } = spec;
+    quote! {
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(dead_code, non_snake_case, reason = #reason)]
+        pub fn #method_ident #fn_generics(#receiver, __mires_value: #param_ty) -> #ret_ty
+        #where_clause
+        {
+            #body
+        }
+    }
+}
+
 fn emit_required_prop_methods(
     field_ident: &Ident,
     lit_setter: &Ident,
@@ -1431,23 +1364,16 @@ fn emit_required_prop_methods(
     let builder_ident = layout.builder;
     let phantom_inits = layout.phantom_inits;
     let ret_ty = quote! { #builder_ident #next_ty_args };
-    let req_forwards: Vec<TokenStream> = layout
-        .req_fields
-        .iter()
-        .enumerate()
-        .map(|(slot, (fid, _))| {
-            if slot == target_slot {
-                quote! { #fid: __mires_val }
-            } else {
-                quote! { #fid: self.#fid }
-            }
-        })
-        .collect();
-    let opt_forwards: Vec<TokenStream> = layout
-        .opt_fields
-        .iter()
-        .map(|(fid, _)| quote! { #fid: self.#fid })
-        .collect();
+    let req_forwards = layout.required_entries().map(|(_, slot, fid, _)| {
+        if slot == target_slot {
+            quote! { #fid: __mires_val }
+        } else {
+            quote! { #fid: self.#fid }
+        }
+    });
+    let opt_forwards = layout
+        .optional_entries()
+        .map(|(_, fid)| quote! { #fid: self.#fid });
     let store_and_ret = quote! {
         if let ::core::option::Option::Some(ref __mires_sp) = self.__mires_spread_obj {
             ::mires_react::__private::prop_set(__mires_sp, #js_key, __mires_val);
@@ -1461,436 +1387,493 @@ fn emit_required_prop_methods(
         }
     };
 
-    if is_react_node_type(ty) {
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required ReactNode prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::mires_react::__private::IntoReactNode,
-            ) -> #ret_ty {
-                let __mires_val = __mires_value.into_react_node().as_value();
-                #store_and_ret
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required string-literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> #ret_ty {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    if is_style_type(ty) {
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required Style prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::mires_react::__private::IntoStyle,
-            ) -> #ret_ty {
-                let __mires_val = __mires_value.into_style();
-                #store_and_ret
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required Style literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoStyle>(
-                self,
-                __mires_value: __MiresS,
-            ) -> #ret_ty {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    if is_callback_type(ty) {
-        let cb_where = if !layout.generics.is_empty() {
+    let (
+        fn_generics,
+        param_ty,
+        where_clause,
+        convert_val,
+        reason,
+        lit_generics,
+        lit_param_ty,
+        lit_body,
+        lit_reason,
+    ) = if is_react_node_type(ty) {
+        (
+            quote! {},
+            quote! { impl ::mires_react::__private::IntoReactNode },
+            quote! {},
+            quote! { let __mires_val = __mires_value.into_react_node().as_value(); },
+            "generated external component required ReactNode prop setter",
+            quote! {},
+            quote! { &str },
+            quote! { self.#field_ident(__mires_value) },
+            "generated external component required string-literal prop setter",
+        )
+    } else if is_style_type(ty) {
+        (
+            quote! {},
+            quote! { impl ::mires_react::__private::IntoStyle },
+            quote! {},
+            quote! { let __mires_val = __mires_value.into_style(); },
+            "generated external component required Style prop setter",
+            quote! { <__MiresS: ::mires_react::__private::IntoStyle> },
+            quote! { __MiresS },
+            quote! { self.#field_ident(__mires_value) },
+            "generated external component required Style literal prop setter",
+        )
+    } else if is_callback_type(ty) {
+        let cb_where = if !layout.generics().is_empty() {
             callback_static_where_clause(ty)
         } else {
             quote! {}
         };
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required Callback prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::core::convert::Into<#ty>,
-            ) -> #ret_ty
-            #cb_where
-            {
+        (
+            quote! {},
+            quote! { impl ::core::convert::Into<#ty> },
+            cb_where,
+            quote! {
                 let __mires_cb: #ty = ::core::convert::Into::into(__mires_value);
                 let __mires_val = ::mires_react::__private::callback_to_js(__mires_cb);
-                #store_and_ret
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::core::convert::Into<#ty>>(
-                self,
-                __mires_value: __MiresS,
-            ) -> #ret_ty
-            #cb_where
-            {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    if is_f64_type(ty) {
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required numeric prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::mires_react::__private::IntoJsNum,
-            ) -> #ret_ty {
+            },
+            "generated external component required Callback prop setter",
+            quote! { <__MiresS: ::core::convert::Into<#ty>> },
+            quote! { __MiresS },
+            quote! { self.#field_ident(__mires_value) },
+            "generated external component required literal prop setter",
+        )
+    } else if is_f64_type(ty) {
+        (
+            quote! {},
+            quote! { impl ::mires_react::__private::IntoJsNum },
+            quote! {},
+            quote! {
                 let __mires_num: f64 = ::mires_react::__private::IntoJsNum::into_js_num(__mires_value);
                 let __mires_val = ::mires_react::__private::mires::JsValue::erase(__mires_num);
-                #store_and_ret
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoJsNum>(
-                self,
-                __mires_value: __MiresS,
-            ) -> #ret_ty {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    if is_num_or_str_type(ty) {
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required NumOrStr prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::core::convert::Into<::mires_react::__private::NumOrStr>,
-            ) -> #ret_ty {
+            },
+            "generated external component required numeric prop setter",
+            quote! { <__MiresS: ::mires_react::__private::IntoJsNum> },
+            quote! { __MiresS },
+            quote! { self.#field_ident(__mires_value) },
+            "generated external component required literal prop setter",
+        )
+    } else if is_num_or_str_type(ty) {
+        (
+            quote! {},
+            quote! { impl ::core::convert::Into<::mires_react::__private::NumOrStr> },
+            quote! {},
+            quote! {
                 let __mires_ns: ::mires_react::__private::NumOrStr =
                     ::core::convert::Into::into(__mires_value);
                 let __mires_val = __mires_ns.as_value();
-                #store_and_ret
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component required NumOrStr literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> #ret_ty {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    let (lts, named_ty) = inject_elided_lifetimes(ty);
-    let lt_params = if lts.is_empty() {
-        quote! {}
+            },
+            "generated external component required NumOrStr prop setter",
+            quote! {},
+            quote! { &str },
+            quote! { self.#field_ident(__mires_value) },
+            "generated external component required NumOrStr literal prop setter",
+        )
     } else {
-        quote! { <#(#lts),*> }
-    };
-    let lit_generics = if lts.is_empty() {
-        quote! { <__MiresS: ::core::convert::Into<#named_ty>> }
-    } else {
-        quote! { <#(#lts,)* __MiresS: ::core::convert::Into<#named_ty>> }
-    };
-
-    quote! {
-        #[doc(hidden)]
-        #[inline(always)]
-        #[allow(dead_code, non_snake_case, reason = "generated external component required prop setter")]
-        pub fn #field_ident #lt_params(self, __mires_value: #named_ty) -> #ret_ty {
-            let __mires_val = {
-                let __mires_ep = __mires_value;
-                ::mires_react::__private::extern_prop_probe(&__mires_ep).into_extern_prop(__mires_ep)
-            };
-            #store_and_ret
-        }
-
-        #[doc(hidden)]
-        #[inline(always)]
-        #[allow(dead_code, non_snake_case, reason = "generated external component required string-literal prop setter")]
-        pub fn #lit_setter #lit_generics(self, __mires_value: __MiresS) -> #ret_ty {
-            self.#field_ident(::core::convert::Into::into(__mires_value))
-        }
-    }
-}
-
-fn emit_opt_prop_store(opt_field: &Ident, js_key: &str, val_expr: TokenStream) -> TokenStream {
-    quote! {
-        let __mires_val = #val_expr;
-        if let ::core::option::Option::Some(ref __mires_sp) = self.__mires_spread_obj {
-            ::mires_react::__private::prop_set(__mires_sp, #js_key, __mires_val);
+        let (lts, named_ty) = inject_elided_lifetimes(ty);
+        let lt_params = if lts.is_empty() {
+            quote! {}
         } else {
-            self.#opt_field = ::core::option::Option::Some(__mires_val);
-        }
+            quote! { <#(#lts),*> }
+        };
+        let lit_gen = if lts.is_empty() {
+            quote! { <__MiresS: ::core::convert::Into<#named_ty>> }
+        } else {
+            quote! { <#(#lts,)* __MiresS: ::core::convert::Into<#named_ty>> }
+        };
+        (
+            lt_params,
+            quote! { #named_ty },
+            quote! {},
+            quote! {
+                let __mires_val = {
+                    let __mires_ep = __mires_value;
+                    ::mires_react::__private::extern_prop_probe(&__mires_ep).into_extern_prop(__mires_ep)
+                };
+            },
+            "generated external component required prop setter",
+            lit_gen,
+            quote! { __MiresS },
+            quote! { self.#field_ident(::core::convert::Into::into(__mires_value)) },
+            "generated external component required string-literal prop setter",
+        )
+    };
+
+    let main_method = emit_setter_method(SetterMethodSpec {
+        method_ident: field_ident,
+        fn_generics,
+        receiver: quote! { self },
+        param_ty,
+        ret_ty: ret_ty.clone(),
+        where_clause: where_clause.clone(),
+        reason,
+        body: quote! {
+            #convert_val
+            #store_and_ret
+        },
+    });
+    let lit_method = emit_setter_method(SetterMethodSpec {
+        method_ident: lit_setter,
+        fn_generics: lit_generics,
+        receiver: quote! { self },
+        param_ty: lit_param_ty,
+        ret_ty,
+        where_clause,
+        reason: lit_reason,
+        body: lit_body,
+    });
+
+    quote! {
+        #main_method
+        #lit_method
     }
 }
 
-fn emit_optional_prop_methods(
-    field_ident: &Ident,
-    lit_setter: &Ident,
-    js_key: &str,
-    opt_field: &Ident,
-    inner_ty: &Type,
-    has_generics: bool,
-) -> TokenStream {
-    if is_react_node_type(inner_ty) {
-        let store = emit_opt_prop_store(
-            opt_field,
-            js_key,
-            quote! { __mires_value.into_react_node().as_value() },
-        );
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional ReactNode prop setter")]
-            pub fn #field_ident(
-                mut self,
-                __mires_value: impl ::mires_react::__private::IntoReactNode,
-            ) -> Self {
+enum OptionalStoreTarget<'a> {
+    Slot { field: &'a Ident, js_key: &'a str },
+    MixinAttr { js_key: &'a str },
+}
+
+impl OptionalStoreTarget<'_> {
+    fn receiver(&self) -> TokenStream {
+        match self {
+            Self::Slot { .. } => quote! { mut self },
+            Self::MixinAttr { .. } => quote! { self },
+        }
+    }
+
+    fn emit_store(&self, val_expr: TokenStream) -> TokenStream {
+        match self {
+            Self::Slot { field, js_key } => quote! {
+                let __mires_val = #val_expr;
+                if let ::core::option::Option::Some(ref __mires_sp) = self.__mires_spread_obj {
+                    ::mires_react::__private::prop_set(__mires_sp, #js_key, __mires_val);
+                } else {
+                    self.#field = ::core::option::Option::Some(__mires_val);
+                }
+            },
+            Self::MixinAttr { js_key } => quote! {
+                self.__mires_attr(#js_key, #val_expr)
+            },
+        }
+    }
+
+    fn emit_unconditional(&self, val_expr: TokenStream) -> TokenStream {
+        let store = self.emit_store(val_expr);
+        match self {
+            Self::Slot { .. } => quote! {
                 #store
                 self
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional string-literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        };
+            },
+            Self::MixinAttr { .. } => store,
+        }
     }
 
-    if is_style_type(inner_ty) {
-        let store = emit_opt_prop_store(opt_field, js_key, quote! { __mires_style });
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional Style prop setter")]
-            pub fn #field_ident(
-                mut self,
-                __mires_value: impl ::mires_react::__private::IntoStyle,
-            ) -> Self {
-                let __mires_style = __mires_value.into_style();
-                if !__mires_style.is_undefined() {
+    fn emit_if_some(
+        &self,
+        pat: TokenStream,
+        opt_expr: TokenStream,
+        val_expr: TokenStream,
+    ) -> TokenStream {
+        let store = self.emit_store(val_expr);
+        match self {
+            Self::Slot { .. } => quote! {
+                if let ::core::option::Option::Some(#pat) = #opt_expr {
                     #store
                 }
                 self
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional Style literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoStyle>(
-                self,
-                __mires_value: __MiresS,
-            ) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        };
+            },
+            Self::MixinAttr { .. } => quote! {
+                if let ::core::option::Option::Some(#pat) = #opt_expr {
+                    #store
+                } else {
+                    self
+                }
+            },
+        }
     }
 
-    if is_callback_type(inner_ty) {
-        let cb_where = if has_generics {
+    fn emit_if_defined(&self, var: TokenStream, init_expr: TokenStream) -> TokenStream {
+        let store = self.emit_store(var.clone());
+        match self {
+            Self::Slot { .. } => quote! {
+                let #var = #init_expr;
+                if !#var.is_undefined() {
+                    #store
+                }
+                self
+            },
+            Self::MixinAttr { .. } => quote! {
+                let #var = #init_expr;
+                if !#var.is_undefined() {
+                    #store
+                } else {
+                    self
+                }
+            },
+        }
+    }
+}
+
+enum OptionalSetterKind<'a> {
+    ReactNode,
+    Style,
+    Callback {
+        cb_ty: TokenStream,
+        where_clause: TokenStream,
+        emit_lit: bool,
+    },
+    OwnedString,
+    JsNum,
+    NumOrStr,
+    Bool,
+    Ref,
+    Generic(&'a Type),
+}
+
+fn classify_optional_prop(inner_ty: &Type, has_generics: bool) -> OptionalSetterKind<'_> {
+    if is_react_node_type(inner_ty) {
+        OptionalSetterKind::ReactNode
+    } else if is_style_type(inner_ty) {
+        OptionalSetterKind::Style
+    } else if is_callback_type(inner_ty) {
+        let where_clause = if has_generics {
             callback_static_where_clause(inner_ty)
         } else {
             quote! {}
         };
-        let store = emit_opt_prop_store(
-            opt_field,
-            js_key,
-            quote! { ::mires_react::__private::callback_to_js(__mires_cb) },
-        );
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional Callback prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalCallback<#inner_ty, __MiresM>,
-            >(
-                mut self,
-                __mires_value: __MiresV,
-            ) -> Self
-            #cb_where
-            {
-                if let ::core::option::Option::Some(__mires_cb) =
-                    ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
-                        __mires_value,
-                    )
-                {
-                    #store
-                }
-                self
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::core::convert::Into<#inner_ty>>(
-                self,
-                __mires_value: __MiresS,
-            ) -> Self
-            #cb_where
-            {
-                let __mires_cb: #inner_ty = ::core::convert::Into::into(__mires_value);
-                self.#field_ident(::core::option::Option::Some(__mires_cb))
-            }
-        };
+        OptionalSetterKind::Callback {
+            cb_ty: quote! { #inner_ty },
+            where_clause,
+            emit_lit: true,
+        }
+    } else if is_owned_string_type(inner_ty) {
+        OptionalSetterKind::OwnedString
+    } else if is_f64_type(inner_ty) {
+        OptionalSetterKind::JsNum
+    } else if is_num_or_str_type(inner_ty) {
+        OptionalSetterKind::NumOrStr
+    } else {
+        OptionalSetterKind::Generic(inner_ty)
     }
+}
 
-    if is_owned_string_type(inner_ty) {
-        let store = emit_opt_prop_store(opt_field, js_key, quote! { __mires_s });
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional String prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalString<__MiresM>,
-            >(
-                mut self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_s) =
-                    ::mires_react::__private::IntoOptionalString::into_optional_string(
-                        __mires_value,
-                    )
-                {
-                    #store
-                }
-                self
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional String literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    if is_f64_type(inner_ty) {
-        let store = emit_opt_prop_store(
-            opt_field,
-            js_key,
-            quote! { ::mires_react::__private::mires::JsValue::erase(__mires_num) },
-        );
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional numeric prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalJsNum<__MiresM>,
-            >(
-                mut self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_num) =
+fn emit_optional_setter(
+    field_ident: &Ident,
+    lit_setter: &Ident,
+    target: &OptionalStoreTarget<'_>,
+    kind: &OptionalSetterKind<'_>,
+) -> TokenStream {
+    let receiver = target.receiver();
+    let (fn_generics, param_ty, where_clause, body, reason, lit_spec) = match kind {
+        OptionalSetterKind::ReactNode => (
+            quote! {},
+            quote! { impl ::mires_react::__private::IntoReactNode },
+            quote! {},
+            target.emit_unconditional(quote! { __mires_value.into_react_node().as_value() }),
+            "generated external component optional ReactNode prop setter",
+            Some((
+                quote! {},
+                quote! { &str },
+                quote! { self.#field_ident(__mires_value) },
+                "generated external component optional string-literal prop setter",
+            )),
+        ),
+        OptionalSetterKind::Style => (
+            quote! {},
+            quote! { impl ::mires_react::__private::IntoStyle },
+            quote! {},
+            target.emit_if_defined(quote! { __mires_style }, quote! { __mires_value.into_style() }),
+            "generated external component optional Style prop setter",
+            Some((
+                quote! { <__MiresS: ::mires_react::__private::IntoStyle> },
+                quote! { __MiresS },
+                quote! { self.#field_ident(__mires_value) },
+                "generated external component optional Style literal prop setter",
+            )),
+        ),
+        OptionalSetterKind::Callback {
+            cb_ty,
+            where_clause,
+            emit_lit,
+        } => {
+            let lit = emit_lit.then(|| {
+                (
+                    quote! { <__MiresS: ::core::convert::Into<#cb_ty>> },
+                    quote! { __MiresS },
+                    quote! {
+                        let __mires_cb: #cb_ty = ::core::convert::Into::into(__mires_value);
+                        self.#field_ident(::core::option::Option::Some(__mires_cb))
+                    },
+                    "generated external component optional literal prop setter",
+                )
+            });
+            (
+                quote! {
+                    <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalCallback<#cb_ty, __MiresM>>
+                },
+                quote! { __MiresV },
+                where_clause.clone(),
+                target.emit_if_some(
+                    quote! { __mires_cb },
+                    quote! {
+                        ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                            __mires_value,
+                        )
+                    },
+                    quote! { ::mires_react::__private::callback_to_js(__mires_cb) },
+                ),
+                "generated external component optional Callback prop setter",
+                lit,
+            )
+        }
+        OptionalSetterKind::OwnedString => (
+            quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalString<__MiresM>> },
+            quote! { __MiresV },
+            quote! {},
+            target.emit_if_some(
+                quote! { __mires_s },
+                quote! {
+                    ::mires_react::__private::IntoOptionalString::into_optional_string(__mires_value)
+                },
+                quote! { __mires_s },
+            ),
+            "generated external component optional String prop setter",
+            Some((
+                quote! {},
+                quote! { &str },
+                quote! { self.#field_ident(__mires_value) },
+                "generated external component optional String literal prop setter",
+            )),
+        ),
+        OptionalSetterKind::JsNum => (
+            quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalJsNum<__MiresM>> },
+            quote! { __MiresV },
+            quote! {},
+            target.emit_if_some(
+                quote! { __mires_num },
+                quote! {
                     ::mires_react::__private::IntoOptionalJsNum::into_optional_js_num(__mires_value)
-                {
-                    #store
-                }
-                self
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional numeric literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoJsNum>(
-                self,
-                __mires_value: __MiresS,
-            ) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    if is_num_or_str_type(inner_ty) {
-        let store = emit_opt_prop_store(opt_field, js_key, quote! { __mires_ns });
-        return quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional NumOrStr prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalNumOrStr<__MiresM>,
-            >(
-                mut self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_ns) =
+                },
+                quote! { ::mires_react::__private::mires::JsValue::erase(__mires_num) },
+            ),
+            "generated external component optional numeric prop setter",
+            Some((
+                quote! { <__MiresS: ::mires_react::__private::IntoJsNum> },
+                quote! { __MiresS },
+                quote! { self.#field_ident(__mires_value) },
+                "generated external component optional numeric literal prop setter",
+            )),
+        ),
+        OptionalSetterKind::NumOrStr => (
+            quote! { <__MiresM, __MiresV: ::mires_react::__private::IntoOptionalNumOrStr<__MiresM>> },
+            quote! { __MiresV },
+            quote! {},
+            target.emit_if_some(
+                quote! { __mires_ns },
+                quote! {
                     ::mires_react::__private::IntoOptionalNumOrStr::into_optional_num_or_str(
                         __mires_value,
                     )
-                {
-                    #store
-                }
-                self
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component optional NumOrStr literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        };
-    }
-
-    let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
-    let val_generics = if lts.is_empty() {
-        quote! { <__MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
-    } else {
-        quote! { <#(#lts,)* __MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
+                },
+                quote! { __mires_ns },
+            ),
+            "generated external component optional NumOrStr prop setter",
+            Some((
+                quote! {},
+                quote! { &str },
+                quote! { self.#field_ident(__mires_value) },
+                "generated external component optional NumOrStr literal prop setter",
+            )),
+        ),
+        OptionalSetterKind::Bool => (
+            quote! { <__MiresV: ::core::convert::Into<::core::option::Option<bool>>> },
+            quote! { __MiresV },
+            quote! {},
+            target.emit_if_some(
+                quote! { __mires_b },
+                quote! { ::core::convert::Into::into(__mires_value) },
+                quote! { ::mires_react::__private::mires::JsValue::erase(__mires_b) },
+            ),
+            "generated external component HTML/SVG mixin bool prop setter",
+            None,
+        ),
+        OptionalSetterKind::Ref => (
+            quote! {},
+            quote! { impl ::mires_react::__private::IntoPropValue },
+            quote! {},
+            target.emit_if_defined(quote! { __mires_val }, quote! { __mires_value.into_prop_value() }),
+            "generated external component HTML/SVG mixin ref prop setter",
+            None,
+        ),
+        OptionalSetterKind::Generic(inner_ty) => {
+            let (lts, named_inner) = inject_elided_lifetimes(inner_ty);
+            let val_generics = if lts.is_empty() {
+                quote! { <__MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
+            } else {
+                quote! { <#(#lts,)* __MiresV: ::core::convert::Into<::core::option::Option<#named_inner>>> }
+            };
+            let lit_generics = if lts.is_empty() {
+                quote! { <__MiresS: ::core::convert::Into<#named_inner>> }
+            } else {
+                quote! { <#(#lts,)* __MiresS: ::core::convert::Into<#named_inner>> }
+            };
+            (
+                val_generics,
+                quote! { __MiresV },
+                quote! {},
+                target.emit_if_some(
+                    quote! { __mires_v },
+                    quote! { ::core::convert::Into::into(__mires_value) },
+                    quote! {{
+                        let __mires_ep = __mires_v;
+                        ::mires_react::__private::extern_prop_probe(&__mires_ep)
+                            .into_extern_prop(__mires_ep)
+                    }},
+                ),
+                "generated external component optional prop setter",
+                Some((
+                    lit_generics,
+                    quote! { __MiresS },
+                    quote! {
+                        let __mires_v: #named_inner = ::core::convert::Into::into(__mires_value);
+                        self.#field_ident(::core::option::Option::Some(__mires_v))
+                    },
+                    "generated external component optional string-literal prop setter",
+                )),
+            )
+        }
     };
-    let lit_generics = if lts.is_empty() {
-        quote! { <__MiresS: ::core::convert::Into<#named_inner>> }
-    } else {
-        quote! { <#(#lts,)* __MiresS: ::core::convert::Into<#named_inner>> }
-    };
-    let store = emit_opt_prop_store(
-        opt_field,
-        js_key,
-        quote! {{
-            let __mires_ep = __mires_v;
-            ::mires_react::__private::extern_prop_probe(&__mires_ep).into_extern_prop(__mires_ep)
-        }},
-    );
+
+    let main_method = emit_setter_method(SetterMethodSpec {
+        method_ident: field_ident,
+        fn_generics,
+        receiver,
+        param_ty,
+        ret_ty: quote! { Self },
+        where_clause: where_clause.clone(),
+        reason,
+        body,
+    });
+    let lit_method = lit_spec.map(|(lit_gen, lit_param, lit_body, lit_reason)| {
+        emit_setter_method(SetterMethodSpec {
+            method_ident: lit_setter,
+            fn_generics: lit_gen,
+            receiver: quote! { self },
+            param_ty: lit_param,
+            ret_ty: quote! { Self },
+            where_clause,
+            reason: lit_reason,
+            body: lit_body,
+        })
+    });
 
     quote! {
-        #[doc(hidden)]
-        #[inline(always)]
-        #[allow(dead_code, non_snake_case, reason = "generated external component optional prop setter")]
-        pub fn #field_ident #val_generics(mut self, __mires_value: __MiresV) -> Self {
-            if let ::core::option::Option::Some(__mires_v) =
-                ::core::convert::Into::into(__mires_value)
-            {
-                #store
-            }
-            self
-        }
-
-        #[doc(hidden)]
-        #[inline(always)]
-        #[allow(dead_code, non_snake_case, reason = "generated external component optional string-literal prop setter")]
-        pub fn #lit_setter #lit_generics(self, __mires_value: __MiresS) -> Self {
-            let __mires_v: #named_inner = ::core::convert::Into::into(__mires_value);
-            self.#field_ident(::core::option::Option::Some(__mires_v))
-        }
+        #main_method
+        #lit_method
     }
 }
 
@@ -1925,49 +1908,6 @@ fn snake_to_camel(input: &str) -> String {
         }
     }
     out
-}
-
-fn strip_raw_ident(ident: &Ident) -> String {
-    let raw = ident.to_string();
-    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
-}
-
-fn unwrap_type_group(mut ty: &Type) -> &Type {
-    while let Type::Group(g) = ty {
-        ty = &g.elem;
-    }
-    ty
-}
-
-fn option_inner_type(ty: &Type) -> Option<&Type> {
-    let Type::Path(tp) = unwrap_type_group(ty) else {
-        return None;
-    };
-    if tp.qself.is_some() {
-        return None;
-    }
-    let segs: Vec<&syn::PathSegment> = tp.path.segments.iter().collect();
-    let ok = match segs.as_slice() {
-        [s] => s.ident == "Option",
-        [a, b] => a.ident == "option" && b.ident == "Option",
-        [a, b, c] => {
-            (a.ident == "core" || a.ident == "std") && b.ident == "option" && c.ident == "Option"
-        }
-        _ => false,
-    };
-    if !ok {
-        return None;
-    }
-    let PathArguments::AngleBracketed(args) = &segs.last()?.arguments else {
-        return None;
-    };
-    if args.args.len() != 1 {
-        return None;
-    }
-    match args.args.first() {
-        Some(GenericArgument::Type(inner)) => Some(inner),
-        _ => None,
-    }
 }
 
 fn type_last_ident_matches(ty: &Type, target: &str) -> bool {
@@ -2670,168 +2610,17 @@ fn mixin_rust_ident(name: &str) -> Ident {
 fn emit_single_mixin_setter(spec: &MixinPropSpec) -> TokenStream {
     let field_ident = mixin_rust_ident(spec.rust_name);
     let lit_setter = format_ident!("__mires_lit_{}", spec.rust_name);
-    let js_key = spec.js_key;
-
-    match spec.kind {
-        MixinPropKind::Str => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin string prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalString<__MiresM>,
-            >(
-                self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_s) =
-                    ::mires_react::__private::IntoOptionalString::into_optional_string(__mires_value)
-                {
-                    self.__mires_attr(#js_key, __mires_s)
-                } else {
-                    self
-                }
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin string-literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        },
-        MixinPropKind::Bool => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin bool prop setter")]
-            pub fn #field_ident<__MiresV: ::core::convert::Into<::core::option::Option<bool>>>(
-                self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_b) = ::core::convert::Into::into(__mires_value) {
-                    self.__mires_attr(#js_key, ::mires_react::__private::mires::JsValue::erase(__mires_b))
-                } else {
-                    self
-                }
-            }
-        },
-        MixinPropKind::Num => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin numeric prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalJsNum<__MiresM>,
-            >(
-                self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_num) =
-                    ::mires_react::__private::IntoOptionalJsNum::into_optional_js_num(__mires_value)
-                {
-                    self.__mires_attr(#js_key, ::mires_react::__private::mires::JsValue::erase(__mires_num))
-                } else {
-                    self
-                }
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin numeric literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoJsNum>(
-                self,
-                __mires_value: __MiresS,
-            ) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        },
-        MixinPropKind::NumOrStr => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin NumOrStr prop setter")]
-            pub fn #field_ident<
-                __MiresM,
-                __MiresV: ::mires_react::__private::IntoOptionalNumOrStr<__MiresM>,
-            >(
-                self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_ns) =
-                    ::mires_react::__private::IntoOptionalNumOrStr::into_optional_num_or_str(__mires_value)
-                {
-                    self.__mires_attr(#js_key, __mires_ns)
-                } else {
-                    self
-                }
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin NumOrStr literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        },
-        MixinPropKind::Style => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin Style prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::mires_react::__private::IntoStyle,
-            ) -> Self {
-                let __mires_style = __mires_value.into_style();
-                if !__mires_style.is_undefined() {
-                    self.__mires_attr(#js_key, __mires_style)
-                } else {
-                    self
-                }
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin Style literal prop setter")]
-            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoStyle>(
-                self,
-                __mires_value: __MiresS,
-            ) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        },
-        MixinPropKind::ReactNode => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin ReactNode prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::mires_react::__private::IntoReactNode,
-            ) -> Self {
-                self.__mires_attr(#js_key, __mires_value.into_react_node().as_value())
-            }
-
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin ReactNode literal prop setter")]
-            pub fn #lit_setter(self, __mires_value: &str) -> Self {
-                self.#field_ident(__mires_value)
-            }
-        },
-        MixinPropKind::Ref => quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin ref prop setter")]
-            pub fn #field_ident(
-                self,
-                __mires_value: impl ::mires_react::__private::IntoPropValue,
-            ) -> Self {
-                let __mires_val = __mires_value.into_prop_value();
-                if !__mires_val.is_undefined() {
-                    self.__mires_attr(#js_key, __mires_val)
-                } else {
-                    self
-                }
-            }
-        },
+    let target = OptionalStoreTarget::MixinAttr {
+        js_key: spec.js_key,
+    };
+    let kind = match spec.kind {
+        MixinPropKind::Str => OptionalSetterKind::OwnedString,
+        MixinPropKind::Bool => OptionalSetterKind::Bool,
+        MixinPropKind::Num => OptionalSetterKind::JsNum,
+        MixinPropKind::NumOrStr => OptionalSetterKind::NumOrStr,
+        MixinPropKind::Style => OptionalSetterKind::Style,
+        MixinPropKind::ReactNode => OptionalSetterKind::ReactNode,
+        MixinPropKind::Ref => OptionalSetterKind::Ref,
         MixinPropKind::MouseEvent
         | MixinPropKind::FocusEvent
         | MixinPropKind::KeyboardEvent
@@ -2845,33 +2634,14 @@ fn emit_single_mixin_setter(spec: &MixinPropSpec) -> TokenStream {
                 MixinPropKind::FormEvent => quote! { ::mires_react::__private::FormEvent },
                 _ => unreachable!(),
             };
-            quote! {
-                #[doc(hidden)]
-                #[inline(always)]
-                #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin event prop setter")]
-                pub fn #field_ident<
-                    __MiresM,
-                    __MiresV: ::mires_react::__private::IntoOptionalCallback<
-                        ::mires_react::__private::Callback<#ev_ty>,
-                        __MiresM,
-                    >,
-                >(
-                    self,
-                    __mires_value: __MiresV,
-                ) -> Self {
-                    if let ::core::option::Option::Some(__mires_cb) =
-                        ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
-                            __mires_value,
-                        )
-                    {
-                        self.__mires_attr(#js_key, ::mires_react::__private::callback_to_js(__mires_cb))
-                    } else {
-                        self
-                    }
-                }
+            OptionalSetterKind::Callback {
+                cb_ty: quote! { ::mires_react::__private::Callback<#ev_ty> },
+                where_clause: quote! {},
+                emit_lit: false,
             }
         }
-    }
+    };
+    emit_optional_setter(&field_ident, &lit_setter, &target, &kind)
 }
 
 fn is_f64_type(ty: &Type) -> bool {
@@ -3148,6 +2918,22 @@ mod tests {
         assert!(
             expand_err(r#"module = "lib"; #[js(default, name = "X")] pub fn Both();"#)
                 .contains("cannot combine `name = \"..\"` and `default`")
+        );
+        assert!(
+            expand_err(r#"module = "lib"; #[js(name = "X", default)] pub fn BothRev();"#)
+                .contains("cannot combine `name = \"..\"` and `default`")
+        );
+        assert!(
+            expand_err(r#"module = "lib"; #[js(default, global)] pub fn DefGlobal();"#)
+                .contains("cannot be combined with `global`")
+        );
+        assert!(
+            expand_err(r#"module = "lib"; #[js(name = "A", name = "B")] pub fn DupName();"#)
+                .contains("duplicate `name`")
+        );
+        assert!(
+            expand_err(r#"module = "lib"; #[js(default, default)] pub fn DupDef();"#)
+                .contains("duplicate `default`")
         );
         assert!(
             expand_err(r#"module = "lib"; #[js(global, module = "x")] pub fn Both();"#)

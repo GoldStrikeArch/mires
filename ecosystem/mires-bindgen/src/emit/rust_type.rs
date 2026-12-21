@@ -349,16 +349,22 @@ pub(super) fn is_react_namespace_ident(ns: &str, react_namespaces: &BTreeSet<Str
         || react_namespaces.contains(ns)
 }
 
+/// Whether unqualified DOM event names (`MouseEvent`, `KeyboardEvent`) map to `mires_react::*`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DomEventPolicy {
+    /// Only `React.MouseEvent` / `React.KeyboardEvent` map to `mires_react::*`.
+    ReactQualifiedOnly,
+    /// Bare `MouseEvent` / `KeyboardEvent` also map to `mires_react::*` synthetic events.
+    AllowUnqualified,
+}
+
 /// Maps React / JSX TypeScript type paths to `mires_react::*` opaque handles when `--react` is enabled.
-///
-/// When `allow_unqualified_dom_events` is `true`, bare `MouseEvent` / `KeyboardEvent` map to
-/// `mires_react::*` synthetic events; when `false` (e.g. `--use-mires-web` in non-React positions),
-/// only `React.MouseEvent` / `React.KeyboardEvent` map to `mires_react::*`.
 pub(super) fn map_mires_react_type(
     path: &[String],
-    allow_unqualified_dom_events: bool,
+    dom_events: DomEventPolicy,
     react_namespaces: &BTreeSet<String>,
 ) -> Option<&'static str> {
+    let allow_unqualified_dom_events = dom_events == DomEventPolicy::AllowUnqualified;
     let segs: Vec<&str> = path.iter().map(String::as_str).collect();
     let (qualified_react, leaf) = match segs.as_slice() {
         [single] => (false, *single),

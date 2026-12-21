@@ -2034,13 +2034,13 @@ mod tests {
             &interns,
             None,
             None,
-            &mut Vec::new(),
+            &mut witness::WitnessBatch::new(),
         );
         assert_eq!(stats_none.asserts_removed, 0);
 
         // With effects summaries, the read-only direct call permits bounds elision and witnesses check.
         let mut with_effects = caller_read;
-        let mut witnesses = Vec::new();
+        let mut witnesses = witness::WitnessBatch::new();
         let stats_read = run_with_interns_facts_and_effects(
             &mut with_effects,
             &interns.types,
@@ -2051,15 +2051,15 @@ mod tests {
         );
         assert_eq!(stats_read.asserts_removed, 1);
         with_effects.verify(&interns.types).expect("func verifies");
-        witness::check_all_with_effects(
-            &witnesses,
-            &with_effects,
-            &interns.types,
-            Some(&interns),
-            None,
-            Some(&summaries),
-        )
-        .expect("bounds witness checks");
+        witnesses
+            .check_with_effects(
+                &with_effects,
+                &interns.types,
+                Some(&interns),
+                None,
+                Some(&summaries),
+            )
+            .expect("bounds witness checks");
 
         // An effectful direct call still blocks bounds elision even with effects summaries.
         let mut eff_func = caller_eff;
@@ -2069,7 +2069,7 @@ mod tests {
             &interns,
             None,
             Some(&summaries),
-            &mut Vec::new(),
+            &mut witness::WitnessBatch::new(),
         );
         assert_eq!(stats_eff.asserts_removed, 0);
     }
@@ -2223,7 +2223,7 @@ mod tests {
         push_const_bounds_assert(&mut b, entry, slice_ref, MUT_REF_SLICE_U8, 2);
         b.terminate(entry, RTerm::Return(Some(two)));
         let mut func = b.finish();
-        let mut witnesses = Vec::new();
+        let mut witnesses = witness::WitnessBatch::new();
         let stats = run_with_interns_facts_and_effects(
             &mut func,
             &interns.types,
@@ -2237,7 +2237,8 @@ mod tests {
             "0 < 2 and 1 < 2 elide; 2 < 2 stays"
         );
         func.verify(&interns.types).expect("func verifies");
-        witness::check_all_with_interns(&witnesses, &func, &interns.types, Some(&interns), None)
+        witnesses
+            .check_with_interns(&func, &interns.types, Some(&interns), None)
             .expect("witness checks");
 
         // 2. `Aggregate` raw slice packed into a tuple, extracted via `Field`, and `Convert`ed.
@@ -2308,7 +2309,7 @@ mod tests {
         push_const_bounds_assert(&mut b2, e2, left, MUT_REF_SLICE_U8, 2);
         b2.terminate(e2, RTerm::Return(Some(two2)));
         let mut func2 = b2.finish();
-        let mut w2 = Vec::new();
+        let mut w2 = witness::WitnessBatch::new();
         let stats2 = run_with_interns_facts_and_effects(
             &mut func2,
             &interns.types,
@@ -2319,7 +2320,7 @@ mod tests {
         );
         assert_eq!(stats2.asserts_removed, 2);
         func2.verify(&interns.types).expect("func2 verifies");
-        witness::check_all(&w2, &func2, &interns.types).expect("witness2 checks");
+        w2.check(&func2, &interns.types).expect("witness2 checks");
     }
 
     #[test]
@@ -2425,7 +2426,7 @@ mod tests {
         );
         b3.terminate(b_join, RTerm::Return(Some(zero)));
         let mut func3 = b3.finish();
-        let mut w3 = Vec::new();
+        let mut w3 = witness::WitnessBatch::new();
         let stats3 = run_with_interns_facts_and_effects(
             &mut func3,
             &interns.types,
@@ -2439,6 +2440,6 @@ mod tests {
             "merge [2,3] elides 0 and 1, keeps 2"
         );
         func3.verify(&interns.types).expect("func3 verifies");
-        witness::check_all(&w3, &func3, &interns.types).expect("witness3 checks");
+        w3.check(&func3, &interns.types).expect("witness3 checks");
     }
 }

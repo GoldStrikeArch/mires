@@ -47,15 +47,12 @@ use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 
-/// Whole-program toggle enabling interleaved `Int32Array(2 * N)` lowering for `[u64; N]`/`[i64; N]`.
-pub(crate) const FLAT_I64_ARRAY_LOWERING_READY: bool = true;
-
 /// Maximum element count `N` eligible for interleaved `Int32Array(2 * N)` storage.
 pub(crate) const MAX_FLAT_I64_ARRAY_LEN: usize = 256;
 
 fn flat_i64_array_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("MIRES_FLAT_I64_ARRAY_DEBUG").is_some())
+    *DEBUG.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::FlatI64ArrayDebug))
 }
 
 /// Layout metadata for one committed `[u64; N]` or `[i64; N]` [`TypeId`].
@@ -4655,7 +4652,6 @@ mod tests {
         );
         // `RAW_ARR80` exists in the interns table so ARR_U64_80 is cleanly disqualified without
         // affecting distinct ARR_U64_8 or ARR_I64_4!
-        const { assert!(FLAT_I64_ARRAY_LOWERING_READY) };
         assert!(!plan.contains(&interns.types, ARR_U64_80));
         assert_eq!(plan.types().collect::<Vec<_>>(), vec![ARR_U64_8, ARR_I64_4]);
         assert_eq!(plan.committed_types().len(), 2);

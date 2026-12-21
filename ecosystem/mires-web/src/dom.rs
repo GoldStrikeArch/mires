@@ -11,18 +11,19 @@ const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
 js_bindings! {
     /// An opaque browser `Document` handle.
-    #[js(extends = Node)]
+    #[js(ts = "Document", extends = Node)]
     pub type Document;
 
     /// An opaque browser DOM `Node` handle (element, text, comment, or fragment).
+    #[js(ts = "Node")]
     pub type Node;
 
     /// An opaque browser DOM `Text` node handle.
-    #[js(extends = Node)]
+    #[js(ts = "Text", extends = Node)]
     pub type Text;
 
     /// An opaque browser DOM `Comment` node handle.
-    #[js(extends = Node)]
+    #[js(ts = "Comment", extends = Node)]
     pub type Comment;
 
     /// An opaque browser `HTMLElement` handle.

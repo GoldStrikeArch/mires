@@ -7,8 +7,9 @@
 //! builds, unchanged partitions hit both `repr/` and `strprov/` caches with **zero** S1/S3
 //! decoding.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::fast_hash::LookupMap;
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
@@ -648,9 +649,7 @@ fn solve_stage1_full_with_mode(
         resolved_str_prov,
         allocator_provider,
     );
-    if !exact_strprov_ran
-        && std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0")
-    {
+    if !exact_strprov_ran && crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug) {
         eprintln!(
             "[str-prov] result: fat_str={} string_prov={} triggers=0/0",
             globals.str_prov.is_fat(),
@@ -812,7 +811,7 @@ fn solve_stage1_full_with_mode(
             globals.heap = heap_res.analysis.plan;
             globals.plain_box_only = heap_res.analysis.plain_box_only;
             globals.has_int_to_ptr = heap_res.analysis.has_int_to_ptr;
-            if std::env::var_os("MIRES_HEAP_DEBUG").is_some() {
+            if crate::env::knob_enabled(crate::env::EnvKnob::HeapDebug) {
                 eprintln!(
                     "[thin-lto.heap] hits={heap_hit_count} misses={heap_miss_count} iso={heap_iso_override:?} mode={:?} nvec={} nstr={} boxed_defs={} packed_arr={} plain_box_only={} int_to_ptr={}",
                     globals.heap.typed_heap_mode(),
@@ -1170,7 +1169,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         BTreeSet::new()
     };
 
-    if std::env::var_os("MIRES_EXPLAIN_REPR").is_some() {
+    if crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr) {
         eprintln!(
             "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_targets={}",
             globals.heap.typed_heap_mode(),
@@ -1226,13 +1225,18 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
     }
 }
 
-/// Deterministic digest of all link/optimizer options that affect Stage 2 ThinLTO lowering.
+/// Deterministic digest of all link/optimizer options and codegen env knobs that affect Stage 2
+/// ThinLTO lowering.
 pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
+    thin_lto_opts_hash_with_env(opts, &crate::env::LinkEnv::capture())
+}
+
+/// Deterministic [`thin_lto_opts_hash`] parameterized by an explicit [`crate::env::LinkEnv`]
+/// snapshot.
+pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v4\0");
-    hasher.write(&partition::compute_opts_hash(opts).to_bytes());
-    let host_str_tag = u8::from(crate::analysis::host_str_region::env_enabled());
-    hasher.write(&[host_str_tag]);
+    hasher.write(b"mires.thin_lto.opts.v5\0");
+    hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target {
         EcmaTarget::Es2018 => 0u8,
         EcmaTarget::Es2020 => 1u8,
@@ -1250,59 +1254,11 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
 // Dense indexing & fast lookup-only string index (never iterated)
 // -------------------------------------------------------------------------------------------
 
-const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FastStrBuildHasher;
-
-pub(crate) struct FastStrHasher(u64);
-
-impl BuildHasher for FastStrBuildHasher {
-    type Hasher = FastStrHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastStrHasher(0)
-    }
-}
-
-impl Hasher for FastStrHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            let word = u64::from_le_bytes(chunk);
-            h = (h.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            h = (h.rotate_left(5) ^ tail).wrapping_mul(FAST_HASH_K);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FAST_HASH_K);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FAST_HASH_K);
-    }
-}
+/// Deterministic fixed-key build hasher alias for Stage 1 string lookup tables.
+pub(crate) use crate::fast_hash::FastBuildHasher as FastStrBuildHasher;
 
 /// Lookup-only deterministic string hash map (never iterated, so hash layout cannot affect output).
-pub(crate) type FastStrMap<'a, V> = HashMap<&'a str, V, FastStrBuildHasher>;
+pub(crate) type FastStrMap<'a, V> = LookupMap<&'a str, V>;
 
 type ReachEntries<'a> = Vec<(&'a JsName, &'a LinkItem)>;
 
@@ -1353,7 +1309,7 @@ fn build_reachable_index<'a>(
         "invariant: reachable item count fits in dense u32 index"
     );
 
-    let mut reach_index = FastStrMap::with_capacity_and_hasher(entries.len(), FastStrBuildHasher);
+    let mut reach_index = FastStrMap::with_capacity(entries.len());
     for (idx, &(name, _)) in entries.iter().enumerate() {
         reach_index.insert(name.as_str(), idx as u32);
     }
@@ -1756,28 +1712,48 @@ fn requires_thin_summary(item: &LinkItem) -> bool {
         )
 }
 
-fn decoded_fn_has_host_block(item: &LinkItem) -> Option<bool> {
-    let body = item.jir.body()?;
-    let Some(fb) = body.as_fn() else {
-        return Some(false);
+/// Three-state inspection result for whether a function item contains an opaque `js!{}` host
+/// block or unresolved host marker section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostBlockCheck {
+    /// Decoded function body contains an opaque host block or unresolved host marker section.
+    DecodedHasHostBlock,
+    /// Decoded function body was inspected and contains no opaque host block.
+    DecodedNoHostBlock,
+    /// Body is undecoded or not a function body; callers must fail closed.
+    UndecodedOrNotFn,
+}
+
+impl HostBlockCheck {
+    const fn may_have_host_block(self) -> bool {
+        match self {
+            Self::DecodedHasHostBlock | Self::UndecodedOrNotFn => true,
+            Self::DecodedNoHostBlock => false,
+        }
+    }
+}
+
+fn decoded_fn_has_host_block(item: &LinkItem) -> HostBlockCheck {
+    let Some(fb) = item.jir.body().and_then(|body| body.as_fn()) else {
+        return HostBlockCheck::UndecodedOrNotFn;
     };
     let interns = item.jir.interns();
     for block in &fb.blocks {
         if let Terminator::Call(call) = &block.terminator {
             if let CallSemantic::Host(payload) = &call.semantic {
                 match payload {
-                    HostPayload::Block(_) => return Some(true),
+                    HostPayload::Block(_) => return HostBlockCheck::DecodedHasHostBlock,
                     HostPayload::Marker { section, .. }
                         if interns.and_then(|i| i.str(*section)).is_none() =>
                     {
-                        return Some(true);
+                        return HostBlockCheck::DecodedHasHostBlock;
                     }
                     _ => {}
                 }
             }
         }
     }
-    Some(false)
+    HostBlockCheck::DecodedNoHostBlock
 }
 
 fn is_js_boundary_semantic(semantic: BodySemantic) -> bool {
@@ -1900,7 +1876,7 @@ fn scan_summary_chunk(
         chunk.any_host_or_zombie |= flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE);
         if item.kind == ItemKind::Fn
             && flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
-            && decoded_fn_has_host_block(item).unwrap_or(true)
+            && decoded_fn_has_host_block(item).may_have_host_block()
         {
             chunk.any_cha_global_incomplete = true;
         }
@@ -1985,8 +1961,7 @@ fn scan_summaries_dense(
     core_and_alloc_ids: &BTreeSet<u64>,
     has_missing_table_item: bool,
 ) -> SummaryScan {
-    let str_prov_debug =
-        std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+    let str_prov_debug = crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug);
     if str_prov_debug {
         eprintln!(
             "[thin-str-prov] stage1 core_and_alloc_ids={core_and_alloc_ids:?} reachable={}",
@@ -8335,6 +8310,32 @@ mod tests {
         assert_ne!(h2018, h2020);
         assert_ne!(h2018, hlatest);
         assert_ne!(h2020, hlatest);
+
+        let base = thin_lto_opts_hash_with_env(&olatest, &crate::env::LinkEnv::default());
+        for knob in [
+            crate::env::EnvKnob::ThinLto,
+            crate::env::EnvKnob::StrProvenance,
+            crate::env::EnvKnob::FatStrRegion,
+            crate::env::EnvKnob::World2Raw,
+            crate::env::EnvKnob::Utf16Str,
+            crate::env::EnvKnob::HostStr,
+            crate::env::EnvKnob::DisableRcCell,
+        ] {
+            let mut map = BTreeMap::new();
+            map.insert(knob, "0".to_owned());
+            let env = crate::env::LinkEnv::from_map(map);
+            assert_ne!(
+                thin_lto_opts_hash_with_env(&olatest, &env),
+                base,
+                "ThinLTO opts hash must distinguish codegen knob {knob}"
+            );
+        }
+
+        // `HostBlockCheck` fails closed on undecoded/non-fn bodies and distinguishes decoded
+        // host blocks from host-free decoded functions.
+        assert!(HostBlockCheck::DecodedHasHostBlock.may_have_host_block());
+        assert!(HostBlockCheck::UndecodedOrNotFn.may_have_host_block());
+        assert!(!HostBlockCheck::DecodedNoHostBlock.may_have_host_block());
     }
 
     struct CountingStrProvLowerer {

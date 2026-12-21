@@ -52,9 +52,7 @@ use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
-use crate::plan::flat_i64_array::{
-    compute_post_o_ir_live_set, FlatI64ArrayPlan, FLAT_I64_ARRAY_LOWERING_READY,
-};
+use crate::plan::flat_i64_array::{compute_post_o_ir_live_set, FlatI64ArrayPlan};
 use crate::plan::ir_cost::estimate_inline_cost;
 use crate::plan::native_types::ReprOutcome;
 use crate::plan::pod_flat::PodFlatPlan;
@@ -469,7 +467,7 @@ pub(crate) fn run_thin_lto_with_cgu(
         ..ThinLtoAccumulatedStats::default()
     };
 
-    if std::env::var_os("MIRES_THIN_LTO_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
+    if crate::env::knob_enabled(crate::env::EnvKnob::ThinLtoDebug) {
         let mut misses: Vec<(usize, &str, u32, usize)> = spliced
             .miss_indices
             .iter()
@@ -1407,11 +1405,13 @@ fn run_thin_lto_misses(
 
     let passes = PassConfig::from_opts(opts);
     // Whole-program B1 #2b: `FlatI64ArrayPlan` over post-O functions before `abi_flat` so
-    // committed flat `i64`/`u64` arrays stay opaque to flat-ABI splitting.
+    // committed flat `i64`/`u64` arrays stay opaque to flat-ABI splitting. Matches monolithic
+    // `driver.rs`: `FlatI64ArrayPlan::analyze` performs its own per-type raw-pointer, cast,
+    // `RawView`, `Slot`, and memory-intrinsic audit, so unrelated `byte_views.raw_byte_derefs()`
+    // elsewhere in the program cannot alias a committed flat `i64`/`u64` array.
     let flat_i64_array = if run_whole_program_b1
-        && FLAT_I64_ARRAY_LOWERING_READY
+        && passes.is_optimized()
         && passes.group_enabled(PassGroup::I64Pair)
-        && !eff_heap.byte_views.raw_byte_derefs()
     {
         crate::profile::time("thin_lto.b1_flat_i64_array", || {
             let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
@@ -1450,6 +1450,7 @@ fn run_thin_lto_misses(
         crate::profile::time("thin_lto.abi_flat", || {
             plan_and_screen_miss_partitions(
                 table,
+                &live,
                 partitions,
                 &part_pre_abi,
                 plan,
@@ -3709,8 +3710,7 @@ fn run_partition_pre_atomic_switch_collapse(
             continue;
         };
         if check_witnesses && !witnesses.is_empty() {
-            if let Err(err) = crate::opt::witness::check_all(&witnesses, &verified, &interns.types)
-            {
+            if let Err(err) = crate::opt::witness::check_closed(&witnesses, &interns.types) {
                 if crate::opt::witness::strict_zero_failures() {
                     eprintln!("[witness] failure ({}): {err:?}", name.as_str());
                 }
@@ -4334,6 +4334,7 @@ fn run_partition_inline(
 )]
 fn plan_and_screen_miss_partitions(
     table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
     partitions: &[PartitionWork],
     part_pre_abi: &[PartitionPreAbi],
     plan: &ThinLtoPlan,
@@ -4359,7 +4360,10 @@ fn plan_and_screen_miss_partitions(
         set.extend(env.flat_i64_array.types());
         set.extend(env.heap.split_i64_fields.iter().map(|&(ty, _)| ty));
         if env.heap.utf16_str_enabled {
-            crate::analysis::utf16_str::collect_abi_opaque_types(table.values(), &mut set);
+            crate::analysis::utf16_str::collect_abi_opaque_types(
+                live.iter().filter_map(|name| table.get(name)),
+                &mut set,
+            );
         }
         Some(set)
     };

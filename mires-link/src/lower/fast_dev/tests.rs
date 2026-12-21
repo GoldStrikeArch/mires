@@ -5356,21 +5356,13 @@ check(
                         result: raw_unit,
                     },
                 ),
-                // *const () -> usize (__rt.addr) & isize -> *const i32 (>>> 0)
+                // *const () -> usize (__rt.addr)
                 stmt_assign(
                     pl(19, USIZE),
                     Rvalue::Cast {
                         kind: CastKind::Transmute,
                         value: op_copy(18, raw_unit),
                         result: USIZE,
-                    },
-                ),
-                stmt_assign(
-                    pl(20, raw_i32),
-                    Rvalue::Cast {
-                        kind: CastKind::Transmute,
-                        value: op_copy(8, ISIZE),
-                        result: raw_i32,
                     },
                 ),
                 // *const [u8] -> &[u8] (__rt.byte_slice_ref)
@@ -5440,6 +5432,47 @@ const fr = fast_fn(-5, true, 97, -1, fn_dummy, pt, sl, -4);
 const rr = ref_fn(-5, true, 97, -1, fn_dummy, pt, sl, -4);
 if (fr !== rr || fr !== -2) throw new Error(`transmute_ok mismatch: ${fr} vs ${rr}`);
 "#,
+    );
+
+    // 7. `isize -> *const i32` transmute MUST fall back to SSA so `__rt.resolve_addr` restores
+    //    live pointer provenance instead of returning a bare integer.
+    let transmute_int_to_raw = make_fn(
+        vec![ISIZE],
+        raw_i32,
+        vec![],
+        vec![BasicBlock {
+            statements: vec![stmt_assign(
+                pl(0, raw_i32),
+                Rvalue::Cast {
+                    kind: CastKind::Transmute,
+                    value: op_copy(1, ISIZE),
+                    result: raw_i32,
+                },
+            )],
+            terminator: Terminator::Return,
+            cleanup: false,
+        }],
+    );
+    let empty_items = ItemIndex::default();
+    let empty_drops = DropGlueIndex::default();
+    let empty_links = BTreeMap::new();
+    let fb_name = JsName::new("transmute_int_to_raw".to_owned());
+    let fb_outcome = try_lower_fn(&FastDevInput {
+        name: &fb_name,
+        body: &transmute_int_to_raw,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &empty_items,
+        drop_glue: &empty_drops,
+        opts: &opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &empty_links,
+    });
+    assert!(
+        matches!(fb_outcome, FastDevOutcome::Fallback),
+        "isize -> *const i32 transmute must decline fast_dev and fall back to SSA ResolveAddr"
     );
 }
 
@@ -7638,4 +7671,458 @@ fn acyclic_cfg_detrampolines_linear_chains_and_single_switches() {
         "",
         "for (const x of [-1, 0, 1, 2, 3, 50]) check(x);",
     );
+}
+
+#[test]
+fn fast_dev_falls_back_on_int_to_fnptr_or_raw_transmute_and_same_width_mismatched_ptr_to_ptr() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    let link_table = BTreeMap::new();
+
+    let raw_u32 = TypeId(700);
+    let raw_i32 = TypeId(701);
+    let raw_u8 = TypeId(702);
+    let raw_bool = TypeId(703);
+    let raw_fnptr = TypeId(704);
+    let raw_usize = TypeId(705);
+    let ref_i32 = TypeId(706);
+
+    for (id, pt, raw) in [
+        (raw_u32, U32, true),
+        (raw_i32, I32, true),
+        (raw_u8, U8, true),
+        (raw_bool, BOOL, true),
+        (raw_fnptr, FNPTR_I32, true),
+        (raw_usize, USIZE, true),
+        (ref_i32, I32, false),
+    ] {
+        let mut d = desc(
+            id,
+            if raw {
+                TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: false,
+                }
+            } else {
+                TypeKind::Reference {
+                    pointee: pt,
+                    mutable: false,
+                }
+            },
+            4,
+        );
+        d.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(d);
+    }
+
+    for (label, kind, from_ty, to_ty) in [
+        (
+            "Transmute usize -> FnPtr",
+            CastKind::Transmute,
+            USIZE,
+            FNPTR_I32,
+        ),
+        (
+            "Transmute isize -> FnPtr",
+            CastKind::Transmute,
+            ISIZE,
+            FNPTR_I32,
+        ),
+        (
+            "Transmute usize -> *const i32",
+            CastKind::Transmute,
+            USIZE,
+            raw_i32,
+        ),
+        (
+            "Transmute usize -> &i32",
+            CastKind::Transmute,
+            USIZE,
+            ref_i32,
+        ),
+        (
+            "PtrToPtr *const u32 -> *const i32",
+            CastKind::PtrToPtr,
+            raw_u32,
+            raw_i32,
+        ),
+        (
+            "PtrToPtr *const bool -> *const u8",
+            CastKind::PtrToPtr,
+            raw_bool,
+            raw_u8,
+        ),
+        (
+            "PtrToPtr *const u8 -> *const bool",
+            CastKind::PtrToPtr,
+            raw_u8,
+            raw_bool,
+        ),
+        (
+            "PtrToPtr *const FnPtr -> *const usize",
+            CastKind::PtrToPtr,
+            raw_fnptr,
+            raw_usize,
+        ),
+        (
+            "PtrToPtr *const usize -> *const FnPtr",
+            CastKind::PtrToPtr,
+            raw_usize,
+            raw_fnptr,
+        ),
+    ] {
+        let func = make_fn(
+            vec![from_ty],
+            to_ty,
+            vec![],
+            vec![BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, to_ty),
+                    Rvalue::Cast {
+                        kind,
+                        value: op_copy(1, from_ty),
+                        result: to_ty,
+                    },
+                )],
+                terminator: Terminator::Return,
+            }],
+        );
+        let js_name = JsName::new("fast_dev_fallback_case".to_owned());
+        let outcome = try_lower_fn(&FastDevInput {
+            name: &js_name,
+            body: &func,
+            interns: &interns,
+            origins: None,
+            table: &interns.types,
+            items: &items,
+            drop_glue: &drop_glue,
+            opts: &opts,
+            fat_str: false,
+            track_panic_unwind: false,
+            link_table: &link_table,
+        });
+        assert!(
+            matches!(outcome, FastDevOutcome::Fallback),
+            "{label}: expected fast_dev to fall back to SSA"
+        );
+    }
+}
+
+#[test]
+fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_views() {
+    let mut interns = build_world();
+    let clos_point = TypeId(9900);
+    let clos_pair = TypeId(9901);
+    let coro_pair = TypeId(9902);
+    let ref_point = TypeId(9903);
+    let ref_clos_point = TypeId(9904);
+    let raw_clos_pair = TypeId(9905);
+    let raw_unit = TypeId(9906);
+
+    let mut d_cp = desc(
+        clos_point,
+        TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            upvars: vec![POINT],
+            fn_pointer_shim: None,
+        },
+        8,
+    );
+    d_cp.js.is_indirect = true;
+    d_cp.js.fields = vec![FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: POINT,
+        offset: 0,
+    }];
+    interns.intern_type(d_cp);
+
+    let pair_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: I32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: I32,
+            offset: 4,
+        },
+    ];
+    let mut d_c2 = desc(
+        clos_pair,
+        TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 2,
+            },
+            upvars: vec![I32, I32],
+            fn_pointer_shim: None,
+        },
+        8,
+    );
+    d_c2.js.is_indirect = true;
+    d_c2.js.fields = pair_fields.clone();
+    interns.intern_type(d_c2);
+
+    let mut d_coro2 = desc(
+        coro_pair,
+        TypeKind::CoroutineClosure {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 3,
+            },
+            upvars: vec![I32, I32],
+        },
+        8,
+    );
+    d_coro2.js.is_indirect = true;
+    d_coro2.js.fields = pair_fields;
+    interns.intern_type(d_coro2);
+
+    let mut d_rp = desc(
+        ref_point,
+        TypeKind::Reference {
+            pointee: POINT,
+            mutable: false,
+        },
+        4,
+    );
+    d_rp.js.pointer_form = Some(PointerForm::Thin);
+    interns.intern_type(d_rp);
+
+    let mut d_rcp = desc(
+        ref_clos_point,
+        TypeKind::Reference {
+            pointee: clos_point,
+            mutable: false,
+        },
+        4,
+    );
+    d_rcp.js.pointer_form = Some(PointerForm::Thin);
+    interns.intern_type(d_rcp);
+
+    let mut d_raw_c2 = desc(
+        raw_clos_pair,
+        TypeKind::RawPointer {
+            pointee: clos_pair,
+            mutable: false,
+        },
+        4,
+    );
+    d_raw_c2.js.pointer_form = Some(PointerForm::Slot);
+    interns.intern_type(d_raw_c2);
+
+    let mut d_raw_unit = desc(
+        raw_unit,
+        TypeKind::RawPointer {
+            pointee: UNIT,
+            mutable: false,
+        },
+        4,
+    );
+    d_raw_unit.js.pointer_form = Some(PointerForm::Thin);
+    interns.intern_type(d_raw_unit);
+
+    // 1. `&Point -> &Closure([Point])` transmute MUST decline in fast_dev so full lowering runs.
+    assert!(super::screen_transmute(&interns.types, false, ref_point, ref_clos_point).is_none());
+    // 2. Closure / CoroutineClosure with offset-0 strict prefix MUST decline `*const Closure -> *const ()`.
+    assert!(super::has_offset0_strict_prefix(&interns.types, clos_pair));
+    assert!(super::has_offset0_strict_prefix(&interns.types, coro_pair));
+    assert!(super::screen_ptr_to_ptr(&interns.types, false, raw_clos_pair, raw_unit).is_none());
+}
+
+#[test]
+fn fast_dev_indirect_call_resolves_exposed_numeric_fn_addr_in_node() {
+    use mires_object::jir::semantic::BlockId;
+    let interns = build_world();
+    let opts = dev_opts();
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    let link_table = BTreeMap::new();
+
+    let func = make_fn(
+        vec![FNPTR_I32, I32],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Indirect {
+                        function: Box::new(op_copy(1, FNPTR_I32)),
+                        signature: FNPTR_I32,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(0, I32),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let js_name = JsName::new("invoke_fn_fast_dev".to_owned());
+    let FastDevOutcome::Emitted(emitted) = try_lower_fn(&FastDevInput {
+        name: &js_name,
+        body: &func,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &items,
+        drop_glue: &drop_glue,
+        opts: &opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &link_table,
+    }) else {
+        panic!("expected fast_dev to emit indirect call directly");
+    };
+    assert!(
+        emitted.js.contains("__rt.resolve_addr("),
+        "fast_dev indirect call must wrap callee in __rt.resolve_addr:\n{}",
+        emitted.js
+    );
+    assert!(
+        emitted.refs.contains(&JsName::new("__rt".to_owned())),
+        "fast_dev indirect call must record __rt ref"
+    );
+
+    let script = format!(
+        "{shim}\n{js}\n\
+         function addOne(x) {{ return (x + 1) | 0; }}\n\
+         if (invoke_fn_fast_dev(addOne, 41) !== 42) throw new Error('direct fn failed');\n\
+         const addr = __rt.addr(addOne, 1) >>> 0;\n\
+         if (invoke_fn_fast_dev(addr, 41) !== 42) throw new Error('numeric fn addr failed');\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+        js = emitted.js,
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout),
+    );
+}
+
+#[test]
+fn fast_dev_typing_tokens_and_display_wrappers() {
+    use super::{
+        format_fat_slice, format_int_lit, format_slot, BigIntLits, PtrMember, PtrSlotElem, RtFn,
+        ScreenedBody,
+    };
+    use crate::ptr::PtrProp;
+    use crate::rt_helper::ShimHelper;
+    use mires_object::jir::types::IntRepr;
+
+    assert_eq!(
+        BigIntLits::from_target(EcmaTarget::Es2018),
+        BigIntLits::HelperCall
+    );
+    assert_eq!(
+        BigIntLits::from_target(EcmaTarget::Es2020),
+        BigIntLits::Native
+    );
+    assert_eq!(
+        BigIntLits::from_target(EcmaTarget::Latest),
+        BigIntLits::Native
+    );
+    assert!(BigIntLits::Native.is_native());
+    assert!(!BigIntLits::HelperCall.is_native());
+
+    assert_eq!(
+        BigIntLits::Native.format_signed(-42).as_deref(),
+        Some("-42n")
+    );
+    assert_eq!(BigIntLits::HelperCall.format_signed(1), None);
+    assert_eq!(
+        BigIntLits::Native.format_bits(false, 64, 99).as_deref(),
+        Some("99n")
+    );
+    assert_eq!(BigIntLits::HelperCall.format_bits(false, 64, 99), None);
+    assert_eq!(
+        format_int_lit(BigIntLits::HelperCall, IntRepr::Number, 7).as_deref(),
+        Some("7")
+    );
+    assert_eq!(
+        format_int_lit(BigIntLits::HelperCall, IntRepr::BigInt, 7),
+        None
+    );
+
+    assert_eq!(RtFn(ShimHelper::ReadByte).to_string(), "__rt.read_byte");
+    assert_eq!(
+        RtFn(ShimHelper::ResolveAddr).to_string(),
+        "__rt.resolve_addr"
+    );
+    assert_eq!(RtFn(ShimHelper::Put).to_string(), "__rt._put");
+    assert_eq!(PtrMember("p", PtrProp::Buf).to_string(), "p.$b");
+    assert_eq!(PtrMember("r", PtrProp::Meta).to_string(), "r.$m");
+    assert_eq!(PtrSlotElem("p").to_string(), "p.$b[p.$o]");
+    assert_eq!(format_slot("arr", 0), "{ $b: arr, $o: 0 }");
+    assert_eq!(format_fat_slice("[]", 0, 0), "{ $b: [], $o: 0, $l: 0 }");
+
+    let interns = build_world();
+    let simple = make_fn(
+        vec![I32],
+        I32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(1, I32)))],
+            terminator: Terminator::Return,
+        }],
+    );
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    let link_table = BTreeMap::new();
+    let name = JsName::new("id_i32".to_owned());
+
+    let mut disabled = dev_opts();
+    disabled.fast_dev = false;
+    assert!(ScreenedBody::screen(&FastDevInput {
+        name: &name,
+        body: &simple,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &items,
+        drop_glue: &drop_glue,
+        opts: &disabled,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &link_table,
+    })
+    .is_none());
+
+    let opts = dev_opts();
+    let input = FastDevInput {
+        name: &name,
+        body: &simple,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &items,
+        drop_glue: &drop_glue,
+        opts: &opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &link_table,
+    };
+    let screened =
+        ScreenedBody::screen(&input).expect("eligible dev function must produce ScreenedBody");
+    assert_eq!(screened.bigint_lits(), BigIntLits::Native);
 }

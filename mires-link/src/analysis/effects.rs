@@ -3191,7 +3191,8 @@ mod corpus {
 
     fn run_corpus() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
-        let core = std::env::var("MIRES_SSA_FIXTURES").is_ok_and(|value| value == "core");
+        let core =
+            crate::env::read_test_var("MIRES_SSA_FIXTURES").is_some_and(|value| value == "core");
         let mut paths = Vec::new();
         walk(&root, &mut paths, core);
         let mut counts = Counts::default();

@@ -703,8 +703,8 @@ fn bigint_native_op_consumer_ok(
             && i64_signedness(table, *ty).is_some()
             && !cx.plan.inline.contains(&u) =>
         {
-            // Keeping both operands canonical `BigInt` lets `cmp_pair_typed` /
-            // `three_way_ordering_typed` emit `a === b` / `a < b` directly with zero
+            // Keeping both operands canonical `BigInt` lets `cmp_pair` /
+            // `three_way_ordering` emit `a === b` / `a < b` directly with zero
             // `BigInt.asIntN` unpacking or repacking. Require non-inline so `expr_of` is an
             // `Expr::Ident` passing `pair_of`'s trivial-expression check.
             let other = if *l == u {

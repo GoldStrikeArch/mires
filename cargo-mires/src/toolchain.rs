@@ -387,7 +387,7 @@ fn resolve_toolchain_source_with(env_ctx: &ResolutionEnv<'_>) -> Result<Toolchai
                 .to_string()
         },
     );
-    Err(MiresError::Toolchain(format!(
+    Err(MiresError::NoToolchain(format!(
         "no Mires toolchain found (checked `{hint_dir}`); \
          run `cargo mires setup` to install v{}, or pass `--mires-root <path>` / set `MIRES_ROOT`",
         normalize_version(env_ctx.version)
@@ -1865,6 +1865,23 @@ mod tests {
         let listed = format_toolchain_list(&mires_home, "0.1.0").unwrap();
         assert!(listed.contains("v0.1.0 *"), "unexpected list: {listed}");
         assert!(listed.contains("dev:unwind"), "unexpected list: {listed}");
+
+        // Missing toolchain reports structured `NoToolchain` error code.
+        let empty_home = root.join("empty-home");
+        let missing_err = resolve_toolchain_source_with(&ResolutionEnv {
+            cli_override: None,
+            env_root: None,
+            current_exe: None,
+            mires_home: Some(&empty_home),
+            version: "0.1.0",
+            allow_dev_fallback: false,
+        })
+        .unwrap_err();
+        assert_eq!(missing_err.code(), Some(crate::error::CODE_NO_TOOLCHAIN));
+        assert!(
+            missing_err.to_string().contains("no Mires toolchain found"),
+            "unexpected missing toolchain message: {missing_err}"
+        );
 
         // `toolchain clean --version 0.1.0` removes it cleanly.
         let removed = clean_toolchains_in(

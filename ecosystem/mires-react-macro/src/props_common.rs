@@ -1,0 +1,439 @@
+//! Shared prop-shape, generic-parameter, slot-layout, and identifier helpers for
+//! `#[component]`, `extern_components!`, `rsx!`, and SSR codegen.
+
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
+use syn::spanned::Spanned;
+use syn::{GenericArgument, Ident, LitStr, PathArguments, Type};
+
+/// Maximum number of inline key/value pairs packed via `obj0..=obj12` before spilling to `prop_set`.
+pub(crate) const MAX_INLINE_OBJ_ENTRIES: usize = 12;
+
+/// Strips any leading `r#` raw-identifier prefix from `ident`.
+pub(crate) fn strip_raw_ident(ident: &Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+}
+
+/// Unwraps any invisible `Type::Group` delimiters around `ty`.
+pub(crate) fn unwrap_type_group(mut ty: &Type) -> &Type {
+    while let Type::Group(group) = ty {
+        ty = &group.elem;
+    }
+    ty
+}
+
+/// If `ty` is `Option<T>` (bare or `option::Option` / `core::option::Option` / `std::option::Option`),
+/// returns `Some(&T)`.
+pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = unwrap_type_group(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
+    let matches_path = match segments.as_slice() {
+        [seg] => seg.ident == "Option",
+        [a, b] => a.ident == "option" && b.ident == "Option",
+        [a, b, c] => {
+            (a.ident == "core" || a.ident == "std") && b.ident == "option" && c.ident == "Option"
+        }
+        _ => false,
+    };
+    if !matches_path {
+        return None;
+    }
+    let last = segments.last()?;
+    let PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first() {
+        Some(GenericArgument::Type(inner)) => Some(inner),
+        _ => None,
+    }
+}
+
+/// JavaScript prop-key renaming strategy shared by `#[component(export)]` and `extern_components!`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenameProps {
+    CamelCase,
+    None,
+}
+
+impl RenameProps {
+    pub(crate) fn parse_lit(lit: &LitStr) -> syn::Result<Self> {
+        match lit.value().as_str() {
+            "camelCase" => Ok(Self::CamelCase),
+            "snake_case" | "none" => Ok(Self::None),
+            other => Err(syn::Error::new(
+                lit.span(),
+                format!(
+                    "unknown `rename_props` value `{other}`; expected `\"camelCase\"`, \
+                     `\"snake_case\"`, or `\"none\"`"
+                ),
+            )),
+        }
+    }
+}
+
+/// Parsed generic type/const parameters and normalized `where` predicates shared by `#[component]`
+/// and `extern_components!`.
+pub(crate) struct ParsedGenerics {
+    type_params: Vec<syn::TypeParam>,
+    const_params: Vec<syn::ConstParam>,
+    where_preds: Vec<syn::WherePredicate>,
+}
+
+impl ParsedGenerics {
+    pub(crate) fn from_syn(generics: &syn::Generics, lifetime_error: &str) -> syn::Result<Self> {
+        let mut type_params = Vec::new();
+        let mut const_params = Vec::new();
+        let mut where_preds: Vec<syn::WherePredicate> = Vec::new();
+        for param in &generics.params {
+            match param {
+                syn::GenericParam::Lifetime(lt) => {
+                    return Err(syn::Error::new(lt.span(), lifetime_error));
+                }
+                syn::GenericParam::Type(tp) => {
+                    let mut cleaned = tp.clone();
+                    cleaned.eq_token = None;
+                    cleaned.default = None;
+                    if !cleaned.bounds.is_empty() {
+                        let ident = &cleaned.ident;
+                        let bounds = &cleaned.bounds;
+                        where_preds.push(syn::parse_quote!(#ident: #bounds));
+                        cleaned.colon_token = None;
+                        cleaned.bounds.clear();
+                    }
+                    type_params.push(cleaned);
+                }
+                syn::GenericParam::Const(cp) => {
+                    let mut cleaned = cp.clone();
+                    cleaned.eq_token = None;
+                    cleaned.default = None;
+                    const_params.push(cleaned);
+                }
+            }
+        }
+        if let Some(w) = &generics.where_clause {
+            where_preds.extend(w.predicates.iter().cloned());
+        }
+        Ok(Self {
+            type_params,
+            const_params,
+            where_preds,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.type_params.is_empty() && self.const_params.is_empty()
+    }
+
+    pub(crate) fn decl_tokens(&self) -> TokenStream {
+        self.builder_decl_tokens(core::iter::empty())
+    }
+
+    pub(crate) fn arg_tokens(&self) -> TokenStream {
+        self.builder_args_tokens(core::iter::empty())
+    }
+
+    pub(crate) fn turbofish_tokens(&self) -> TokenStream {
+        if self.is_empty() {
+            return quote! {};
+        }
+        let args = self.arg_tokens();
+        quote! { ::#args }
+    }
+
+    pub(crate) fn where_clause_tokens(&self) -> TokenStream {
+        if self.where_preds.is_empty() {
+            return quote! {};
+        }
+        let preds = &self.where_preds;
+        quote! { where #(#preds,)* }
+    }
+
+    pub(crate) fn where_clause_with(&self, extra: &[TokenStream]) -> TokenStream {
+        if self.where_preds.is_empty() && extra.is_empty() {
+            return quote! {};
+        }
+        let preds = &self.where_preds;
+        quote! { where #(#preds,)* #(#extra,)* }
+    }
+
+    pub(crate) fn static_bounds(&self) -> Vec<TokenStream> {
+        self.type_params
+            .iter()
+            .map(|tp| {
+                let id = &tp.ident;
+                quote! { #id: 'static }
+            })
+            .collect()
+    }
+
+    pub(crate) fn phantom_ty(&self) -> TokenStream {
+        let t_ids = self.type_params.iter().map(|t| &t.ident);
+        quote! { ::core::marker::PhantomData<fn() -> (#(#t_ids,)*)> }
+    }
+
+    pub(crate) fn builder_decl_tokens<'a>(
+        &self,
+        req_type_params: impl IntoIterator<Item = &'a Ident>,
+    ) -> TokenStream {
+        let mut items: Vec<TokenStream> =
+            Vec::with_capacity(self.type_params.len() + self.const_params.len());
+        for tp in &self.type_params {
+            items.push(quote! { #tp });
+        }
+        for rp in req_type_params {
+            items.push(quote! { #rp });
+        }
+        for cp in &self.const_params {
+            items.push(quote! { #cp });
+        }
+        if items.is_empty() {
+            return quote! {};
+        }
+        quote! { <#(#items),*> }
+    }
+
+    pub(crate) fn builder_args_tokens(
+        &self,
+        req_args: impl IntoIterator<Item = TokenStream>,
+    ) -> TokenStream {
+        let mut items: Vec<TokenStream> =
+            Vec::with_capacity(self.type_params.len() + self.const_params.len());
+        for tp in &self.type_params {
+            let id = &tp.ident;
+            items.push(quote! { #id });
+        }
+        items.extend(req_args);
+        for cp in &self.const_params {
+            let id = &cp.ident;
+            items.push(quote! { #id });
+        }
+        if items.is_empty() {
+            return quote! {};
+        }
+        quote! { <#(#items),*> }
+    }
+}
+
+/// Default-value specification from `#[prop(default)]` or `#[prop(default = <expr>)]`.
+pub(crate) enum PropDefault {
+    DefaultTrait,
+    Expr(syn::Expr),
+}
+
+impl PropDefault {
+    pub(crate) fn value_tokens(&self) -> TokenStream {
+        match self {
+            Self::DefaultTrait => quote! { ::core::default::Default::default() },
+            Self::Expr(expr) => quote! { (#expr) },
+        }
+    }
+
+    pub(crate) fn unwrap_or_tokens(&self, option_expr: TokenStream) -> TokenStream {
+        match self {
+            Self::DefaultTrait => quote! { #option_expr.unwrap_or_default() },
+            Self::Expr(expr) => quote! { #option_expr.unwrap_or_else(|| #expr) },
+        }
+    }
+}
+
+/// Algebraic classification of a component prop's type and optionality.
+pub(crate) enum PropShape {
+    Required(Type),
+    Optional {
+        inner: Type,
+        default: Option<PropDefault>,
+    },
+    Defaulted {
+        ty: Type,
+        default: PropDefault,
+    },
+}
+
+impl PropShape {
+    pub(crate) fn from_type(ty: Type, default: Option<PropDefault>) -> Self {
+        if let Some(inner) = option_inner_type(&ty).cloned() {
+            Self::Optional { inner, default }
+        } else if let Some(default) = default {
+            Self::Defaulted { ty, default }
+        } else {
+            Self::Required(ty)
+        }
+    }
+
+    pub(crate) fn is_optional(&self) -> bool {
+        !matches!(self, Self::Required(_))
+    }
+
+    /// Returns the underlying value type (`T` for `T`, `Option<T>`, or defaulted `T`).
+    pub(crate) fn value_type(&self) -> &Type {
+        match self {
+            Self::Required(ty) | Self::Defaulted { ty, .. } => ty,
+            Self::Optional { inner, .. } => inner,
+        }
+    }
+
+    /// Emits the Rust parameter type (`T` for required/defaulted, `::core::option::Option<T>` for optional).
+    pub(crate) fn rust_ty_tokens(&self) -> TokenStream {
+        match self {
+            Self::Required(ty) | Self::Defaulted { ty, .. } => quote! { #ty },
+            Self::Optional { inner, .. } => quote! { ::core::option::Option<#inner> },
+        }
+    }
+}
+
+/// Builder slot assignment indexed 1:1 with component parameters.
+pub(crate) enum ParamSlot {
+    Required {
+        slot_idx: usize,
+        field: Ident,
+        type_param: Ident,
+    },
+    Optional {
+        slot_idx: usize,
+        field: Ident,
+    },
+}
+
+impl ParamSlot {
+    pub(crate) fn build_slots<'a>(
+        params: impl IntoIterator<Item = (&'a Ident, &'a PropShape)>,
+    ) -> Vec<Self> {
+        let mut req_idx = 0_usize;
+        let mut opt_idx = 0_usize;
+        params
+            .into_iter()
+            .map(|(ident, shape)| {
+                if shape.is_optional() {
+                    let slot_idx = opt_idx;
+                    opt_idx += 1;
+                    Self::Optional {
+                        slot_idx,
+                        field: ident.clone(),
+                    }
+                } else {
+                    let slot_idx = req_idx;
+                    req_idx += 1;
+                    Self::Required {
+                        slot_idx,
+                        field: ident.clone(),
+                        type_param: format_ident!("__MiresReq{slot_idx}"),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_required(&self) -> bool {
+        matches!(self, Self::Required { .. })
+    }
+
+    pub(crate) fn required_type_param(&self) -> Option<&Ident> {
+        match self {
+            Self::Required { type_param, .. } => Some(type_param),
+            Self::Optional { .. } => None,
+        }
+    }
+
+    /// Returns the internal builder storage field identifier used by `extern_components!`
+    /// (`__mires_r{slot_idx}` for required props, `__mires_o{slot_idx}` for optional props).
+    pub(crate) fn extern_storage_field(&self) -> Ident {
+        match self {
+            Self::Required { slot_idx, .. } => format_ident!("__mires_r{slot_idx}"),
+            Self::Optional { slot_idx, .. } => format_ident!("__mires_o{slot_idx}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_raw_ident_and_rename_props_parse() {
+        let raw = Ident::new_raw("type", proc_macro2::Span::call_site());
+        assert_eq!(strip_raw_ident(&raw), "type");
+        let plain = Ident::new("title", proc_macro2::Span::call_site());
+        assert_eq!(strip_raw_ident(&plain), "title");
+
+        assert_eq!(
+            RenameProps::parse_lit(&LitStr::new("camelCase", proc_macro2::Span::call_site()))
+                .expect("camelCase"),
+            RenameProps::CamelCase
+        );
+        assert_eq!(
+            RenameProps::parse_lit(&LitStr::new("snake_case", proc_macro2::Span::call_site()))
+                .expect("snake_case"),
+            RenameProps::None
+        );
+        assert_eq!(
+            RenameProps::parse_lit(&LitStr::new("none", proc_macro2::Span::call_site()))
+                .expect("none"),
+            RenameProps::None
+        );
+        assert!(
+            RenameProps::parse_lit(&LitStr::new("PascalCase", proc_macro2::Span::call_site()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prop_shape_and_param_slot_layout_match_1_to_1() {
+        let req_ty: Type = syn::parse_quote!(String);
+        let opt_ty: Type = syn::parse_quote!(core::option::Option<i32>);
+        let def_ty: Type = syn::parse_quote!(bool);
+
+        let shapes = [
+            PropShape::from_type(req_ty, None),
+            PropShape::from_type(opt_ty, None),
+            PropShape::from_type(def_ty, Some(PropDefault::DefaultTrait)),
+        ];
+        assert!(matches!(shapes[0], PropShape::Required(_)));
+        assert!(matches!(
+            shapes[1],
+            PropShape::Optional { default: None, .. }
+        ));
+        assert!(matches!(shapes[2], PropShape::Defaulted { .. }));
+
+        let idents = [
+            format_ident!("title"),
+            format_ident!("count"),
+            format_ident!("active"),
+        ];
+        let slots = ParamSlot::build_slots(idents.iter().zip(shapes.iter()));
+        assert_eq!(slots.len(), 3);
+        assert!(matches!(
+            &slots[0],
+            ParamSlot::Required {
+                slot_idx: 0,
+                field,
+                type_param,
+            } if field == "title" && type_param == "__MiresReq0"
+        ));
+        assert!(matches!(
+            &slots[1],
+            ParamSlot::Optional {
+                slot_idx: 0,
+                field,
+            } if field == "count"
+        ));
+        assert!(matches!(
+            &slots[2],
+            ParamSlot::Optional {
+                slot_idx: 1,
+                field,
+            } if field == "active"
+        ));
+        assert_eq!(slots[0].extern_storage_field().to_string(), "__mires_r0");
+        assert_eq!(slots[1].extern_storage_field().to_string(), "__mires_o0");
+        assert_eq!(slots[2].extern_storage_field().to_string(), "__mires_o1");
+    }
+}

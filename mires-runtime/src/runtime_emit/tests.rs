@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mires_jsast::artifact::{
     Artifact, ArtifactKind, ArtifactManifest, Entry, EntryKind, RuntimeRequirement,
-    VerifiedManifest, ARTIFACT_SCHEMA,
+    ValidatedManifest, VerifiedManifest, ARTIFACT_SCHEMA,
 };
 use mires_object::item::FORMAT_VERSION;
 use mires_object::jir::JIR_SCHEMA;
@@ -14,8 +14,8 @@ use mires_object::jslex::TokenKind;
 use crate::runtime_shim;
 
 use super::bundle::{
-    collect_reassigned_rt_bindings, emit_full_shim_from, emit_minimal_shim_from,
-    emit_minimal_shim_from_with_options, rewrite_rt_refs, try_arrow_to_function,
+    collect_reassigned_rt_bindings, emit_full_shim_from, emit_minimal_shim_from, rewrite_rt_refs,
+    try_arrow_to_function,
 };
 use super::elide::{
     find_put_boxes_block, prune_elided_branches, strip_put_boxes_block, ELIDED_SPECIALIZATIONS,
@@ -225,7 +225,11 @@ fn missing_member_reports_clear_error() {
         RuntimeFormat::EsmModule,
     )
     .expect_err("must fail");
-    assert!(err.contains("no_such_helper"), "{err}");
+    assert!(
+        matches!(&err, RuntimeEmitError::MissingMembers(missing) if missing == &vec!["no_such_helper".to_owned()]),
+        "expected MissingMembers, got {err:?}"
+    );
+    assert!(err.to_string().contains("no_such_helper"), "{err}");
 }
 
 #[test]
@@ -299,7 +303,10 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
             react: None,
         };
         let manifest_path = dir.join("prog.js.artifacts.json");
-        manifest.write(&manifest_path).expect("write manifest");
+        ValidatedManifest::validate(manifest)
+            .expect("validate manifest")
+            .write(&manifest_path)
+            .expect("write manifest");
 
         let out_path = dir.join("shim.js");
         emit_runtime_from_manifest_with_options(
@@ -341,7 +348,7 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
             assert!(rt_artifact.exports.is_empty());
         }
 
-        // Mismatched module mode must fail cleanly.
+        // Mismatched module mode must fail cleanly with a typed RuntimeEmitError.
         let mismatch = emit_runtime_from_manifest_with_options(
             &manifest_path,
             &out_path,
@@ -351,7 +358,13 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
                 minify: false,
             },
         );
-        assert!(mismatch.is_err(), "module mode mismatch must fail");
+        assert!(
+            matches!(
+                mismatch,
+                Err(RuntimeEmitError::ModuleModeMismatch { ref artifact }) if artifact == program_name
+            ),
+            "module mode mismatch must fail with ModuleModeMismatch, got {mismatch:?}"
+        );
 
         // Output colliding with the program artifact or escaping the package must fail cleanly.
         let collision = emit_runtime_from_manifest_with_options(
@@ -363,8 +376,13 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
                 minify: false,
             },
         );
-        assert!(collision
-            .expect_err("collision must fail")
+        let collision_err = collision.expect_err("collision must fail");
+        assert!(
+            matches!(collision_err, RuntimeEmitError::OutputCollision),
+            "expected OutputCollision, got {collision_err:?}"
+        );
+        assert!(collision_err
+            .to_string()
             .contains("collides with a compiler artifact"));
         let outside = emit_runtime_from_manifest_with_options(
             &manifest_path,
@@ -375,8 +393,13 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
                 minify: false,
             },
         );
-        assert!(outside
-            .expect_err("escape must fail")
+        let outside_err = outside.expect_err("escape must fail");
+        assert!(
+            matches!(outside_err, RuntimeEmitError::InvalidOutputPath(_)),
+            "expected InvalidOutputPath, got {outside_err:?}"
+        );
+        assert!(outside_err
+            .to_string()
             .contains("inside the artifact package"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -522,7 +545,10 @@ fn emit_runtime_from_manifest_minified_round_trips_and_verifies() {
         react: None,
     };
     let manifest_path = dir.join("prog.mjs.artifacts.json");
-    manifest.write(&manifest_path).expect("write manifest");
+    ValidatedManifest::validate(manifest)
+        .expect("validate manifest")
+        .write(&manifest_path)
+        .expect("write manifest");
 
     let out_path = dir.join("shim.mjs");
     emit_runtime_from_manifest_with_options(
@@ -1530,6 +1556,8 @@ function $rt_tricky(helperFn, items) {\n\
 
 #[test]
 fn elidable_tables_and_specializations_match_runtime_shim() {
+    use crate::rt_helper::{MathHelper, ShimHelper};
+
     let shim = runtime_shim::shim();
     let mut seen_tables = BTreeSet::new();
 
@@ -1539,12 +1567,15 @@ fn elidable_tables_and_specializations_match_runtime_shim() {
             "duplicate table_member `{}` in ELIDABLE_TABLES",
             table.table_member
         );
-        let stmt = shim.members.get(table.table_member).unwrap_or_else(|| {
-            panic!(
-                "ELIDABLE_TABLES table_member `{}` is missing from runtime/shim.js",
-                table.table_member
-            )
-        });
+        let stmt = shim
+            .members
+            .get(table.table_member.js_name())
+            .unwrap_or_else(|| {
+                panic!(
+                    "ELIDABLE_TABLES table_member `{}` is missing from runtime/shim.js",
+                    table.table_member
+                )
+            });
         assert!(
             !table.kept_by.is_empty(),
             "ELIDABLE_TABLES `{}` must list at least one kept_by trigger",
@@ -1552,7 +1583,7 @@ fn elidable_tables_and_specializations_match_runtime_shim() {
         );
         for &trigger in table.kept_by {
             assert!(
-                shim.members.contains_key(trigger),
+                shim.members.contains_key(trigger.js_name()),
                 "ELIDABLE_TABLES `{}` kept_by trigger `{trigger}` is missing from runtime/shim.js",
                 table.table_member
             );
@@ -1571,7 +1602,7 @@ fn elidable_tables_and_specializations_match_runtime_shim() {
     // `_blocks` must precede any `BlocksAndAnyPresent` rule (such as `_split_of`).
     let blocks_pos = ELIDABLE_TABLES
         .iter()
-        .position(|t| t.table_member == "_blocks")
+        .position(|t| t.table_member == ShimHelper::Blocks)
         .expect("_blocks in ELIDABLE_TABLES");
     for (idx, table) in ELIDABLE_TABLES.iter().enumerate() {
         if table.rule == TableKeepRule::BlocksAndAnyPresent {
@@ -1585,17 +1616,64 @@ fn elidable_tables_and_specializations_match_runtime_shim() {
 
     for &reader in TAIL_REF_BOXES_READERS {
         assert!(
-            shim.members.contains_key(reader),
+            shim.members.contains_key(reader.js_name()),
             "TAIL_REF_BOXES_READERS member `{reader}` is missing from runtime/shim.js"
         );
     }
 
     for spec in ELIDED_SPECIALIZATIONS {
         assert!(
-            shim.members.contains_key(spec.member),
+            shim.members.contains_key(spec.member.js_name()),
             "ELIDED_SPECIALIZATIONS member `{}` is missing from runtime/shim.js",
             spec.member
         );
+    }
+
+    // Lockstep coverage for `RuntimeKnob`: round-trip injectivity, disjointness from `ShimHelper`
+    // and `MathHelper`, exact default boolean declaration in `runtime/shim.js`, and reverse
+    // coverage of every `_bv_has_*` member in `runtime/shim.js`.
+    let mut seen_knobs = BTreeSet::new();
+    let mut seen_knob_names = BTreeSet::new();
+    for &knob in RuntimeKnob::ALL {
+        assert!(
+            seen_knobs.insert(knob),
+            "duplicate RuntimeKnob variant: {knob:?}"
+        );
+        let name = knob.js_name();
+        assert!(
+            seen_knob_names.insert(name),
+            "duplicate RuntimeKnob js_name: `{name}`"
+        );
+        assert_eq!(RuntimeKnob::from_name(name), Some(knob));
+        assert_eq!(knob.to_string(), name);
+        assert_eq!(
+            ShimHelper::from_name(name),
+            None,
+            "RuntimeKnob::{knob:?} (`{name}`) collides with ShimHelper"
+        );
+        assert_eq!(
+            MathHelper::from_name(name),
+            None,
+            "RuntimeKnob::{knob:?} (`{name}`) collides with MathHelper"
+        );
+        let stmt = shim.members.get(name).unwrap_or_else(|| {
+            panic!("RuntimeKnob::{knob:?} (`{name}`) is missing from runtime/shim.js")
+        });
+        assert_eq!(
+            stmt.trim(),
+            format!("globalThis.__rt.{name} = {};", knob.default_value()),
+            "RuntimeKnob::{knob:?} default_value disagrees with runtime/shim.js"
+        );
+    }
+    assert_eq!(RuntimeKnob::from_name(""), None);
+    assert_eq!(RuntimeKnob::from_name("_bv_has_unknown"), None);
+    for member in shim.members.keys() {
+        if member.starts_with("_bv_has_") {
+            assert!(
+                RuntimeKnob::from_name(member).is_some(),
+                "runtime/shim.js defines `_bv_has_*` knob `{member}` missing from RuntimeKnob"
+            );
+        }
     }
 }
 
@@ -1625,6 +1703,8 @@ fn strip_put_boxes_block_matches_real_put_in_runtime_shim() {
 
 #[test]
 fn runtime_emit_error_and_shim_mode_conversions() {
+    use std::error::Error as _;
+
     assert_eq!(ShimMode::from(RuntimeFormat::Script), ShimMode::Script);
     assert_eq!(
         ShimMode::from(RuntimeFormat::EsmModule),
@@ -1635,20 +1715,46 @@ fn runtime_emit_error_and_shim_mode_conversions() {
         ShimMode::Lexical(LexicalFormat::InlineNamespace)
     );
 
-    let err = emit_minimal_shim_from_with_options(
-        runtime_shim::shim(),
-        &set(&["no_such_helper", "js_log_i32"]),
-        RuntimeFormat::EsmModule,
-        RuntimeBundleOptions::default(),
-    )
-    .expect_err("must fail with typed MissingMembers error");
-    match &err {
-        RuntimeEmitError::MissingMembers(missing) => {
-            assert_eq!(missing, &vec!["no_such_helper".to_owned()]);
+    let missing_set = set(&["no_such_helper", "js_log_i32"]);
+    for err in [
+        emit_minimal_shim(&missing_set, RuntimeFormat::EsmModule)
+            .expect_err("emit_minimal_shim must return RuntimeEmitError"),
+        emit_minimal_shim_with_options(
+            &missing_set,
+            RuntimeFormat::InlinePrelude,
+            RuntimeBundleOptions::default(),
+        )
+        .expect_err("emit_minimal_shim_with_options must return RuntimeEmitError"),
+        emit_inline_direct_prelude_with_options(
+            &missing_set,
+            &BTreeSet::new(),
+            RuntimeBundleOptions::default(),
+        )
+        .expect_err("emit_inline_direct_prelude_with_options must return RuntimeEmitError"),
+        emit_standalone_shim(
+            None,
+            Some(&missing_set),
+            RuntimeFormat::EsmModule,
+            RuntimeBundleOptions::default(),
+        )
+        .expect_err("emit_standalone_shim must return RuntimeEmitError"),
+    ] {
+        match &err {
+            RuntimeEmitError::MissingMembers(missing) => {
+                assert_eq!(missing, &vec!["no_such_helper".to_owned()]);
+            }
+            other => panic!("expected MissingMembers, got {other:?}"),
         }
-        other => panic!("expected MissingMembers, got {other:?}"),
+        assert!(err.source().is_none());
+        assert!(err.to_string().contains("no_such_helper"));
     }
-    assert!(err.to_string().contains("no_such_helper"));
+
+    let io_err = RuntimeEmitError::io(
+        "reading shim",
+        std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
+    );
+    assert!(io_err.source().is_some());
+    assert!(io_err.to_string().contains("reading shim"));
 }
 
 #[test]
@@ -3129,6 +3235,142 @@ fn devtools_formatters_emit_zero_bytes_by_default_and_register_when_enabled() {
     assert!(
         out.status.success(),
         "node devtools formatters runtime check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn fn_ptr_resolve_addr_direct_pod_view_unscale_bool_and_field_byte_sign_execute_in_node() {
+    let emitted = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&[
+            "alloc",
+            "alloc_zeroed",
+            "dealloc",
+            "addr",
+            "resolve_addr",
+            "ptr_eq",
+            "pod_view",
+            "unscale_1_ind",
+            "byte_sign",
+            "box",
+        ]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            ..Default::default()
+        },
+    )
+    .expect("emit shim with resolve_addr/pod_view/unscale_1_ind/byte_sign");
+    assert!(emitted.names.iter().any(|n| n == "_live_addrs"));
+    assert!(emitted.names.iter().any(|n| n == "resolve_addr"));
+
+    let dir = temp_dir("fnptr-pod-view-runtime");
+    let rt_path = dir.join("rt.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(&rt_path, &emitted.source).expect("write rt.mjs");
+    fs::write(
+        &check_path,
+        r#"
+import * as rt from './rt.mjs';
+
+// 1. JS function synthetic address + resolve_addr (both exposing & noexpose, plus multi-arg arity).
+function add3(a, b, c) { return a + b + c; }
+const aExposed = rt.addr(add3, 1);
+if (typeof aExposed !== 'number' || aExposed < 4096) throw new Error('bad fn addr: ' + aExposed);
+if (rt.resolve_addr(aExposed, 1) !== add3) throw new Error('resolve_addr(fn, 1) failed');
+if (rt.resolve_addr(aExposed) !== add3) throw new Error('resolve_addr(fn) failed');
+if (rt.resolve_addr(aExposed + 1, 1) !== aExposed + 1) throw new Error('fn arity must not inflate byte span');
+if (!rt.ptr_eq(add3, aExposed)) throw new Error('ptr_eq(fn, addr) must be true');
+
+function mul2(a, b) { return a * b; }
+const aNoExpose = rt.addr(mul2, 1, 0);
+if (rt.resolve_addr(aNoExpose, 1) !== mul2) throw new Error('noexpose fn addr must still resolve');
+if (rt.resolve_addr(aNoExpose, 1)(6, 7) !== 42) throw new Error('resolved fn call failed');
+
+// 2. pod_view direct=true rebinds pointer slots without overwriting aliased objects + preserves $l + unwraps tags.
+const s1 = { $b: [10], $o: 0 };
+const s2 = { $b: [20], $o: 0 };
+const pSlot = rt.box(s1);
+const a2 = rt.addr(s2, 4);
+const pv = rt.pod_view(
+  pSlot,
+  (v) => (v === undefined ? undefined : rt.addr(v, 4) >>> 0),
+  (v) => (v === undefined ? undefined : rt.resolve_addr(v, 4)),
+  true,
+);
+if (pv.$b[pv.$o] !== (rt.addr(s1, 4) >>> 0)) throw new Error('pod_view ptr read mismatch');
+pv.$b[pv.$o] = a2;
+if (pSlot.$b[0].$b !== s2.$b) throw new Error('pod_view direct write failed to rebind');
+if (s1.$b[0] !== 10 || s1.$b === s2.$b) throw new Error('pod_view direct write mutated aliased slot s1!');
+
+const u32Slice = { $b: new Uint32Array([0xffffffff, 5]), $o: 0, $l: 2 };
+const i32Slice = rt.pod_view(
+  u32Slice,
+  (v) => (v === undefined ? undefined : v | 0),
+  (v) => (v === undefined ? undefined : v >>> 0),
+  true,
+  'u32>i32',
+  'i32>u32',
+);
+if (i32Slice.$l !== 2 || i32Slice.$b[0] !== -1 || i32Slice.$b[1] !== 5) throw new Error('slice pod_view read failed');
+i32Slice.$b[1] = -2;
+if (u32Slice.$b[1] !== 0xfffffffe) throw new Error('slice pod_view write failed');
+const backU32 = rt.pod_view(
+  i32Slice,
+  (v) => (v === undefined ? undefined : v >>> 0),
+  (v) => (v === undefined ? undefined : v | 0),
+  true,
+  'i32>u32',
+  'u32>i32',
+);
+if (backU32.$b !== u32Slice.$b || backU32.$l !== 2) throw new Error('tag unwrap failed');
+
+// 3. unscale_1_ind(tag=1) preserves byte-backed alloc_zeroed aliasing, live u8 buffers, and b2u unwrap.
+const rdBool = (v) => (v === undefined ? undefined : !!v);
+const wrBool = (v) => (v === undefined ? undefined : (v ? 1 : 0));
+const hz = rt.alloc_zeroed(4, 1);
+const bz = rt.unscale_1_ind(hz, () => false, rdBool, wrBool, 1);
+if (bz.$b[0] !== false || bz.$b[3] !== false) throw new Error('zeroed Vec<bool> read failed');
+bz.$b[1] = true;
+if (hz.$b[1] !== 1) throw new Error('zeroed alloc->bool write must preserve byte storage');
+const bzAsU8 = rt.pod_view(bz, wrBool, rdBool, true, 'b2u', 'u2b');
+if (bzAsU8.$b !== hz.$b || bzAsU8.$b[1] !== 1 || bzAsU8.$b[0] !== 0) throw new Error('bool->u8 unwrap/read failed');
+bzAsU8.$b[0] = 1;
+if (bz.$b[0] !== true) throw new Error('bool->u8 write failed');
+const bzRoundtrip = rt.unscale_1_ind(bzAsU8, () => false, rdBool, wrBool, 1);
+if (bzRoundtrip.$b[0] !== true || bzRoundtrip.$b[1] !== true) throw new Error('u8->bool roundtrip failed');
+rt.dealloc(bzAsU8, 4, 1);
+
+const liveBytes = { $b: new Uint8Array([0, 1]), $o: 0, $l: 2 };
+const asBoolSlice = rt.unscale_1_ind(liveBytes, () => false, rdBool, wrBool, 1);
+if (asBoolSlice.$l !== 2 || asBoolSlice.$b[0] !== false || asBoolSlice.$b[1] !== true) throw new Error('live u8->bool slice read failed');
+asBoolSlice.$b[0] = true;
+if (liveBytes.$b[0] !== 1) throw new Error('live u8->bool slice write failed');
+
+// 4. byte_sign on plain JS object fields (including __proto__).
+const obj = { x: 255 };
+Object.defineProperty(obj, '__proto__', { value: 254, writable: true, enumerable: true, configurable: true });
+const sx = rt.byte_sign({ $b: obj, $o: 'x' }, true);
+if (sx.$b[sx.$o] !== -1) throw new Error('field byte_sign u8->i8 read failed: ' + sx.$b[sx.$o]);
+sx.$b[sx.$o] = -3;
+if (obj.x !== 253) throw new Error('field byte_sign u8->i8 write failed: ' + obj.x);
+const sp = rt.byte_sign({ $b: obj, $o: '__proto__' }, true);
+if (sp.$b[sp.$o] !== -2) throw new Error('__proto__ field byte_sign read failed: ' + sp.$b[sp.$o]);
+sp.$b[sp.$o] = -4;
+if (Object.getOwnPropertyDescriptor(obj, '__proto__').value !== 252) throw new Error('__proto__ field byte_sign write failed');
+"#,
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node fnptr/pod_view/unscale_1_ind/byte_sign check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

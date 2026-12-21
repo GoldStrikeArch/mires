@@ -1300,22 +1300,50 @@ impl<'a> LowerEnv<'a> {
                             ..
                         } => {}
                         OpKind::Call {
-                            callee: RCallee::Direct { link_name, .. },
+                            callee: RCallee::Direct { item, link_name },
                             semantic,
                             args,
                             ..
                         } if !semantic.is_host() => {
-                            let Some(callee_str) = self.interns.str(*link_name) else {
+                            let Some(heap) = self.heap else {
                                 return false;
                             };
-                            let Some(&mask) = self
-                                .heap
-                                .and_then(|h| h.identity_free_array_params.get(callee_str))
-                            else {
+                            // `identity_free_array_params` is keyed by pre-ABI canonical names and
+                            // indexed by pre-ABI parameter positions. Resolve private `abi_flat`
+                            // clones back to their source name and translate post-ABI argument
+                            // indices via `FlatSig::pre_abi_param_index` (failing closed when an
+                            // ABI-rewritten parameter has no single pre-ABI index).
+                            let primary = match self.call_retargets.get(item) {
+                                Some(retarget) => retarget.as_str(),
+                                None => match self.interns.str(*link_name) {
+                                    Some(name) => name,
+                                    None => return false,
+                                },
+                            };
+                            let mask = heap
+                                .identity_free_array_params
+                                .get(primary)
+                                .copied()
+                                .or_else(|| {
+                                    let source = self.abi_plan()?.clones().get(primary)?;
+                                    heap.identity_free_array_params.get(source).copied()
+                                });
+                            let Some(mask) = mask else {
                                 return false;
                             };
+                            let flat_sig =
+                                self.abi_plan().and_then(|abi| abi.call_signature(*item));
                             for (arg_idx, arg) in args.iter().enumerate() {
-                                if *arg == v && (arg_idx >= 64 || (mask & (1u64 << arg_idx)) == 0) {
+                                if *arg != v {
+                                    continue;
+                                }
+                                let Some(pre_idx) = (match flat_sig {
+                                    Some(sig) => sig.pre_abi_param_index(arg_idx),
+                                    None => Some(arg_idx),
+                                }) else {
+                                    return false;
+                                };
+                                if pre_idx >= 64 || (mask & (1u64 << pre_idx)) == 0 {
                                     return false;
                                 }
                             }
@@ -2119,6 +2147,155 @@ mod tests {
         assert!(
             !run_chunk_setfield_check(&t, SetFieldMode::EscapeIntoOtherSetField),
             "SetField storing tracked aggregate into another object must fail closed"
+        );
+    }
+
+    #[test]
+    fn array_ref_identity_free_maps_post_abi_arg_indices_and_fails_closed() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::ProgramPlans;
+        use crate::lower::ActiveAbi;
+        use crate::plan::abi_flat::{
+            AbiPlan, FlatParam, FlatParamKind, FlatReturnMode, FlatSig, ParamAccess,
+            ScalarRefAccess,
+        };
+        use mires_object::jir::origin::CallerLocation;
+
+        let mut t = mk_chunk_test_types();
+        let callee_link = t.interns.intern_str("flat_callee");
+        let caller_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 200,
+            },
+            instantiation: 0,
+        };
+        let callee_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 0,
+        };
+
+        // Post-ABI caller passes `(a: usize, b: usize, arr_ref: &[u8; 64])` to `flat_callee`:
+        // pre-ABI param 0 was a 2-field by-value aggregate (expanded to post-ABI args 0, 1),
+        // shifting pre-ABI param 1 (`arr_ref`) to post-ABI `arg_idx = 2`.
+        let caller_args = vec![t.usize_ty, t.usize_ty, t.raw_arr_ty];
+        let caller_sig = Signature {
+            arguments: caller_args.clone(),
+            result: t.unit_ty,
+            abi: AbiSignature {
+                parameters: caller_args.len() as u16,
+                ..AbiSignature::default()
+            },
+        };
+        let mut fb = FuncBuilder::new(caller_item, caller_sig);
+        let lane0 = fb.param(t.usize_ty, NO_ORIGIN);
+        let lane1 = fb.param(t.usize_ty, NO_ORIGIN);
+        let raw_arr = fb.param(t.raw_arr_ty, NO_ORIGIN);
+        let arr_ref = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(raw_arr),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t.ref_arr_ty,
+            NO_ORIGIN,
+        );
+        fb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_item,
+                    link_name: callee_link,
+                },
+                args: vec![lane0, lane1, arr_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = fb.finish();
+
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan(&func, None, &t.interns.types, &t.interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("caller"), None);
+
+        let check = |sig: FlatSig, mask: u64| -> bool {
+            let mut heap = HeapPlan::default();
+            heap.identity_free_array_params
+                .insert(JsName::from("flat_callee"), mask);
+            let abi = AbiPlan::for_target_test(callee_item, JsName::from("flat_callee"), sig);
+            let plans = ProgramPlans {
+                active_abi: Some(ActiveAbi::new(&abi)),
+                heap: Some(&heap),
+                ..ProgramPlans::default()
+            };
+            let mut cx = JsCx::with_plans(
+                &func,
+                &plan,
+                &t.interns.types,
+                &t.interns,
+                &opts,
+                &summary,
+                plans,
+            );
+            cx.all_array_refs_identity_free(t.arr_ty)
+        };
+
+        let shifted_sig = FlatSig::from_parts(
+            vec![
+                Some(FlatParam {
+                    ty: t.iter_ty,
+                    kind: FlatParamKind::Aggregate {
+                        field_tys: vec![t.usize_ty, t.usize_ty],
+                        passed: vec![0, 1],
+                        access: ParamAccess::ByValue,
+                    },
+                }),
+                None,
+            ],
+            FlatReturnMode::Canonical,
+        );
+
+        // Pre-ABI bit 1 set -> post-ABI `arg_idx = 2` maps to pre-ABI index 1 -> accepted.
+        assert!(
+            check(shifted_sig.clone(), 1u64 << 1),
+            "post-ABI shifted arg_idx 2 must map to pre-ABI param 1 in identity_free_array_params"
+        );
+        // Only pre-ABI bit 2 set (bit 1 clear) -> post-ABI `arg_idx = 2` maps to pre-ABI 1 -> rejected!
+        assert!(
+            !check(shifted_sig, 1u64 << 2),
+            "post-ABI arg_idx 2 must NOT read unshifted bit 2 when pre-ABI param 1 is not identity-free"
+        );
+
+        // ABI-rewritten parameter with no single pre-ABI index (`ScalarRef`) must fail closed
+        // even when all mask bits are set.
+        let unmapped_sig = FlatSig::from_parts(
+            vec![
+                Some(FlatParam {
+                    ty: t.iter_ty,
+                    kind: FlatParamKind::Aggregate {
+                        field_tys: vec![t.usize_ty, t.usize_ty],
+                        passed: vec![0, 1],
+                        access: ParamAccess::ByValue,
+                    },
+                }),
+                Some(FlatParam {
+                    ty: t.ref_arr_ty,
+                    kind: FlatParamKind::ScalarRef {
+                        access: ScalarRefAccess::Shared,
+                    },
+                }),
+            ],
+            FlatReturnMode::Canonical,
+        );
+        assert!(
+            !check(unmapped_sig, u64::MAX),
+            "ABI-rewritten param with no pre-ABI index must fail closed"
         );
     }
 }

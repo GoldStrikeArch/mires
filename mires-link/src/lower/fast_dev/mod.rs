@@ -9,7 +9,7 @@ mod expr;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use mires_jsast::jsast::{Loc, Mapping};
@@ -31,11 +31,14 @@ use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth,
     NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
-use mires_object::opts::Opts;
+use mires_object::opts::{EcmaTarget, Opts};
 
+use crate::link::SHIM_NAMESPACE;
 use crate::lower::js::emit::names_lang_fn;
 use crate::lower::js::host::{self, DropGlueIndex, ItemIndex};
 use crate::lower::js::value;
+use crate::ptr::PtrProp;
+use crate::rt_helper::ShimHelper;
 
 const MAX_TYPE_DEPTH: usize = 64;
 const MAX_CONST_DEPTH: usize = 64;
@@ -76,17 +79,170 @@ pub(crate) enum FastDevOutcome {
     Fallback,
 }
 
+/// BigInt literal emission policy derived once from [`EcmaTarget`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BigIntLits {
+    /// ES2020+ target: native `0n`, `1n`, `-42n` literal syntax is valid.
+    Native,
+    /// ES2018 target: native `...n` literals are forbidden (requires `BigInt("...")` / hoisted
+    /// constants in full SSA lowering; `fast_dev` declines 64-bit integer types and fails closed
+    /// on any BigInt literal formatting request).
+    HelperCall,
+}
+
+impl BigIntLits {
+    #[inline]
+    pub(super) const fn from_target(target: EcmaTarget) -> Self {
+        if target.supports_bigint_literals() {
+            Self::Native
+        } else {
+            Self::HelperCall
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_native(self) -> bool {
+        matches!(self, Self::Native)
+    }
+
+    /// Formats a signed or unsigned BigInt literal, returning `None` (failing closed) under
+    /// [`Self::HelperCall`].
+    pub(super) fn format_signed(self, value: i128) -> Option<String> {
+        match self {
+            Self::Native => Some(format!("{value}n")),
+            Self::HelperCall => None,
+        }
+    }
+
+    /// Formats a 64-bit raw bit pattern as a BigInt literal, returning `None` (failing closed)
+    /// under [`Self::HelperCall`].
+    pub(super) fn format_bits(self, signed: bool, bits: u32, raw: u128) -> Option<String> {
+        match self {
+            Self::Native => Some(if signed {
+                format!("{}n", value::resign(true, bits, raw))
+            } else {
+                format!("{raw}n")
+            }),
+            Self::HelperCall => None,
+        }
+    }
+}
+
+/// Typed Display wrapper spelling `<SHIM_NAMESPACE>.<helper>` (e.g. `__rt.read_byte`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct RtFn(pub(super) ShimHelper);
+
+impl fmt::Display for RtFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(SHIM_NAMESPACE)?;
+        f.write_str(".")?;
+        f.write_str(self.0.js_name())
+    }
+}
+
+/// Typed Display wrapper spelling `<base>.<prop>` (e.g. `p.$b`, `r.$m`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PtrMember<'a>(pub(super) &'a str, pub(super) PtrProp);
+
+impl fmt::Display for PtrMember<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)?;
+        f.write_str(".")?;
+        f.write_str(self.1.as_str())
+    }
+}
+
+/// Typed Display wrapper spelling `<ptr>.$b[<ptr>.$o]` via [`PtrProp::Buf`] and [`PtrProp::Off`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PtrSlotElem<'a>(pub(super) &'a str);
+
+impl fmt::Display for PtrSlotElem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}[{}]",
+            PtrMember(self.0, PtrProp::Buf),
+            PtrMember(self.0, PtrProp::Off)
+        )
+    }
+}
+
+/// Formats `{ $b: <buf>, $o: <off> }` using canonical [`PtrProp`] names.
+pub(super) fn format_slot(buf: impl fmt::Display, off: impl fmt::Display) -> String {
+    format!("{{ {}: {buf}, {}: {off} }}", PtrProp::Buf, PtrProp::Off)
+}
+
+/// Formats `{ $b: <buf>, $o: <off>, $l: <len> }` using canonical [`PtrProp`] names.
+pub(super) fn format_fat_slice(
+    buf: impl fmt::Display,
+    off: impl fmt::Display,
+    len: impl fmt::Display,
+) -> String {
+    format!(
+        "{{ {}: {buf}, {}: {off}, {}: {len} }}",
+        PtrProp::Buf,
+        PtrProp::Off,
+        PtrProp::Len
+    )
+}
+
+mod screened {
+    use super::{Analysis, BigIntLits, FastDevInput};
+
+    /// Proof token witnessing that `input.body` passed every `fast_dev` eligibility and
+    /// soundness check (unoptimized `fast_dev` opts, reachable CFG, supported types/ops/casts/calls,
+    /// local boxing/container soundness, and collision-free local names).
+    ///
+    /// Fields are private to this submodule so emission (`emit_function`, `Emitter`, `cfg`, `expr`)
+    /// can only run on bodies constructed through [`Self::screen`].
+    pub(super) struct ScreenedBody<'a> {
+        input: &'a FastDevInput<'a>,
+        analysis: Analysis,
+        bigint_lits: BigIntLits,
+    }
+
+    impl<'a> ScreenedBody<'a> {
+        /// Screens `input` and constructs a proof token iff `fast_dev` may emit it directly.
+        pub(super) fn screen(input: &'a FastDevInput<'a>) -> Option<Self> {
+            if input.opts.is_optimized() || !input.opts.fast_dev {
+                return None;
+            }
+            let bigint_lits = BigIntLits::from_target(input.opts.ecma_target);
+            let analysis = super::analyze_and_screen(input, bigint_lits)?;
+            Some(Self {
+                input,
+                analysis,
+                bigint_lits,
+            })
+        }
+
+        #[inline]
+        pub(super) fn input(&self) -> &'a FastDevInput<'a> {
+            self.input
+        }
+
+        #[inline]
+        pub(super) fn analysis(&self) -> &Analysis {
+            &self.analysis
+        }
+
+        #[inline]
+        pub(super) fn bigint_lits(&self) -> BigIntLits {
+            self.bigint_lits
+        }
+    }
+}
+
+use screened::ScreenedBody;
+
 /// Attempts direct JIR-S → JavaScript emission for an unoptimized `dev` function.
 ///
 /// Returns [`FastDevOutcome::Fallback`] on any construct that requires the full JIR-R pipeline.
 pub(crate) fn try_lower_fn(input: &FastDevInput<'_>) -> FastDevOutcome {
-    if input.opts.is_optimized() || !input.opts.fast_dev {
-        return FastDevOutcome::Fallback;
-    }
-    let Some(analysis) = analyze_and_screen(input) else {
+    let Some(screened) = ScreenedBody::screen(input) else {
         return FastDevOutcome::Fallback;
     };
-    match emit_function(input, &analysis) {
+    match emit_function(&screened) {
         Some(item) => FastDevOutcome::Emitted(item),
         None => FastDevOutcome::Fallback,
     }
@@ -137,23 +293,23 @@ pub(super) struct Analysis {
 }
 
 /// Direct string emitter holding output buffers, outgoing references, temps, and source mappings.
-pub(super) struct Emitter<'a> {
-    pub(super) input: &'a FastDevInput<'a>,
-    pub(super) analysis: &'a Analysis,
-    pub(super) out: String,
-    pub(super) refs: BTreeSet<JsName>,
-    pub(super) bigints: BTreeSet<String>,
-    pub(super) temps: Vec<String>,
-    pub(super) raw_maps: Vec<(usize, Loc, Option<String>)>,
+///
+/// Can only be instantiated from a [`ScreenedBody`] proof token.
+struct Emitter<'a> {
+    screened: &'a ScreenedBody<'a>,
+    out: String,
+    refs: BTreeSet<JsName>,
+    bigints: BTreeSet<String>,
+    temps: Vec<String>,
+    raw_maps: Vec<(usize, Loc, Option<String>)>,
     last_loc: Option<Loc>,
     loc_files: BTreeMap<StrId, Arc<str>>,
 }
 
 impl<'a> Emitter<'a> {
-    pub(super) fn new(input: &'a FastDevInput<'a>, analysis: &'a Analysis, cap: usize) -> Self {
+    fn new(screened: &'a ScreenedBody<'a>, cap: usize) -> Self {
         Self {
-            input,
-            analysis,
+            screened,
             out: String::with_capacity(cap),
             refs: BTreeSet::new(),
             bigints: BTreeSet::new(),
@@ -165,15 +321,43 @@ impl<'a> Emitter<'a> {
     }
 
     #[inline]
+    pub(super) fn input(&self) -> &'a FastDevInput<'a> {
+        self.screened.input()
+    }
+
+    #[inline]
+    pub(super) fn analysis(&self) -> &'a Analysis {
+        self.screened.analysis()
+    }
+
+    #[inline]
+    pub(super) fn bigint_lits(&self) -> BigIntLits {
+        self.screened.bigint_lits()
+    }
+
+    #[inline]
     pub(super) fn record_ref(&mut self, name: &str) {
-        if !name.is_empty() && name != self.input.name.as_str() && !self.refs.contains(name) {
+        if !name.is_empty() && name != self.input().name.as_str() && !self.refs.contains(name) {
             self.refs.insert(JsName::new(name.to_owned()));
         }
     }
 
     #[inline]
     pub(super) fn record_rt(&mut self) {
-        self.record_ref(crate::link::SHIM_NAMESPACE);
+        self.record_ref(SHIM_NAMESPACE);
+    }
+
+    /// Records a reference to `__rt` and returns the typed Display spelling `__rt.<helper>`.
+    #[inline]
+    pub(super) fn rt(&mut self, helper: ShimHelper) -> RtFn {
+        self.record_rt();
+        RtFn(helper)
+    }
+
+    /// Records a reference to `__rt` and formats `__rt.<helper>(<args>)`.
+    pub(super) fn rt_call(&mut self, helper: ShimHelper, args: impl fmt::Display) -> String {
+        let rt_fn = self.rt(helper);
+        format!("{rt_fn}({args})")
     }
 
     /// Allocates a collision-free hoisted `$tN` temporary declared in the function prologue.
@@ -181,7 +365,7 @@ impl<'a> Emitter<'a> {
         let base = format!("$t{}", self.temps.len());
         let mut name = base.clone();
         let mut suffix = 0usize;
-        while self.analysis.reserved_names.contains(&name) {
+        while self.analysis().reserved_names.contains(&name) {
             suffix += 1;
             name = format!("{base}${suffix}");
         }
@@ -191,12 +375,12 @@ impl<'a> Emitter<'a> {
 
     /// Records a source-map entry at the current output byte offset when `source_map` is enabled.
     pub(super) fn record_origin(&mut self, origin: Option<&Origin>) {
-        if !self.input.opts.source_map {
+        if !self.input().opts.source_map {
             return;
         }
         let Some(fact) = origin
             .and_then(|o| o.source)
-            .and_then(|id| self.input.interns.source_fact(id))
+            .and_then(|id| self.input().interns.source_fact(id))
         else {
             return;
         };
@@ -221,7 +405,7 @@ impl<'a> Emitter<'a> {
                 col: fact.col,
             });
         }
-        let raw = self.input.interns.str(fact.file)?;
+        let raw = self.input().interns.str(fact.file)?;
         let file: Arc<str> = Arc::from(raw);
         self.loc_files.insert(fact.file, Arc::clone(&file));
         if file.is_empty() {
@@ -236,12 +420,12 @@ impl<'a> Emitter<'a> {
 
     #[inline]
     pub(super) fn local_name(&self, local: LocalId) -> &str {
-        self.analysis.local_names[local].as_str()
+        self.analysis().local_names[local].as_str()
     }
 
     #[inline]
     pub(super) fn is_boxed(&self, local: LocalId) -> bool {
-        self.analysis.boxed_locals[local]
+        self.analysis().boxed_locals[local]
     }
 }
 
@@ -267,9 +451,11 @@ pub(super) fn debug_path<'a>(input: &'a FastDevInput<'a>) -> &'a str {
     input.name.as_str()
 }
 
-fn emit_function(input: &FastDevInput<'_>, analysis: &Analysis) -> Option<FastDevItem> {
+fn emit_function(screened: &ScreenedBody<'_>) -> Option<FastDevItem> {
+    let input = screened.input();
+    let analysis = screened.analysis();
     let estimated = 128 + analysis.reachable.len() * 96 + input.body.locals.len() * 12;
-    let mut body_em = Emitter::new(input, analysis, estimated);
+    let mut body_em = Emitter::new(screened, estimated);
     cfg::emit_body(&mut body_em)?;
 
     // Build header + declarations + hoisted temps, then splice the body buffer and shift mappings.
@@ -586,10 +772,45 @@ fn is_potential_self_tail_call(body: &FnBody, table: &TypeTable, call: &Call) ->
     false
 }
 
-fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
+enum LocationKeysCache {
+    Uncomputed,
+    Resolved(Option<LocationKeys>),
+}
+
+impl LocationKeysCache {
+    fn resolve(&mut self, table: &TypeTable, interns: &Interns) -> Option<&LocationKeys> {
+        if matches!(self, Self::Uncomputed) {
+            *self = Self::Resolved(find_unanimous_location_keys(table, interns));
+        }
+        match self {
+            Self::Resolved(keys) => keys.as_ref(),
+            Self::Uncomputed => unreachable!(),
+        }
+    }
+
+    fn into_option(self) -> Option<LocationKeys> {
+        match self {
+            Self::Uncomputed => None,
+            Self::Resolved(keys) => keys,
+        }
+    }
+}
+
+struct Screener<'a> {
+    input: &'a FastDevInput<'a>,
+    bigint_lits: BigIntLits,
+    has_unwind_cleanup: bool,
+    screened_types: BTreeSet<TypeId>,
+    usage: IndexVec<LocalId, LocalUsage>,
+    referenced_globals: BTreeSet<String>,
+    assert_plans: BTreeMap<mires_object::jir::semantic::BlockId, AssertPlan>,
+    call_loc_plans: BTreeMap<mires_object::jir::semantic::BlockId, LocArg>,
+    location_keys: LocationKeysCache,
+}
+
+fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Option<Analysis> {
     let body = input.body;
     let table = input.table;
-    let _opts = input.opts;
 
     let semantic_ok = match body.semantic {
         BodySemantic::Ordinary | BodySemantic::StdContainerDrop => true,
@@ -655,39 +876,41 @@ fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
         stmt_cursor += block.statements.len();
     }
 
+    let mut screener = Screener {
+        input,
+        bigint_lits,
+        has_unwind_cleanup,
+        screened_types: BTreeSet::new(),
+        usage: IndexVec::from_fn(body.locals.len(), |_| LocalUsage::default()),
+        referenced_globals: BTreeSet::new(),
+        assert_plans: BTreeMap::new(),
+        call_loc_plans: BTreeMap::new(),
+        location_keys: LocationKeysCache::Uncomputed,
+    };
+
     // Screen signature and local types using a memoized checked set.
-    let mut screened_types = BTreeSet::new();
-    screen_type(input, body.signature.result, &mut screened_types)?;
+    screener.screen_type(body.signature.result)?;
     for &arg_ty in &body.signature.arguments {
-        screen_type(input, arg_ty, &mut screened_types)?;
+        screener.screen_type(arg_ty)?;
     }
     for decl in &body.locals {
-        screen_type(input, decl.ty, &mut screened_types)?;
+        screener.screen_type(decl.ty)?;
     }
 
-    let mut usage: IndexVec<LocalId, LocalUsage> =
-        IndexVec::from_fn(body.locals.len(), |_| LocalUsage::default());
-    let mut referenced_globals = BTreeSet::new();
-    let mut assert_plans = BTreeMap::new();
-    let mut call_loc_plans = BTreeMap::new();
-    let mut location_keys: Option<LocationKeys> = None;
-    let mut location_keys_computed = false;
     let is_single_block = reachable.len() == 1 && !has_self_loop && !has_unwind_cleanup;
 
     for &bb in &reachable {
-        screen_block(
-            input,
-            bb,
-            has_unwind_cleanup,
-            &mut screened_types,
-            &mut usage,
-            &mut referenced_globals,
-            &mut assert_plans,
-            &mut call_loc_plans,
-            &mut location_keys,
-            &mut location_keys_computed,
-        )?;
+        screener.screen_block(bb)?;
     }
+
+    let Screener {
+        usage,
+        referenced_globals,
+        assert_plans,
+        call_loc_plans,
+        location_keys,
+        ..
+    } = screener;
 
     // Finalize local boxing, fresh-container needs, and soundness bailouts.
     let mut boxed_locals = IndexVec::from_elem(false, body.locals.len());
@@ -749,7 +972,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
         reserved_names,
         assert_plans,
         call_loc_plans,
-        location_keys,
+        location_keys: location_keys.into_option(),
     })
 }
 
@@ -762,215 +985,248 @@ enum PlaceAccess {
     RawPtr { mutable: bool },
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal per-block pre-screen helper threading shared screening accumulators"
-)]
-fn screen_block(
-    input: &FastDevInput<'_>,
-    bb: mires_object::jir::semantic::BlockId,
-    has_unwind_cleanup: bool,
-    screened_types: &mut BTreeSet<TypeId>,
-    usage: &mut IndexVec<LocalId, LocalUsage>,
-    referenced_globals: &mut BTreeSet<String>,
-    assert_plans: &mut BTreeMap<mires_object::jir::semantic::BlockId, AssertPlan>,
-    call_loc_plans: &mut BTreeMap<mires_object::jir::semantic::BlockId, LocArg>,
-    location_keys: &mut Option<LocationKeys>,
-    location_keys_computed: &mut bool,
-) -> Option<()> {
-    let body = input.body;
-    let table = input.table;
-    let interns = input.interns;
-    let block = &body.blocks[bb];
-    let mut moved_since_init: BTreeSet<LocalId> = BTreeSet::new();
+impl Screener<'_> {
+    fn screen_block(&mut self, bb: mires_object::jir::semantic::BlockId) -> Option<()> {
+        let body = self.input.body;
+        let table = self.input.table;
+        let interns = self.input.interns;
+        let block = &body.blocks[bb];
+        let mut moved_since_init: BTreeSet<LocalId> = BTreeSet::new();
 
-    for stmt in &block.statements {
-        match &stmt.kind {
-            StatementKind::Nop | StatementKind::StorageDead(_) => {}
-            StatementKind::StorageLive(local) => {
-                body.locals.get(*local)?;
-                usage[*local].has_storage_live = true;
-                moved_since_init.remove(local);
-            }
-            StatementKind::Assume(op) => {
-                screen_operand(
-                    input,
-                    op,
-                    screened_types,
-                    usage,
-                    referenced_globals,
-                    &mut moved_since_init,
-                )?;
-            }
-            StatementKind::CopyNonOverlapping { .. } => return None,
-            StatementKind::Assign { destination, value } => {
-                screen_place(
-                    input,
-                    destination,
-                    PlaceAccess::Write,
-                    screened_types,
-                    usage,
-                    &mut moved_since_init,
-                )?;
-                screen_rvalue(
-                    input,
-                    value,
-                    destination.ty,
-                    screened_types,
-                    usage,
-                    referenced_globals,
-                    &mut moved_since_init,
-                )?;
-            }
-            StatementKind::SetDiscriminant { place, variant } => {
-                screen_place(
-                    input,
-                    place,
-                    PlaceAccess::SetDiscriminant,
-                    screened_types,
-                    usage,
-                    &mut moved_since_init,
-                )?;
-                let peeled = table.peeled(place.ty);
-                let repr = table.enum_repr(peeled)?;
-                if !matches!(repr, EnumRepr::Number { .. } | EnumRepr::Tag { .. }) {
-                    return None;
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::Nop | StatementKind::StorageDead(_) => {}
+                StatementKind::StorageLive(local) => {
+                    body.locals.get(*local)?;
+                    self.usage[*local].has_storage_live = true;
+                    moved_since_init.remove(local);
                 }
-                if (*variant as usize) >= table.variants(peeled).len() {
-                    return None;
+                StatementKind::Assume(op) => {
+                    self.screen_operand(op, &mut moved_since_init)?;
                 }
-            }
-        }
-    }
-
-    match &block.terminator {
-        Terminator::Goto(_)
-        | Terminator::Return
-        | Terminator::Unreachable
-        | Terminator::FalseEdge { .. }
-        | Terminator::FalseUnwind { .. } => {}
-        Terminator::UnwindResume | Terminator::UnwindTerminate(TerminateReason::Abi) => {
-            if !has_unwind_cleanup {
-                return None;
-            }
-        }
-        Terminator::UnwindTerminate(TerminateReason::InCleanup) => return None,
-        Terminator::Switch { discriminant, .. } => {
-            screen_operand(
-                input,
-                discriminant,
-                screened_types,
-                usage,
-                referenced_globals,
-                &mut moved_since_init,
-            )?;
-            let disc_ty = discriminant.ty;
-            if !value::is_bool(table, disc_ty)
-                && !value::is_char(table, disc_ty)
-                && table.int_info(disc_ty).is_none()
-            {
-                return None;
-            }
-        }
-        Terminator::Call(call) => {
-            if let Some(loc_arg) = screen_call(
-                input,
-                bb,
-                call,
-                screened_types,
-                usage,
-                referenced_globals,
-                location_keys,
-                location_keys_computed,
-                &mut moved_since_init,
-            )? {
-                call_loc_plans.insert(bb, loc_arg);
-            }
-        }
-        Terminator::Drop {
-            place,
-            async_drop,
-            glue,
-            ..
-        } => {
-            if async_drop.is_some() {
-                return None;
-            }
-            match glue {
-                DropGlue::None => {
-                    screen_place(
-                        input,
-                        place,
-                        PlaceAccess::Read,
-                        screened_types,
-                        usage,
-                        &mut moved_since_init,
-                    )?;
+                StatementKind::CopyNonOverlapping { .. } => return None,
+                StatementKind::Assign { destination, value } => {
+                    self.screen_place(destination, PlaceAccess::Write, &mut moved_since_init)?;
+                    self.screen_rvalue(value, destination.ty, &mut moved_since_init)?;
                 }
-                DropGlue::Direct(direct) => {
-                    let name = interns.str(direct.link_name)?;
-                    if name.is_empty() {
+                StatementKind::SetDiscriminant { place, variant } => {
+                    self.screen_place(place, PlaceAccess::SetDiscriminant, &mut moved_since_init)?;
+                    let peeled = table.peeled(place.ty);
+                    let repr = table.enum_repr(peeled)?;
+                    if !matches!(repr, EnumRepr::Number { .. } | EnumRepr::Tag { .. }) {
                         return None;
                     }
-                    referenced_globals.insert(name.to_owned());
-                    screen_place(
-                        input,
-                        place,
-                        PlaceAccess::Borrow { mutable: true },
-                        screened_types,
-                        usage,
-                        &mut moved_since_init,
-                    )?;
+                    if (*variant as usize) >= table.variants(peeled).len() {
+                        return None;
+                    }
                 }
-                DropGlue::Dynamic => return None,
             }
         }
-        Terminator::Assert {
-            condition,
-            message,
-            track_caller,
-            ..
-        } => {
-            screen_operand(
-                input,
-                condition,
-                screened_types,
-                usage,
-                referenced_globals,
-                &mut moved_since_init,
-            )?;
-            let mut ok = true;
-            message.for_each_operand(|op| {
-                if ok
-                    && screen_operand(
-                        input,
-                        op,
-                        screened_types,
-                        usage,
-                        referenced_globals,
-                        &mut moved_since_init,
-                    )
-                    .is_none()
-                {
-                    ok = false;
+
+        match &block.terminator {
+            Terminator::Goto(_)
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => {}
+            Terminator::UnwindResume | Terminator::UnwindTerminate(TerminateReason::Abi) => {
+                if !self.has_unwind_cleanup {
+                    return None;
                 }
-            });
-            if !ok {
+            }
+            Terminator::UnwindTerminate(TerminateReason::InCleanup) => return None,
+            Terminator::Switch { discriminant, .. } => {
+                self.screen_operand(discriminant, &mut moved_since_init)?;
+                let disc_ty = discriminant.ty;
+                if !value::is_bool(table, disc_ty)
+                    && !value::is_char(table, disc_ty)
+                    && table.int_info(disc_ty).is_none()
+                {
+                    return None;
+                }
+            }
+            Terminator::Call(call) => {
+                if let Some(loc_arg) = self.screen_call(bb, call, &mut moved_since_init)? {
+                    self.call_loc_plans.insert(bb, loc_arg);
+                }
+            }
+            Terminator::Drop {
+                place,
+                async_drop,
+                glue,
+                ..
+            } => {
+                if async_drop.is_some() {
+                    return None;
+                }
+                match glue {
+                    DropGlue::None => {
+                        self.screen_place(place, PlaceAccess::Read, &mut moved_since_init)?;
+                    }
+                    DropGlue::Direct(direct) => {
+                        let name = interns.str(direct.link_name)?;
+                        if name.is_empty() {
+                            return None;
+                        }
+                        self.referenced_globals.insert(name.to_owned());
+                        self.screen_place(
+                            place,
+                            PlaceAccess::Borrow { mutable: true },
+                            &mut moved_since_init,
+                        )?;
+                    }
+                    DropGlue::Dynamic => return None,
+                }
+            }
+            Terminator::Assert {
+                condition,
+                message,
+                track_caller,
+                ..
+            } => {
+                self.screen_operand(condition, &mut moved_since_init)?;
+                let mut ok = true;
+                message.for_each_operand(|op| {
+                    if ok && self.screen_operand(op, &mut moved_since_init).is_none() {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    return None;
+                }
+                let plan = self.resolve_assert_plan(bb, message, *track_caller)?;
+                self.assert_plans.insert(bb, plan);
+            }
+        }
+        Some(())
+    }
+
+    /// Iteratively screens a type and its transitively reachable components against `fast_dev` limits.
+    fn screen_type(&mut self, root_ty: TypeId) -> Option<()> {
+        let table = self.input.table;
+        let interns = self.input.interns;
+        let mut stack: Vec<(TypeId, usize)> = vec![(root_ty, 0)];
+
+        while let Some((ty, depth)) = stack.pop() {
+            if depth > MAX_TYPE_DEPTH {
                 return None;
             }
-            let plan = resolve_assert_plan(
-                input,
-                bb,
-                message,
-                *track_caller,
-                location_keys,
-                location_keys_computed,
-                referenced_globals,
-            )?;
-            assert_plans.insert(bb, plan);
+            if self.screened_types.contains(&ty) {
+                continue;
+            }
+            let desc = table.get(ty)?;
+            // Reject specialized link-time enum representations and custom tag keys.
+            if table.specialized_enum_repr(ty).is_some() || desc.tag_key().is_some() {
+                return None;
+            }
+            // Reject transparent unions (`MaybeUninit<T>`) where `undefined` sentinel rules apply.
+            if table.crosses_transparent_union(ty) {
+                return None;
+            }
+            // Reject unsized-tail structs (DST structs).
+            if table.unsized_tail(ty).is_some() {
+                return None;
+            }
+            self.screened_types.insert(ty);
+
+            if let Some(inner) = desc.js.transparent {
+                stack.push((inner.ty, depth + 1));
+                continue;
+            }
+            match &desc.kind {
+                TypeKind::Bool | TypeKind::Char | TypeKind::Never => {}
+                TypeKind::Integer { width, .. } => match width {
+                    IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {}
+                    IntWidth::W64 => {
+                        if !self.bigint_lits.is_native() {
+                            return None;
+                        }
+                    }
+                    IntWidth::W128 => return None,
+                },
+                TypeKind::Float(width) => match width {
+                    FloatWidth::F32 | FloatWidth::F64 => {}
+                    FloatWidth::F16 | FloatWidth::F128 => return None,
+                },
+                TypeKind::Str => {}
+                TypeKind::Pattern(base) => {
+                    stack.push((*base, depth + 1));
+                }
+                TypeKind::Reference { pointee, mutable } => {
+                    if value::is_str(table, *pointee) && *mutable {
+                        return None;
+                    }
+                    stack.push((*pointee, depth + 1));
+                }
+                TypeKind::Slice(elem) => {
+                    stack.push((*elem, depth + 1));
+                }
+                TypeKind::Array { element, .. } => {
+                    stack.push((*element, depth + 1));
+                }
+                TypeKind::Tuple(elems) => {
+                    for &e in elems {
+                        stack.push((e, depth + 1));
+                    }
+                }
+                TypeKind::Closure { upvars, .. } => {
+                    for &e in upvars {
+                        stack.push((e, depth + 1));
+                    }
+                }
+                TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::Dynamic { .. } => {}
+                TypeKind::Adt { kind, .. } => match kind {
+                    AdtKind::Struct { fields, .. } => {
+                        for f in fields {
+                            if let FieldKey::Name(id) = f.key {
+                                if interns.str(id) == Some("__proto__") {
+                                    return None;
+                                }
+                            }
+                            stack.push((f.ty, depth + 1));
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        let repr = table.enum_repr(ty)?;
+                        match repr {
+                            EnumRepr::Number { width, .. } => {
+                                if width == IntWidth::W128
+                                    || (width == IntWidth::W64 && !self.bigint_lits.is_native())
+                                {
+                                    return None;
+                                }
+                            }
+                            EnumRepr::Tag { .. } => {}
+                            EnumRepr::State
+                            | EnumRepr::IntTag { .. }
+                            | EnumRepr::NullNiche { .. }
+                            | EnumRepr::SentinelNiche { .. }
+                            | EnumRepr::ErrBox { .. } => return None,
+                        }
+                        for v in variants {
+                            for f in &v.fields {
+                                if let FieldKey::Name(id) = f.key {
+                                    if interns.str(id) == Some("__proto__") {
+                                        return None;
+                                    }
+                                }
+                                stack.push((f.ty, depth + 1));
+                            }
+                        }
+                    }
+                    AdtKind::Union { .. } | AdtKind::Opaque => return None,
+                },
+                TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Foreign(_)
+                | TypeKind::Opaque => return None,
+            }
         }
+        Some(())
     }
-    Some(())
 }
 
 fn supports_fresh_container(table: &TypeTable, ty: TypeId) -> bool {
@@ -992,139 +1248,6 @@ fn supports_fresh_container(table: &TypeTable, ty: TypeId) -> bool {
         Some(TypeKind::Array { length, .. }) => *length <= u64::from(u32::MAX),
         _ => false,
     }
-}
-
-/// Iteratively screens a type and its transitively reachable components against `fast_dev` limits.
-fn screen_type(
-    input: &FastDevInput<'_>,
-    root_ty: TypeId,
-    checked: &mut BTreeSet<TypeId>,
-) -> Option<()> {
-    let table = input.table;
-    let interns = input.interns;
-    let ecma_target = input.opts.ecma_target;
-    let mut stack: Vec<(TypeId, usize)> = vec![(root_ty, 0)];
-
-    while let Some((ty, depth)) = stack.pop() {
-        if depth > MAX_TYPE_DEPTH {
-            return None;
-        }
-        if checked.contains(&ty) {
-            continue;
-        }
-        let desc = table.get(ty)?;
-        // Reject specialized link-time enum representations and custom tag keys.
-        if table.specialized_enum_repr(ty).is_some() || desc.tag_key().is_some() {
-            return None;
-        }
-        // Reject transparent unions (`MaybeUninit<T>`) where `undefined` sentinel rules apply.
-        if table.crosses_transparent_union(ty) {
-            return None;
-        }
-        // Reject unsized-tail structs (DST structs).
-        if table.unsized_tail(ty).is_some() {
-            return None;
-        }
-        checked.insert(ty);
-
-        if let Some(inner) = desc.js.transparent {
-            stack.push((inner.ty, depth + 1));
-            continue;
-        }
-        match &desc.kind {
-            TypeKind::Bool | TypeKind::Char | TypeKind::Never => {}
-            TypeKind::Integer { width, .. } => match width {
-                IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {}
-                IntWidth::W64 => {
-                    if !ecma_target.supports_bigint_literals() {
-                        return None;
-                    }
-                }
-                IntWidth::W128 => return None,
-            },
-            TypeKind::Float(width) => match width {
-                FloatWidth::F32 | FloatWidth::F64 => {}
-                FloatWidth::F16 | FloatWidth::F128 => return None,
-            },
-            TypeKind::Str => {}
-            TypeKind::Pattern(base) => {
-                stack.push((*base, depth + 1));
-            }
-            TypeKind::Reference { pointee, mutable } => {
-                if value::is_str(table, *pointee) && *mutable {
-                    return None;
-                }
-                stack.push((*pointee, depth + 1));
-            }
-            TypeKind::Slice(elem) => {
-                stack.push((*elem, depth + 1));
-            }
-            TypeKind::Array { element, .. } => {
-                stack.push((*element, depth + 1));
-            }
-            TypeKind::Tuple(elems) => {
-                for &e in elems {
-                    stack.push((e, depth + 1));
-                }
-            }
-            TypeKind::Closure { upvars, .. } => {
-                for &e in upvars {
-                    stack.push((e, depth + 1));
-                }
-            }
-            TypeKind::FnDef { .. }
-            | TypeKind::FnPtr { .. }
-            | TypeKind::RawPointer { .. }
-            | TypeKind::Dynamic { .. } => {}
-            TypeKind::Adt { kind, .. } => match kind {
-                AdtKind::Struct { fields, .. } => {
-                    for f in fields {
-                        if let FieldKey::Name(id) = f.key {
-                            if interns.str(id) == Some("__proto__") {
-                                return None;
-                            }
-                        }
-                        stack.push((f.ty, depth + 1));
-                    }
-                }
-                AdtKind::Enum { variants, .. } => {
-                    let repr = table.enum_repr(ty)?;
-                    match repr {
-                        EnumRepr::Number { width, .. } => {
-                            if width == IntWidth::W128
-                                || (width == IntWidth::W64
-                                    && !ecma_target.supports_bigint_literals())
-                            {
-                                return None;
-                            }
-                        }
-                        EnumRepr::Tag { .. } => {}
-                        EnumRepr::State
-                        | EnumRepr::IntTag { .. }
-                        | EnumRepr::NullNiche { .. }
-                        | EnumRepr::SentinelNiche { .. }
-                        | EnumRepr::ErrBox { .. } => return None,
-                    }
-                    for v in variants {
-                        for f in &v.fields {
-                            if let FieldKey::Name(id) = f.key {
-                                if interns.str(id) == Some("__proto__") {
-                                    return None;
-                                }
-                            }
-                            stack.push((f.ty, depth + 1));
-                        }
-                    }
-                }
-                AdtKind::Union { .. } | AdtKind::Opaque => return None,
-            },
-            TypeKind::Coroutine(_)
-            | TypeKind::CoroutineClosure { .. }
-            | TypeKind::Foreign(_)
-            | TypeKind::Opaque => return None,
-        }
-    }
-    Some(())
 }
 
 /// Verifies that deep cloning `root_ty` inline never needs synthesized `$__mires_clone_*` helpers
@@ -1312,484 +1435,447 @@ fn screen_deref_projection(
     }
 }
 
-fn screen_place(
-    input: &FastDevInput<'_>,
-    place: &Place,
-    access: PlaceAccess,
-    screened_types: &mut BTreeSet<TypeId>,
-    usage: &mut IndexVec<LocalId, LocalUsage>,
-    moved_since_init: &mut BTreeSet<LocalId>,
-) -> Option<()> {
-    let table = input.table;
-    let decl = input.body.locals.get(place.local)?;
-    screen_type(input, place.ty, screened_types)?;
+impl Screener<'_> {
+    fn screen_place(
+        &mut self,
+        place: &Place,
+        access: PlaceAccess,
+        moved_since_init: &mut BTreeSet<LocalId>,
+    ) -> Option<()> {
+        let input = self.input;
+        let table = input.table;
+        let decl = input.body.locals.get(place.local)?;
+        self.screen_type(place.ty)?;
 
-    let mut cur_ty = decl.ty;
-    let mut cur_variant: Option<u32> = None;
-    let mut saw_deref = false;
-    let mut only_transparent_or_downcast = true;
-    let mut real_steps_before_deref = 0usize;
+        let mut cur_ty = decl.ty;
+        let mut cur_variant: Option<u32> = None;
+        let mut saw_deref = false;
+        let mut only_transparent_or_downcast = true;
+        let mut real_steps_before_deref = 0usize;
 
-    for (step_idx, proj) in place.projection.iter().enumerate() {
-        let is_last = step_idx + 1 == place.projection.len();
-        match *proj {
-            Projection::Deref => {
-                saw_deref = true;
-                only_transparent_or_downcast = false;
-                cur_ty = screen_deref_projection(input, cur_ty, is_last, access)?;
-                cur_variant = None;
-                screen_type(input, cur_ty, screened_types)?;
-            }
-            Projection::Downcast { variant } => {
-                let peeled = table.peeled(cur_ty);
-                if (variant as usize) >= table.variants(peeled).len() {
-                    return None;
+        for (step_idx, proj) in place.projection.iter().enumerate() {
+            let is_last = step_idx + 1 == place.projection.len();
+            match *proj {
+                Projection::Deref => {
+                    saw_deref = true;
+                    only_transparent_or_downcast = false;
+                    cur_ty = screen_deref_projection(input, cur_ty, is_last, access)?;
+                    cur_variant = None;
+                    self.screen_type(cur_ty)?;
                 }
-                cur_variant = Some(variant);
-            }
-            Projection::Field { field, ty } => {
-                let field_desc = table.field(cur_ty, cur_variant, field)?;
-                if !matches!(field_desc.key, FieldKey::Transparent) {
+                Projection::Downcast { variant } => {
+                    let peeled = table.peeled(cur_ty);
+                    if (variant as usize) >= table.variants(peeled).len() {
+                        return None;
+                    }
+                    cur_variant = Some(variant);
+                }
+                Projection::Field { field, ty } => {
+                    let field_desc = table.field(cur_ty, cur_variant, field)?;
+                    if !matches!(field_desc.key, FieldKey::Transparent) {
+                        only_transparent_or_downcast = false;
+                        if !saw_deref {
+                            real_steps_before_deref += 1;
+                        }
+                    }
+                    if let FieldKey::Name(id) = field_desc.key {
+                        if input.interns.str(id) == Some("__proto__") {
+                            return None;
+                        }
+                    }
+                    cur_ty = ty;
+                    cur_variant = None;
+                    self.screen_type(cur_ty)?;
+                }
+                Projection::Index(idx_local) => {
                     only_transparent_or_downcast = false;
                     if !saw_deref {
                         real_steps_before_deref += 1;
                     }
+                    let idx_decl = input.body.locals.get(idx_local)?;
+                    self.screen_type(idx_decl.ty)?;
+                    let peeled = table.peeled(cur_ty);
+                    cur_ty = match table.get(peeled)?.kind {
+                        TypeKind::Array { element, .. } | TypeKind::Slice(element) => element,
+                        _ => return None,
+                    };
+                    cur_variant = None;
+                    self.screen_type(cur_ty)?;
                 }
-                if let FieldKey::Name(id) = field_desc.key {
-                    if input.interns.str(id) == Some("__proto__") {
+                Projection::ConstantIndex {
+                    offset, from_end, ..
+                } => {
+                    only_transparent_or_downcast = false;
+                    if !saw_deref {
+                        real_steps_before_deref += 1;
+                    }
+                    let peeled = table.peeled(cur_ty);
+                    cur_ty = match table.get(peeled)?.kind {
+                        TypeKind::Array { element, length } => {
+                            if from_end && offset > length {
+                                return None;
+                            }
+                            element
+                        }
+                        TypeKind::Slice(element) => element,
+                        _ => return None,
+                    };
+                    cur_variant = None;
+                    self.screen_type(cur_ty)?;
+                }
+                Projection::Subslice { .. } => {
+                    only_transparent_or_downcast = false;
+                    if !saw_deref {
+                        real_steps_before_deref += 1;
+                    }
+                    let peeled = table.peeled(cur_ty);
+                    // Support subslicing slices (`(*slice)[from..to]`), fallback on fixed-array subslice.
+                    if !matches!(table.get(peeled)?.kind, TypeKind::Slice(_)) {
                         return None;
                     }
+                    cur_variant = None;
                 }
-                cur_ty = ty;
-                cur_variant = None;
-                screen_type(input, cur_ty, screened_types)?;
-            }
-            Projection::Index(idx_local) => {
-                only_transparent_or_downcast = false;
-                if !saw_deref {
-                    real_steps_before_deref += 1;
+                Projection::OpaqueCast(ty) => {
+                    cur_ty = ty;
+                    cur_variant = None;
+                    self.screen_type(cur_ty)?;
                 }
-                let idx_decl = input.body.locals.get(idx_local)?;
-                screen_type(input, idx_decl.ty, screened_types)?;
-                let peeled = table.peeled(cur_ty);
-                cur_ty = match table.get(peeled)?.kind {
-                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => element,
-                    _ => return None,
-                };
-                cur_variant = None;
-                screen_type(input, cur_ty, screened_types)?;
+                Projection::UnwrapUnsafeBinder(_) => return None,
             }
-            Projection::ConstantIndex {
-                offset, from_end, ..
-            } => {
-                only_transparent_or_downcast = false;
-                if !saw_deref {
-                    real_steps_before_deref += 1;
-                }
-                let peeled = table.peeled(cur_ty);
-                cur_ty = match table.get(peeled)?.kind {
-                    TypeKind::Array { element, length } => {
-                        if from_end && offset > length {
-                            return None;
-                        }
-                        element
-                    }
-                    TypeKind::Slice(element) => element,
-                    _ => return None,
-                };
-                cur_variant = None;
-                screen_type(input, cur_ty, screened_types)?;
-            }
-            Projection::Subslice { .. } => {
-                only_transparent_or_downcast = false;
-                if !saw_deref {
-                    real_steps_before_deref += 1;
-                }
-                let peeled = table.peeled(cur_ty);
-                // Support subslicing slices (`(*slice)[from..to]`), fallback on fixed-array subslice.
-                if !matches!(table.get(peeled)?.kind, TypeKind::Slice(_)) {
-                    return None;
-                }
-                cur_variant = None;
-            }
-            Projection::OpaqueCast(ty) => {
-                cur_ty = ty;
-                cur_variant = None;
-                screen_type(input, cur_ty, screened_types)?;
-            }
-            Projection::UnwrapUnsafeBinder(_) => return None,
         }
-    }
 
-    // Reject taking a reference or raw pointer to a ZST field inside a non-ZST container (would
-    // require `__rt.scale` address computation in `place.rs::zst_field_addr`).
-    if matches!(
-        access,
-        PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
-    ) && table.is_zst(place.ty)
-        && !place.projection.is_empty()
-    {
-        return None;
-    }
-
-    // For `Rvalue::RawPointer`, reject trailing `Projection::Field` on a potentially homogeneous
-    // POD aggregate where `place.rs::try_pod_elem_field_raw_view` emits `__rt.pod_elem_view`.
-    if matches!(access, PlaceAccess::RawPtr { .. })
-        && may_trigger_pod_elem_field_raw_view(input, place)
-    {
-        return None;
-    }
-
-    // Reject writing directly to any unsized place (`Slice`, `Str`, `Dynamic`, DST).
-    if matches!(access, PlaceAccess::Write | PlaceAccess::SetDiscriminant) {
-        let peeled_end = table.peeled(place.ty);
-        if !table.get(peeled_end)?.layout.is_sized() {
+        // Reject taking a reference or raw pointer to a ZST field inside a non-ZST container (would
+        // require `__rt.scale` address computation in `place.rs::zst_field_addr`).
+        if matches!(
+            access,
+            PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
+        ) && table.is_zst(place.ty)
+            && !place.projection.is_empty()
+        {
             return None;
         }
-    }
 
-    let u = &mut usage[place.local];
-    let local_indirect = table.is_indirect(decl.ty);
-    match access {
-        PlaceAccess::Read => {}
-        PlaceAccess::Write => {
-            if !saw_deref {
-                if only_transparent_or_downcast {
-                    u.whole_writes = u.whole_writes.saturating_add(1);
-                    moved_since_init.remove(&place.local);
-                } else {
+        // For `Rvalue::RawPointer`, reject trailing `Projection::Field` on a potentially homogeneous
+        // POD aggregate where `place.rs::try_pod_elem_field_raw_view` emits `__rt.pod_elem_view`.
+        if matches!(access, PlaceAccess::RawPtr { .. })
+            && may_trigger_pod_elem_field_raw_view(input, place)
+        {
+            return None;
+        }
+
+        // Reject writing directly to any unsized place (`Slice`, `Str`, `Dynamic`, DST).
+        if matches!(access, PlaceAccess::Write | PlaceAccess::SetDiscriminant) {
+            let peeled_end = table.peeled(place.ty);
+            if !table.get(peeled_end)?.layout.is_sized() {
+                return None;
+            }
+        }
+
+        let u = &mut self.usage[place.local];
+        let local_indirect = table.is_indirect(decl.ty);
+        match access {
+            PlaceAccess::Read => {}
+            PlaceAccess::Write => {
+                if !saw_deref {
+                    if only_transparent_or_downcast {
+                        u.whole_writes = u.whole_writes.saturating_add(1);
+                        moved_since_init.remove(&place.local);
+                    } else {
+                        if local_indirect && moved_since_init.contains(&place.local) {
+                            return None;
+                        }
+                        if real_steps_before_deref > 1 {
+                            u.deep_proj_write = true;
+                        }
+                        u.proj_writes = u.proj_writes.saturating_add(1);
+                    }
+                }
+            }
+            PlaceAccess::SetDiscriminant => {
+                if !saw_deref {
                     if local_indirect && moved_since_init.contains(&place.local) {
                         return None;
                     }
-                    if real_steps_before_deref > 1 {
+                    if real_steps_before_deref > 0 {
                         u.deep_proj_write = true;
                     }
                     u.proj_writes = u.proj_writes.saturating_add(1);
                 }
             }
+            PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. } => {
+                if !saw_deref {
+                    if local_indirect {
+                        u.indirect_borrowed = true;
+                    } else if only_transparent_or_downcast {
+                        u.direct_bare_borrowed = true;
+                    }
+                }
+            }
         }
-        PlaceAccess::SetDiscriminant => {
-            if !saw_deref {
-                if local_indirect && moved_since_init.contains(&place.local) {
+        Some(())
+    }
+
+    fn screen_operand(
+        &mut self,
+        op: &Operand,
+        moved_since_init: &mut BTreeSet<LocalId>,
+    ) -> Option<()> {
+        self.screen_type(op.ty)?;
+        match &op.kind {
+            OperandKind::Copy(place) => {
+                self.screen_place(place, PlaceAccess::Read, moved_since_init)?;
+                if self.input.table.needs_clone(op.ty) && !can_inline_clone(self.input.table, op.ty)
+                {
                     return None;
                 }
-                if real_steps_before_deref > 0 {
-                    u.deep_proj_write = true;
-                }
-                u.proj_writes = u.proj_writes.saturating_add(1);
+                Some(())
             }
-        }
-        PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. } => {
-            if !saw_deref {
-                if local_indirect {
-                    u.indirect_borrowed = true;
-                } else if only_transparent_or_downcast {
-                    u.direct_bare_borrowed = true;
+            OperandKind::Move(place) => {
+                self.screen_place(place, PlaceAccess::Read, moved_since_init)?;
+                if place.projection.is_empty() {
+                    self.usage[place.local].whole_moves =
+                        self.usage[place.local].whole_moves.saturating_add(1);
+                    if self
+                        .input
+                        .table
+                        .is_indirect(self.input.body.locals[place.local].ty)
+                    {
+                        moved_since_init.insert(place.local);
+                    }
                 }
+                Some(())
             }
+            OperandKind::RuntimeCheck(_) => Some(()),
+            OperandKind::Constant(c) => self.screen_constant(c, op.ty),
         }
     }
-    Some(())
-}
 
-fn screen_operand(
-    input: &FastDevInput<'_>,
-    op: &Operand,
-    screened_types: &mut BTreeSet<TypeId>,
-    usage: &mut IndexVec<LocalId, LocalUsage>,
-    referenced_globals: &mut BTreeSet<String>,
-    moved_since_init: &mut BTreeSet<LocalId>,
-) -> Option<()> {
-    screen_type(input, op.ty, screened_types)?;
-    match &op.kind {
-        OperandKind::Copy(place) => {
-            screen_place(
-                input,
-                place,
-                PlaceAccess::Read,
-                screened_types,
-                usage,
-                moved_since_init,
-            )?;
-            if input.table.needs_clone(op.ty) && !can_inline_clone(input.table, op.ty) {
+    fn screen_constant(&mut self, constant: &Constant, ty: TypeId) -> Option<()> {
+        match constant {
+            Constant::ZeroSized => Some(()),
+            Constant::Scalar { bits, .. } => self.screen_const_tree(
+                &ConstTree::Scalar {
+                    bits: *bits,
+                    bytes: 0,
+                },
+                ty,
+            ),
+            Constant::String(id) => self.screen_const_tree(&ConstTree::Str(*id), ty),
+            Constant::Pointer { target, offset } => self.screen_const_tree(
+                &ConstTree::Global {
+                    target: *target,
+                    offset: *offset,
+                },
+                ty,
+            ),
+            Constant::Memory(tree) => self.screen_const_tree(tree, ty),
+        }
+    }
+
+    fn screen_const_tree(&mut self, root_tree: &ConstTree, root_ty: TypeId) -> Option<()> {
+        let input = self.input;
+        let table = input.table;
+        let interns = input.interns;
+        let mut stack: Vec<(&ConstTree, TypeId, usize)> = vec![(root_tree, root_ty, 0)];
+
+        while let Some((tree, ty, depth)) = stack.pop() {
+            if depth > MAX_CONST_DEPTH {
                 return None;
             }
-            Some(())
-        }
-        OperandKind::Move(place) => {
-            screen_place(
-                input,
-                place,
-                PlaceAccess::Read,
-                screened_types,
-                usage,
-                moved_since_init,
-            )?;
-            if place.projection.is_empty() {
-                usage[place.local].whole_moves = usage[place.local].whole_moves.saturating_add(1);
-                if input.table.is_indirect(input.body.locals[place.local].ty) {
-                    moved_since_init.insert(place.local);
-                }
-            }
-            Some(())
-        }
-        OperandKind::RuntimeCheck(_) => Some(()),
-        OperandKind::Constant(c) => {
-            screen_constant(input, c, op.ty, screened_types, referenced_globals)
-        }
-    }
-}
-
-fn screen_constant(
-    input: &FastDevInput<'_>,
-    constant: &Constant,
-    ty: TypeId,
-    screened_types: &mut BTreeSet<TypeId>,
-    referenced_globals: &mut BTreeSet<String>,
-) -> Option<()> {
-    match constant {
-        Constant::ZeroSized => Some(()),
-        Constant::Scalar { bits, .. } => screen_const_tree(
-            input,
-            &ConstTree::Scalar {
-                bits: *bits,
-                bytes: 0,
-            },
-            ty,
-            screened_types,
-            referenced_globals,
-        ),
-        Constant::String(id) => screen_const_tree(
-            input,
-            &ConstTree::Str(*id),
-            ty,
-            screened_types,
-            referenced_globals,
-        ),
-        Constant::Pointer { target, offset } => screen_const_tree(
-            input,
-            &ConstTree::Global {
-                target: *target,
-                offset: *offset,
-            },
-            ty,
-            screened_types,
-            referenced_globals,
-        ),
-        Constant::Memory(tree) => {
-            screen_const_tree(input, tree, ty, screened_types, referenced_globals)
-        }
-    }
-}
-
-fn screen_const_tree(
-    input: &FastDevInput<'_>,
-    root_tree: &ConstTree,
-    root_ty: TypeId,
-    screened_types: &mut BTreeSet<TypeId>,
-    referenced_globals: &mut BTreeSet<String>,
-) -> Option<()> {
-    let table = input.table;
-    let interns = input.interns;
-    let mut stack: Vec<(&ConstTree, TypeId, usize)> = vec![(root_tree, root_ty, 0)];
-
-    while let Some((tree, ty, depth)) = stack.pop() {
-        if depth > MAX_CONST_DEPTH {
-            return None;
-        }
-        screen_type(input, ty, screened_types)?;
-        let desc = table.get(ty)?;
-        if let Some(inner) = desc.js.transparent {
-            if let ConstTree::Aggregate(fields) = tree {
-                let inner_is_agg = table.get(table.peeled(inner.ty)).is_some_and(|d| {
-                    matches!(
-                        d.kind,
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { .. } | AdtKind::Union { .. },
+            self.screen_type(ty)?;
+            let desc = table.get(ty)?;
+            if let Some(inner) = desc.js.transparent {
+                if let ConstTree::Aggregate(fields) = tree {
+                    let inner_is_agg = table.get(table.peeled(inner.ty)).is_some_and(|d| {
+                        matches!(
+                            d.kind,
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { .. } | AdtKind::Union { .. },
+                                ..
+                            } | TypeKind::Tuple(_)
+                                | TypeKind::Array { .. }
+                                | TypeKind::Closure { .. }
+                                | TypeKind::CoroutineClosure { .. }
+                        )
+                    });
+                    if !inner_is_agg {
+                        if let TypeKind::Adt {
+                            kind:
+                                AdtKind::Struct {
+                                    fields: sfields, ..
+                                },
                             ..
-                        } | TypeKind::Tuple(_)
-                            | TypeKind::Array { .. }
-                            | TypeKind::Closure { .. }
-                            | TypeKind::CoroutineClosure { .. }
-                    )
-                });
-                if !inner_is_agg {
-                    if let TypeKind::Adt {
+                        } = &desc.kind
+                        {
+                            if fields.len() == sfields.len() {
+                                if let Some(sub) = fields.get(inner.field as usize) {
+                                    stack.push((sub, inner.ty, depth + 1));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                stack.push((tree, inner.ty, depth + 1));
+                continue;
+            }
+            if let TypeKind::Pattern(base) = desc.kind {
+                stack.push((tree, base, depth + 1));
+                continue;
+            }
+
+            match tree {
+                ConstTree::Unit => {}
+                ConstTree::Address(_) => {}
+                ConstTree::Scalar { bits, .. } => {
+                    screen_scalar_const(table, interns, *bits, ty, depth)?;
+                }
+                ConstTree::Str(id) => {
+                    let ok = value::is_const_str_ptr(table, ty)
+                        || (input.fat_str
+                            && value::is_mut_str_ptr(table, ty)
+                            && !value::is_mutable_ptr(table, ty));
+                    if !ok {
+                        return None;
+                    }
+                    let _text = interns.str(*id)?;
+                }
+                ConstTree::Aggregate(fields) => match &desc.kind {
+                    TypeKind::Adt {
                         kind:
                             AdtKind::Struct {
                                 fields: sfields, ..
                             },
                         ..
-                    } = &desc.kind
-                    {
-                        if fields.len() == sfields.len() {
-                            if let Some(sub) = fields.get(inner.field as usize) {
-                                stack.push((sub, inner.ty, depth + 1));
-                                continue;
+                    } => {
+                        if fields.len() != sfields.len() {
+                            return None;
+                        }
+                        for (fd, sub) in sfields.iter().zip(fields.iter()) {
+                            if !matches!(fd.key, FieldKey::Transparent) {
+                                stack.push((sub, fd.ty, depth + 1));
                             }
                         }
                     }
-                }
-            }
-            stack.push((tree, inner.ty, depth + 1));
-            continue;
-        }
-        if let TypeKind::Pattern(base) = desc.kind {
-            stack.push((tree, base, depth + 1));
-            continue;
-        }
-
-        match tree {
-            ConstTree::Unit => {}
-            ConstTree::Address(_) => {}
-            ConstTree::Scalar { bits, .. } => {
-                screen_scalar_const(table, interns, *bits, ty, depth)?;
-            }
-            ConstTree::Str(id) => {
-                let ok = value::is_const_str_ptr(table, ty)
-                    || (input.fat_str
-                        && value::is_mut_str_ptr(table, ty)
-                        && !value::is_mutable_ptr(table, ty));
-                if !ok {
-                    return None;
-                }
-                let _text = interns.str(*id)?;
-            }
-            ConstTree::Aggregate(fields) => match &desc.kind {
-                TypeKind::Adt {
-                    kind:
-                        AdtKind::Struct {
-                            fields: sfields, ..
-                        },
-                    ..
-                } => {
-                    if fields.len() != sfields.len() {
+                    TypeKind::Tuple(elems) | TypeKind::Closure { upvars: elems, .. } => {
+                        if fields.len() != elems.len() {
+                            return None;
+                        }
+                        for (&et, sub) in elems.iter().zip(fields.iter()) {
+                            stack.push((sub, et, depth + 1));
+                        }
+                    }
+                    TypeKind::Array { element, length } => {
+                        if fields.len() as u64 != *length {
+                            return None;
+                        }
+                        for sub in fields {
+                            stack.push((sub, *element, depth + 1));
+                        }
+                    }
+                    _ => return None,
+                },
+                ConstTree::Variant { variant, fields } => {
+                    let variants = table.variants(ty);
+                    let vdesc = variants.get(*variant as usize)?;
+                    if fields.len() != vdesc.fields.len() {
                         return None;
                     }
-                    for (fd, sub) in sfields.iter().zip(fields.iter()) {
+                    for (fd, sub) in vdesc.fields.iter().zip(fields.iter()) {
                         if !matches!(fd.key, FieldKey::Transparent) {
                             stack.push((sub, fd.ty, depth + 1));
                         }
                     }
                 }
-                TypeKind::Tuple(elems) | TypeKind::Closure { upvars: elems, .. } => {
-                    if fields.len() != elems.len() {
-                        return None;
+                ConstTree::Global { target, offset } => match target {
+                    GlobalReference::Function(f) => {
+                        // Reject ZST closure receivers that need closure-fn-ptr wrapping.
+                        if matches!(desc.kind, TypeKind::FnPtr { .. })
+                            && (*offset != 0
+                                || input
+                                    .items
+                                    .get(&f.item)
+                                    .is_some_and(|e| e.is_zst_closure_receiver))
+                        {
+                            return None;
+                        }
+                        let name = interns.str(f.link_name)?;
+                        if name.is_empty() {
+                            return None;
+                        }
+                        self.referenced_globals.insert(name.to_owned());
                     }
-                    for (&et, sub) in elems.iter().zip(fields.iter()) {
-                        stack.push((sub, et, depth + 1));
+                    GlobalReference::Static(s) => {
+                        if *offset != 0 {
+                            return None;
+                        }
+                        let TypeKind::Reference { pointee, .. } = desc.kind else {
+                            return None;
+                        };
+                        if value::is_str(table, pointee)
+                            || !table.get(table.peeled(pointee))?.layout.is_sized()
+                        {
+                            return None;
+                        }
+                        let name = interns.str(s.link_name)?;
+                        if name.is_empty() {
+                            return None;
+                        }
+                        self.referenced_globals.insert(name.to_owned());
                     }
-                }
-                TypeKind::Array { element, length } => {
-                    if fields.len() as u64 != *length {
-                        return None;
+                    GlobalReference::Type(_) => {}
+                },
+                // Only handle `Reference(Str)` (for `&str`, or `*const str` under `fat_str`) and ZST
+                // pointees without hoisting; non-ZST anonymous memory refs/slices may hoist
+                // `$cr$h*`/`$ms$h*` in full lowering.
+                ConstTree::Reference(inner) => match desc.kind {
+                    TypeKind::Reference { pointee, mutable } => {
+                        if value::is_str(table, pointee) && !mutable {
+                            if let ConstTree::Str(_) = inner.as_ref() {
+                                stack.push((inner.as_ref(), ty, depth + 1));
+                            } else {
+                                return None;
+                            }
+                        } else if table.is_zst(pointee) {
+                            // ZST reference constant (`&()` etc.) lowers to `undefined`.
+                        } else {
+                            return None;
+                        }
                     }
-                    for sub in fields {
-                        stack.push((sub, *element, depth + 1));
-                    }
-                }
-                _ => return None,
-            },
-            ConstTree::Variant { variant, fields } => {
-                let variants = table.variants(ty);
-                let vdesc = variants.get(*variant as usize)?;
-                if fields.len() != vdesc.fields.len() {
-                    return None;
-                }
-                for (fd, sub) in vdesc.fields.iter().zip(fields.iter()) {
-                    if !matches!(fd.key, FieldKey::Transparent) {
-                        stack.push((sub, fd.ty, depth + 1));
-                    }
-                }
-            }
-            ConstTree::Global { target, offset } => match target {
-                GlobalReference::Function(f) => {
-                    // Reject ZST closure receivers that need closure-fn-ptr wrapping.
-                    if matches!(desc.kind, TypeKind::FnPtr { .. })
-                        && (*offset != 0
-                            || input
-                                .items
-                                .get(&f.item)
-                                .is_some_and(|e| e.is_zst_closure_receiver))
-                    {
-                        return None;
-                    }
-                    let name = interns.str(f.link_name)?;
-                    if name.is_empty() {
-                        return None;
-                    }
-                    referenced_globals.insert(name.to_owned());
-                }
-                GlobalReference::Static(s) => {
-                    if *offset != 0 {
-                        return None;
-                    }
-                    let TypeKind::Reference { pointee, .. } = desc.kind else {
-                        return None;
-                    };
-                    if value::is_str(table, pointee)
-                        || !table.get(table.peeled(pointee))?.layout.is_sized()
-                    {
-                        return None;
-                    }
-                    let name = interns.str(s.link_name)?;
-                    if name.is_empty() {
-                        return None;
-                    }
-                    referenced_globals.insert(name.to_owned());
-                }
-                GlobalReference::Type(_) => {}
-            },
-            // Only handle `Reference(Str)` (for `&str`, or `*const str` under `fat_str`) and ZST
-            // pointees without hoisting; non-ZST anonymous memory refs/slices may hoist
-            // `$cr$h*`/`$ms$h*` in full lowering.
-            ConstTree::Reference(inner) => match desc.kind {
-                TypeKind::Reference { pointee, mutable } => {
-                    if value::is_str(table, pointee) && !mutable {
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: false,
+                    } if input.fat_str && value::is_str(table, pointee) => {
                         if let ConstTree::Str(_) = inner.as_ref() {
                             stack.push((inner.as_ref(), ty, depth + 1));
                         } else {
                             return None;
                         }
-                    } else if table.is_zst(pointee) {
-                        // ZST reference constant (`&()` etc.) lowers to `undefined`.
-                    } else {
+                    }
+                    _ => return None,
+                },
+                // Empty slice `&[]` never hoists `$ms$h*`.
+                ConstTree::Slice(elems) if elems.is_empty() => {
+                    let TypeKind::Reference { pointee, .. } = desc.kind else {
+                        return None;
+                    };
+                    if !matches!(
+                        table.get(table.peeled(pointee)).map(|d| &d.kind),
+                        Some(TypeKind::Slice(_))
+                    ) {
                         return None;
                     }
                 }
-                TypeKind::RawPointer {
-                    pointee,
-                    mutable: false,
-                } if input.fat_str && value::is_str(table, pointee) => {
-                    if let ConstTree::Str(_) = inner.as_ref() {
-                        stack.push((inner.as_ref(), ty, depth + 1));
-                    } else {
-                        return None;
-                    }
-                }
-                _ => return None,
-            },
-            // Empty slice `&[]` never hoists `$ms$h*`.
-            ConstTree::Slice(elems) if elems.is_empty() => {
-                let TypeKind::Reference { pointee, .. } = desc.kind else {
-                    return None;
-                };
-                if !matches!(
-                    table.get(table.peeled(pointee)).map(|d| &d.kind),
-                    Some(TypeKind::Slice(_))
-                ) {
-                    return None;
-                }
+                ConstTree::Slice(_)
+                | ConstTree::Dyn { .. }
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. }
+                | ConstTree::ConstSlot { .. } => return None,
             }
-            ConstTree::Slice(_)
-            | ConstTree::Dyn { .. }
-            | ConstTree::SliceAddress { .. }
-            | ConstTree::StaticField { .. }
-            | ConstTree::StaticSlice { .. }
-            | ConstTree::ConstSlot { .. } => return None,
         }
+        Some(())
     }
-    Some(())
 }
 
 fn screen_scalar_const(
@@ -1933,217 +2019,147 @@ fn screen_scalar_const(
     }
 }
 
-fn screen_rvalue(
-    input: &FastDevInput<'_>,
-    rvalue: &Rvalue,
-    dest_ty: TypeId,
-    screened_types: &mut BTreeSet<TypeId>,
-    usage: &mut IndexVec<LocalId, LocalUsage>,
-    referenced_globals: &mut BTreeSet<String>,
-    moved_since_init: &mut BTreeSet<LocalId>,
-) -> Option<()> {
-    let table = input.table;
-    match rvalue {
-        Rvalue::Use(op) | Rvalue::WrapUnsafeBinder(op) => screen_operand(
-            input,
-            op,
-            screened_types,
-            usage,
-            referenced_globals,
-            moved_since_init,
-        ),
-        Rvalue::CopyForDeref(place) => screen_place(
-            input,
-            place,
-            PlaceAccess::Read,
-            screened_types,
-            usage,
-            moved_since_init,
-        ),
-        Rvalue::Repeat { value, count } => {
-            screen_operand(
-                input,
-                value,
-                screened_types,
-                usage,
-                referenced_globals,
+impl Screener<'_> {
+    fn screen_rvalue(
+        &mut self,
+        rvalue: &Rvalue,
+        dest_ty: TypeId,
+        moved_since_init: &mut BTreeSet<LocalId>,
+    ) -> Option<()> {
+        let table = self.input.table;
+        match rvalue {
+            Rvalue::Use(op) | Rvalue::WrapUnsafeBinder(op) => {
+                self.screen_operand(op, moved_since_init)
+            }
+            Rvalue::CopyForDeref(place) => {
+                self.screen_place(place, PlaceAccess::Read, moved_since_init)
+            }
+            Rvalue::Repeat { value, count } => {
+                self.screen_operand(value, moved_since_init)?;
+                if *count > u64::from(u32::MAX) {
+                    return None;
+                }
+                if table.needs_clone(value.ty) && !can_inline_clone(table, value.ty) {
+                    return None;
+                }
+                Some(())
+            }
+            Rvalue::Reference { kind, place } => {
+                let mutable = matches!(
+                    kind,
+                    mires_object::jir::semantic::BorrowKind::Mutable
+                        | mires_object::jir::semantic::BorrowKind::TwoPhase
+                );
+                self.screen_place(place, PlaceAccess::Borrow { mutable }, moved_since_init)
+            }
+            Rvalue::Reborrow { mutable, place } => self.screen_place(
+                place,
+                PlaceAccess::Borrow { mutable: *mutable },
                 moved_since_init,
-            )?;
-            if *count > u64::from(u32::MAX) {
-                return None;
+            ),
+            Rvalue::RawPointer { kind, place } => {
+                let mutable = matches!(kind, mires_object::jir::semantic::RawPointerKind::Mutable);
+                self.screen_place(place, PlaceAccess::RawPtr { mutable }, moved_since_init)
             }
-            if table.needs_clone(value.ty) && !can_inline_clone(table, value.ty) {
-                return None;
-            }
-            Some(())
-        }
-        Rvalue::Reference { kind, place } => {
-            let mutable = matches!(
+            Rvalue::Cast {
                 kind,
-                mires_object::jir::semantic::BorrowKind::Mutable
-                    | mires_object::jir::semantic::BorrowKind::TwoPhase
-            );
-            screen_place(
-                input,
-                place,
-                PlaceAccess::Borrow { mutable },
-                screened_types,
-                usage,
-                moved_since_init,
-            )
-        }
-        Rvalue::Reborrow { mutable, place } => screen_place(
-            input,
-            place,
-            PlaceAccess::Borrow { mutable: *mutable },
-            screened_types,
-            usage,
-            moved_since_init,
-        ),
-        Rvalue::RawPointer { kind, place } => {
-            let mutable = matches!(kind, mires_object::jir::semantic::RawPointerKind::Mutable);
-            screen_place(
-                input,
-                place,
-                PlaceAccess::RawPtr { mutable },
-                screened_types,
-                usage,
-                moved_since_init,
-            )
-        }
-        Rvalue::Cast {
-            kind,
-            value: op,
-            result,
-        } => {
-            screen_operand(
-                input,
-                op,
-                screened_types,
-                usage,
-                referenced_globals,
-                moved_since_init,
-            )?;
-            screen_type(input, *result, screened_types)?;
-            screen_cast(input, *kind, op.ty, *result, referenced_globals)
-        }
-        Rvalue::Binary { op, left, right } => {
-            screen_operand(
-                input,
-                left,
-                screened_types,
-                usage,
-                referenced_globals,
-                moved_since_init,
-            )?;
-            screen_operand(
-                input,
-                right,
-                screened_types,
-                usage,
-                referenced_globals,
-                moved_since_init,
-            )?;
-            screen_binary(table, input.interns, *op, left.ty, right.ty, dest_ty)
-        }
-        Rvalue::Unary { op, value: operand } => {
-            screen_operand(
-                input,
-                operand,
-                screened_types,
-                usage,
-                referenced_globals,
-                moved_since_init,
-            )?;
-            match op {
-                UnaryOp::Not => {
-                    if value::is_bool(table, operand.ty) || table.int_info(operand.ty).is_some() {
-                        Some(())
-                    } else {
-                        None
-                    }
-                }
-                UnaryOp::Neg => {
-                    if table.int_info(operand.ty).is_some()
-                        || value::float_bits(table, operand.ty).is_some()
-                    {
-                        Some(())
-                    } else {
-                        None
-                    }
-                }
-                UnaryOp::PtrMetadata => {
-                    let pointee = value::pointee_of(table, operand.ty)?;
-                    let pt_peeled = table.peeled(pointee);
-                    match &table.get(pt_peeled)?.kind {
-                        TypeKind::Slice(_) | TypeKind::Str => Some(()),
-                        _ if table.get(pt_peeled)?.layout.is_sized() => Some(()),
-                        _ => None,
-                    }
-                }
+                value: op,
+                result,
+            } => {
+                self.screen_operand(op, moved_since_init)?;
+                self.screen_type(*result)?;
+                screen_cast(
+                    self.input,
+                    *kind,
+                    op.ty,
+                    *result,
+                    &mut self.referenced_globals,
+                )
             }
-        }
-        Rvalue::Discriminant(place) => {
-            screen_place(
-                input,
-                place,
-                PlaceAccess::Read,
-                screened_types,
-                usage,
-                moved_since_init,
-            )?;
-            if table.int_info(dest_ty).is_none() && !table.is_zst(dest_ty) {
-                return None;
+            Rvalue::Binary { op, left, right } => {
+                self.screen_operand(left, moved_since_init)?;
+                self.screen_operand(right, moved_since_init)?;
+                screen_binary(table, self.input.interns, *op, left.ty, right.ty, dest_ty)
             }
-            Some(())
-        }
-        Rvalue::Aggregate {
-            kind,
-            result,
-            operands,
-        } => {
-            screen_type(input, *result, screened_types)?;
-            for op in operands {
-                screen_operand(
-                    input,
-                    op,
-                    screened_types,
-                    usage,
-                    referenced_globals,
-                    moved_since_init,
-                )?;
-            }
-            match kind {
-                AggregateKind::Array(_) | AggregateKind::Tuple | AggregateKind::Closure(_) => {
-                    Some(())
-                }
-                AggregateKind::Adt {
-                    active_field,
-                    variant,
-                    ..
-                } => {
-                    if active_field.is_some() {
-                        return None;
-                    }
-                    let desc = table.get(*result)?;
-                    match &desc.kind {
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { fields, .. },
-                            ..
-                        } => (fields.len() == operands.len()).then_some(()),
-                        TypeKind::Adt {
-                            kind: AdtKind::Enum { variants, .. },
-                            ..
-                        } => {
-                            let v = variants.get(*variant as usize)?;
-                            (v.fields.len() == operands.len()).then_some(())
+            Rvalue::Unary { op, value: operand } => {
+                self.screen_operand(operand, moved_since_init)?;
+                match op {
+                    UnaryOp::Not => {
+                        if value::is_bool(table, operand.ty) || table.int_info(operand.ty).is_some()
+                        {
+                            Some(())
+                        } else {
+                            None
                         }
-                        _ => None,
+                    }
+                    UnaryOp::Neg => {
+                        if table.int_info(operand.ty).is_some()
+                            || value::float_bits(table, operand.ty).is_some()
+                        {
+                            Some(())
+                        } else {
+                            None
+                        }
+                    }
+                    UnaryOp::PtrMetadata => {
+                        let pointee = value::pointee_of(table, operand.ty)?;
+                        let pt_peeled = table.peeled(pointee);
+                        match &table.get(pt_peeled)?.kind {
+                            TypeKind::Slice(_) | TypeKind::Str => Some(()),
+                            _ if table.get(pt_peeled)?.layout.is_sized() => Some(()),
+                            _ => None,
+                        }
                     }
                 }
-                AggregateKind::Coroutine(_)
-                | AggregateKind::CoroutineClosure(_)
-                | AggregateKind::RawPointer { .. } => None,
+            }
+            Rvalue::Discriminant(place) => {
+                self.screen_place(place, PlaceAccess::Read, moved_since_init)?;
+                if table.int_info(dest_ty).is_none() && !table.is_zst(dest_ty) {
+                    return None;
+                }
+                Some(())
+            }
+            Rvalue::Aggregate {
+                kind,
+                result,
+                operands,
+            } => {
+                self.screen_type(*result)?;
+                for op in operands {
+                    self.screen_operand(op, moved_since_init)?;
+                }
+                match kind {
+                    AggregateKind::Array(_) | AggregateKind::Tuple | AggregateKind::Closure(_) => {
+                        Some(())
+                    }
+                    AggregateKind::Adt {
+                        active_field,
+                        variant,
+                        ..
+                    } => {
+                        if active_field.is_some() {
+                            return None;
+                        }
+                        let desc = table.get(*result)?;
+                        match &desc.kind {
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { fields, .. },
+                                ..
+                            } => (fields.len() == operands.len()).then_some(()),
+                            TypeKind::Adt {
+                                kind: AdtKind::Enum { variants, .. },
+                                ..
+                            } => {
+                                let v = variants.get(*variant as usize)?;
+                                (v.fields.len() == operands.len()).then_some(())
+                            }
+                            _ => None,
+                        }
+                    }
+                    AggregateKind::Coroutine(_)
+                    | AggregateKind::CoroutineClosure(_)
+                    | AggregateKind::RawPointer { .. } => None,
+                }
             }
         }
     }
@@ -2365,17 +2381,23 @@ fn may_trigger_pod_elem_field_raw_view(input: &FastDevInput<'_>, place: &Place) 
                     kind: AdtKind::Struct { .. },
                     ..
                 } | TypeKind::Tuple(_)
+                    | TypeKind::Closure { .. }
+                    | TypeKind::CoroutineClosure { .. }
             )
         );
         if is_struct_or_tuple {
-            // Check whether every non-ZST field is itself a scalar/pointer/struct/tuple (no enum
+            // Check whether every non-ZST field is itself a scalar/pointer/struct/tuple/closure (no enum
             // or non-POD). If so, conservatively fall back to full `place.rs` for `pod_elem_view`.
             let fields = match table.get(peeled_agg).map(|d| &d.kind) {
                 Some(TypeKind::Adt {
                     kind: AdtKind::Struct { fields, .. },
                     ..
                 }) => fields.as_slice(),
-                Some(TypeKind::Tuple(_)) => table
+                Some(
+                    TypeKind::Tuple(_)
+                    | TypeKind::Closure { .. }
+                    | TypeKind::CoroutineClosure { .. },
+                ) => table
                     .get(peeled_agg)
                     .map_or(&[][..], |d| d.js.fields.as_slice()),
                 _ => &[],
@@ -2411,7 +2433,13 @@ pub(super) fn has_offset0_strict_prefix(table: &TypeTable, ty: TypeId) -> bool {
             kind: AdtKind::Struct { fields, .. },
             ..
         } => fields.as_slice(),
-        TypeKind::Tuple(_) => desc.js.fields.as_slice(),
+        TypeKind::Tuple(elems)
+        | TypeKind::Closure { upvars: elems, .. }
+        | TypeKind::CoroutineClosure { upvars: elems, .. }
+            if desc.js.fields.len() == elems.len() =>
+        {
+            desc.js.fields.as_slice()
+        }
         _ => return false,
     };
     let Some(first) = fields
@@ -2645,14 +2673,17 @@ fn screen_transmute(
             _ => false,
         }
     };
-    // `Alignment` (`Number` enum `u32`) -> thin raw/ref pointer (`NonNull::dangling()`).
-    if direct_enum_int_tag(table, from) == Some((32, false)) && is_thin_ptr(to) {
+    // `Alignment` (`Number` enum `u32`) -> thin raw pointer (`NonNull::dangling()`).
+    // `enum -> fn()` and `enum -> &T` fall back to SSA so `__rt.resolve_addr` resolves exposed
+    // provenance and adapts indirect references.
+    if direct_enum_int_tag(table, from) == Some((32, false))
+        && value::is_raw(table, to)
+        && is_thin_ptr(to)
+    {
         return Some(());
     }
-    // `u32`/`i32`/`usize`/`isize` -> thin pointer.
-    if table.int_info(from).is_some_and(|(_, b)| b == 32) && is_thin_ptr(to) {
-        return Some(());
-    }
+    // All `int` (`usize`/`u32`/`isize`/`i32`) -> thin pointer (`*const T`, `&T`, `fn()`)
+    // transmutes fall back to SSA so `__rt.resolve_addr` resolves exposed provenance.
     // Thin pointer -> `u32`/`i32`/`usize`/`isize`.
     if is_thin_ptr(from) && table.int_info(to).is_some_and(|(_, b)| b == 32) {
         return Some(());
@@ -2783,385 +2814,292 @@ fn screen_binary(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pre-screen helper threading cached LocationKeys and screening accumulators"
-)]
-fn screen_call(
-    input: &FastDevInput<'_>,
-    bb: mires_object::jir::semantic::BlockId,
-    call: &Call,
-    screened_types: &mut BTreeSet<TypeId>,
-    usage: &mut IndexVec<LocalId, LocalUsage>,
-    referenced_globals: &mut BTreeSet<String>,
-    location_keys: &mut Option<LocationKeys>,
-    location_keys_computed: &mut bool,
-    moved_since_init: &mut BTreeSet<LocalId>,
-) -> Option<Option<LocArg>> {
-    let table = input.table;
-    if call.semantic.is_host() {
-        return None;
-    }
-    if !input.fat_str && call.semantic.standard().is_some_and(|op| op.is_str()) {
-        return None;
-    }
+impl Screener<'_> {
+    fn screen_call(
+        &mut self,
+        bb: mires_object::jir::semantic::BlockId,
+        call: &Call,
+        moved_since_init: &mut BTreeSet<LocalId>,
+    ) -> Option<Option<LocArg>> {
+        let input = self.input;
+        let table = input.table;
+        if call.semantic.is_host() {
+            return None;
+        }
+        if !input.fat_str && call.semantic.standard().is_some_and(|op| op.is_str()) {
+            return None;
+        }
 
-    let mut intrinsic_loc: Option<LocArg> = None;
-    match &call.callee {
-        Callee::Direct(direct) => {
-            let link_name = input.interns.str(direct.link_name)?;
-            if link_name.is_empty() || host::is_marker_name(link_name) {
-                return None;
-            }
-            // Fall back to SSA for tail-position direct self-recursive calls so self-TCO
-            // eliminates stack frames in `dev` builds while keeping non-tail recursion fast.
-            if link_name == input.name.as_str()
-                && is_potential_self_tail_call(input.body, input.table, call)
-            {
-                return None;
-            }
-            referenced_globals.insert(link_name.to_owned());
-        }
-        Callee::Foreign { symbol, .. } => {
-            let name = input.interns.str(*symbol)?;
-            if name.is_empty() {
-                return None;
-            }
-            referenced_globals.insert(name.to_owned());
-        }
-        Callee::Indirect { function, .. } => {
-            screen_operand(
-                input,
-                function,
-                screened_types,
-                usage,
-                referenced_globals,
-                moved_since_init,
-            )?;
-        }
-        Callee::Virtual { .. } => {
-            let recv = call.arguments.first()?;
-            let recv_peeled = table.peeled(recv.ty);
-            let pointee = match table.get(recv_peeled)?.kind {
-                TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                    pointee
+        let mut intrinsic_loc: Option<LocArg> = None;
+        match &call.callee {
+            Callee::Direct(direct) => {
+                let link_name = input.interns.str(direct.link_name)?;
+                if link_name.is_empty() || host::is_marker_name(link_name) {
+                    return None;
                 }
-                _ => return None,
-            };
-            if !matches!(
-                table.get(table.peeled(pointee)).map(|d| &d.kind),
-                Some(TypeKind::Dynamic { .. })
-            ) {
-                return None;
-            }
-        }
-        Callee::Runtime { member, .. } => {
-            let member_name = input.interns.str(*member)?;
-            if member_name.is_empty()
-                || !is_plain_ident(member_name)
-                || member_name.starts_with("__mires_math_")
-                || member_name == "dealloc"
-            {
-                return None;
-            }
-            // `emit_runtime_call` applies host-boundary string conversions (`bstr_in`/`bstr_out`
-            // or `bstr_utf8_bytes`/`fstr_out`) in both `fat_str = false` and `fat_str = true`.
-            if call
-                .arguments
-                .iter()
-                .any(|a| crate::lower::bstr::reaches_str(table, a.ty))
-            {
-                return None;
-            }
-            if call.target.is_some() && crate::lower::bstr::reaches_str(table, call.destination.ty)
-            {
-                return None;
-            }
-        }
-        Callee::Intrinsic { name, types, .. } => {
-            let iname = input.interns.str(*name)?;
-            intrinsic_loc = screen_intrinsic(
-                input,
-                bb,
-                iname,
-                types,
-                call,
-                location_keys,
-                location_keys_computed,
-                referenced_globals,
-            )?;
-        }
-        Callee::Nop => {}
-    }
-
-    let loc_arg = match &call.callee {
-        Callee::Nop => None,
-        Callee::Intrinsic { .. } => intrinsic_loc,
-        _ => resolve_call_loc_arg(
-            input,
-            call,
-            location_keys,
-            location_keys_computed,
-            referenced_globals,
-        )?,
-    };
-
-    for arg in &call.arguments {
-        screen_operand(
-            input,
-            arg,
-            screened_types,
-            usage,
-            referenced_globals,
-            moved_since_init,
-        )?;
-    }
-
-    if call.target.is_some() {
-        screen_place(
-            input,
-            &call.destination,
-            PlaceAccess::Write,
-            screened_types,
-            usage,
-            moved_since_init,
-        )?;
-    }
-    Some(loc_arg)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal intrinsic pre-screen helper threading cached LocationKeys"
-)]
-fn screen_intrinsic(
-    input: &FastDevInput<'_>,
-    bb: mires_object::jir::semantic::BlockId,
-    name: &str,
-    types: &[TypeId],
-    call: &Call,
-    location_keys: &mut Option<LocationKeys>,
-    location_keys_computed: &mut bool,
-    referenced_globals: &mut BTreeSet<String>,
-) -> Option<Option<LocArg>> {
-    let table = input.table;
-    match name {
-        "cold_path"
-        | "assume"
-        | "prefetch_read_data"
-        | "prefetch_write_data"
-        | "prefetch_read_instruction"
-        | "prefetch_write_instruction"
-        | "forget"
-        | "abort"
-        | "abort_immediate"
-        | "unreachable"
-        | "is_val_statically_known"
-        | "ub_checks"
-        | "contract_checks"
-        | "overflow_checks"
-        | "overflow_checks_on" => Some(None),
-        "likely" | "unlikely" | "black_box" | "rustc_peek" => {
-            (call.arguments.len() == 1).then_some(None)
-        }
-        "select_unpredictable" => (call.arguments.len() == 3).then_some(None),
-        "integer_min" | "integer_max" => {
-            if call.arguments.len() != 2 {
-                return None;
-            }
-            let a_info = table.int_info(call.arguments[0].ty)?;
-            let b_info = table.int_info(call.arguments[1].ty)?;
-            let d_info = table.int_info(call.destination.ty)?;
-            (a_info == b_info && a_info == d_info).then_some(None)
-        }
-        "assert_inhabited" => (!types.is_empty()).then_some(None),
-        "size_of" => {
-            let ty = *types.first()?;
-            value::size_of(table, ty)?;
-            table.int_info(call.destination.ty)?;
-            Some(None)
-        }
-        "align_of" => {
-            let ty = *types.first()?;
-            value::align_of(table, ty)?;
-            table.int_info(call.destination.ty)?;
-            Some(None)
-        }
-        "variant_count" => {
-            let _ = *types.first()?;
-            table.int_info(call.destination.ty)?;
-            Some(None)
-        }
-        "needs_drop" => {
-            let ty = *types.first()?;
-            table.get(ty)?;
-            Some(None)
-        }
-        "caller_location" => {
-            let loc = match call.track_caller {
-                CallerLocation::Site(fact_id) => {
-                    let fact = input.interns.source_fact(fact_id)?.clone();
-                    ensure_location_site(
-                        input,
-                        fact,
-                        location_keys,
-                        location_keys_computed,
-                        referenced_globals,
-                    )?
+                // Fall back to SSA for tail-position direct self-recursive calls so self-TCO
+                // eliminates stack frames in `dev` builds while keeping non-tail recursion fast.
+                if link_name == input.name.as_str()
+                    && is_potential_self_tail_call(input.body, input.table, call)
+                {
+                    return None;
                 }
-                CallerLocation::Forward => {
-                    if !input.body.signature.abi.caller_location {
-                        return None;
+                self.referenced_globals.insert(link_name.to_owned());
+            }
+            Callee::Foreign { symbol, .. } => {
+                let name = input.interns.str(*symbol)?;
+                if name.is_empty() {
+                    return None;
+                }
+                self.referenced_globals.insert(name.to_owned());
+            }
+            Callee::Indirect { function, .. } => {
+                self.screen_operand(function, moved_since_init)?;
+            }
+            Callee::Virtual { .. } => {
+                let recv = call.arguments.first()?;
+                let recv_peeled = table.peeled(recv.ty);
+                let pointee = match table.get(recv_peeled)?.kind {
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        pointee
                     }
-                    LocArg::Forward
+                    _ => return None,
+                };
+                if !matches!(
+                    table.get(table.peeled(pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Dynamic { .. })
+                ) {
+                    return None;
                 }
-                CallerLocation::None | CallerLocation::NotTracked => {
-                    if input.body.signature.abi.caller_location {
+            }
+            Callee::Runtime { member, .. } => {
+                let member_name = input.interns.str(*member)?;
+                if member_name.is_empty()
+                    || !is_plain_ident(member_name)
+                    || member_name.starts_with("__mires_math_")
+                    || member_name == ShimHelper::Dealloc.js_name()
+                {
+                    return None;
+                }
+                // `emit_runtime_call` applies host-boundary string conversions (`bstr_in`/`bstr_out`
+                // or `bstr_utf8_bytes`/`fstr_out`) in both `fat_str = false` and `fat_str = true`.
+                if call
+                    .arguments
+                    .iter()
+                    .any(|a| crate::lower::bstr::reaches_str(table, a.ty))
+                {
+                    return None;
+                }
+                if call.target.is_some()
+                    && crate::lower::bstr::reaches_str(table, call.destination.ty)
+                {
+                    return None;
+                }
+            }
+            Callee::Intrinsic { name, types, .. } => {
+                let iname = input.interns.str(*name)?;
+                intrinsic_loc = self.screen_intrinsic(bb, iname, types, call)?;
+            }
+            Callee::Nop => {}
+        }
+
+        let loc_arg = match &call.callee {
+            Callee::Nop => None,
+            Callee::Intrinsic { .. } => intrinsic_loc,
+            _ => self.resolve_call_loc_arg(call)?,
+        };
+
+        for arg in &call.arguments {
+            self.screen_operand(arg, moved_since_init)?;
+        }
+
+        if call.target.is_some() {
+            self.screen_place(&call.destination, PlaceAccess::Write, moved_since_init)?;
+        }
+        Some(loc_arg)
+    }
+
+    fn screen_intrinsic(
+        &mut self,
+        bb: mires_object::jir::semantic::BlockId,
+        name: &str,
+        types: &[TypeId],
+        call: &Call,
+    ) -> Option<Option<LocArg>> {
+        let input = self.input;
+        let table = input.table;
+        match name {
+            "cold_path"
+            | "assume"
+            | "prefetch_read_data"
+            | "prefetch_write_data"
+            | "prefetch_read_instruction"
+            | "prefetch_write_instruction"
+            | "forget"
+            | "abort"
+            | "abort_immediate"
+            | "unreachable"
+            | "is_val_statically_known"
+            | "ub_checks"
+            | "contract_checks"
+            | "overflow_checks"
+            | "overflow_checks_on" => Some(None),
+            "likely" | "unlikely" | "black_box" | "rustc_peek" => {
+                (call.arguments.len() == 1).then_some(None)
+            }
+            "select_unpredictable" => (call.arguments.len() == 3).then_some(None),
+            "integer_min" | "integer_max" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let a_info = table.int_info(call.arguments[0].ty)?;
+                let b_info = table.int_info(call.arguments[1].ty)?;
+                let d_info = table.int_info(call.destination.ty)?;
+                (a_info == b_info && a_info == d_info).then_some(None)
+            }
+            "assert_inhabited" => (!types.is_empty()).then_some(None),
+            "size_of" => {
+                let ty = *types.first()?;
+                value::size_of(table, ty)?;
+                table.int_info(call.destination.ty)?;
+                Some(None)
+            }
+            "align_of" => {
+                let ty = *types.first()?;
+                value::align_of(table, ty)?;
+                table.int_info(call.destination.ty)?;
+                Some(None)
+            }
+            "variant_count" => {
+                let _ = *types.first()?;
+                table.int_info(call.destination.ty)?;
+                Some(None)
+            }
+            "needs_drop" => {
+                let ty = *types.first()?;
+                table.get(ty)?;
+                Some(None)
+            }
+            "caller_location" => {
+                let loc = match call.track_caller {
+                    CallerLocation::Site(fact_id) => {
+                        let fact = input.interns.source_fact(fact_id)?.clone();
+                        self.ensure_location_site(fact)?
+                    }
+                    CallerLocation::Forward => {
+                        if !input.body.signature.abi.caller_location {
+                            return None;
+                        }
                         LocArg::Forward
-                    } else {
-                        let origin = input.origins?.terminator(bb)?;
-                        let fact = input.interns.source_fact(origin.source?)?.clone();
-                        ensure_location_site(
-                            input,
-                            fact,
-                            location_keys,
-                            location_keys_computed,
-                            referenced_globals,
-                        )?
                     }
-                }
-            };
-            Some(Some(loc))
-        }
-        _ => None,
-    }
-}
-
-fn ensure_location_site(
-    input: &FastDevInput<'_>,
-    fact: SourceFact,
-    location_keys: &mut Option<LocationKeys>,
-    location_keys_computed: &mut bool,
-    referenced_globals: &mut BTreeSet<String>,
-) -> Option<LocArg> {
-    if !*location_keys_computed {
-        *location_keys = find_unanimous_location_keys(input.table, input.interns);
-        *location_keys_computed = true;
-    }
-    let _keys = location_keys.as_ref()?;
-    let _ = referenced_globals;
-    Some(LocArg::Site(fact))
-}
-
-/// Resolves the optional trailing caller `Location` argument for `call`, matching
-/// `lower/js/call/mod.rs::caller_location_argument` 1:1.
-fn resolve_call_loc_arg(
-    input: &FastDevInput<'_>,
-    call: &Call,
-    location_keys: &mut Option<LocationKeys>,
-    location_keys_computed: &mut bool,
-    referenced_globals: &mut BTreeSet<String>,
-) -> Option<Option<LocArg>> {
-    match call.track_caller {
-        CallerLocation::NotTracked => return Some(None),
-        CallerLocation::Forward => {
-            if !input.body.signature.abi.caller_location {
-                return None;
+                    CallerLocation::None | CallerLocation::NotTracked => {
+                        if input.body.signature.abi.caller_location {
+                            LocArg::Forward
+                        } else {
+                            let origin = input.origins?.terminator(bb)?;
+                            let fact = input.interns.source_fact(origin.source?)?.clone();
+                            self.ensure_location_site(fact)?
+                        }
+                    }
+                };
+                Some(Some(loc))
             }
-            return Some(Some(LocArg::Forward));
+            _ => None,
         }
-        CallerLocation::Site(fact_id) => {
-            let fact = input.interns.source_fact(fact_id)?.clone();
-            let loc = ensure_location_site(
-                input,
-                fact,
-                location_keys,
-                location_keys_computed,
-                referenced_globals,
-            )?;
-            return Some(Some(loc));
-        }
-        CallerLocation::None => {}
     }
-    if !input.body.signature.abi.caller_location {
-        return Some(None);
+
+    fn ensure_location_site(&mut self, fact: SourceFact) -> Option<LocArg> {
+        let _keys = self
+            .location_keys
+            .resolve(self.input.table, self.input.interns)?;
+        Some(LocArg::Site(fact))
     }
-    match &call.callee {
-        Callee::Direct(direct) => {
-            let Some(entry) = input.items.get(&direct.item) else {
-                // Matches `call/mod.rs:883-889`: unemitted callee in an unreachable branch inside
-                // a `#[track_caller]` body forwards `$loc`.
+
+    /// Resolves the optional trailing caller `Location` argument for `call`, matching
+    /// `lower/js/call/mod.rs::caller_location_argument` 1:1.
+    fn resolve_call_loc_arg(&mut self, call: &Call) -> Option<Option<LocArg>> {
+        let input = self.input;
+        match call.track_caller {
+            CallerLocation::NotTracked => return Some(None),
+            CallerLocation::Forward => {
+                if !input.body.signature.abi.caller_location {
+                    return None;
+                }
                 return Some(Some(LocArg::Forward));
-            };
-            let params = entry.params?;
-            if params != call.arguments.len() + usize::from(entry.caller_location) {
-                return None;
             }
-            Some(entry.caller_location.then_some(LocArg::Forward))
+            CallerLocation::Site(fact_id) => {
+                let fact = input.interns.source_fact(fact_id)?.clone();
+                let loc = self.ensure_location_site(fact)?;
+                return Some(Some(loc));
+            }
+            CallerLocation::None => {}
         }
-        Callee::Foreign { .. } | Callee::Runtime { .. } | Callee::Indirect { .. } => Some(None),
-        _ => None,
+        if !input.body.signature.abi.caller_location {
+            return Some(None);
+        }
+        match &call.callee {
+            Callee::Direct(direct) => {
+                let Some(entry) = input.items.get(&direct.item) else {
+                    // Matches `call/mod.rs:883-889`: unemitted callee in an unreachable branch inside
+                    // a `#[track_caller]` body forwards `$loc`.
+                    return Some(Some(LocArg::Forward));
+                };
+                let params = entry.params?;
+                if params != call.arguments.len() + usize::from(entry.caller_location) {
+                    return None;
+                }
+                Some(entry.caller_location.then_some(LocArg::Forward))
+            }
+            Callee::Foreign { .. } | Callee::Runtime { .. } | Callee::Indirect { .. } => Some(None),
+            _ => None,
+        }
     }
-}
 
-fn resolve_assert_plan(
-    input: &FastDevInput<'_>,
-    bb: mires_object::jir::semantic::BlockId,
-    msg: &AssertMessage,
-    track_caller: CallerLocation,
-    location_keys: &mut Option<LocationKeys>,
-    location_keys_computed: &mut bool,
-    referenced_globals: &mut BTreeSet<String>,
-) -> Option<AssertPlan> {
-    let lang_fn = assert_lang_fn(msg);
-    let deps = summary_deps(input);
-    let candidates: Vec<&JsName> = deps
-        .iter()
-        .filter(|dep| names_lang_fn(dep.as_str(), lang_fn))
-        .collect();
-    match candidates.as_slice() {
-        [] => Some(AssertPlan::Abort(assert_abort_message(msg))),
-        [panic_fn] => {
-            let loc = match track_caller {
-                CallerLocation::Site(id) => {
-                    let fact = input.interns.source_fact(id)?.clone();
-                    ensure_location_site(
-                        input,
-                        fact,
-                        location_keys,
-                        location_keys_computed,
-                        referenced_globals,
-                    )?
-                }
-                CallerLocation::Forward => {
-                    if !input.body.signature.abi.caller_location {
-                        return None;
+    fn resolve_assert_plan(
+        &mut self,
+        bb: mires_object::jir::semantic::BlockId,
+        msg: &AssertMessage,
+        track_caller: CallerLocation,
+    ) -> Option<AssertPlan> {
+        let input = self.input;
+        let lang_fn = assert_lang_fn(msg);
+        let deps = summary_deps(input);
+        let candidates: Vec<&JsName> = deps
+            .iter()
+            .filter(|dep| names_lang_fn(dep.as_str(), lang_fn))
+            .collect();
+        match candidates.as_slice() {
+            [] => Some(AssertPlan::Abort(assert_abort_message(msg))),
+            [panic_fn] => {
+                let loc = match track_caller {
+                    CallerLocation::Site(id) => {
+                        let fact = input.interns.source_fact(id)?.clone();
+                        self.ensure_location_site(fact)?
                     }
-                    LocArg::Forward
-                }
-                CallerLocation::None | CallerLocation::NotTracked => {
-                    if input.body.signature.abi.caller_location {
+                    CallerLocation::Forward => {
+                        if !input.body.signature.abi.caller_location {
+                            return None;
+                        }
                         LocArg::Forward
-                    } else {
-                        let origin = input.origins?.terminator(bb)?;
-                        let fact = input.interns.source_fact(origin.source?)?.clone();
-                        ensure_location_site(
-                            input,
-                            fact,
-                            location_keys,
-                            location_keys_computed,
-                            referenced_globals,
-                        )?
                     }
-                }
-            };
-            referenced_globals.insert(panic_fn.as_str().to_owned());
-            Some(AssertPlan::LangCall {
-                panic_fn: (*panic_fn).clone(),
-                loc,
-            })
+                    CallerLocation::None | CallerLocation::NotTracked => {
+                        if input.body.signature.abi.caller_location {
+                            LocArg::Forward
+                        } else {
+                            let origin = input.origins?.terminator(bb)?;
+                            let fact = input.interns.source_fact(origin.source?)?.clone();
+                            self.ensure_location_site(fact)?
+                        }
+                    }
+                };
+                self.referenced_globals.insert(panic_fn.as_str().to_owned());
+                Some(AssertPlan::LangCall {
+                    panic_fn: (*panic_fn).clone(),
+                    loc,
+                })
+            }
+            _ => None,
         }
-        _ => None,
     }
 }
 
@@ -3350,7 +3288,7 @@ fn allocate_local_names(
     let mut reserved: BTreeSet<String> = referenced_globals.clone();
     reserved.insert(input.name.as_str().to_owned());
     for builtin in [
-        "__rt",
+        SHIM_NAMESPACE,
         "Math",
         "BigInt",
         "Array",
@@ -3457,18 +3395,14 @@ pub(super) fn write_prop_key(out: &mut String, key: &str) {
     }
 }
 
-pub(super) fn format_int_lit(repr: IntRepr, value: i128) -> String {
+pub(super) fn format_int_lit(
+    bigint_lits: BigIntLits,
+    repr: IntRepr,
+    value: i128,
+) -> Option<String> {
     match repr {
-        IntRepr::Number => value.to_string(),
-        IntRepr::BigInt => format!("{value}n"),
-    }
-}
-
-pub(super) fn format_u64_bigint_lit(signed: bool, bits: u32, raw: u128) -> String {
-    if signed {
-        format!("{}n", value::resign(true, bits, raw))
-    } else {
-        format!("{raw}n")
+        IntRepr::Number => Some(value.to_string()),
+        IntRepr::BigInt => bigint_lits.format_signed(value),
     }
 }
 

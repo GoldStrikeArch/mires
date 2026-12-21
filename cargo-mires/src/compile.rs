@@ -14,9 +14,10 @@ use mires_config::{CompileJsonOutput, IPC_JSON_SCHEMA};
 use crate::build;
 use crate::cli::{
     CfgSpec, CompileCliOptions, EcmaTarget, Edition, ExternArg, MessageFormat, OutputFormat,
-    PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
+    PanicFmt, PanicMode, Profile, ProfileSelection, RuntimeDelivery, RuntimeMode,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
+use crate::metadata::BuildMode;
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
 use crate::util::{
     append_ext, find_artifact_manifest, find_dts_sidecar, print_program_artifact_summary,
@@ -29,14 +30,13 @@ pub struct ResolvedCompileConfig {
     pub out: PathBuf,
     pub out_dir: PathBuf,
     pub crate_name: String,
-    pub profile: Profile,
+    pub mode: BuildMode,
     pub ecma_target: EcmaTarget,
     pub format: OutputFormat,
-    pub runtime: ResolvedRuntime,
+    pub runtime: RuntimeDelivery,
     pub dts: bool,
     pub source_map: bool,
     pub boundary_checks: bool,
-    pub debug_names: bool,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
     pub edition: Edition,
@@ -47,177 +47,221 @@ pub struct ResolvedCompileConfig {
     pub verbose: bool,
 }
 
+impl ResolvedCompileConfig {
+    #[must_use]
+    pub const fn profile(&self) -> Profile {
+        self.mode.profile()
+    }
+}
+
+/// Move-consumed proof that a [`ResolvedCompileConfig`]'s input source file exists on disk
+/// and is ready to compile with `rustc`.
+struct CompilePlan {
+    cfg: ResolvedCompileConfig,
+    mires_root: Option<PathBuf>,
+}
+
+/// Completed single-file compilation ready for sidecar discovery, external runtime emission,
+/// and human/JSON reporting.
+struct CompiledSingleFile {
+    cfg: ResolvedCompileConfig,
+    toolchain: ToolchainInfo,
+}
+
+impl CompilePlan {
+    fn resolve(opts: &CompileCliOptions) -> Result<Self> {
+        let cfg = resolve_compile_config(opts)?;
+        if !cfg.input.is_file() {
+            return Err(MiresError::Build(format!(
+                "input source file `{}` does not exist",
+                cfg.input.display()
+            )));
+        }
+        Ok(Self {
+            cfg,
+            mires_root: opts.mires_root.clone(),
+        })
+    }
+
+    fn compile(self) -> Result<CompiledSingleFile> {
+        let cfg = &self.cfg;
+        fs::create_dir_all(&cfg.out_dir).map_err(|err| {
+            io_err(
+                format!(
+                    "failed to create output directory `{}`",
+                    cfg.out_dir.display()
+                ),
+                err,
+            )
+        })?;
+
+        let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
+            mires_root_override: self.mires_root.as_deref(),
+            profile: cfg.profile(),
+            panic: cfg.panic,
+            panic_fmt: cfg.panic_fmt,
+            rust_opt_level: None,
+            clean: false,
+            verbose: cfg.verbose,
+        })?;
+
+        let rustc_args = build_rustc_args(cfg, &toolchain);
+        if cfg.verbose {
+            eprintln!("cargo-mires (compile): rustc {}", rustc_args.join(" "));
+        }
+
+        if let Err(err) = fs::remove_file(&cfg.out) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_err(
+                    format!("failed to remove stale output `{}`", cfg.out.display()),
+                    err,
+                ));
+            }
+        }
+
+        let mut cmd = Command::new("rustc");
+        cmd.args(&rustc_args);
+        sysroot::scrub_cargo_env(&mut cmd);
+        cmd.env("MIRES_LINK_BIN", &toolchain.mires_link_path)
+            .stdout(match cfg.message_format {
+                MessageFormat::Human => Stdio::inherit(),
+                MessageFormat::Json => Stdio::null(),
+            })
+            .stderr(Stdio::inherit());
+
+        let status = cmd
+            .status()
+            .map_err(|err| io_err("failed to invoke `rustc`", err))?;
+
+        if !status.success() {
+            let _ = fs::remove_file(&cfg.out);
+            return Err(command_failed(
+                "rustc",
+                format!("compiling `{}` exited with {status}", cfg.input.display()),
+            ));
+        }
+
+        if !cfg.out.is_file() {
+            return Err(MiresError::Build(format!(
+                "`rustc` succeeded but expected output `{}` was not created",
+                cfg.out.display()
+            )));
+        }
+
+        Ok(CompiledSingleFile {
+            cfg: self.cfg,
+            toolchain,
+        })
+    }
+}
+
+impl CompiledSingleFile {
+    fn publish_and_report(self, elapsed_secs: f64) -> Result<()> {
+        let cfg = self.cfg;
+        let source_map = if cfg.source_map {
+            let candidate = append_ext(&cfg.out, ".map");
+            candidate.is_file().then_some(candidate)
+        } else {
+            None
+        };
+
+        let dts = if cfg.dts {
+            find_dts_sidecar(&cfg.out)
+        } else {
+            None
+        };
+
+        let manifest_path = find_artifact_manifest(&cfg.out);
+
+        let mut runtime_file: Option<PathBuf> = None;
+        if let Some(shim_module) = cfg.runtime.shim_module() {
+            if let Some(shim_rel) = build::external_shim_relative_path_str(shim_module) {
+                let manifest = manifest_path.as_ref().ok_or_else(|| {
+                    MiresError::Build(format!(
+                        "external runtime requested, but no artifact manifest was found beside `{}`",
+                        cfg.out.display()
+                    ))
+                })?;
+                let out_shim_path = cfg.out_dir.join(&shim_rel);
+                if let Some(parent) = out_shim_path.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        io_err(format!("failed to create `{}`", parent.display()), err)
+                    })?;
+                }
+                build::emit_external_runtime(
+                    &self.toolchain.mires_link_path,
+                    cfg.format,
+                    cfg.mode.is_release(),
+                    manifest,
+                    &out_shim_path,
+                )?;
+                runtime_file = Some(out_shim_path);
+            }
+        }
+
+        match cfg.message_format {
+            MessageFormat::Human => {
+                let header = format!(
+                    "Compiled `{}` ({}, {} runtime, profile={}) in {elapsed_secs:.2}s:",
+                    cfg.input.display(),
+                    cfg.format,
+                    cfg.runtime,
+                    cfg.profile()
+                );
+                print_program_artifact_summary(
+                    &header,
+                    &cfg.out,
+                    source_map.as_deref(),
+                    dts.as_deref(),
+                    runtime_file.as_deref(),
+                );
+            }
+            MessageFormat::Json => {
+                let profile = cfg.profile();
+                let output = CompileJsonOutput {
+                    schema: IPC_JSON_SCHEMA,
+                    input: cfg.input,
+                    crate_name: cfg.crate_name,
+                    profile,
+                    format: cfg.format,
+                    runtime: cfg.runtime.mode(),
+                    edition: cfg.edition,
+                    out_dir: cfg.out_dir,
+                    program: cfg.out,
+                    source_map,
+                    dts,
+                    runtime_file,
+                    manifest_path,
+                    elapsed_secs,
+                };
+                let json = serde_json::to_string(&output).map_err(|err| {
+                    MiresError::Build(format!("failed to serialize compile JSON output: {err}"))
+                })?;
+                println!("{json}");
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Execute `cargo mires compile <input.rs>`.
 pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
     let started = Instant::now();
-    let cfg = resolve_compile_config(opts)?;
-
-    if !cfg.input.is_file() {
-        return Err(MiresError::Build(format!(
-            "input source file `{}` does not exist",
-            cfg.input.display()
-        )));
-    }
-
-    fs::create_dir_all(&cfg.out_dir).map_err(|err| {
-        io_err(
-            format!(
-                "failed to create output directory `{}`",
-                cfg.out_dir.display()
-            ),
-            err,
-        )
-    })?;
-
-    let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
-        mires_root_override: opts.mires_root.as_deref(),
-        profile: cfg.profile,
-        panic: cfg.panic,
-        panic_fmt: cfg.panic_fmt,
-        rust_opt_level: None,
-        clean: false,
-        verbose: cfg.verbose,
-    })?;
-
-    let rustc_args = build_rustc_args(&cfg, &toolchain);
-    if cfg.verbose {
-        eprintln!("cargo-mires (compile): rustc {}", rustc_args.join(" "));
-    }
-
-    if let Err(err) = fs::remove_file(&cfg.out) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            return Err(io_err(
-                format!("failed to remove stale output `{}`", cfg.out.display()),
-                err,
-            ));
-        }
-    }
-
-    let mut cmd = Command::new("rustc");
-    cmd.args(&rustc_args);
-    sysroot::scrub_cargo_env(&mut cmd);
-    cmd.env("MIRES_LINK_BIN", &toolchain.mires_link_path)
-        .stdout(match cfg.message_format {
-            MessageFormat::Human => Stdio::inherit(),
-            MessageFormat::Json => Stdio::null(),
-        })
-        .stderr(Stdio::inherit());
-
-    let status = cmd
-        .status()
-        .map_err(|err| io_err("failed to invoke `rustc`", err))?;
-
-    if !status.success() {
-        let _ = fs::remove_file(&cfg.out);
-        return Err(command_failed(
-            "rustc",
-            format!("compiling `{}` exited with {status}", cfg.input.display()),
-        ));
-    }
-
-    if !cfg.out.is_file() {
-        return Err(MiresError::Build(format!(
-            "`rustc` succeeded but expected output `{}` was not created",
-            cfg.out.display()
-        )));
-    }
-
-    let source_map = if cfg.source_map {
-        let candidate = append_ext(&cfg.out, ".map");
-        candidate.is_file().then_some(candidate)
-    } else {
-        None
-    };
-
-    let dts = if cfg.dts {
-        find_dts_sidecar(&cfg.out)
-    } else {
-        None
-    };
-
-    let manifest_path = find_artifact_manifest(&cfg.out);
-
-    let mut runtime_file: Option<PathBuf> = None;
-    if let Some(shim_module) = cfg.runtime.shim_module() {
-        if let Some(shim_rel) = build::external_shim_relative_path_str(shim_module) {
-            let manifest = manifest_path.as_ref().ok_or_else(|| {
-                MiresError::Build(format!(
-                    "external runtime requested, but no artifact manifest was found beside `{}`",
-                    cfg.out.display()
-                ))
-            })?;
-            let out_shim_path = cfg.out_dir.join(&shim_rel);
-            if let Some(parent) = out_shim_path.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    io_err(format!("failed to create `{}`", parent.display()), err)
-                })?;
-            }
-            build::emit_external_runtime(
-                &toolchain.mires_link_path,
-                cfg.format,
-                cfg.profile.is_release(),
-                manifest,
-                &out_shim_path,
-            )?;
-            runtime_file = Some(out_shim_path);
-        }
-    }
-
-    let elapsed_secs = started.elapsed().as_secs_f64();
-    match cfg.message_format {
-        MessageFormat::Human => {
-            let header = format!(
-                "Compiled `{}` ({}, {} runtime, profile={}) in {elapsed_secs:.2}s:",
-                cfg.input.display(),
-                cfg.format,
-                cfg.runtime,
-                cfg.profile
-            );
-            print_program_artifact_summary(
-                &header,
-                &cfg.out,
-                source_map.as_deref(),
-                dts.as_deref(),
-                runtime_file.as_deref(),
-            );
-        }
-        MessageFormat::Json => {
-            let output = CompileJsonOutput {
-                schema: IPC_JSON_SCHEMA,
-                input: cfg.input,
-                crate_name: cfg.crate_name,
-                profile: cfg.profile,
-                format: cfg.format,
-                runtime: cfg.runtime.mode(),
-                edition: cfg.edition,
-                out_dir: cfg.out_dir,
-                program: cfg.out,
-                source_map,
-                dts,
-                runtime_file,
-                manifest_path,
-                elapsed_secs,
-            };
-            let json = serde_json::to_string(&output).map_err(|err| {
-                MiresError::Build(format!("failed to serialize compile JSON output: {err}"))
-            })?;
-            println!("{json}");
-        }
-    }
-
-    Ok(())
+    let compiled = CompilePlan::resolve(opts)?.compile()?;
+    compiled.publish_and_report(started.elapsed().as_secs_f64())
 }
 
 /// Resolve defaults and output paths from raw `CompileCliOptions`.
 pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompileConfig> {
     let profile = ProfileSelection::resolve_with_default(opts.profile, Profile::Dev);
+    let mode = BuildMode::resolve(profile, profile.is_release(), false, opts.debug_names);
     let ecma_target = opts
         .ecma_target
         .unwrap_or_else(|| EcmaTarget::default_for_profile(profile));
     let format = opts.format.unwrap_or(OutputFormat::Esm);
-    let runtime = ResolvedRuntime::resolve(
+    let runtime = RuntimeDelivery::resolve_esm(
         opts.runtime.unwrap_or(RuntimeMode::Inline),
-        format,
         opts.shim_module.clone(),
     );
     let dts = opts.dts.unwrap_or(true);
@@ -263,14 +307,13 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         out,
         out_dir,
         crate_name,
-        profile,
+        mode,
         ecma_target,
         format,
         runtime,
         dts,
         source_map,
         boundary_checks,
-        debug_names: opts.debug_names,
         panic,
         panic_fmt,
         edition,
@@ -284,6 +327,8 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
 
 /// Build the exact `rustc` CLI arguments for compiling a standalone `.rs` file with Mires.
 pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) -> Vec<String> {
+    let profile = cfg.profile();
+    let is_release = cfg.mode.is_release();
     let mut args = vec![
         format!("+{}", toolchain.channel),
         format!("-Zcodegen-backend={}", toolchain.dylib_path.display()),
@@ -308,24 +353,16 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         format!("-Cpanic={}", cfg.panic.as_str()),
         format!(
             "-Coverflow-checks={}",
-            if cfg.profile.is_release() {
-                "off"
-            } else {
-                "on"
-            }
+            if is_release { "off" } else { "on" }
         ),
         format!(
             "-Cdebug-assertions={}",
-            if cfg.profile.is_release() {
-                "off"
-            } else {
-                "on"
-            }
+            if is_release { "off" } else { "on" }
         ),
         "-Cdebuginfo=0".to_owned(),
     ]);
 
-    if cfg.profile.is_release() {
+    if is_release {
         args.push("-Copt-level=3".to_owned());
     }
 
@@ -354,7 +391,7 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         "-Cllvm-args=js-producer={}",
         toolchain.dylib_sha256
     ));
-    args.push(format!("-Cllvm-args=js-profile={}", cfg.profile.as_str()));
+    args.push(format!("-Cllvm-args=js-profile={}", profile.as_str()));
     args.push(format!("-Cllvm-args={}", cfg.ecma_target.backend_arg()));
     args.push(format!("-Cllvm-args=js-modules={}", cfg.format.as_str()));
     args.push(format!(
@@ -374,11 +411,11 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         if cfg.boundary_checks { "on" } else { "off" }
     ));
 
-    if cfg.debug_names && cfg.profile.is_release() {
+    if cfg.mode.debug_names() {
         args.push("-Cllvm-args=js-minify=locals".to_owned());
     }
 
-    if let (OutputFormat::Esm, ResolvedRuntime::External { shim_module }) =
+    if let (OutputFormat::Esm, RuntimeDelivery::External { shim_module }) =
         (cfg.format, &cfg.runtime)
     {
         args.push(format!("-Cllvm-args=js-shim-module={shim_module}"));
@@ -445,10 +482,10 @@ mod tests {
         assert_eq!(cfg.out, PathBuf::from("hello-world.mjs"));
         assert_eq!(cfg.out_dir, PathBuf::from("."));
         assert_eq!(cfg.crate_name, "hello_world");
-        assert_eq!(cfg.profile, Profile::Dev);
+        assert_eq!(cfg.profile(), Profile::Dev);
         assert_eq!(cfg.ecma_target, EcmaTarget::Latest);
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
+        assert_eq!(cfg.runtime, RuntimeDelivery::Inline);
         assert!(cfg.dts);
         assert!(cfg.source_map);
         assert_eq!(cfg.panic, PanicMode::Abort);
@@ -465,14 +502,14 @@ mod tests {
         let ext_cfg = resolve_compile_config(&ext_opts).unwrap();
         assert_eq!(ext_cfg.out, PathBuf::from("01_counter.mjs"));
         assert_eq!(ext_cfg.crate_name, "_01_counter");
-        assert_eq!(ext_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(ext_cfg.profile(), Profile::ReleaseSpeed);
         assert_eq!(ext_cfg.ecma_target, EcmaTarget::Es2020);
         assert_eq!(ext_cfg.panic, PanicMode::Abort);
         assert_eq!(ext_cfg.panic_fmt, PanicFmt::Minimal);
         assert!(ext_cfg.dts);
         assert_eq!(
             ext_cfg.runtime,
-            ResolvedRuntime::External {
+            RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned()
             }
         );
@@ -485,7 +522,7 @@ mod tests {
             ..Default::default()
         };
         let override_cfg = resolve_compile_config(&override_opts).unwrap();
-        assert_eq!(override_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(override_cfg.profile(), Profile::ReleaseSpeed);
         assert_eq!(override_cfg.ecma_target, EcmaTarget::Es2018);
         assert_eq!(override_cfg.panic_fmt, PanicFmt::Full);
     }

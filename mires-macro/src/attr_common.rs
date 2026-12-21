@@ -2,16 +2,196 @@
 //! across `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `js_bindings!`, and
 //! `#[derive(ToJs, FromJs)]`.
 
+use std::collections::BTreeSet;
+
 use mires_marker_abi::export::{ExportFieldFlags, RenameRule};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
-    parse::{Parse, ParseStream},
+    parse::{Parse, ParseStream, Parser},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, GenericArgument, Generics, Ident, LitStr, Path, PathArguments, Token, Type,
-    TypePath, WhereClause, WherePredicate,
+    Attribute, GenericArgument, Generics, Ident, LitStr, MacroDelimiter, MetaList, Path,
+    PathArguments, Token, Type, TypePath, WhereClause, WherePredicate,
 };
+
+/// Returns `true` when `path` refers to a standard Rust `cfg` or `cfg_attr` attribute
+/// (`cfg`, `core::cfg`, `::core::cfg`, `std::cfg`, `::std::cfg`, and likewise for `cfg_attr`).
+fn is_std_cfg_path(path: &Path, name: &str) -> bool {
+    let mut segs = path.segments.iter();
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    if !matches!(first.arguments, PathArguments::None) {
+        return false;
+    }
+    match segs.next() {
+        None => path.leading_colon.is_none() && first.ident == name,
+        Some(second) => {
+            segs.next().is_none()
+                && matches!(second.arguments, PathArguments::None)
+                && matches!(first.ident.to_string().as_str(), "core" | "std")
+                && second.ident == name
+        }
+    }
+}
+
+/// Extracts conditional-compilation gate attributes (`#[cfg(..)]`, qualified `#[core::cfg(..)]` /
+/// `#[std::cfg(..)]`, and any `cfg(..)` / nested `cfg_attr(..)` clauses inside `#[cfg_attr(..)]`)
+/// from `attrs`.
+///
+/// Propagating only conditional-compilation gates onto sibling generated items (`mod` + `use`,
+/// inherent/trait `impl`s, builders, and `#[js_export]` wrappers) ensures disabled items vanish
+/// completely without copying non-gating `cfg_attr` attributes (such as `derive(..)` or
+/// `allow(..)`) onto items where they are invalid.
+pub(crate) fn extract_cfg_attrs<'a>(
+    attrs: impl IntoIterator<Item = &'a Attribute>,
+) -> Vec<TokenStream> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if is_std_cfg_path(attr.path(), "cfg") {
+            out.push(quote! { #attr });
+        } else if is_std_cfg_path(attr.path(), "cfg_attr") {
+            if let syn::Meta::List(list) = &attr.meta {
+                if let Some(filtered) = extract_cfg_attr_list(list.tokens.clone()) {
+                    let path = attr.path();
+                    out.push(quote! { #[#path(#filtered)] });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Canonical conjunctive predicate atom extracted from an item's `#[cfg(..)]` / `#[cfg_attr(..)]`
+/// gates.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum CfgAtom {
+    Pos(String),
+    Neg(String),
+    Opaque(String),
+}
+
+/// Extracts the canonical set of conjunctive `#[cfg]` atoms from `cfg_attrs` (already filtered by
+/// [`extract_cfg_attrs`]), flattening top-level `all(..)` and normalizing qualified `core::cfg` /
+/// `std::cfg` paths so equivalent gates compare equal and `all(A, B)` recognizes `A` as a subset.
+pub(crate) fn cfg_conjuncts(cfg_attrs: &[TokenStream]) -> BTreeSet<CfgAtom> {
+    let mut atoms = BTreeSet::new();
+    for ts in cfg_attrs {
+        let Ok(parsed) = Attribute::parse_outer.parse2(ts.clone()) else {
+            atoms.insert(CfgAtom::Opaque(ts.to_string()));
+            continue;
+        };
+        for attr in parsed {
+            if is_std_cfg_path(attr.path(), "cfg") {
+                if let syn::Meta::List(list) = &attr.meta {
+                    collect_cfg_predicate_atoms(list.tokens.clone(), &mut atoms);
+                    continue;
+                }
+            } else if is_std_cfg_path(attr.path(), "cfg_attr") {
+                if let syn::Meta::List(list) = &attr.meta {
+                    atoms.insert(CfgAtom::Opaque(format!("cfg_attr({})", list.tokens)));
+                    continue;
+                }
+            }
+            atoms.insert(CfgAtom::Opaque(quote!(#attr).to_string()));
+        }
+    }
+    atoms
+}
+
+/// Returns `true` when `a` and `b` contain a directly contradictory `P` / `not(P)` pair.
+pub(crate) fn cfg_sets_contradict(a: &BTreeSet<CfgAtom>, b: &BTreeSet<CfgAtom>) -> bool {
+    a.iter().any(|atom| match atom {
+        CfgAtom::Pos(p) => b.contains(&CfgAtom::Neg(p.clone())),
+        CfgAtom::Neg(p) => b.contains(&CfgAtom::Pos(p.clone())),
+        CfgAtom::Opaque(_) => false,
+    })
+}
+
+fn collect_cfg_predicate_atoms(tokens: TokenStream, out: &mut BTreeSet<CfgAtom>) {
+    if let Ok(list) = syn::parse2::<MetaList>(tokens.clone()) {
+        if matches!(list.delimiter, MacroDelimiter::Paren(_)) {
+            if list.path.is_ident("all") {
+                for part in split_top_level_commas(list.tokens) {
+                    if !part.is_empty() {
+                        collect_cfg_predicate_atoms(part, out);
+                    }
+                }
+                return;
+            }
+            if list.path.is_ident("not") {
+                if let Ok(inner) = syn::parse2::<MetaList>(list.tokens.clone()) {
+                    if matches!(inner.delimiter, MacroDelimiter::Paren(_))
+                        && inner.path.is_ident("not")
+                    {
+                        collect_cfg_predicate_atoms(inner.tokens, out);
+                        return;
+                    }
+                }
+                out.insert(CfgAtom::Neg(list.tokens.to_string()));
+                return;
+            }
+        }
+    }
+    let s = tokens.to_string();
+    if !s.is_empty() {
+        out.insert(CfgAtom::Pos(s));
+    }
+}
+
+fn split_top_level_commas(tokens: TokenStream) -> Vec<TokenStream> {
+    let mut parts = Vec::new();
+    let mut current = Vec::new();
+    for tree in tokens {
+        if matches!(&tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',') {
+            parts.push(current.drain(..).collect());
+        } else {
+            current.push(tree);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current.into_iter().collect());
+    }
+    parts
+}
+
+fn extract_cfg_meta_arg(arg: TokenStream) -> Option<TokenStream> {
+    let list = syn::parse2::<MetaList>(arg.clone()).ok()?;
+    if !matches!(list.delimiter, MacroDelimiter::Paren(_)) {
+        return None;
+    }
+    if is_std_cfg_path(&list.path, "cfg") {
+        return Some(arg);
+    }
+    if is_std_cfg_path(&list.path, "cfg_attr") {
+        let inner = extract_cfg_attr_list(list.tokens)?;
+        let path = &list.path;
+        return Some(quote! { #path(#inner) });
+    }
+    None
+}
+
+fn extract_cfg_attr_list(inner: TokenStream) -> Option<TokenStream> {
+    let mut parts = split_top_level_commas(inner).into_iter();
+    let predicate = parts.next()?;
+    if predicate.is_empty() {
+        return None;
+    }
+    let mut cfg_items = Vec::new();
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(cfg_item) = extract_cfg_meta_arg(part) {
+            cfg_items.push(cfg_item);
+        }
+    }
+    if cfg_items.is_empty() {
+        return None;
+    }
+    Some(quote! { #predicate, #(#cfg_items),* })
+}
 
 /// Resolves the hidden `__export` runtime support module path.
 pub(crate) fn rt_support_path(crate_path: Option<&Path>) -> TokenStream {
@@ -252,6 +432,97 @@ pub(crate) fn parse_ts_attr(
     Ok((lit.span(), lit.value()))
 }
 
+/// Parses `= "<TypeScript import clause>"` following a `ts_import` key.
+pub(crate) fn parse_ts_import_attr(
+    key_span: Span,
+    input: ParseStream<'_>,
+    attr_name: &str,
+) -> syn::Result<(Span, String)> {
+    let lit = parse_required_str(
+        key_span,
+        input,
+        &format!(
+            "`#[{attr_name}(ts_import = \"..\")]` requires a TypeScript import clause, \
+             e.g. `#[{attr_name}(ts = \"React.ReactElement\", ts_import = \"* as React from \\\"react\\\"\")]`"
+        ),
+    )?;
+    Ok((lit.span(), lit.value()))
+}
+
+/// Validates a `ts_import = ".."` clause (single `import type` tail containing ` from `).
+pub(crate) fn validate_ts_import(span: Span, raw: String, attr_name: &str) -> syn::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(syn::Error::new(
+            span,
+            format!("`#[{attr_name}(ts_import = \"..\")]` must not be empty"),
+        ));
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains(';') {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`#[{attr_name}(ts_import = \"..\")]` must be a single clause without newlines or `;`, \
+                 e.g. `ts_import = \"* as React from \\\"react\\\"\"`"
+            ),
+        ));
+    }
+    if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`#[{attr_name}(ts_import = \"..\")]` takes the clause after `import type`, \
+                 e.g. `ts_import = \"* as React from \\\"react\\\"\"`"
+            ),
+        ));
+    }
+    if !trimmed.contains(" from ") {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`#[{attr_name}(ts_import = \"..\")]` must contain ` from `, \
+                 e.g. `ts_import = \"* as React from \\\"react\\\"\"`"
+            ),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validated TypeScript type/import specification for `#[js_opaque]` and `js_bindings! { type }`.
+///
+/// Makes `ts_import` without an explicit non-empty `ts` type unrepresentable.
+#[derive(Default)]
+pub(crate) enum OpaqueTsSpec {
+    /// Distinct branded opaque TypeScript type (`__MIRES_TS_TYPE = ""`, no `ts_import`).
+    #[default]
+    Branded,
+    /// Explicit non-empty TypeScript type spelling with optional `import type` clause.
+    Explicit {
+        ts: String,
+        ts_import: Option<String>,
+    },
+}
+
+impl OpaqueTsSpec {
+    /// Combines validated `ts` and `ts_import` attribute values, rejecting `ts_import` unless a
+    /// non-empty explicit `ts` type was also provided.
+    pub(crate) fn from_raw(
+        ts: Option<String>,
+        ts_import: Option<(Span, String)>,
+        missing_ts_message: &str,
+    ) -> syn::Result<Self> {
+        let explicit_ts = ts.filter(|value| !value.is_empty());
+        match (explicit_ts, ts_import) {
+            (None, Some((span, _))) => Err(syn::Error::new(span, missing_ts_message)),
+            (None, None) => Ok(Self::Branded),
+            (Some(ts), ts_import) => Ok(Self::Explicit {
+                ts,
+                ts_import: ts_import.map(|(_, clause)| clause),
+            }),
+        }
+    }
+}
+
 /// How an attribute handles empty or whitespace-only `ts = ".."` values.
 #[derive(Clone, Copy)]
 pub(crate) enum TsEmptyPolicy {
@@ -291,7 +562,7 @@ pub(crate) fn validate_and_set_ts(
                     span,
                     format!(
                         "`ts` in `#[{attr_name}(ts = \"..\")]` must not be whitespace-only; \
-                         use `ts = \"\"` for a distinct branded opaque type"
+                         omit `ts` (or use `ts = \"\"`) for a distinct branded opaque type"
                     ),
                 ));
             }
@@ -443,6 +714,7 @@ pub(crate) fn emit_extends_impls(
     extends: &[TypePath],
     macro_name: &str,
     style: ExtendsFromStyle,
+    cfg_attrs: &[TokenStream],
 ) -> syn::Result<Vec<TokenStream>> {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let self_rendered = quote!(#ident #ty_generics).to_string();
@@ -475,6 +747,7 @@ pub(crate) fn emit_extends_impls(
             quote! { #base::from_value_unchecked(value.as_value()) }
         };
         impls.push(quote! {
+            #(#cfg_attrs)*
             impl #impl_generics ::core::convert::From<#ident #ty_generics> for #base #where_clause {
                 #inline_attr
                 fn from(value: #ident #ty_generics) -> Self {
@@ -494,14 +767,144 @@ pub(crate) fn emit_schema_const(
     const_name: &str,
     reason: &str,
     encoded_schema: &str,
+    cfg_attrs: &[TokenStream],
+) -> TokenStream {
+    emit_schema_const_expr(
+        ident,
+        generics,
+        const_name,
+        reason,
+        quote! { #encoded_schema },
+        cfg_attrs,
+    )
+}
+
+/// Emits a hidden inherent `pub const <const_name>: &'static str = <value_expr>;` on `ident`.
+pub(crate) fn emit_schema_const_expr(
+    ident: &Ident,
+    generics: &Generics,
+    const_name: &str,
+    reason: &str,
+    value_expr: TokenStream,
+    cfg_attrs: &[TokenStream],
 ) -> TokenStream {
     let const_ident = Ident::new(const_name, Span::call_site());
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
+        #(#cfg_attrs)*
         #[doc(hidden)]
         #[allow(dead_code, reason = #reason)]
         impl #impl_generics #ident #ty_generics #where_clause {
-            pub const #const_ident: &'static str = #encoded_schema;
+            pub const #const_ident: &'static str = #value_expr;
+        }
+    }
+}
+
+/// Builds a `const`-evaluable `&'static str` expression joining `entries` (each gated by its own
+/// `#[cfg]` attributes) with `sep`, wrapped in `prefix`..`suffix` when non-empty, or `empty_str`
+/// when all entries are disabled by `#[cfg]`.
+///
+/// When no entry carries `#[cfg]` attributes, returns a plain string literal.
+pub(crate) fn const_join_cfg_str_expr(
+    empty_str: &str,
+    prefix: &str,
+    sep: &str,
+    suffix: &str,
+    entries: &[(Vec<TokenStream>, String)],
+) -> TokenStream {
+    let has_cfg = entries.iter().any(|(cfgs, _)| !cfgs.is_empty());
+    if !has_cfg {
+        if entries.is_empty() {
+            return quote! { #empty_str };
+        }
+        let mut out = String::from(prefix);
+        for (idx, (_, text)) in entries.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(sep);
+            }
+            out.push_str(text);
+        }
+        out.push_str(suffix);
+        return quote! { #out };
+    }
+    let items: Vec<TokenStream> = entries
+        .iter()
+        .map(|(cfgs, text)| quote! { #(#cfgs)* #text })
+        .collect();
+    quote! {
+        {
+            const __MIRES_ITEMS: &[&str] = &[#(#items,)*];
+            const __MIRES_EMPTY: &[u8] = #empty_str.as_bytes();
+            const __MIRES_PREFIX: &[u8] = #prefix.as_bytes();
+            const __MIRES_SEP: &[u8] = #sep.as_bytes();
+            const __MIRES_SUFFIX: &[u8] = #suffix.as_bytes();
+            const __MIRES_LEN: usize = if __MIRES_ITEMS.is_empty() {
+                __MIRES_EMPTY.len()
+            } else {
+                let mut len = __MIRES_PREFIX.len() + __MIRES_SUFFIX.len();
+                let mut i = 0usize;
+                while i < __MIRES_ITEMS.len() {
+                    if i > 0 {
+                        len += __MIRES_SEP.len();
+                    }
+                    len += __MIRES_ITEMS[i].len();
+                    i += 1;
+                }
+                len
+            };
+            const __MIRES_BUF: [u8; __MIRES_LEN] = {
+                #[allow(
+                    unused_mut,
+                    unused_assignments,
+                    reason = "const string joiner supports empty cfg-filtered item lists"
+                )]
+                let mut buf = [0u8; __MIRES_LEN];
+                if __MIRES_ITEMS.is_empty() {
+                    let mut j = 0usize;
+                    while j < __MIRES_EMPTY.len() {
+                        buf[j] = __MIRES_EMPTY[j];
+                        j += 1;
+                    }
+                } else {
+                    let mut pos = 0usize;
+                    let mut j = 0usize;
+                    while j < __MIRES_PREFIX.len() {
+                        buf[pos] = __MIRES_PREFIX[j];
+                        pos += 1;
+                        j += 1;
+                    }
+                    let mut i = 0usize;
+                    while i < __MIRES_ITEMS.len() {
+                        if i > 0 {
+                            let mut k = 0usize;
+                            while k < __MIRES_SEP.len() {
+                                buf[pos] = __MIRES_SEP[k];
+                                pos += 1;
+                                k += 1;
+                            }
+                        }
+                        let bytes = __MIRES_ITEMS[i].as_bytes();
+                        let mut k = 0usize;
+                        while k < bytes.len() {
+                            buf[pos] = bytes[k];
+                            pos += 1;
+                            k += 1;
+                        }
+                        i += 1;
+                    }
+                    let mut k = 0usize;
+                    while k < __MIRES_SUFFIX.len() {
+                        buf[pos] = __MIRES_SUFFIX[k];
+                        pos += 1;
+                        k += 1;
+                    }
+                }
+                buf
+            };
+            match ::core::str::from_utf8(&__MIRES_BUF) {
+                ::core::result::Result::Ok(s) => s,
+                ::core::result::Result::Err(_) => "",
+            }
         }
     }
 }
@@ -1094,4 +1497,76 @@ fn parse_all_js_attrs<T: Default>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_cfg_attrs_handles_cfg_mixed_cfg_attr_and_nesting() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            #[doc = "kept only on struct"]
+            #[cfg(feature = "a")]
+            #[cfg_attr(feature = "b", allow(dead_code))]
+            #[cfg_attr(feature = "c", derive(Debug), cfg(feature = "d"), doc = "ignored")]
+            #[cfg_attr(feature = "e", cfg_attr(feature = "f", cfg(feature = "g"), allow(unused)))]
+            #[cfg(not(target_arch = "wasm32"))]
+            pub struct S;
+        };
+        let rendered: Vec<String> = extract_cfg_attrs(&item.attrs)
+            .into_iter()
+            .map(|ts| ts.to_string())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                r#"# [cfg (feature = "a")]"#,
+                r#"# [cfg_attr (feature = "c" , cfg (feature = "d"))]"#,
+                r#"# [cfg_attr (feature = "e" , cfg_attr (feature = "f" , cfg (feature = "g")))]"#,
+                r#"# [cfg (not (target_arch = "wasm32"))]"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_cfg_attrs_supports_qualified_core_and_std_paths_and_flattens_conjuncts() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            #[core::cfg(feature = "a")]
+            #[::core::cfg(all(feature = "b", not(not(feature = "c"))))]
+            #[std::cfg_attr(feature = "d", ::std::cfg(feature = "e"), allow(dead_code))]
+            #[unknown::cfg(feature = "ignored")]
+            #[unknown::cfg_attr(feature = "x", cfg(feature = "y"))]
+            pub struct Q;
+        };
+        let extracted = extract_cfg_attrs(&item.attrs);
+        let rendered: Vec<String> = extracted.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                r#"# [core :: cfg (feature = "a")]"#,
+                r#"# [:: core :: cfg (all (feature = "b" , not (not (feature = "c"))))]"#,
+                r#"# [std :: cfg_attr (feature = "d" , :: std :: cfg (feature = "e"))]"#,
+            ]
+        );
+
+        let a_plain: syn::ItemStruct = syn::parse_quote! {
+            #[cfg(feature = "a")]
+            #[cfg(feature = "b")]
+            pub struct A;
+        };
+        let a_all: syn::ItemStruct = syn::parse_quote! {
+            #[core::cfg(all(feature = "b", feature = "a"))]
+            pub struct B;
+        };
+        let a_not: syn::ItemStruct = syn::parse_quote! {
+            #[cfg(not(feature = "a"))]
+            pub struct C;
+        };
+        let ca = cfg_conjuncts(&extract_cfg_attrs(&a_plain.attrs));
+        let cb = cfg_conjuncts(&extract_cfg_attrs(&a_all.attrs));
+        let cc = cfg_conjuncts(&extract_cfg_attrs(&a_not.attrs));
+        assert_eq!(ca, cb);
+        assert!(cfg_sets_contradict(&ca, &cc));
+    }
 }

@@ -14,7 +14,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use attrs::RawExportAttr;
+use attrs::{parse_fn_export_spec, EnumExportSpec, ImplExportSpec, StructExportSpec};
 use class::expand_export_impl;
 pub(crate) use func::decode_export_input;
 use func::expand_export_fn;
@@ -22,16 +22,24 @@ use schema::{expand_export_enum, expand_export_struct};
 
 /// Entry point for `#[js_export]` supporting `fn`, `async fn`, `struct`, `enum`, and inherent `impl`.
 pub(crate) fn expand_export(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
-    let raw_args: RawExportAttr = syn::parse2(attr)?;
     let parsed: Item = syn::parse2(item)?;
     match parsed {
         Item::Fn(function) => {
-            let spec = raw_args.into_fn_spec(function.sig.asyncness.is_some())?;
+            let spec = parse_fn_export_spec(attr, function.sig.asyncness.is_some())?;
             expand_export_fn(spec, function)
         }
-        Item::Struct(item_struct) => expand_export_struct(raw_args.into_struct_spec()?, item_struct),
-        Item::Enum(item_enum) => expand_export_enum(raw_args.into_enum_spec()?, item_enum),
-        Item::Impl(item_impl) => expand_export_impl(raw_args.into_impl_spec()?, item_impl),
+        Item::Struct(item_struct) => {
+            let spec: StructExportSpec = syn::parse2(attr)?;
+            expand_export_struct(spec, item_struct)
+        }
+        Item::Enum(item_enum) => {
+            let spec: EnumExportSpec = syn::parse2(attr)?;
+            expand_export_enum(spec, item_enum)
+        }
+        Item::Impl(item_impl) => {
+            let spec: ImplExportSpec = syn::parse2(attr)?;
+            expand_export_impl(spec, item_impl)
+        }
         other => Err(syn::Error::new(
             other.span(),
             "`#[js_export]` can only be applied to functions, structs, enums, or inherent `impl` blocks",

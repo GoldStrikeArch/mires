@@ -22,11 +22,6 @@
 //!
 //! The plan is deterministic: every map is a `BTreeMap`, every walk is in block and op order.
 
-#![allow(
-    dead_code,
-    reason = "planner exposes query methods consumed by tests and downstream lowering"
-)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires_jsast::evaluation::OperandEvaluation;
@@ -417,11 +412,6 @@ impl PredList {
     fn is_empty(&self) -> bool {
         matches!(self, Self::Zero)
     }
-
-    #[inline]
-    fn iter(&self) -> std::slice::Iter<'_, RBlockId> {
-        self.as_slice().iter()
-    }
 }
 
 /// Inline small-set storage for non-inline values read by a pending edge copy.
@@ -583,41 +573,22 @@ pub fn plan_with_utf16_str(
     opts: &Opts,
     utf16_str_enabled: bool,
 ) -> Plan {
-    let mut planner = Planner::new(func, origins, table, interns, opts, utf16_str_enabled);
-    // Materialize operands before the protected operation. Fusion must not move
-    // an earlier effect or property read inside a different exception boundary.
-    if !planner.has_invoke {
-        let rpo = compute_rpo(func);
-        planner.decide_inline(&rpo);
-        if planner.has_edge_args && planner.has_potential_slice_param() {
-            let doms = Dominators::of(func);
-            planner.physicalize_slices(&doms);
-        }
-    } else {
-        planner.inline_adjacent_place_views();
-        if opts.is_optimized() {
-            let rpo = compute_rpo(func);
-            planner.decide_inline(&rpo);
-        }
+    let scan = FuncScan::scan(func);
+    let slice_policy = SliceCarrierPolicy::from_utf16_str(utf16_str_enabled);
+    let inline = Inliner::run(&scan, table, interns, opts, slice_policy);
+    let mut namer = NameAllocator::new(&scan, origins, table, interns, inline);
+    namer.assign_value_and_cell_names();
+    if scan.features.has_edge_args() {
+        namer.sequence_edge_copies();
     }
-    if planner.has_host_call {
-        planner.pin_host_environments();
-    }
-    if !func.cells.is_empty() && planner.has_cell_alloc {
-        planner.plan.fresh_allocs = fresh_cell_allocs(func, table);
-    }
-    planner.name();
-    if planner.has_edge_args {
-        planner.copies();
-    }
-    planner.name_invokes();
-    if planner.has_switch {
-        planner.scrutinees();
+    namer.name_invokes();
+    if scan.features.has_switch() {
+        namer.analyze_scrutinees();
     }
     if opts.is_optimized() && table.err_box_ctor().is_some() {
-        planner.detect_reuse_err();
+        namer.detect_reuse_err();
     }
-    planner.finish()
+    namer.finish()
 }
 
 /// Fast O(1) lookup from `OriginId` to the first MIR local index sharing that origin.
@@ -690,73 +661,75 @@ fn prefixed_local_suffixed(local: usize, suffix: u32) -> String {
     s
 }
 
-struct Planner<'a> {
+// ---------------------------------------------------------------------------------------------
+// Phase 1: FuncScan — single linear scan over `func` producing immutable CFG/def-use indices
+// ---------------------------------------------------------------------------------------------
+
+/// Compact bitmask of function-level features discovered during [`FuncScan::scan`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct FuncFeatures(u8);
+
+impl FuncFeatures {
+    const INVOKE: u8 = 1 << 0;
+    const HOST_CALL: u8 = 1 << 1;
+    const EXTERN_HOST: u8 = 1 << 2;
+    const EDGE_ARGS: u8 = 1 << 3;
+    const SWITCH: u8 = 1 << 4;
+    const CELL_ALLOC: u8 = 1 << 5;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has_invoke(self) -> bool {
+        (self.0 & Self::INVOKE) != 0
+    }
+
+    #[inline]
+    const fn has_host_call(self) -> bool {
+        (self.0 & Self::HOST_CALL) != 0
+    }
+
+    #[inline]
+    const fn has_extern_host(self) -> bool {
+        (self.0 & Self::EXTERN_HOST) != 0
+    }
+
+    #[inline]
+    const fn has_edge_args(self) -> bool {
+        (self.0 & Self::EDGE_ARGS) != 0
+    }
+
+    #[inline]
+    const fn has_switch(self) -> bool {
+        (self.0 & Self::SWITCH) != 0
+    }
+
+    #[inline]
+    const fn has_cell_alloc(self) -> bool {
+        (self.0 & Self::CELL_ALLOC) != 0
+    }
+}
+
+/// Phase 1 output: immutable def/use/predecessor tables and feature flags collected in one linear
+/// scan of `func`.
+struct FuncScan<'a> {
     func: &'a Func,
-    origins: Option<&'a OriginTable>,
-    table: &'a TypeTable,
-    interns: &'a Interns,
-    opts: &'a Opts,
-    utf16_str_enabled: bool,
-    /// Cached feature flags collected during the single initial scan.
-    has_invoke: bool,
-    has_host_call: bool,
-    has_extern_host: bool,
-    has_edge_args: bool,
-    has_switch: bool,
-    has_cell_alloc: bool,
+    features: FuncFeatures,
     /// `(result, base)` pairs for `OpKind::Discriminant(base)` ops with a result.
     discriminants: Vec<(ValueId, ValueId)>,
     defs: Vec<Option<Def>>,
     uses: Vec<ValueUses>,
-    /// The predecessors of each block, in block order.
+    /// Unique predecessors of each block, in block order.
     preds: Vec<PredList>,
-    /// The effective purity of each op result (own class joined with its inline operands').
-    purity: Vec<Option<Purity>>,
-    /// O(1) mirror of `plan.inline` indexed by `ValueId` (materialized into `plan.inline` once in
-    /// `finish`).
-    inline_bits: Vec<bool>,
-    /// Reusable stamp-indexed memo table for undecided `bound`/`value_bound` queries (allocated
-    /// lazily on first non-adjacent commutativity check).
-    bound_stamp: Vec<u32>,
-    bound_val: Vec<Purity>,
-    bound_epoch: u32,
-    /// Memoized multi-mention check for `OpKind::Copy` cloning by result `TypeId`.
-    copy_multi_mention: HashMap<TypeId, bool>,
-    plan: Plan,
-    /// Lookup-only set of names taken so far (excluding the virtual `_0.._L` range and
-    /// `CALLER_LOCATION_NAME`).
-    taken: HashSet<String>,
-    /// Next `$n` suffix to try per colliding base name in [`Self::unique`].
-    next_suffix: HashMap<String, u32>,
-    /// Whether every interned string counts as taken too (set by [`Planner::name_invokes`]).
-    reserve_interns: bool,
-    /// Whether any `plan.globals` entry starts with `_[0-9]` or `$`.
-    globals_have_underscore_digit: bool,
-    globals_have_dollar: bool,
-    /// Virtual reservation for `_0.._L` MIR local spellings: `0` means bare `_index` is still
-    /// available; `k >= 1` means the next suffix `_index$k` to assign (used directly without
-    /// touching `taken` whenever `!globals_have_underscore_digit && !reserve_interns`).
-    reserved_local_next: Vec<u32>,
-    /// Fast `OriginId -> first MIR local index` table built once in [`Planner::name`].
-    origin_to_local: OriginLocalLookup,
 }
 
-impl<'a> Planner<'a> {
-    fn new(
-        func: &'a Func,
-        origins: Option<&'a OriginTable>,
-        table: &'a TypeTable,
-        interns: &'a Interns,
-        opts: &'a Opts,
-        utf16_str_enabled: bool,
-    ) -> Self {
+impl<'a> FuncScan<'a> {
+    fn scan(func: &'a Func) -> Self {
         let n = func.values.len();
-        let mut has_invoke = false;
-        let mut has_host_call = false;
-        let mut has_extern_host = false;
-        let mut has_edge_args = false;
-        let mut has_switch = false;
-        let mut has_cell_alloc = false;
+        let mut features = FuncFeatures::default();
         let mut discriminants = Vec::new();
         let mut defs: Vec<Option<Def>> = vec![None; n];
         let mut uses: Vec<ValueUses> = vec![ValueUses::Zero; n];
@@ -802,19 +775,19 @@ impl<'a> Planner<'a> {
                                 semantic: CallSemantic::Host(payload),
                                 ..
                             } => {
-                                has_host_call = true;
+                                features.set(FuncFeatures::HOST_CALL);
                                 if matches!(payload, HostPayload::Extern(_)) {
-                                    has_extern_host = true;
+                                    features.set(FuncFeatures::EXTERN_HOST);
                                 }
                             }
                             OpKind::Host {
                                 payload: HostPayload::Extern(_),
                                 ..
                             } => {
-                                has_extern_host = true;
+                                features.set(FuncFeatures::EXTERN_HOST);
                             }
                             OpKind::CellAlloc(_) => {
-                                has_cell_alloc = true;
+                                features.set(FuncFeatures::CELL_ALLOC);
                             }
                             OpKind::Discriminant(base) => {
                                 if let Some(result) = op.result {
@@ -831,164 +804,278 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            let terminator = Use {
-                block: block_id,
-                site: UseSite::Terminator,
-            };
-            match &block.term {
-                RTerm::Goto(target) => {
-                    if let Some(list) = preds.get_mut(target.block.0 as usize) {
-                        list.push_unique(block_id);
-                    }
-                    if !target.args.is_empty() {
-                        has_edge_args = true;
-                        let edge_use = Use {
-                            block: block_id,
-                            site: UseSite::EdgeCopy(target.block),
-                        };
-                        for v in &target.args {
-                            if let Some(slot) = uses.get_mut(v.0 as usize) {
-                                slot.push(edge_use);
-                            }
-                        }
-                    }
-                }
-                RTerm::Switch {
-                    scrut,
-                    cases,
-                    default,
-                    ..
-                } => {
-                    has_switch = true;
-                    if let Some(slot) = uses.get_mut(scrut.0 as usize) {
-                        slot.push(terminator);
-                    }
-                    let mut any_args = !default.args.is_empty();
-                    for case in cases {
-                        if let Some(list) = preds.get_mut(case.target.block.0 as usize) {
-                            list.push_unique(block_id);
-                        }
-                        if !case.target.args.is_empty() {
-                            any_args = true;
-                        }
-                    }
-                    if let Some(list) = preds.get_mut(default.block.0 as usize) {
-                        list.push_unique(block_id);
-                    }
-                    if any_args {
-                        has_edge_args = true;
-                        // Deduplicate only edges with identical `(target, args)`: parallel edges
-                        // to the same target with different arguments need distinct copy runs and
-                        // must each record their argument uses.
-                        let mut seen_small: Vec<(RBlockId, &[ValueId])> = Vec::new();
-                        let mut seen_large: Option<HashSet<(RBlockId, &[ValueId])>> = None;
-                        for (target, args) in cases
-                            .iter()
-                            .map(|case| (case.target.block, case.target.args.as_slice()))
-                            .chain(std::iter::once((default.block, default.args.as_slice())))
-                        {
-                            if args.is_empty() {
-                                continue;
-                            }
-                            let key = (target, args);
-                            let is_new = if let Some(ref mut set) = seen_large {
-                                set.insert(key)
-                            } else if seen_small.contains(&key) {
-                                false
-                            } else if seen_small.len() >= 16 {
-                                let mut set: HashSet<(RBlockId, &[ValueId])> =
-                                    seen_small.drain(..).collect();
-                                let inserted = set.insert(key);
-                                seen_large = Some(set);
-                                inserted
-                            } else {
-                                seen_small.push(key);
-                                true
-                            };
-                            if !is_new {
-                                continue;
-                            }
-                            let edge_use = Use {
-                                block: block_id,
-                                site: UseSite::EdgeCopy(target),
-                            };
-                            for v in args {
-                                if let Some(slot) = uses.get_mut(v.0 as usize) {
-                                    slot.push(edge_use);
-                                }
-                            }
-                        }
-                    }
-                }
-                RTerm::Invoke { normal, unwind, .. } => {
-                    has_invoke = true;
-                    for edge in [normal, unwind] {
-                        if let Some(list) = preds.get_mut(edge.block.0 as usize) {
-                            list.push_unique(block_id);
-                        }
-                        if !edge.args.is_empty() {
-                            has_edge_args = true;
-                            let edge_use = Use {
-                                block: block_id,
-                                site: UseSite::EdgeCopy(edge.block),
-                            };
-                            for v in &edge.args {
-                                if let Some(slot) = uses.get_mut(v.0 as usize) {
-                                    slot.push(edge_use);
-                                }
-                            }
-                        }
-                    }
-                }
-                RTerm::Return(v) | RTerm::Throw(v) => {
-                    if let Some(v) = v {
-                        if let Some(slot) = uses.get_mut(v.0 as usize) {
-                            slot.push(terminator);
-                        }
-                    }
-                }
-                RTerm::Unreachable => {}
-            }
+            scan_block_term(block_id, &block.term, &mut features, &mut uses, &mut preds);
         }
 
-        Planner {
+        Self {
             func,
-            origins,
-            table,
-            interns,
-            opts,
-            utf16_str_enabled,
-            has_invoke,
-            has_host_call,
-            has_extern_host,
-            has_edge_args,
-            has_switch,
-            has_cell_alloc,
+            features,
             discriminants,
             defs,
             uses,
             preds,
+        }
+    }
+}
+
+fn scan_block_term(
+    block_id: RBlockId,
+    term: &RTerm,
+    features: &mut FuncFeatures,
+    uses: &mut [ValueUses],
+    preds: &mut [PredList],
+) {
+    let terminator = Use {
+        block: block_id,
+        site: UseSite::Terminator,
+    };
+    match term {
+        RTerm::Goto(target) => {
+            if let Some(list) = preds.get_mut(target.block.0 as usize) {
+                list.push_unique(block_id);
+            }
+            if !target.args.is_empty() {
+                features.set(FuncFeatures::EDGE_ARGS);
+                let edge_use = Use {
+                    block: block_id,
+                    site: UseSite::EdgeCopy(target.block),
+                };
+                for v in &target.args {
+                    if let Some(slot) = uses.get_mut(v.0 as usize) {
+                        slot.push(edge_use);
+                    }
+                }
+            }
+        }
+        RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } => {
+            features.set(FuncFeatures::SWITCH);
+            if let Some(slot) = uses.get_mut(scrut.0 as usize) {
+                slot.push(terminator);
+            }
+            let mut any_args = !default.args.is_empty();
+            for case in cases {
+                if let Some(list) = preds.get_mut(case.target.block.0 as usize) {
+                    list.push_unique(block_id);
+                }
+                if !case.target.args.is_empty() {
+                    any_args = true;
+                }
+            }
+            if let Some(list) = preds.get_mut(default.block.0 as usize) {
+                list.push_unique(block_id);
+            }
+            if any_args {
+                features.set(FuncFeatures::EDGE_ARGS);
+                // Deduplicate only edges with identical `(target, args)`: parallel edges
+                // to the same target with different arguments need distinct copy runs and
+                // must each record their argument uses.
+                let mut seen_small: Vec<(RBlockId, &[ValueId])> = Vec::new();
+                let mut seen_large: Option<HashSet<(RBlockId, &[ValueId])>> = None;
+                for (target, args) in cases
+                    .iter()
+                    .map(|case| (case.target.block, case.target.args.as_slice()))
+                    .chain(std::iter::once((default.block, default.args.as_slice())))
+                {
+                    if args.is_empty() {
+                        continue;
+                    }
+                    let key = (target, args);
+                    let is_new = if let Some(ref mut set) = seen_large {
+                        set.insert(key)
+                    } else if seen_small.contains(&key) {
+                        false
+                    } else if seen_small.len() >= 16 {
+                        let mut set: HashSet<(RBlockId, &[ValueId])> =
+                            seen_small.drain(..).collect();
+                        let inserted = set.insert(key);
+                        seen_large = Some(set);
+                        inserted
+                    } else {
+                        seen_small.push(key);
+                        true
+                    };
+                    if !is_new {
+                        continue;
+                    }
+                    let edge_use = Use {
+                        block: block_id,
+                        site: UseSite::EdgeCopy(target),
+                    };
+                    for v in args {
+                        if let Some(slot) = uses.get_mut(v.0 as usize) {
+                            slot.push(edge_use);
+                        }
+                    }
+                }
+            }
+        }
+        RTerm::Invoke { normal, unwind, .. } => {
+            features.set(FuncFeatures::INVOKE);
+            for edge in [normal, unwind] {
+                if let Some(list) = preds.get_mut(edge.block.0 as usize) {
+                    list.push_unique(block_id);
+                }
+                if !edge.args.is_empty() {
+                    features.set(FuncFeatures::EDGE_ARGS);
+                    let edge_use = Use {
+                        block: block_id,
+                        site: UseSite::EdgeCopy(edge.block),
+                    };
+                    for v in &edge.args {
+                        if let Some(slot) = uses.get_mut(v.0 as usize) {
+                            slot.push(edge_use);
+                        }
+                    }
+                }
+            }
+        }
+        RTerm::Return(v) | RTerm::Throw(v) => {
+            if let Some(v) = v {
+                if let Some(slot) = uses.get_mut(v.0 as usize) {
+                    slot.push(terminator);
+                }
+            }
+        }
+        RTerm::Unreachable => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 2: Inliner -> InlineResult — fusion, physical slices, host pinning, fresh cell allocs
+// ---------------------------------------------------------------------------------------------
+
+/// Whether whole-program `Utf16StrPlan` keeps `&[u16]` / `Box<[u16]>` / `Rc<[u16]>` as bare JS
+/// strings instead of splitting them into 3-lane physical slices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SliceCarrierPolicy {
+    Standard,
+    Utf16StrBare,
+}
+
+impl SliceCarrierPolicy {
+    const fn from_utf16_str(enabled: bool) -> Self {
+        if enabled {
+            Self::Utf16StrBare
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// Reusable stamp-indexed memo table for undecided `bound`/`value_bound` commutativity queries
+/// (allocated lazily on first non-adjacent commutativity check).
+#[derive(Default)]
+struct BoundMemo {
+    stamp: Vec<u32>,
+    val: Vec<Purity>,
+    epoch: u32,
+}
+
+impl BoundMemo {
+    fn next_epoch(&mut self, n_vals: usize) -> u32 {
+        if self.stamp.is_empty() {
+            self.stamp.resize(n_vals, 0);
+            self.val.resize(n_vals, Purity::Const);
+        } else if self.epoch >= u32::MAX - 2 {
+            self.stamp.fill(0);
+            self.epoch = 0;
+        }
+        let epoch = self.epoch;
+        self.epoch += 2;
+        epoch
+    }
+}
+
+/// Phase 2 output consumed by Phase 3 ([`NameAllocator`]).
+///
+/// All Phase 2 scratch tables (`purity`, `bound_memo`, `copy_multi_mention`) are dropped before
+/// naming begins.
+struct InlineResult {
+    inline_bits: Vec<bool>,
+    physical_slices: BTreeSet<ValueId>,
+    physical_slots: BTreeSet<ValueId>,
+    fresh_allocs: BTreeSet<(RBlockId, u32)>,
+}
+
+/// Phase 2 working state: expression fusion, physical slice selection, and host-env pinning.
+struct Inliner<'a> {
+    scan: &'a FuncScan<'a>,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    slice_policy: SliceCarrierPolicy,
+    /// The effective purity of each op result (own class joined with its inline operands').
+    purity: Vec<Option<Purity>>,
+    /// O(1) mirror of `Plan::inline` indexed by `ValueId`.
+    inline_bits: Vec<bool>,
+    bound_memo: BoundMemo,
+    /// Memoized multi-mention check for `OpKind::Copy` cloning by result `TypeId`.
+    copy_multi_mention: HashMap<TypeId, bool>,
+    physical_slices: BTreeSet<ValueId>,
+    physical_slots: BTreeSet<ValueId>,
+}
+
+impl<'a> Inliner<'a> {
+    fn run(
+        scan: &'a FuncScan<'a>,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        opts: &Opts,
+        slice_policy: SliceCarrierPolicy,
+    ) -> InlineResult {
+        let n = scan.func.values.len();
+        let mut inliner = Self {
+            scan,
+            table,
+            interns,
+            slice_policy,
             purity: vec![None; n],
             inline_bits: vec![false; n],
-            bound_stamp: Vec::new(),
-            bound_val: Vec::new(),
-            bound_epoch: 0,
+            bound_memo: BoundMemo::default(),
             copy_multi_mention: HashMap::new(),
-            plan: Plan::default(),
-            taken: HashSet::new(),
-            next_suffix: HashMap::new(),
-            reserve_interns: false,
-            globals_have_underscore_digit: false,
-            globals_have_dollar: false,
-            reserved_local_next: Vec::new(),
-            origin_to_local: OriginLocalLookup::Linear,
+            physical_slices: BTreeSet::new(),
+            physical_slots: BTreeSet::new(),
+        };
+        // Materialize operands before the protected operation. Fusion must not move
+        // an earlier effect or property read inside a different exception boundary.
+        if !scan.features.has_invoke() {
+            let rpo = compute_rpo(scan.func);
+            inliner.decide_inline(&rpo);
+            if scan.features.has_edge_args() && inliner.has_potential_slice_param() {
+                let doms = Dominators::of(scan.func);
+                inliner.physicalize_slices(&doms);
+            }
+        } else {
+            inliner.inline_adjacent_place_views();
+            if opts.is_optimized() {
+                let rpo = compute_rpo(scan.func);
+                inliner.decide_inline(&rpo);
+            }
+        }
+        if scan.features.has_host_call() {
+            inliner.pin_host_environments();
+        }
+        let fresh_allocs = if !scan.func.cells.is_empty() && scan.features.has_cell_alloc() {
+            fresh_cell_allocs(scan.func, table)
+        } else {
+            BTreeSet::new()
+        };
+        InlineResult {
+            inline_bits: inliner.inline_bits,
+            physical_slices: inliner.physical_slices,
+            physical_slots: inliner.physical_slots,
+            fresh_allocs,
         }
     }
 
     #[inline]
     fn is_slice_value(&self, v: ValueId) -> bool {
-        self.func.ty(v).is_some_and(|ty| {
-            if self.utf16_str_enabled
+        self.scan.func.ty(v).is_some_and(|ty| {
+            if self.slice_policy == SliceCarrierPolicy::Utf16StrBare
                 && (crate::analysis::utf16_str::is_utf16_str_slice_carrier(self.table, ty)
                     || crate::analysis::utf16_str::is_u16_mut_slice_ref(self.table, ty)
                     || crate::analysis::utf16_str::is_u16_slice_ty(self.table, ty))
@@ -1005,13 +1092,14 @@ impl<'a> Planner<'a> {
 
     #[inline]
     fn is_physical_slice_candidate(&self, v: ValueId) -> bool {
-        self.is_slice_value(v) && !matches!(self.defs[v.0 as usize], Some(Def::Param(RBlockId(0))))
+        self.is_slice_value(v)
+            && !matches!(self.scan.defs[v.0 as usize], Some(Def::Param(RBlockId(0))))
     }
 
     /// Cheap pre-check before computing [`Dominators::of`] for [`Self::physicalize_slices`].
     fn has_potential_slice_param(&self) -> bool {
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
-            if block.params.is_empty() || self.preds[block_id.0 as usize].is_empty() {
+        for (block_id, block) in self.scan.func.blocks.iter_enumerated() {
+            if block.params.is_empty() || self.scan.preds[block_id.0 as usize].is_empty() {
                 continue;
             }
             if block.params.iter().any(|&param| self.is_slice_value(param)) {
@@ -1030,8 +1118,9 @@ impl<'a> Planner<'a> {
     /// block edges, so a record is rebuilt at a real boundary, never by accident in the middle of
     /// a physical chain.
     fn physicalize_slices(&mut self, doms: &Dominators) {
-        let n_vals = self.func.values.len();
-        let n_blocks = self.func.blocks.len();
+        let func = self.scan.func;
+        let n_vals = func.values.len();
+        let n_blocks = func.blocks.len();
         // Only loop-carried slices are selected. Scalarizing every short-lived local slice is
         // allocation-neutral and usually byte-negative; a back edge is where the same record
         // would otherwise be rebuilt once per iteration.
@@ -1040,8 +1129,8 @@ impl<'a> Planner<'a> {
         let mut work = Vec::new();
         let mut headers = Vec::new();
         let mut loop_block_bits = vec![false; n_blocks];
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
-            if block.params.is_empty() || self.preds[block_id.0 as usize].is_empty() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if block.params.is_empty() || self.scan.preds[block_id.0 as usize].is_empty() {
                 continue;
             }
             for (position, &param) in block.params.iter().enumerate() {
@@ -1049,11 +1138,11 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let mut carried = false;
-                for &pred_id in self.preds[block_id.0 as usize].as_slice() {
+                for &pred_id in self.scan.preds[block_id.0 as usize].as_slice() {
                     if !doms.dominates(block_id, pred_id) {
                         continue;
                     }
-                    self.func.blocks[pred_id].term.for_each_target(|target| {
+                    func.blocks[pred_id].term.for_each_target(|target| {
                         if target.block == block_id
                             && target.args.get(position).is_some_and(|arg| *arg != param)
                         {
@@ -1081,7 +1170,7 @@ impl<'a> Planner<'a> {
         }
         let mut loop_work = Vec::new();
         for &header in &headers {
-            for &pred in self.preds[header.0 as usize].as_slice() {
+            for &pred in self.scan.preds[header.0 as usize].as_slice() {
                 if doms.dominates(header, pred) {
                     loop_work.push((header, pred));
                 }
@@ -1093,13 +1182,13 @@ impl<'a> Planner<'a> {
                 continue;
             }
             loop_block_bits[block.0 as usize] = true;
-            for &pred in self.preds[block.0 as usize].as_slice() {
+            for &pred in self.scan.preds[block.0 as usize].as_slice() {
                 loop_work.push((header, pred));
             }
         }
         // A short-lived slice created inside the natural loop is just as hot as its carried
         // remainder. Start it physical too; the legality closure below drops any real escape.
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             if !loop_block_bits[block_id.0 as usize] {
                 continue;
             }
@@ -1107,7 +1196,7 @@ impl<'a> Planner<'a> {
                 let Some(result) = op
                     .result
                     .filter(|result| self.is_physical_slice_candidate(*result))
-                    .filter(|result| !self.uses[result.0 as usize].is_empty())
+                    .filter(|result| !self.scan.uses[result.0 as usize].is_empty())
                 else {
                     continue;
                 };
@@ -1131,16 +1220,15 @@ impl<'a> Planner<'a> {
             _ => None,
         };
         while let Some(value) = work.pop() {
-            for use_ in self.uses[value.0 as usize].as_slice() {
-                let block = &self.func.blocks[use_.block];
+            for use_ in self.scan.uses[value.0 as usize].as_slice() {
+                let block = &func.blocks[use_.block];
                 match use_.site {
                     UseSite::EdgeCopy(target) => {
                         block.term.for_each_target(|edge| {
                             if edge.block != target {
                                 return;
                             }
-                            for (&param, &arg) in
-                                self.func.blocks[target].params.iter().zip(&edge.args)
+                            for (&param, &arg) in func.blocks[target].params.iter().zip(&edge.args)
                             {
                                 let p_idx = param.0 as usize;
                                 if arg == value
@@ -1173,9 +1261,9 @@ impl<'a> Planner<'a> {
                     UseSite::Op(_) | UseSite::AssertMsg(_) | UseSite::Terminator => {}
                 }
             }
-            match self.defs[value.0 as usize] {
+            match self.scan.defs[value.0 as usize] {
                 Some(Def::Op(def_block, def_index)) if loop_block_bits[def_block.0 as usize] => {
-                    if let Some(op) = self.func.blocks[def_block].op(def_index as usize) {
+                    if let Some(op) = func.blocks[def_block].op(def_index as usize) {
                         if self.is_slice_value(value) {
                             if let Some(source) = related_source(&op.kind) {
                                 let s_idx = source.0 as usize;
@@ -1189,13 +1277,13 @@ impl<'a> Planner<'a> {
                     }
                 }
                 Some(Def::Param(target)) => {
-                    let params = &self.func.blocks[target].params;
+                    let params = &func.blocks[target].params;
                     if let Some(position) = params.iter().position(|param| *param == value) {
-                        for &pred_id in self.preds[target.0 as usize].as_slice() {
+                        for &pred_id in self.scan.preds[target.0 as usize].as_slice() {
                             if !doms.dominates(target, pred_id) {
                                 continue;
                             }
-                            self.func.blocks[pred_id].term.for_each_target(|edge| {
+                            func.blocks[pred_id].term.for_each_target(|edge| {
                                 if edge.block == target {
                                     if let Some(&arg) = edge.args.get(position) {
                                         let a_idx = arg.0 as usize;
@@ -1225,10 +1313,11 @@ impl<'a> Planner<'a> {
         mut cand_bits: Vec<bool>,
         mut cand_count: usize,
     ) {
+        let func = self.scan.func;
         let mut refused: Vec<ValueId> = Vec::new();
         loop {
             refused.clear();
-            for (block_id, block) in self.func.blocks.iter_enumerated() {
+            for (block_id, block) in func.blocks.iter_enumerated() {
                 for op in block.all_ops() {
                     op.kind.for_each_use(|used| {
                         if cand_bits[used.0 as usize]
@@ -1240,7 +1329,7 @@ impl<'a> Planner<'a> {
                 }
                 block.term.for_each_target(|edge| {
                     let target = edge.block;
-                    for (&param, &arg) in self.func.blocks[target].params.iter().zip(&edge.args) {
+                    for (&param, &arg) in func.blocks[target].params.iter().zip(&edge.args) {
                         // A physical value flowing out to a canonical parameter is a real escape
                         // and is materialized on the edge. A physical parameter may receive a
                         // canonical preheader value, which is decomposed once there.
@@ -1283,7 +1372,7 @@ impl<'a> Planner<'a> {
         // loads. Keep that compiler-internal thin pointer in two lanes when every use only walks
         // or projects it. Calls, stores, control-flow edges, and abrupt exits remain canonical.
         let mut slots = BTreeSet::new();
-        for block in &self.func.blocks {
+        for block in &func.blocks {
             for op in block.all_ops() {
                 let OpKind::Cast {
                     kind: CastKind::PtrToPtr,
@@ -1297,15 +1386,15 @@ impl<'a> Planner<'a> {
                 if !cand_bits[v.0 as usize]
                     || self
                         .table
-                        .pointer_form(self.func.ty(result).unwrap_or(TypeId(0)))
+                        .pointer_form(func.ty(result).unwrap_or(TypeId(0)))
                         != Some(PointerForm::Slot)
                 {
                     continue;
                 }
-                let legal_uses = self.uses[result.0 as usize].iter().all(|use_| {
+                let legal_uses = self.scan.uses[result.0 as usize].iter().all(|use_| {
                     use_.site
                         .op_index()
-                        .and_then(|pos| self.func.blocks[use_.block].op(pos))
+                        .and_then(|pos| func.blocks[use_.block].op(pos))
                         .is_some_and(|user| slot_use_allowed(&user.kind, result))
                 });
                 if legal_uses {
@@ -1324,8 +1413,8 @@ impl<'a> Planner<'a> {
         for &value in &slots {
             self.unmark_inline(value);
         }
-        self.plan.physical_slices = candidates;
-        self.plan.physical_slots = slots;
+        self.physical_slices = candidates;
+        self.physical_slots = slots;
     }
 
     // -- inlining -----------------------------------------------------------------------------
@@ -1335,17 +1424,17 @@ impl<'a> Planner<'a> {
     /// defined at the end of one block and used in the next), so a value may be inlined across
     /// it exactly as within a block.
     fn chain_next(&self, block: RBlockId) -> Option<RBlockId> {
-        let RTerm::Goto(target) = &self.func.blocks[block].term else {
+        let RTerm::Goto(target) = &self.scan.func.blocks[block].term else {
             return None;
         };
-        (self.preds[target.block.0 as usize].as_slice() == [block]).then_some(target.block)
+        (self.scan.preds[target.block.0 as usize].as_slice() == [block]).then_some(target.block)
     }
 
     /// Synthetic views can carry a placeholder type and must remain places at their load/store.
     /// Keep every operand materialized and only fuse adjacent operations in the same block, so
     /// no evaluation crosses a protected call or a normal/exceptional edge.
     fn inline_adjacent_place_views(&mut self) {
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
+        for (block_id, block) in self.scan.func.blocks.iter_enumerated() {
             for (index, pair) in block.plain_ops.windows(2).enumerate() {
                 let Some(value) = pair[0].result else {
                     continue;
@@ -1356,7 +1445,7 @@ impl<'a> Planner<'a> {
                 ) {
                     continue;
                 }
-                let [use_] = self.uses[value.0 as usize].as_slice() else {
+                let [use_] = self.scan.uses[value.0 as usize].as_slice() else {
                     continue;
                 };
                 if use_.block != block_id || use_.site != UseSite::Op((index + 1) as u32) {
@@ -1370,14 +1459,6 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-    }
-
-    #[inline]
-    fn is_inline(&self, value: ValueId) -> bool {
-        self.inline_bits
-            .get(value.0 as usize)
-            .copied()
-            .unwrap_or(false)
     }
 
     fn mark_inline(&mut self, value: ValueId) {
@@ -1396,9 +1477,9 @@ impl<'a> Planner<'a> {
         // Blocks in reverse postorder, so a chain's head is decided before its tail and every
         // operand of a candidate has been classified when the candidate is.
         for &block_id in rpo {
-            let block = &self.func.blocks[block_id];
+            let block = &self.scan.func.blocks[block_id];
             for (index, op) in block.all_ops().enumerate() {
-                let mut purity = op_purity_with_ctx(self.func, op, self.interns, self.table);
+                let mut purity = op_purity_with_ctx(self.scan.func, op, self.interns, self.table);
                 if purity != Purity::Effect {
                     op.kind.for_each_use(|v| {
                         let idx = v.0 as usize;
@@ -1431,7 +1512,8 @@ impl<'a> Planner<'a> {
     /// later: it has to be materialized before the call, so such an argument stays a named value
     /// whatever the purity ladder says.
     fn pin_host_environments(&mut self) {
-        for block in &self.func.blocks {
+        let func = self.scan.func;
+        for block in &func.blocks {
             for op in block.all_ops() {
                 let OpKind::Call {
                     args,
@@ -1442,7 +1524,7 @@ impl<'a> Planner<'a> {
                     continue;
                 };
                 for arg in args {
-                    let ty = self.func.values[*arg].ty;
+                    let ty = func.values[*arg].ty;
                     if !self.table.needs_clone(ty) {
                         continue;
                     }
@@ -1451,12 +1533,9 @@ impl<'a> Planner<'a> {
                     // inline and spells that name.
                     let mut root = *arg;
                     for _ in 0..8 {
-                        match self.defs[root.0 as usize] {
+                        match self.scan.defs[root.0 as usize] {
                             Some(Def::Op(block, index)) => {
-                                match self.func.blocks[block]
-                                    .op(index as usize)
-                                    .map(|op| &op.kind)
-                                {
+                                match func.blocks[block].op(index as usize).map(|op| &op.kind) {
                                     Some(OpKind::Move(inner)) => root = *inner,
                                     _ => break,
                                 }
@@ -1470,29 +1549,13 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Allocates a fresh `(visiting, done)` stamp pair for memoizing undecided value bounds during
-    /// one `inlinable` query.
-    fn next_bound_epoch(&mut self) -> u32 {
-        if self.bound_stamp.is_empty() {
-            let n = self.func.values.len();
-            self.bound_stamp.resize(n, 0);
-            self.bound_val.resize(n, Purity::Const);
-        } else if self.bound_epoch >= u32::MAX - 2 {
-            self.bound_stamp.fill(0);
-            self.bound_epoch = 0;
-        }
-        let epoch = self.bound_epoch;
-        self.bound_epoch += 2;
-        epoch
-    }
-
     /// The purity an op's expression would have if everything it reads were spelled inline: its
     /// own class joined with its operands' (a decided operand contributes its inline purity or,
     /// declared, nothing; an undecided one its own bound). What a candidate must commute with
     /// when the op sits between its definition and its use, since the op's evaluation — or the
     /// evaluation of what it inlines — happens there.
     fn bound(&mut self, op: &crate::jir::repr::Op, epoch: u32, depth: usize) -> Purity {
-        let mut purity = op_purity_with_ctx(self.func, op, self.interns, self.table);
+        let mut purity = op_purity_with_ctx(self.scan.func, op, self.interns, self.table);
         if purity == Purity::Effect || depth > 32 {
             return Purity::Effect;
         }
@@ -1503,9 +1566,9 @@ impl<'a> Planner<'a> {
         });
         if let Some(res) = op.result {
             let idx = res.0 as usize;
-            if idx < self.bound_stamp.len() {
-                self.bound_stamp[idx] = epoch + 2;
-                self.bound_val[idx] = purity;
+            if idx < self.bound_memo.stamp.len() {
+                self.bound_memo.stamp[idx] = epoch + 2;
+                self.bound_memo.val[idx] = purity;
             }
         }
         purity
@@ -1521,10 +1584,10 @@ impl<'a> Planner<'a> {
                 Purity::Const
             };
         }
-        if idx < self.bound_stamp.len() {
-            let stamp = self.bound_stamp[idx];
+        if idx < self.bound_memo.stamp.len() {
+            let stamp = self.bound_memo.stamp[idx];
             if stamp == epoch + 2 {
-                return self.bound_val[idx];
+                return self.bound_memo.val[idx];
             }
             if stamp == epoch + 1 {
                 return Purity::Effect;
@@ -1533,59 +1596,34 @@ impl<'a> Planner<'a> {
         if depth > 32 {
             return Purity::Effect;
         }
-        if idx < self.bound_stamp.len() {
-            self.bound_stamp[idx] = epoch + 1;
+        if idx < self.bound_memo.stamp.len() {
+            self.bound_memo.stamp[idx] = epoch + 1;
         }
-        let purity = match self.defs.get(idx).copied().flatten() {
-            Some(Def::Op(block, index)) => self.func.blocks[block]
+        let purity = match self.scan.defs.get(idx).copied().flatten() {
+            Some(Def::Op(block, index)) => self.scan.func.blocks[block]
                 .op(index as usize)
                 .map_or(Purity::Const, |op| self.bound(op, epoch, depth)),
             _ => Purity::Const,
         };
-        if idx < self.bound_stamp.len() {
-            self.bound_stamp[idx] = epoch + 2;
-            self.bound_val[idx] = purity;
+        if idx < self.bound_memo.stamp.len() {
+            self.bound_memo.stamp[idx] = epoch + 2;
+            self.bound_memo.val[idx] = purity;
         }
         purity
     }
 
-    /// Whether the value `result`, defined by op `index` of `block` with effective purity
-    /// `purity`, may be spelled at its single use: the use follows the definition in the same
-    /// block or down a straight-line chain of blocks, and everything evaluated in between
-    /// commutes with it (a pending expression cannot cross a statement that does not commute with
-    /// it).
-    /// Whether the emitter at `use_` requires an already captured operand.
-    /// Intrinsics share their evaluation contract with final lowering. Unknown contracts
-    /// are conservative even when the JIR operand has only one use.
-    ///
-    /// `js/value.rs::clone_expr` rebuilds an aggregate field by field and an enum variant by
-    /// variant, so a `Copy` of such a type mentions its operand once per field and once per tag
-    /// test — eight times for a two-variant enum with three cloned fields. Inlining an expression
-    /// there multiplies its text, and a chain of them squares it: on
-    /// `core-tests/39_native_vec_drop` one such chain took `RawVec::grow_amortized` from 4.2 KB
-    /// to 10.9 KB. Such a reader gets a named local to read instead.
-    ///
-    /// A slot dereference or store also reads both `p.buf` and `p.off`. An effectful slot
-    /// expression must be materialized even when its SSA use count is one: otherwise an inlined
-    /// call under that expression is invoked twice. Pure synthetic views stay inline so a field
-    /// store remains `object.field = value`; materializing one as `{ buf, off }` would hide that
-    /// alias from the final local-expression optimizer. The effectful shape is produced by
-    /// `BTreeMap::values()` after MIR inlining, where one iterator advance returns a tuple
-    /// containing a value pointer.
-    ///
-    /// Aggregate copy counts are taken from the spelling itself rather than from a second copy of
-    /// its rules: `clone_expr` is asked for the clone of a placeholder and the mentions are
-    /// counted.
     /// Recognizes a single-use byte `SliceView` chain (`SliceView` -> optional `Copy`/`Move`/
     /// pointer `Cast` / zero-offset transparent `BorrowView`|`RawView`) feeding
     /// `copy_nonoverlapping`'s `dst` argument so `copy.rs` can defer `slice_from_parts` /
     /// `pod_field_byte` onto its cold fallback branch.
     fn is_copy_dst_byte_slice_view_chain(&self, mut cur: ValueId) -> bool {
+        let func = self.scan.func;
         for _ in 0..16 {
-            let Some(Def::Op(b, pos)) = self.defs.get(cur.0 as usize).copied().flatten() else {
+            let Some(Def::Op(b, pos)) = self.scan.defs.get(cur.0 as usize).copied().flatten()
+            else {
                 return false;
             };
-            let Some(op) = self.func.blocks[b].op(pos as usize) else {
+            let Some(op) = func.blocks[b].op(pos as usize) else {
                 return false;
             };
             match &op.kind {
@@ -1623,18 +1661,14 @@ impl<'a> Planner<'a> {
                     path,
                     ..
                 } => {
-                    if !is_zero_offset_transparent_deref_path(
-                        self.table,
-                        self.func.values[*u].ty,
-                        path,
-                    ) {
+                    if !is_zero_offset_transparent_deref_path(self.table, func.values[*u].ty, path)
+                    {
                         return false;
                     }
                     cur = *u;
                 }
                 OpKind::SliceView { .. } => {
-                    let Some(pt) =
-                        super::js::value::pointee_of(self.table, self.func.values[cur].ty)
+                    let Some(pt) = super::js::value::pointee_of(self.table, func.values[cur].ty)
                     else {
                         return false;
                     };
@@ -1653,11 +1687,12 @@ impl<'a> Planner<'a> {
     }
 
     fn const_small_byte_count(&self, mut cur: ValueId) -> Option<u32> {
+        let func = self.scan.func;
         for _ in 0..8 {
-            let Def::Op(b, pos) = self.defs.get(cur.0 as usize).copied().flatten()? else {
+            let Def::Op(b, pos) = self.scan.defs.get(cur.0 as usize).copied().flatten()? else {
                 return None;
             };
-            let op = self.func.blocks[b].op(pos as usize)?;
+            let op = func.blocks[b].op(pos as usize)?;
             match &op.kind {
                 OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
                 OpKind::Const(ConstTree::Scalar { bits, .. }) if (1..=8).contains(bits) => {
@@ -1670,7 +1705,8 @@ impl<'a> Planner<'a> {
     }
 
     fn is_fresh_local_byte_array_op(&self, val: ValueId) -> Option<u32> {
-        let vdef = self.func.values.get(val)?;
+        let func = self.scan.func;
+        let vdef = func.values.get(val)?;
         if vdef.carrier != Carrier::Baseline || self.table.crosses_transparent_union(vdef.ty) {
             return None;
         }
@@ -1690,10 +1726,10 @@ impl<'a> Planner<'a> {
         ) {
             return None;
         }
-        let Def::Op(b, pos) = self.defs.get(val.0 as usize).copied().flatten()? else {
+        let Def::Op(b, pos) = self.scan.defs.get(val.0 as usize).copied().flatten()? else {
             return None;
         };
-        let op = self.func.blocks[b].op(pos as usize)?;
+        let op = func.blocks[b].op(pos as usize)?;
         match &op.kind {
             OpKind::Aggregate {
                 variant: 0,
@@ -1723,16 +1759,17 @@ impl<'a> Planner<'a> {
     }
 
     fn view_feeds_only_copy_src(&self, start_view: ValueId) -> Option<u32> {
+        let func = self.scan.func;
         let mut cur = start_view;
         let mut min_subslice_len: Option<u64> = None;
         for _ in 0..16 {
-            let [u] = self.uses.get(cur.0 as usize)?.as_slice() else {
+            let [u] = self.scan.uses.get(cur.0 as usize)?.as_slice() else {
                 return None;
             };
             let op = u
                 .site
                 .op_index()
-                .and_then(|pos| self.func.blocks[u.block].op(pos))?;
+                .and_then(|pos| func.blocks[u.block].op(pos))?;
             match &op.kind {
                 OpKind::Intrinsic { name, args, .. }
                     if self.interns.str(*name) == Some("copy_nonoverlapping")
@@ -1820,17 +1857,24 @@ impl<'a> Planner<'a> {
     }
 
     fn is_copy_src_fresh_byte_array_chain(&self, mut cur: ValueId, count_val: ValueId) -> bool {
+        let func = self.scan.func;
         let Some(count) = self.const_small_byte_count(count_val) else {
             return false;
         };
         for _ in 0..16 {
-            if self.uses.get(cur.0 as usize).is_none_or(|u| u.len() != 1) {
+            if self
+                .scan
+                .uses
+                .get(cur.0 as usize)
+                .is_none_or(|u| u.len() != 1)
+            {
                 return false;
             }
-            let Some(Def::Op(b, pos)) = self.defs.get(cur.0 as usize).copied().flatten() else {
+            let Some(Def::Op(b, pos)) = self.scan.defs.get(cur.0 as usize).copied().flatten()
+            else {
                 return false;
             };
-            let Some(op) = self.func.blocks[b].op(pos as usize) else {
+            let Some(op) = func.blocks[b].op(pos as usize) else {
                 return false;
             };
             match &op.kind {
@@ -1856,6 +1900,7 @@ impl<'a> Planner<'a> {
                         cur = *u;
                     } else if is_zero_offset_byte_arr_path(path, count) {
                         return self
+                            .scan
                             .uses
                             .get(u.0 as usize)
                             .is_some_and(|uses| uses.len() == 1)
@@ -1872,8 +1917,31 @@ impl<'a> Planner<'a> {
         false
     }
 
+    /// Whether the emitter at `use_` requires an already captured operand.
+    /// Intrinsics share their evaluation contract with final lowering. Unknown contracts
+    /// are conservative even when the JIR operand has only one use.
+    ///
+    /// `js/value.rs::clone_expr` rebuilds an aggregate field by field and an enum variant by
+    /// variant, so a `Copy` of such a type mentions its operand once per field and once per tag
+    /// test — eight times for a two-variant enum with three cloned fields. Inlining an expression
+    /// there multiplies its text, and a chain of them squares it: on
+    /// `core-tests/39_native_vec_drop` one such chain took `RawVec::grow_amortized` from 4.2 KB
+    /// to 10.9 KB. Such a reader gets a named local to read instead.
+    ///
+    /// A slot dereference or store also reads both `p.buf` and `p.off`. An effectful slot
+    /// expression must be materialized even when its SSA use count is one: otherwise an inlined
+    /// call under that expression is invoked twice. Pure synthetic views stay inline so a field
+    /// store remains `object.field = value`; materializing one as `{ buf, off }` would hide that
+    /// alias from the final local-expression optimizer. The effectful shape is produced by
+    /// `BTreeMap::values()` after MIR inlining, where one iterator advance returns a tuple
+    /// containing a value pointer.
+    ///
+    /// Aggregate copy counts are taken from the spelling itself rather than from a second copy of
+    /// its rules: `clone_expr` is asked for the clone of a placeholder and the mentions are
+    /// counted.
     fn requires_captured_operand(&mut self, value: ValueId, use_: &Use, purity: Purity) -> bool {
-        let block = &self.func.blocks[use_.block];
+        let func = self.scan.func;
+        let block = &func.blocks[use_.block];
         let Some(op) = use_.site.op_index().and_then(|pos| block.op(pos)) else {
             return false;
         };
@@ -1889,7 +1957,7 @@ impl<'a> Planner<'a> {
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
         ) && op
             .result
-            .is_some_and(|result| self.table.is_zst(self.func.values[result].ty))
+            .is_some_and(|result| self.table.is_zst(func.values[result].ty))
         {
             return true;
         }
@@ -1912,8 +1980,8 @@ impl<'a> Planner<'a> {
         | OpKind::Drop { root, path, .. } = &op.kind
         {
             let root_ty = match root {
-                Root::Value(base) => self.func.values[*base].ty,
-                Root::Cell(cell) => self.func.cells[*cell].ty,
+                Root::Value(base) => func.values[*base].ty,
+                Root::Cell(cell) => func.cells[*cell].ty,
             };
             let operand = matches!(root, Root::Value(base) if *base == value)
                 || path
@@ -2016,22 +2084,22 @@ impl<'a> Planner<'a> {
             }
         }
         if let OpKind::Repeat { v, .. } = &op.kind {
-            let is_constant = self.defs[v.0 as usize].is_some_and(|def| {
+            let is_constant = self.scan.defs[v.0 as usize].is_some_and(|def| {
                 let Def::Op(block, index) = def else {
                     return false;
                 };
-                self.func.blocks[block]
+                func.blocks[block]
                     .op(index as usize)
                     .is_some_and(|op| matches!(op.kind, OpKind::Const(_)))
             });
             return OperandEvaluation::repeat(
-                self.table.needs_clone(self.func.values[*v].ty),
+                self.table.needs_clone(func.values[*v].ty),
                 is_constant,
             ) == OperandEvaluation::Materialize;
         }
         if purity == Purity::Effect
             && matches!(
-                self.table.pointer_form(self.func.values[value].ty),
+                self.table.pointer_form(func.values[value].ty),
                 Some(PointerForm::Slot)
             )
         {
@@ -2063,7 +2131,7 @@ impl<'a> Planner<'a> {
         let Some(result) = op.result else {
             return false;
         };
-        let ty = self.func.values[result].ty;
+        let ty = func.values[result].ty;
         if let Some(&multi) = self.copy_multi_mention.get(&ty) {
             return multi;
         }
@@ -2129,6 +2197,11 @@ impl<'a> Planner<'a> {
             })
     }
 
+    /// Whether the value `result`, defined by op `index` of `block` with effective purity
+    /// `purity`, may be spelled at its single use: the use follows the definition in the same
+    /// block or down a straight-line chain of blocks, and everything evaluated in between
+    /// commutes with it (a pending expression cannot cross a statement that does not commute with
+    /// it).
     fn inlinable(
         &mut self,
         result: ValueId,
@@ -2137,22 +2210,23 @@ impl<'a> Planner<'a> {
         op_kind: &OpKind,
         purity: Purity,
     ) -> bool {
-        let use_ = match self.uses[result.0 as usize].as_slice() {
+        let func = self.scan.func;
+        let use_ = match self.scan.uses[result.0 as usize].as_slice() {
             [u] => *u,
             _ => return false,
         };
         if matches!(use_.site, UseSite::AssertMsg(_)) {
             return false;
         }
-        if self.has_invoke {
-            if self.func.blocks[block].is_invoke_op(index)
+        if self.scan.features.has_invoke() {
+            if func.blocks[block].is_invoke_op(index)
                 || use_.block != block
                 || matches!(use_.site, UseSite::EdgeCopy(_))
             {
                 return false;
             }
             // Keep operands of the protected operation (and edge copies) materialized before `try`.
-            let use_block = &self.func.blocks[use_.block];
+            let use_block = &func.blocks[use_.block];
             if use_block.invoke_op().is_some()
                 && use_
                     .site
@@ -2172,7 +2246,7 @@ impl<'a> Planner<'a> {
         if !matches!(
             op_kind,
             OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
-        ) && self.table.is_zst(self.func.values[result].ty)
+        ) && self.table.is_zst(func.values[result].ty)
         {
             return false;
         }
@@ -2184,11 +2258,11 @@ impl<'a> Planner<'a> {
             if let Some(use_op) = use_
                 .site
                 .op_index()
-                .and_then(|pos| self.func.blocks[use_.block].op(pos))
+                .and_then(|pos| func.blocks[use_.block].op(pos))
             {
                 if let Some(u_res) = use_op.result {
-                    if self.uses[u_res.0 as usize].is_empty()
-                        || self.table.is_zst(self.func.values[u_res].ty)
+                    if self.scan.uses[u_res.0 as usize].is_empty()
+                        || self.table.is_zst(func.values[u_res].ty)
                     {
                         return false;
                     }
@@ -2206,9 +2280,10 @@ impl<'a> Planner<'a> {
             if !need_commute || start >= end {
                 return true;
             }
-            let ep = *epoch.get_or_insert_with(|| this.next_bound_epoch());
+            let n_vals = this.scan.func.values.len();
+            let ep = *epoch.get_or_insert_with(|| this.bound_memo.next_epoch(n_vals));
             for i in start..end {
-                let op = &this.func.blocks[b].plain_ops[i];
+                let op = &this.scan.func.blocks[b].plain_ops[i];
                 if !commutes(purity, this.bound(op, ep, 0)) {
                     return false;
                 }
@@ -2216,16 +2291,14 @@ impl<'a> Planner<'a> {
             true
         };
         if use_.block == block {
-            let end = use_
-                .site
-                .plain_ops_end(self.func.blocks[block].plain_ops.len());
+            let end = use_.site.plain_ops_end(func.blocks[block].plain_ops.len());
             if !check_slice(self, block, index + 1, end) {
                 return false;
             }
         } else {
             // Down the chain: the rest of the defining block, every block on the way, and the
             // start of the using block.
-            let len = self.func.blocks[block].plain_ops.len();
+            let len = func.blocks[block].plain_ops.len();
             if !check_slice(self, block, index + 1, len) {
                 return false;
             }
@@ -2236,14 +2309,14 @@ impl<'a> Planner<'a> {
                     return false;
                 };
                 if b == use_.block {
-                    let end = use_.site.plain_ops_end(self.func.blocks[b].plain_ops.len());
+                    let end = use_.site.plain_ops_end(func.blocks[b].plain_ops.len());
                     if !check_slice(self, b, 0, end) {
                         return false;
                     }
                     break;
                 }
                 hops += 1;
-                let b_len = self.func.blocks[b].plain_ops.len();
+                let b_len = func.blocks[b].plain_ops.len();
                 if hops > 8 || !check_slice(self, b, 0, b_len) {
                     return false;
                 }
@@ -2252,15 +2325,123 @@ impl<'a> Planner<'a> {
         }
         // An edge copy runs after the terminator's scrutinee is evaluated.
         if need_commute && matches!(use_.site, UseSite::EdgeCopy(_)) {
-            if let RTerm::Switch { scrut, .. } = &self.func.blocks[use_.block].term {
+            if let RTerm::Switch { scrut, .. } = &func.blocks[use_.block].term {
                 let scrut = *scrut;
-                let ep = *epoch.get_or_insert_with(|| self.next_bound_epoch());
+                let n_vals = func.values.len();
+                let ep = *epoch.get_or_insert_with(|| self.bound_memo.next_epoch(n_vals));
                 if !commutes(purity, self.value_bound(scrut, ep, 0)) {
                     return false;
                 }
             }
         }
         true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 3: NameAllocator -> Plan — value/cell/edge/invoke naming, scrutinees, ErrBox reuse
+// ---------------------------------------------------------------------------------------------
+
+/// Bitmask recording whether any external host global collides with synthetic local prefixes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GlobalPrefixFlags(u8);
+
+impl GlobalPrefixFlags {
+    const UNDERSCORE_DIGIT: u8 = 1 << 0;
+    const DOLLAR: u8 = 1 << 1;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has_underscore_digit(self) -> bool {
+        (self.0 & Self::UNDERSCORE_DIGIT) != 0
+    }
+
+    #[inline]
+    const fn has_dollar(self) -> bool {
+        (self.0 & Self::DOLLAR) != 0
+    }
+}
+
+/// Collision scope checked when claiming a JavaScript identifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollisionScope {
+    /// Reject `CALLER_LOCATION_NAME`, reserved `_0.._L` MIR local slots, and previously claimed names.
+    LocalOnly,
+    /// Additionally reject every string in `Interns` (for `Invoke` / `catch` bindings that could
+    /// shadow free identifiers inside a catch handler).
+    AvoidInterns,
+}
+
+/// Phase 3: allocates unique JavaScript identifiers, sequentializes parallel edge copies, names
+/// `Invoke` catch bindings, classifies switch scrutinees, and detects `ErrBox` reuse before
+/// returning the finished [`Plan`].
+struct NameAllocator<'a> {
+    scan: &'a FuncScan<'a>,
+    origins: Option<&'a OriginTable>,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    /// O(1) mirror of `Plan::inline` (may un-inline an edge-copy cycle participant in `sequence_edge_copies`).
+    inline_bits: Vec<bool>,
+    /// Lookup-only set of names taken so far (excluding the virtual `_0.._L` range and
+    /// `CALLER_LOCATION_NAME`).
+    taken: HashSet<String>,
+    /// Next `$n` suffix to try per colliding base name in [`Self::unique`].
+    next_suffix: HashMap<String, u32>,
+    global_prefixes: GlobalPrefixFlags,
+    /// Virtual reservation for `_0.._L` MIR local spellings: `0` means bare `_index` is still
+    /// available; `k >= 1` means the next suffix `_index$k` to assign (used directly without
+    /// touching `taken` whenever `!global_prefixes.has_underscore_digit()`).
+    reserved_local_next: Vec<u32>,
+    /// Fast `OriginId -> first MIR local index` table built once in [`Self::assign_value_and_cell_names`].
+    origin_to_local: OriginLocalLookup,
+    plan: Plan,
+}
+
+impl<'a> NameAllocator<'a> {
+    fn new(
+        scan: &'a FuncScan<'a>,
+        origins: Option<&'a OriginTable>,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        inline: InlineResult,
+    ) -> Self {
+        let plan = Plan {
+            physical_slices: inline.physical_slices,
+            physical_slots: inline.physical_slots,
+            fresh_allocs: inline.fresh_allocs,
+            ..Plan::default()
+        };
+        Self {
+            scan,
+            origins,
+            table,
+            interns,
+            inline_bits: inline.inline_bits,
+            taken: HashSet::new(),
+            next_suffix: HashMap::new(),
+            global_prefixes: GlobalPrefixFlags::default(),
+            reserved_local_next: Vec::new(),
+            origin_to_local: OriginLocalLookup::Linear,
+            plan,
+        }
+    }
+
+    #[inline]
+    fn is_inline(&self, value: ValueId) -> bool {
+        self.inline_bits
+            .get(value.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn unmark_inline(&mut self, value: ValueId) {
+        if let Some(bit) = self.inline_bits.get_mut(value.0 as usize) {
+            *bit = false;
+        }
     }
 
     // -- names --------------------------------------------------------------------------------
@@ -2294,14 +2475,14 @@ impl<'a> Planner<'a> {
         rescue(raw).map(|name| (name, raw.to_owned()))
     }
 
-    fn unique(&mut self, base: String) -> String {
-        if self.claim(&base) {
+    fn unique(&mut self, base: String, scope: CollisionScope) -> String {
+        if self.claim(&base, scope) {
             return base;
         }
         let start = self.next_suffix.get(&base).copied().unwrap_or(1);
         for n in start.. {
             let candidate = suffixed_u32(&base, n);
-            if self.claim(&candidate) {
+            if self.claim(&candidate, scope) {
                 self.next_suffix.insert(base, n + 1);
                 return candidate;
             }
@@ -2309,9 +2490,9 @@ impl<'a> Planner<'a> {
         base
     }
 
-    /// Takes `name` unless an earlier name holds it or, once [`Self::reserve_interns`] is set, it
-    /// is an interned string.
-    fn claim(&mut self, name: &str) -> bool {
+    /// Takes `name` unless an earlier name holds it or, under [`CollisionScope::AvoidInterns`],
+    /// it is an interned string.
+    fn claim(&mut self, name: &str, scope: CollisionScope) -> bool {
         if name == CALLER_LOCATION_NAME {
             return false;
         }
@@ -2321,7 +2502,7 @@ impl<'a> Planner<'a> {
         if self.taken.contains(name) {
             return false;
         }
-        if self.reserve_interns {
+        if scope == CollisionScope::AvoidInterns {
             crate::profile::bump(crate::profile::Counter::CatchReserveStrings);
             if self.interns.contains_str(name) {
                 return false;
@@ -2334,25 +2515,27 @@ impl<'a> Planner<'a> {
     ///
     /// A catch binding also shadows free names in its handler, so these names avoid every
     /// interned string besides the names taken so far. The table is crate-sized and only a few
-    /// `$`-prefixed candidates are asked about, so [`Self::claim`] looks each one up in it rather
-    /// than copying the table into `taken`.
+    /// `$`-prefixed candidates are asked about, so [`Self::claim`] checks `Interns` on demand
+    /// under [`CollisionScope::AvoidInterns`] rather than copying the table into `taken`.
     fn name_invokes(&mut self) {
-        if !self.has_invoke {
+        if !self.scan.features.has_invoke() {
             return;
         }
         crate::profile::bump(crate::profile::Counter::CatchReserveCalls);
-        self.reserve_interns = true;
-        let func = self.func;
+        let func = self.scan.func;
         let mut blocks = BTreeMap::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
             if matches!(block.term, RTerm::Invoke { .. }) {
-                let name = self.unique(prefixed_usize("$invoke", block_id.0 as usize));
+                let name = self.unique(
+                    prefixed_usize("$invoke", block_id.0 as usize),
+                    CollisionScope::AvoidInterns,
+                );
                 blocks.insert(block_id, name);
             }
         }
         if !blocks.is_empty() {
-            let exception = self.unique("$exception".to_owned());
-            let catch = self.unique("$caught".to_owned());
+            let exception = self.unique("$exception".to_owned(), CollisionScope::AvoidInterns);
+            let catch = self.unique("$caught".to_owned(), CollisionScope::AvoidInterns);
             self.plan.invoke = Some(InvokePlan {
                 blocks,
                 exception,
@@ -2364,16 +2547,17 @@ impl<'a> Planner<'a> {
     /// Whether the value needs a name: an entry parameter, a block parameter, or an op result
     /// that is used and not inline.
     fn needs_name(&self, v: ValueId) -> bool {
-        match self.defs[v.0 as usize] {
+        match self.scan.defs[v.0 as usize] {
             Some(Def::Param(_)) => true,
-            Some(Def::Op(..)) => !self.is_inline(v) && !self.uses[v.0 as usize].is_empty(),
+            Some(Def::Op(..)) => !self.is_inline(v) && !self.scan.uses[v.0 as usize].is_empty(),
             None => false,
         }
     }
 
-    fn name(&mut self) {
-        if self.has_extern_host {
-            for op in self.func.blocks.iter().flat_map(|block| block.all_ops()) {
+    fn assign_value_and_cell_names(&mut self) {
+        let func = self.scan.func;
+        if self.scan.features.has_extern_host() {
+            for op in func.blocks.iter().flat_map(|block| block.all_ops()) {
                 let bytes = match &op.kind {
                     OpKind::Call {
                         semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
@@ -2407,10 +2591,11 @@ impl<'a> Planner<'a> {
                     if global.starts_with('_')
                         && global.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
                     {
-                        self.globals_have_underscore_digit = true;
+                        self.global_prefixes
+                            .set(GlobalPrefixFlags::UNDERSCORE_DIGIT);
                     }
                     if global.starts_with('$') {
-                        self.globals_have_dollar = true;
+                        self.global_prefixes.set(GlobalPrefixFlags::DOLLAR);
                     }
                 }
                 self.taken.extend(self.plan.globals.iter().cloned());
@@ -2425,7 +2610,7 @@ impl<'a> Planner<'a> {
                 self.origin_to_local = OriginLocalLookup::Empty;
             } else {
                 self.reserved_local_next = vec![0; num_locals];
-                if self.globals_have_underscore_digit {
+                if self.global_prefixes.has_underscore_digit() {
                     for global in &self.plan.globals {
                         if let Some(idx) = parse_underscore_index(global) {
                             if let Some(slot) = self.reserved_local_next.get_mut(idx) {
@@ -2464,26 +2649,26 @@ impl<'a> Planner<'a> {
         } else {
             self.origin_to_local = OriginLocalLookup::Empty;
         }
-        let caller_location = self.func.sig.abi.caller_location;
+        let caller_location = func.sig.abi.caller_location;
         // Entry parameters first, in order.
-        let num_params = self.func.params().len();
+        let num_params = func.params().len();
         for index in 0..num_params {
-            let param = self.func.params()[index];
+            let param = func.params()[index];
             let name = if caller_location && index + 1 == num_params {
                 CALLER_LOCATION_NAME.to_owned()
             } else {
-                self.fresh_name(origin_opt(self.func.values[param].origin), Some(param))
+                self.fresh_name(origin_opt(func.values[param].origin), Some(param))
             };
             self.plan.names.insert(param, name);
         }
         // Then every other value that needs a name, in id order.
-        for (v, def) in self.func.values.iter_enumerated() {
+        for (v, def) in func.values.iter_enumerated() {
             if !self.needs_name(v) {
                 continue;
             }
             if num_params > 0
                 && (if num_params <= 16 {
-                    self.func.params().contains(&v)
+                    func.params().contains(&v)
                 } else {
                     self.plan.names.contains_key(&v)
                 })
@@ -2495,9 +2680,9 @@ impl<'a> Planner<'a> {
         }
         // Cells: a cell that holds an entry parameter shares the parameter's name.
         let mut param_cells: BTreeMap<CellId, ValueId> = BTreeMap::new();
-        if !self.func.cells.is_empty() {
-            if let Some(entry) = self.func.blocks.first() {
-                let mut touched: Vec<bool> = vec![false; self.func.cells.len()];
+        if !func.cells.is_empty() {
+            if let Some(entry) = func.blocks.first() {
+                let mut touched: Vec<bool> = vec![false; func.cells.len()];
                 for op in entry.all_ops() {
                     match &op.kind {
                         OpKind::CellAlloc(_) => {}
@@ -2510,10 +2695,9 @@ impl<'a> Planner<'a> {
                             // The prelude's store of a parameter into its own cell: the parameter is
                             // read nowhere else, and (when origins are known) the cell is the
                             // parameter's local. `x = [x]` is then a rebinding nothing observes.
-                            let same_local =
-                                self.func.values[*v].origin == self.func.cells[*cell].origin;
-                            if self.func.params().contains(v)
-                                && self.uses[v.0 as usize].len() == 1
+                            let same_local = func.values[*v].origin == func.cells[*cell].origin;
+                            if func.params().contains(v)
+                                && self.scan.uses[v.0 as usize].len() == 1
                                 && same_local
                                 && !param_cells.values().any(|p| p == v)
                             {
@@ -2532,7 +2716,7 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            for (id, cell) in self.func.cells.iter_enumerated() {
+            for (id, cell) in func.cells.iter_enumerated() {
                 let name = match param_cells.get(&id) {
                     Some(param) => self.plan.names[param].clone(),
                     None => self.fresh_name(origin_opt(cell.origin), None),
@@ -2547,7 +2731,7 @@ impl<'a> Planner<'a> {
     /// has one, `_N` after its MIR local when known, `$v{id}` (or `$cell`) otherwise.
     fn fresh_name(&mut self, origin: Option<OriginId>, value: Option<ValueId>) -> String {
         if let Some((base, raw)) = self.user_name(origin) {
-            let name = self.unique(base);
+            let name = self.unique(base, CollisionScope::LocalOnly);
             if name != raw {
                 self.plan.source_names.push((name.clone(), raw));
             }
@@ -2564,22 +2748,22 @@ impl<'a> Planner<'a> {
                     *next_slot = 1;
                     return prefixed_usize("_", local);
                 }
-                if !self.globals_have_underscore_digit && !self.reserve_interns {
+                if !self.global_prefixes.has_underscore_digit() {
                     *next_slot = next + 1;
                     return prefixed_local_suffixed(local, next);
                 }
             }
             let base = prefixed_usize("_", local);
-            return self.unique(base);
+            return self.unique(base, CollisionScope::LocalOnly);
         }
         let Some(value) = value else {
-            return self.unique("$cell".to_owned());
+            return self.unique("$cell".to_owned(), CollisionScope::LocalOnly);
         };
         let base = prefixed_usize("$v", value.0 as usize);
-        if !self.globals_have_dollar && !self.reserve_interns {
+        if !self.global_prefixes.has_dollar() {
             return base;
         }
-        self.unique(base)
+        self.unique(base, CollisionScope::LocalOnly)
     }
 
     // -- copies -------------------------------------------------------------------------------
@@ -2594,8 +2778,8 @@ impl<'a> Planner<'a> {
             out.insert(v);
             return;
         }
-        if let Some(Def::Op(block, index)) = self.defs[v.0 as usize] {
-            if let Some(op) = self.func.blocks[block].op(index as usize) {
+        if let Some(Def::Op(block, index)) = self.scan.defs[v.0 as usize] {
+            if let Some(op) = self.scan.func.blocks[block].op(index as usize) {
                 op.kind.for_each_use(|operand| {
                     self.read_set(operand, out, depth + 1);
                 });
@@ -2603,9 +2787,10 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn copies(&mut self) {
+    fn sequence_edge_copies(&mut self) {
+        let func = self.scan.func;
         let mut edges: Vec<(EdgeKey, RBlockId, &'a [ValueId])> = Vec::new();
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             let mut edge_idx = 0u32;
             block.term.for_each_target(|edge| {
                 if !edge.args.is_empty() {
@@ -2635,14 +2820,14 @@ impl<'a> Planner<'a> {
                 }
                 continue;
             }
-            let params: &'a [ValueId] = self.func.blocks[to].params.as_slice();
+            let params: &'a [ValueId] = func.blocks[to].params.as_slice();
             // Retry after un-inlining a source that would need a temporary.
             let sequence = loop {
                 match self.sequence(params, args) {
                     Ok(copies) => break copies,
                     Err(v) => {
                         self.unmark_inline(v);
-                        let origin = origin_opt(self.func.values[v].origin);
+                        let origin = origin_opt(func.values[v].origin);
                         let name = self.fresh_name(origin, Some(v));
                         self.plan.names.insert(v, name);
                     }
@@ -2722,7 +2907,10 @@ impl<'a> Planner<'a> {
                 return Err(reader.inline.expect("checked"));
             }
             let temp = self.plan.copy_temps.len() as u32;
-            let name = self.unique(prefixed_usize("$c", temp as usize));
+            let name = self.unique(
+                prefixed_usize("$c", temp as usize),
+                CollisionScope::LocalOnly,
+            );
             self.plan.copy_temps.push(name);
             out.push(EdgeCopy {
                 dst: CopyOperand::Temp(temp),
@@ -2742,11 +2930,12 @@ impl<'a> Planner<'a> {
 
     // -- scrutinees ---------------------------------------------------------------------------
 
-    fn scrutinees(&mut self) {
+    fn analyze_scrutinees(&mut self) {
+        let func = self.scan.func;
         // A `Discriminant` of a tagged, multi-variant enum whose every use is a
         // switch scrutinee reads the tag directly.
-        for &(result, base) in &self.discriminants {
-            let base_ty = self.func.values[base].ty;
+        for &(result, base) in &self.scan.discriminants {
+            let base_ty = func.values[base].ty;
             if !matches!(
                 self.table.enum_repr(base_ty),
                 Some(
@@ -2762,12 +2951,12 @@ impl<'a> Planner<'a> {
             if !has_multiple_variants(self.table, base_ty) {
                 continue;
             }
-            let uses = &self.uses[result.0 as usize];
+            let uses = &self.scan.uses[result.0 as usize];
             let all_switches = !uses.is_empty()
                 && uses.iter().all(|use_| {
                     use_.site == UseSite::Terminator
                         && matches!(
-                            &self.func.blocks[use_.block].term,
+                            &func.blocks[use_.block].term,
                             RTerm::Switch { scrut, .. } if *scrut == result
                         )
                 });
@@ -2775,28 +2964,27 @@ impl<'a> Planner<'a> {
                 self.plan.tag_values.insert(result);
             }
         }
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             let RTerm::Switch {
                 scrut, scrut_ty, ..
             } = &block.term
             else {
                 continue;
             };
-            let tag_enum = if !self.plan.tag_values.is_empty()
-                && self.plan.tag_values.contains(scrut)
-            {
-                match self.defs[scrut.0 as usize] {
-                    Some(Def::Op(b, index)) => {
-                        match self.func.blocks[b].op(index as usize).map(|op| &op.kind) {
-                            Some(OpKind::Discriminant(base)) => Some(self.func.values[*base].ty),
-                            _ => None,
+            let tag_enum =
+                if !self.plan.tag_values.is_empty() && self.plan.tag_values.contains(scrut) {
+                    match self.scan.defs[scrut.0 as usize] {
+                        Some(Def::Op(b, index)) => {
+                            match func.blocks[b].op(index as usize).map(|op| &op.kind) {
+                                Some(OpKind::Discriminant(base)) => Some(func.values[*base].ty),
+                                _ => None,
+                            }
                         }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
             self.plan.scrutinees.insert(
                 block_id,
                 RScrut::Value {
@@ -2812,7 +3000,8 @@ impl<'a> Planner<'a> {
     /// whose payload was extracted directly from another `ErrBox` (`Field(src, Some(src_err), 0)`)
     /// so JS lowering can reuse `src` directly without allocating a fresh `new $er(e)` on `?`.
     fn detect_reuse_err(&mut self) {
-        for block in &self.func.blocks {
+        let func = self.scan.func;
+        for block in &func.blocks {
             for op in &block.plain_ops {
                 let Some(res) = op.result else {
                     continue;
@@ -2851,14 +3040,15 @@ impl<'a> Planner<'a> {
                 let mut cur = payload;
                 let mut chain_single_use = true;
                 for _ in 0..8 {
-                    if self.uses[cur.0 as usize].len() != 1 {
+                    if self.scan.uses[cur.0 as usize].len() != 1 {
                         chain_single_use = false;
                     }
-                    let Some(Def::Op(b, idx)) = self.defs.get(cur.0 as usize).copied().flatten()
+                    let Some(Def::Op(b, idx)) =
+                        self.scan.defs.get(cur.0 as usize).copied().flatten()
                     else {
                         break;
                     };
-                    match self.func.blocks[b].op(idx as usize).map(|o| &o.kind) {
+                    match func.blocks[b].op(idx as usize).map(|o| &o.kind) {
                         Some(OpKind::Move(inner) | OpKind::Copy(inner)) => cur = *inner,
                         Some(OpKind::Aggregate {
                             ty: agg_ty,
@@ -2892,7 +3082,7 @@ impl<'a> Planner<'a> {
                             variant: fv,
                             field: ff,
                         }) => {
-                            let base_ty = self.func.values[*base].ty;
+                            let base_ty = func.values[*base].ty;
                             if self
                                 .table
                                 .field(base_ty, *fv, *ff)
@@ -2908,7 +3098,7 @@ impl<'a> Planner<'a> {
                 }
                 let extracted = cur;
                 let Some(Def::Op(ext_block, ext_idx)) =
-                    self.defs.get(extracted.0 as usize).copied().flatten()
+                    self.scan.defs.get(extracted.0 as usize).copied().flatten()
                 else {
                     continue;
                 };
@@ -2916,17 +3106,15 @@ impl<'a> Planner<'a> {
                     base: src,
                     variant: Some(src_v),
                     field: src_f,
-                }) = self.func.blocks[ext_block]
-                    .op(ext_idx as usize)
-                    .map(|o| &o.kind)
+                }) = func.blocks[ext_block].op(ext_idx as usize).map(|o| &o.kind)
                 else {
                     continue;
                 };
                 let src = *src;
-                if self.is_inline(src) || self.func.values[src].carrier != Carrier::Baseline {
+                if self.is_inline(src) || func.values[src].carrier != Carrier::Baseline {
                     continue;
                 }
-                let src_peeled = self.table.peeled(self.func.values[src].ty);
+                let src_peeled = self.table.peeled(func.values[src].ty);
                 let Some(EnumRepr::ErrBox {
                     ok_variant: src_ok_v,
                     err_variant: src_err_v,
@@ -2939,21 +3127,21 @@ impl<'a> Planner<'a> {
                 if *src_v != src_err_v || *src_f != src_err_f {
                     continue;
                 }
-                if self.table.peeled(self.func.values[extracted].ty)
-                    != self.table.peeled(self.func.values[payload].ty)
+                if self.table.peeled(func.values[extracted].ty)
+                    != self.table.peeled(func.values[payload].ty)
                 {
                     continue;
                 }
                 let both_immutable =
                     !self.table.needs_clone(src_peeled) && !self.table.needs_clone(*ty);
                 if !both_immutable {
-                    if !chain_single_use || self.uses[extracted.0 as usize].len() != 1 {
+                    if !chain_single_use || self.scan.uses[extracted.0 as usize].len() != 1 {
                         continue;
                     }
                     let src_uniquely_owned = self.table.needs_clone(src_peeled)
-                        || match self.defs.get(src.0 as usize).copied().flatten() {
+                        || match self.scan.defs.get(src.0 as usize).copied().flatten() {
                             Some(Def::Op(sb, si)) => matches!(
-                                self.func.blocks[sb].op(si as usize).map(|o| &o.kind),
+                                func.blocks[sb].op(si as usize).map(|o| &o.kind),
                                 Some(OpKind::Call { .. } | OpKind::Aggregate { .. })
                             ),
                             _ => false,
@@ -2961,14 +3149,14 @@ impl<'a> Planner<'a> {
                     if !src_uniquely_owned {
                         continue;
                     }
-                    let all_uses_non_conflicting = self.uses[src.0 as usize].iter().all(|u| {
+                    let all_uses_non_conflicting = self.scan.uses[src.0 as usize].iter().all(|u| {
                         let UseSite::Op(op_i) = u.site else {
                             return false;
                         };
                         if u.block == ext_block && op_i == ext_idx {
                             return true;
                         }
-                        match self.func.blocks[u.block].op(op_i as usize).map(|o| &o.kind) {
+                        match func.blocks[u.block].op(op_i as usize).map(|o| &o.kind) {
                             Some(OpKind::Discriminant(b)) if *b == src => true,
                             Some(OpKind::Field {
                                 base: b,
@@ -3001,7 +3189,7 @@ impl<'a> Planner<'a> {
             .enumerate()
             .filter_map(|(i, &is_inlined)| is_inlined.then_some(ValueId(i as u32)))
             .collect();
-        let params = self.func.params();
+        let params = self.scan.func.params();
         if params.len() <= 16 {
             for &v in self.plan.names.keys() {
                 if !params.contains(&v) {
@@ -3395,6 +3583,10 @@ pub fn rescue(raw: &str) -> Option<String> {
 }
 
 /// The values a `Proj` path reads, for callers that inspect a view's operands.
+#[expect(
+    dead_code,
+    reason = "public helper preserved for callers that inspect a view's operand uses"
+)]
 pub fn path_uses(path: &[Proj]) -> Vec<ValueId> {
     path.iter()
         .filter_map(|proj| match proj {
@@ -3481,41 +3673,51 @@ mod tests {
 
     /// The catch-name reservation as it was before the interned strings were consulted lazily:
     /// every one of them copied into `taken`, then named through the plain `unique`.
-    fn eager_catch_names(planner: &mut Planner<'_>) -> Option<InvokePlan> {
-        planner
-            .taken
-            .extend(planner.interns.strings.iter().cloned());
-        let func = planner.func;
+    fn eager_catch_names(namer: &mut NameAllocator<'_>) -> Option<InvokePlan> {
+        namer.taken.extend(namer.interns.strings.iter().cloned());
+        let func = namer.scan.func;
         let mut blocks = BTreeMap::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
             if matches!(block.term, RTerm::Invoke { .. }) {
-                let name = planner.unique(format!("$invoke{}", block_id.0));
+                let name =
+                    namer.unique(format!("$invoke{}", block_id.0), CollisionScope::LocalOnly);
                 blocks.insert(block_id, name);
             }
         }
         if !blocks.is_empty() {
-            let exception = planner.unique("$exception".to_owned());
-            let catch = planner.unique("$caught".to_owned());
-            planner.plan.invoke = Some(InvokePlan {
+            let exception = namer.unique("$exception".to_owned(), CollisionScope::LocalOnly);
+            let catch = namer.unique("$caught".to_owned(), CollisionScope::LocalOnly);
+            namer.plan.invoke = Some(InvokePlan {
                 blocks,
                 exception,
                 catch,
             });
         }
-        catch_names(&planner.plan)
+        catch_names(&namer.plan)
     }
 
-    /// Names taken before the reservation, as `name` and `copies` would leave them.
-    fn seed(planner: &mut Planner<'_>, earlier: &[&str]) {
-        planner.taken.insert(CALLER_LOCATION_NAME.to_owned());
-        planner
+    /// Names taken before the reservation, as `assign_value_and_cell_names` and
+    /// `sequence_edge_copies` would leave them.
+    fn seed(namer: &mut NameAllocator<'_>, earlier: &[&str]) {
+        namer.taken.insert(CALLER_LOCATION_NAME.to_owned());
+        namer
             .taken
             .extend(earlier.iter().map(|name| (*name).to_owned()));
+    }
+
+    fn empty_inline_result(func: &Func) -> InlineResult {
+        InlineResult {
+            inline_bits: vec![false; func.values.len()],
+            physical_slices: BTreeSet::new(),
+            physical_slots: BTreeSet::new(),
+            fresh_allocs: BTreeSet::new(),
+        }
     }
 
     #[test]
     fn catch_names_avoid_interned_strings_exactly_as_the_eager_copy_did() {
         let func = invoking();
+        let scan = FuncScan::scan(&func);
         let table = TypeTable::default();
         let opts = Opts::default();
         let strings = [
@@ -3543,10 +3745,12 @@ mod tests {
         let earlier: [&[&str]; 3] = [&[], &["$invoke1", "$exception$1"], &["$caught$2"]];
         for interns in [&indexed, &from_entries, &appended, &empty] {
             for taken in earlier {
-                let mut eager = Planner::new(&func, None, &table, interns, &opts, false);
+                let mut eager =
+                    NameAllocator::new(&scan, None, &table, interns, empty_inline_result(&func));
                 seed(&mut eager, taken);
                 let expected = eager_catch_names(&mut eager);
-                let mut lazy = Planner::new(&func, None, &table, interns, &opts, false);
+                let mut lazy =
+                    NameAllocator::new(&scan, None, &table, interns, empty_inline_result(&func));
                 seed(&mut lazy, taken);
                 lazy.name_invokes();
                 assert_eq!(

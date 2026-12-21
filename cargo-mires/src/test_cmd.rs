@@ -444,7 +444,7 @@ fn resolve_test_settings(opts: &TestCliOptions) -> Result<ResolvedTestSettings> 
     // `#[should_panic(expected = "...")]` assertions work unless `--panic-fmt minimal`
     // is explicitly requested on the CLI.
     let panic_fmt = opts.panic_fmt.unwrap_or(PanicFmt::Full);
-    let combined_cfgs = merge_test_cfgs(&meta_cfgs, &opts.cfgs);
+    let combined_cfgs = metadata::merge_cfgs(&meta_cfgs, &opts.cfgs);
     Ok(ResolvedTestSettings {
         profile,
         ecma_target,
@@ -499,18 +499,6 @@ const fn most_conservative_ecma_target(a: EcmaTarget, b: EcmaTarget) -> EcmaTarg
     } else {
         b
     }
-}
-
-fn merge_test_cfgs(meta_cfgs: &[CfgSpec], cli_cfgs: &[CfgSpec]) -> Vec<CfgSpec> {
-    let mut merged: Vec<CfgSpec> = meta_cfgs.to_vec();
-    for cli_cfg in cli_cfgs {
-        if let Some(existing) = merged.iter_mut().find(|c| c.key() == cli_cfg.key()) {
-            *existing = cli_cfg.clone();
-        } else {
-            merged.push(cli_cfg.clone());
-        }
-    }
-    merged
 }
 
 fn compute_test_build_fp(
@@ -2219,7 +2207,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert_eq!(ecma, Some(EcmaTarget::Es2018));
         assert_eq!(cfgs.len(), 2);
 
-        let merged = merge_test_cfgs(
+        let merged = metadata::merge_cfgs(
             &cfgs,
             &[
                 CfgSpec::parse("mode=\"debug\"").unwrap(),
@@ -2429,5 +2417,45 @@ export function main() {
         assert!(stdout.contains("pending-done"), "{stdout}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cmd_preserves_repeated_cli_cfgs_while_overriding_metadata_keys() {
+        let dir =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "mires-test-repeated-cfgs")
+                .unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src").join("lib.rs"), "").unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"[package]
+name = "repeated-cfg-demo"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.mires]
+cfgs = ["from_meta", 'mode="ssr"']
+"#,
+        )
+        .unwrap();
+
+        let opts = TestCliOptions {
+            manifest_path: Some(manifest),
+            cfgs: vec![
+                CfgSpec::parse("mode=\"a\"").unwrap(),
+                CfgSpec::parse("mode=\"b\"").unwrap(),
+            ],
+            ..Default::default()
+        };
+        let resolved = resolve_test_settings(&opts).unwrap();
+        assert_eq!(
+            resolved.meta_cfgs,
+            vec![
+                CfgSpec::parse("from_meta").unwrap(),
+                CfgSpec::parse("mode=\"a\"").unwrap(),
+                CfgSpec::parse("mode=\"b\"").unwrap(),
+            ]
+        );
     }
 }

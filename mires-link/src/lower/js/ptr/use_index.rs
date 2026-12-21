@@ -1266,7 +1266,13 @@ impl<'a> LowerEnv<'a> {
                     kind: AdtKind::Struct { fields, .. },
                     ..
                 } => fields.as_slice(),
-                TypeKind::Tuple(_) => desc.js.fields.as_slice(),
+                TypeKind::Tuple(elems)
+                | TypeKind::Closure { upvars: elems, .. }
+                | TypeKind::CoroutineClosure { upvars: elems, .. }
+                    if desc.js.fields.len() == elems.len() =>
+                {
+                    desc.js.fields.as_slice()
+                }
                 _ => return None,
             };
             let first = fields.iter().find(|f| {
@@ -2377,6 +2383,8 @@ pub(super) fn is_single_non_zst_wrapper_aggregate(
                     kind: AdtKind::Struct { .. },
                     ..
                 } | TypeKind::Tuple(_)
+                    | TypeKind::Closure { .. }
+                    | TypeKind::CoroutineClosure { .. }
             )
         )
         && fields

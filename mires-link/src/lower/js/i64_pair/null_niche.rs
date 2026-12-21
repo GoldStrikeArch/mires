@@ -14,7 +14,7 @@ use crate::lower::plan::{CopyOperand, Plan};
 use super::super::{value, JsCx};
 use super::analyze::FuncUseIndex;
 use super::arrays::{PairArrayAnalysis, PairArrayStorage};
-use super::carriers::{materialize, pair_names, unpack_bigint_exprs, I64PairExpr};
+use super::carriers::{pair_names, BigIntExpr, I64PairExpr, Int32Expr};
 use super::{i64_signedness, is_i64};
 
 /// Verified layout & representation facts for a 64-bit `NullNiche` enum whose zero bit pattern
@@ -116,8 +116,7 @@ pub fn null_niche_i64_info(table: &TypeTable, ty: TypeId) -> Option<NullNicheI64
 }
 
 /// Computes `lo | hi` (which is strictly `0` iff `(lo, hi) == (0, 0)`), simplifying constant lanes.
-pub fn null_niche_or_expr(lo: Expr, hi: Expr) -> Expr {
-    let pair = I64PairExpr::from_pair((lo, hi));
+pub fn null_niche_or_expr(pair: I64PairExpr) -> Expr {
     if let Some(v) = pair.const_u64() {
         let or_bits = ((v as u32) | ((v >> 32) as u32)) as i32;
         return jsast::num(f64::from(or_bits));
@@ -131,11 +130,10 @@ pub fn null_niche_or_expr(lo: Expr, hi: Expr) -> Expr {
     jsast::binary(JsBinOp::BitOr, pair.lo.into_expr(), pair.hi.into_expr())
 }
 
-/// Materializes a trivial signed-`Int32` `(lo, hi)` pair representing a 64-bit `NullNiche` enum
+/// Materializes a trivial signed-`Int32` [`I64PairExpr`] representing a 64-bit `NullNiche` enum
 /// into its canonical JS representation `BigInt | null`:
-/// `(lo | hi) === 0 ? null : pack_bigint(signed, lo, hi)`.
-pub fn pack_null_niche_i64(signed: bool, lo: Expr, hi: Expr) -> Expr {
-    let pair = I64PairExpr::from_pair((lo, hi));
+/// `(lo | hi) === 0 ? null : pair.into_bigint(signed)`.
+pub fn pack_null_niche_i64(signed: bool, pair: I64PairExpr) -> Expr {
     if let Some(v) = pair.const_u64() {
         return if v == 0 {
             jsast::null()
@@ -143,46 +141,44 @@ pub fn pack_null_niche_i64(signed: bool, lo: Expr, hi: Expr) -> Expr {
             value::wide_int_literal(signed, 64, u128::from(v))
         };
     }
-    let or_expr = null_niche_or_expr(pair.lo.as_expr().clone(), pair.hi.as_expr().clone());
+    let or_expr = null_niche_or_expr(pair.clone());
     let is_none = jsast::binary(JsBinOp::StrictEq, or_expr, jsast::num(0.0));
     let packed = pair.into_bigint(signed).into_expr();
     jsast::cond(is_none, jsast::null(), packed)
 }
 
-/// Materializes a potentially non-trivial `(lo, hi)` pair (capturing non-trivial lanes into `$tN`
+/// Materializes a potentially non-trivial [`I64PairExpr`] (capturing non-trivial lanes into `$tN`
 /// temporaries in `stmts`) into canonical `BigInt | null` without duplicating side effects.
 pub fn pack_null_niche_i64_stmts(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
-    pair: (Expr, Expr),
+    pair: I64PairExpr,
 ) -> Expr {
-    let typed = I64PairExpr::from_pair(pair);
-    if typed.const_u64().is_some() {
-        let (lo, hi) = typed.into_pair();
-        return pack_null_niche_i64(signed, lo, hi);
+    if pair.const_u64().is_some() {
+        return pack_null_niche_i64(signed, pair);
     }
-    let (lo, hi) = typed.materialize(cx, stmts).into_pair();
-    pack_null_niche_i64(signed, lo, hi)
+    let pair = pair.materialize(cx, stmts);
+    pack_null_niche_i64(signed, pair)
 }
 
-/// Unpacks a canonical `BigInt | null` 64-bit `NullNiche` expression into `(lo, hi)` Int32 lanes
+/// Unpacks a canonical `BigInt | null` 64-bit `NullNiche` expression into an [`I64PairExpr`]
 /// (`null` -> `(0, 0)`, non-null `BigInt` -> `(asIntN(32, src), asIntN(32, src >> 32n))`) with
 /// zero `BigInt` operations on the `null` fast path.
 pub fn unpack_null_niche_i64_stmts(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     src: Expr,
-) -> (Expr, Expr) {
+) -> I64PairExpr {
     if matches!(src, Expr::Null) {
-        return (jsast::num(0.0), jsast::num(0.0));
+        return I64PairExpr::zero();
     }
-    let src = materialize(cx, stmts, src);
-    let (ulo, uhi) = unpack_bigint_exprs(src.clone());
-    let is_null = jsast::binary(JsBinOp::StrictEq, src, jsast::null());
-    (
-        jsast::cond(is_null.clone(), jsast::num(0.0), ulo),
-        jsast::cond(is_null, jsast::num(0.0), uhi),
+    let src = BigIntExpr::from_bigint(src).materialize(cx, stmts);
+    let is_null = jsast::binary(JsBinOp::StrictEq, src.clone().into_expr(), jsast::null());
+    let unpacked = src.unpack_to_pair();
+    I64PairExpr::new(
+        Int32Expr::cond(is_null.clone(), Int32Expr::zero(), unpacked.lo),
+        Int32Expr::cond(is_null, Int32Expr::zero(), unpacked.hi),
     )
 }
 

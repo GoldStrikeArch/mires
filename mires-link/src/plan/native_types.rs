@@ -695,7 +695,7 @@ fn index_collection_items(
 
 fn repr_debug() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("MIRES_REPR_DEBUG").is_some())
+    *ENABLED.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::ReprDebug))
 }
 
 fn log_disqualify(

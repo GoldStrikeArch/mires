@@ -240,8 +240,7 @@ pub fn emit(
                 v,
                 super::i64_pair::pack_null_niche_i64(
                     info.signed,
-                    jsast::id(lo.clone()),
-                    jsast::id(hi.clone()),
+                    super::i64_pair::I64PairExpr::from_names(lo.clone(), hi.clone()),
                 ),
             ))
         })
@@ -386,7 +385,7 @@ impl Emitter<'_, '_> {
                 if scrut.is_scalar_value() && self.cx.is_i64_ty(scrut.ty()) {
                     if let RScrut::Value { value: val_id, .. } = value {
                         if self.cx.is_i64_pair_value(val_id) {
-                            let (lo, hi) = self.cx.pair_of(val_id)?;
+                            let (lo, hi) = self.cx.pair_of(val_id)?.into_pair();
                             self.record_tmp(tmp, scrut);
                             let (dst_lo, dst_hi) = super::i64_pair::pair_names(&tmp_name(tmp));
                             if let Some(loc) = loc {
@@ -759,12 +758,12 @@ impl<'a> JsCx<'a> {
             if dst_is_i64 || src_is_i64 {
                 let dst_base = self.copy_operand_name(copy.dst)?;
                 let (dst_lo, dst_hi) = super::i64_pair::pair_names(&dst_base);
-                let (src_lo, src_hi) = match copy.src {
+                let src_pair = match copy.src {
                     CopyOperand::Value(v) => self.pair_of(v)?,
                     CopyOperand::Temp(_) => {
                         let src_base = self.copy_operand_name(copy.src)?;
                         let (slo, shi) = super::i64_pair::pair_names(&src_base);
-                        (jsast::id(slo), jsast::id(shi))
+                        super::i64_pair::I64PairExpr::from_names(slo, shi)
                     }
                 };
                 let mut pair_stmts = Vec::new();
@@ -773,7 +772,7 @@ impl<'a> JsCx<'a> {
                     &mut pair_stmts,
                     &dst_lo,
                     &dst_hi,
-                    (src_lo, src_hi),
+                    src_pair,
                 );
                 out.extend(pair_stmts);
                 return Ok(());
@@ -792,8 +791,9 @@ impl<'a> JsCx<'a> {
                     CopyOperand::Value(v) => self.limbs_of_stmts(&mut limb_stmts, v)?,
                     CopyOperand::Temp(_) => {
                         let src_base = self.copy_operand_name(copy.src)?;
-                        let [s0, s1, s2, s3] = super::i128_limbs::limb_names(&src_base);
-                        [jsast::id(s0), jsast::id(s1), jsast::id(s2), jsast::id(s3)]
+                        super::i128_limbs::I128LimbsExpr::from_names(super::i128_limbs::limb_names(
+                            &src_base,
+                        ))
                     }
                 };
                 super::i128_limbs::emit_assign_limbs(
@@ -820,11 +820,11 @@ impl<'a> JsCx<'a> {
                         self.copy_temp_lane_var(tmp_idx, 1),
                     ),
                 };
-                let (src_lo, src_hi) = match copy.src {
+                let src_pair = match copy.src {
                     CopyOperand::Value(s) => self.null_niche_pair_of(s)?,
-                    CopyOperand::Temp(tmp_idx) => (
-                        jsast::id(self.copy_operand_name(copy.src)?),
-                        jsast::id(self.copy_temp_lane_var(tmp_idx, 1)),
+                    CopyOperand::Temp(tmp_idx) => super::i64_pair::I64PairExpr::from_names(
+                        self.copy_operand_name(copy.src)?,
+                        self.copy_temp_lane_var(tmp_idx, 1),
                     ),
                 };
                 let mut pair_stmts = Vec::new();
@@ -833,7 +833,7 @@ impl<'a> JsCx<'a> {
                     &mut pair_stmts,
                     &dst_lo,
                     &dst_hi,
-                    (src_lo, src_hi),
+                    src_pair,
                 );
                 out.extend(pair_stmts);
                 return Ok(());

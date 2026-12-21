@@ -116,6 +116,49 @@ impl ShimMemberId {
     }
 }
 
+/// Structural classification of a top-level `let` declaration in a runtime shim.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TopLevelLetKind {
+    /// Single-declarator boolean flag initialized to literal `false` (`let <name> = false;`),
+    /// eligible for dead-flag folding to `const <name> = false;` and branch pruning when never
+    /// written in the active runtime closure.
+    FalseInit,
+    /// General mutable top-level binding (`let <name> = ...;`, `let <name>;`, multi-declarator,
+    /// or destructuring), lowered to `var` in lexical shims to eliminate top-level TDZ checks.
+    MutableState,
+}
+
+/// Structural kind of a top-level lexical helper declaration attached to a runtime shim member.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ShimDeclKind {
+    /// Top-level `const` declaration.
+    Const,
+    /// Top-level `let` declaration, structurally classified by initializer shape.
+    Let(TopLevelLetKind),
+    /// Top-level `var` declaration.
+    Var,
+    /// Top-level `function` declaration.
+    Function,
+}
+
+/// Metadata for a top-level lexical helper binding owned by a runtime shim member.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ShimLexicalBinding {
+    /// Owning runtime member (`globalThis.__rt.<owner>`) that carries this declaration.
+    pub owner: ShimMemberId,
+    /// Structural declaration kind.
+    pub kind: ShimDeclKind,
+}
+
+/// A structurally parsed top-level declaration (`const`, `let`, `var`, or `function`) with the byte
+/// span of its introducing keyword and its bound ASCII identifiers.
+pub(crate) struct TopLevelDecl<'a> {
+    pub(crate) kw_start: usize,
+    pub(crate) kw_end: usize,
+    pub(crate) kind: ShimDeclKind,
+    pub(crate) names: Vec<&'a str>,
+}
+
 pub struct ShimIndex {
     /// Member names in original `runtime/shim.js` declaration order.
     pub order: Vec<String>,
@@ -123,8 +166,11 @@ pub struct ShimIndex {
     pub members: BTreeMap<String, String>,
     /// Member name -> declaration-order [`ShimMemberId`].
     name_to_id: BTreeMap<String, ShimMemberId>,
-    /// Top-level lexical helper bindings (`const`/`let`/`var`/`function`) -> owning runtime member.
-    bindings: BTreeMap<String, String>,
+    /// Top-level lexical helper bindings (`const`/`let`/`var`/`function`) -> owning member + kind.
+    bindings: BTreeMap<String, ShimLexicalBinding>,
+    /// Per-member top-level lexical declarations in declaration order, indexed by
+    /// [`ShimMemberId::index`].
+    member_decls: Vec<Vec<(String, ShimDeclKind)>>,
     /// The members each member's statement reaches directly: the runtime members it references,
     /// and the owner of every lexical helper binding it mentions.
     dependencies: BTreeMap<String, BTreeSet<String>>,
@@ -147,31 +193,35 @@ impl ShimIndex {
                 (name.clone(), ShimMemberId(id))
             })
             .collect();
-        // Lexical helper declarations travel
-        // with the runtime member preceding them, even when another member calls them.
+        // Lexical helper declarations travel with the runtime member preceding them, even when
+        // another member calls them. Parse them structurally via `jslex` rather than line prefixes.
         let mut bindings = BTreeMap::new();
-        for (name, source) in &members {
-            for line in source.lines() {
-                let Some(declaration) = ["const ", "let ", "var ", "function "]
-                    .into_iter()
-                    .find_map(|prefix| line.strip_prefix(prefix))
-                else {
-                    continue;
-                };
-                let binding = declaration
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-                    .next()
-                    .filter(|candidate| jslex::is_ascii_ident(candidate));
-                if let Some(binding) = binding {
-                    bindings.insert(binding.to_owned(), name.clone());
+        let mut member_decls = Vec::with_capacity(order.len());
+        for (idx, name) in order.iter().enumerate() {
+            let owner =
+                ShimMemberId(u32::try_from(idx).expect("shim member count exceeds u32::MAX"));
+            let statement = &members[name];
+            let mut own_decls = Vec::new();
+            for decl in scan_top_level_decls(statement) {
+                for binding in decl.names {
+                    bindings.insert(
+                        binding.to_owned(),
+                        ShimLexicalBinding {
+                            owner,
+                            kind: decl.kind,
+                        },
+                    );
+                    own_decls.push((binding.to_owned(), decl.kind));
                 }
             }
+            member_decls.push(own_decls);
         }
         let mut index = ShimIndex {
             order,
             members,
             name_to_id,
             bindings,
+            member_decls,
             dependencies: BTreeMap::new(),
             dep_ids: Vec::new(),
             unknown_deps: Vec::new(),
@@ -226,6 +276,40 @@ impl ShimIndex {
         (0..self.order.len()).map(|idx| ShimMemberId(idx as u32))
     }
 
+    /// Looks up the structurally classified top-level lexical binding metadata (`owner` +
+    /// [`ShimDeclKind`]) for a helper identifier declared inside this shim.
+    #[must_use]
+    pub fn lexical_binding(&self, name: &str) -> Option<ShimLexicalBinding> {
+        self.bindings.get(name).copied()
+    }
+
+    /// Returns every top-level lexical binding `(name, kind)` attached to `id` in declaration order.
+    #[must_use]
+    pub fn member_lexical_bindings(&self, id: ShimMemberId) -> &[(String, ShimDeclKind)] {
+        self.member_decls[id.index()].as_slice()
+    }
+
+    /// Collects every structurally classified [`TopLevelLetKind::FalseInit`] binding name owned by
+    /// any member in `members`.
+    #[must_use]
+    pub fn false_init_let_candidates<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for name in members {
+            let Some(id) = self.member_id(name) else {
+                continue;
+            };
+            for (binding, kind) in &self.member_decls[id.index()] {
+                if *kind == ShimDeclKind::Let(TopLevelLetKind::FalseInit) {
+                    out.insert(binding.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Direct runtime member dependencies of any JS statement (both `(globalThis.)?__rt.<member>`
     /// references and top-level lexical helper bindings owned by another runtime member).
     pub fn statement_dependencies(&self, statement: &str) -> BTreeSet<String> {
@@ -235,8 +319,8 @@ impl ShimIndex {
                 dependencies.insert(member.to_owned());
             }
             JsScanEvent::Ident(token) => {
-                if let Some(owner) = self.bindings.get(token) {
-                    dependencies.insert(owner.clone());
+                if let Some(binding) = self.bindings.get(token) {
+                    dependencies.insert(self.member_name(binding.owner).to_owned());
                 }
             }
         });
@@ -474,6 +558,229 @@ fn scan_js<'a>(source: &'a str, mut on_event: impl FnMut(JsScanEvent<'a>)) {
             rt_state = RtState::None;
         }
     });
+}
+
+#[derive(Clone, Copy)]
+struct ScannedTopTok {
+    token: jslex::Token,
+    at_top_level: bool,
+}
+
+fn prev_continues_expr(prev_text: &str) -> bool {
+    matches!(
+        prev_text,
+        "." | "?."
+            | "="
+            | ","
+            | ":"
+            | "?"
+            | "=>"
+            | "&&"
+            | "||"
+            | "??"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "("
+            | "["
+            | "return"
+            | "throw"
+    )
+}
+
+fn is_top_level_decl_start(source: &str, tokens: &[ScannedTopTok], idx: usize, kw: &str) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = tokens[idx - 1].token;
+    let prev_text = prev.text(source);
+    if prev.kind == TokenKind::Punct && matches!(prev_text, ";" | "}") {
+        return true;
+    }
+    if prev.kind == TokenKind::Ident && prev_text == "export" {
+        return true;
+    }
+    if kw == "function" && prev.kind == TokenKind::Ident && prev_text == "async" {
+        return is_top_level_decl_start(source, tokens, idx - 1, "async");
+    }
+    jslex::contains_line_terminator(&source[prev.end..tokens[idx].token.start])
+        && !prev_continues_expr(prev_text)
+}
+
+fn parse_top_level_var_decl_list<'a>(
+    source: &'a str,
+    tokens: &[ScannedTopTok],
+    kw_idx: usize,
+) -> (Vec<&'a str>, usize, bool) {
+    let mut names = Vec::new();
+    let mut p = kw_idx + 1;
+    let mut expect_binding = true;
+    while p < tokens.len() {
+        let cur = tokens[p];
+        let text = cur.token.text(source);
+        if expect_binding {
+            if cur.at_top_level && cur.token.kind == TokenKind::Ident && jslex::is_ascii_ident(text)
+            {
+                names.push(text);
+                expect_binding = false;
+                p += 1;
+                continue;
+            }
+            if cur.at_top_level && cur.token.kind == TokenKind::Punct && matches!(text, "[" | "{") {
+                // Skip destructuring pattern tokens until returning to top level.
+                p += 1;
+                while p < tokens.len() && !tokens[p].at_top_level {
+                    p += 1;
+                }
+                if p < tokens.len() {
+                    p += 1;
+                }
+                expect_binding = false;
+                continue;
+            }
+            break;
+        }
+        if cur.at_top_level {
+            if cur.token.kind == TokenKind::Punct {
+                if text == "," {
+                    expect_binding = true;
+                    p += 1;
+                    continue;
+                }
+                if text == ";" {
+                    p += 1;
+                    break;
+                }
+            } else if cur.token.kind == TokenKind::Ident
+                && matches!(text, "const" | "let" | "var" | "function" | "export")
+                && p > kw_idx + 1
+            {
+                let prev = tokens[p - 1].token;
+                if jslex::contains_line_terminator(&source[prev.end..cur.token.start])
+                    && !prev_continues_expr(prev.text(source))
+                {
+                    break;
+                }
+            }
+        }
+        p += 1;
+    }
+
+    let single_false_init = names.len() == 1
+        && p == kw_idx + 5
+        && tokens[kw_idx + 1].token.kind == TokenKind::Ident
+        && tokens[kw_idx + 2].token.kind == TokenKind::Punct
+        && tokens[kw_idx + 2].token.text(source) == "="
+        && tokens[kw_idx + 3].token.kind == TokenKind::Ident
+        && tokens[kw_idx + 3].token.text(source) == "false"
+        && tokens[kw_idx + 4].token.kind == TokenKind::Punct
+        && tokens[kw_idx + 4].token.text(source) == ";";
+
+    (names, p, single_false_init)
+}
+
+/// Structurally scans every top-level `const`, `let`, `var`, and `function` declaration in
+/// JavaScript `source` using [`mires_object::jslex`], ignoring comments, string/template/regex
+/// literals, property accesses, function expressions, and nested scopes.
+pub(crate) fn scan_top_level_decls(source: &str) -> Vec<TopLevelDecl<'_>> {
+    let mut tokens = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    jslex::for_each_non_trivia_token(source, |token, text| {
+        let at_top_level = paren_depth == 0 && bracket_depth == 0 && brace_depth == 0;
+        tokens.push(ScannedTopTok {
+            token,
+            at_top_level,
+        });
+        match token.kind {
+            TokenKind::TemplateHead => brace_depth += 1,
+            TokenKind::TemplateTail => brace_depth = brace_depth.saturating_sub(1),
+            TokenKind::Punct => match text {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                "{" => brace_depth += 1,
+                "}" => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            },
+            _ => {}
+        }
+    });
+
+    let mut decls = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let cur = tokens[idx];
+        if !cur.at_top_level || cur.token.kind != TokenKind::Ident {
+            idx += 1;
+            continue;
+        }
+        let kw = cur.token.text(source);
+        if !matches!(kw, "const" | "let" | "var" | "function")
+            || !is_top_level_decl_start(source, &tokens, idx, kw)
+        {
+            idx += 1;
+            continue;
+        }
+
+        if kw == "function" {
+            let mut name_idx = idx + 1;
+            if name_idx < tokens.len()
+                && tokens[name_idx].token.kind == TokenKind::Punct
+                && tokens[name_idx].token.text(source) == "*"
+            {
+                name_idx += 1;
+            }
+            if name_idx < tokens.len() && tokens[name_idx].token.kind == TokenKind::Ident {
+                let name = tokens[name_idx].token.text(source);
+                if jslex::is_ascii_ident(name) {
+                    decls.push(TopLevelDecl {
+                        kw_start: cur.token.start,
+                        kw_end: cur.token.end,
+                        kind: ShimDeclKind::Function,
+                        names: vec![name],
+                    });
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        let Some(next) = tokens.get(idx + 1) else {
+            break;
+        };
+        let next_text = next.token.text(source);
+        let next_starts_binding = (next.token.kind == TokenKind::Ident
+            && jslex::is_ascii_ident(next_text))
+            || (next.token.kind == TokenKind::Punct && matches!(next_text, "[" | "{"));
+        if !next_starts_binding {
+            idx += 1;
+            continue;
+        }
+
+        let (names, end_idx, single_false_init) =
+            parse_top_level_var_decl_list(source, &tokens, idx);
+        let kind = match kw {
+            "const" => ShimDeclKind::Const,
+            "var" => ShimDeclKind::Var,
+            "let" if single_false_init => ShimDeclKind::Let(TopLevelLetKind::FalseInit),
+            "let" => ShimDeclKind::Let(TopLevelLetKind::MutableState),
+            _ => unreachable!(),
+        };
+        decls.push(TopLevelDecl {
+            kw_start: cur.token.start,
+            kw_end: cur.token.end,
+            kind,
+            names,
+        });
+        idx = end_idx;
+    }
+    decls
 }
 
 /// `  name: rest` at the top of one opening-literal entry, or `None`.
@@ -2038,6 +2345,178 @@ if (render(f32Mod.mires_fmt_f32_parts, [-Math.fround(123.5), 4, 0, 0]) !== "-1.2
             "minified split float parts ESM failed in Node:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn structural_top_level_decl_classification_handles_real_shim_and_edge_cases() {
+        let index = shim();
+
+        // Real `runtime/shim.js` capability flags classify as `Let(FalseInit)`.
+        for (flag, expected_owner) in [
+            ("_has_boxed", "_boxed"),
+            ("_has_dangling", "_dangling_of"),
+            ("_has_views", "_view_sym"),
+            ("_has_exotic_blocks", "_view_sym"),
+            ("_has_resolve_addr", "_need_live_addrs"),
+            ("_has_minted_addrs", "_addrHeap"),
+            ("_has_byte_views", "_byte_view_of"),
+            ("_has_prefix_views", "_prefix_of"),
+            ("_has_bstr_of", "_bstr_src_tbl"),
+            ("_has_freed_ta", "_freed"),
+            ("_has_retyped", "_retyped"),
+            ("_has_typed_blocks", "_retyped"),
+        ] {
+            let binding = index
+                .lexical_binding(flag)
+                .unwrap_or_else(|| panic!("missing lexical binding `{flag}` in shim"));
+            assert_eq!(
+                binding.kind,
+                ShimDeclKind::Let(TopLevelLetKind::FalseInit),
+                "`{flag}` must classify as Let(FalseInit)"
+            );
+            assert_eq!(index.member_name(binding.owner), expected_owner);
+        }
+
+        // Mutable top-level `let` slots classify as `Let(MutableState)`.
+        for (name, expected_owner) in [
+            ("_box_fb", "_boxes"),
+            ("_bstr_out_buf", "bstr_out"),
+            ("_t1_seed", "_t1_alloc"),
+            ("_panic_errors_cache", "js_eprint_str"),
+        ] {
+            let binding = index
+                .lexical_binding(name)
+                .unwrap_or_else(|| panic!("missing lexical binding `{name}` in shim"));
+            assert_eq!(
+                binding.kind,
+                ShimDeclKind::Let(TopLevelLetKind::MutableState),
+                "`{name}` must classify as Let(MutableState)"
+            );
+            assert_eq!(index.member_name(binding.owner), expected_owner);
+        }
+
+        assert_eq!(
+            index.lexical_binding("_box_sym").map(|b| b.kind),
+            Some(ShimDeclKind::Const)
+        );
+        assert_eq!(
+            index.lexical_binding("_box_get_fb").map(|b| b.kind),
+            Some(ShimDeclKind::Function)
+        );
+        assert_eq!(
+            index.false_init_let_candidates(["_boxed", "_boxes", "_retyped"]),
+            BTreeSet::from([
+                "_has_boxed".to_owned(),
+                "_has_retyped".to_owned(),
+                "_has_typed_blocks".to_owned(),
+            ])
+        );
+
+        // Synthetic edge cases: comments, multiline templates, nested scopes, function
+        // expressions, multi-declarators, and same-line declarations.
+        let synthetic = ShimIndex::of(
+            "globalThis.__rt = {\n};\n\
+             globalThis.__rt.owner = () => {\n\
+             let inside_fn = false;\n\
+             };\n\
+             /*\n\
+             let fake_comment = false;\n\
+             */\n\
+             const tpl_val = `\n\
+             let fake_tpl = false;\n\
+             const fake_const = 1;\n\
+             `;\n\
+             const fn_expr = function fake_expr_name() {};\n\
+             const same_a = 1; let flag_one = false;\n\
+             let multi_a = false, multi_b = 1;\n\
+             let expr_false = false || same_a;\n\
+             let uninit_slot;\n\
+             var legacy_slot = 0;\n\
+             function helper_fn() {}\n\
+             async function async_helper() {}\n\
+             for (let loop_var = 0; loop_var < 1; loop_var++) {}\n\
+             globalThis.__rt.user = () => multi_b + flag_one;\n",
+        );
+
+        let owner_id = synthetic.member_id("owner").expect("owner member");
+        assert_eq!(
+            synthetic.lexical_binding("tpl_val"),
+            Some(ShimLexicalBinding {
+                owner: owner_id,
+                kind: ShimDeclKind::Const,
+            })
+        );
+        assert_eq!(
+            synthetic.lexical_binding("fn_expr"),
+            Some(ShimLexicalBinding {
+                owner: owner_id,
+                kind: ShimDeclKind::Const,
+            })
+        );
+        assert_eq!(
+            synthetic.lexical_binding("same_a"),
+            Some(ShimLexicalBinding {
+                owner: owner_id,
+                kind: ShimDeclKind::Const,
+            })
+        );
+        assert_eq!(
+            synthetic.lexical_binding("flag_one"),
+            Some(ShimLexicalBinding {
+                owner: owner_id,
+                kind: ShimDeclKind::Let(TopLevelLetKind::FalseInit),
+            })
+        );
+        for mutable in ["multi_a", "multi_b", "expr_false", "uninit_slot"] {
+            assert_eq!(
+                synthetic.lexical_binding(mutable),
+                Some(ShimLexicalBinding {
+                    owner: owner_id,
+                    kind: ShimDeclKind::Let(TopLevelLetKind::MutableState),
+                }),
+                "`{mutable}` must classify as Let(MutableState)"
+            );
+        }
+        assert_eq!(
+            synthetic.lexical_binding("legacy_slot"),
+            Some(ShimLexicalBinding {
+                owner: owner_id,
+                kind: ShimDeclKind::Var,
+            })
+        );
+        for func_name in ["helper_fn", "async_helper"] {
+            assert_eq!(
+                synthetic.lexical_binding(func_name),
+                Some(ShimLexicalBinding {
+                    owner: owner_id,
+                    kind: ShimDeclKind::Function,
+                }),
+                "`{func_name}` must classify as Function"
+            );
+        }
+        for bogus in [
+            "inside_fn",
+            "fake_comment",
+            "fake_tpl",
+            "fake_const",
+            "fake_expr_name",
+            "loop_var",
+        ] {
+            assert_eq!(
+                synthetic.lexical_binding(bogus),
+                None,
+                "non-top-level `{bogus}` must not be indexed as a top-level lexical binding"
+            );
+        }
+        assert_eq!(
+            synthetic.false_init_let_candidates(["owner"]),
+            BTreeSet::from(["flag_one".to_owned()])
+        );
+        // `user` references `multi_b` (second declarator of `let multi_a, multi_b`), pulling `owner`.
+        assert_eq!(
+            synthetic.closure(&BTreeSet::from(["user".to_owned()])),
+            BTreeSet::from(["owner".to_owned(), "user".to_owned()])
         );
     }
 }

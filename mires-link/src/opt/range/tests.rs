@@ -210,13 +210,13 @@ fn a_slice_view_length_flows_through_a_block_parameter() {
     let zero = constant(&mut b, body, 0);
     b.terminate(body, RTerm::Return(Some(zero)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 1);
     assert_eq!(asserts(&func), 0);
     assert!(matches!(
-        witnesses.as_slice(),
-        [Witness::BoundsRemoved {
+        witnesses.anchored.as_slice(),
+        [AnchoredWitness::BoundsRemoved {
             fact: BoundsFact::Numeric(bound),
             ..
         }] if bound.index_hi() == 15 && bound.length_lo() == 16
@@ -253,7 +253,10 @@ fn a_fixed_subslice_has_an_exact_length() {
     b.terminate(entry, RTerm::Return(Some(zero)));
     let mut func = finished(b);
 
-    assert_eq!(run(&mut func, &table(), &mut Vec::new()).asserts_removed, 1);
+    assert_eq!(
+        run(&mut func, &table(), &mut WitnessBatch::new()).asserts_removed,
+        1
+    );
     assert_eq!(asserts(&func), 0);
 }
 
@@ -297,7 +300,10 @@ fn an_end_relative_subslice_propagates_its_trimmed_length() {
     b.terminate(entry, RTerm::Return(Some(zero)));
     let mut func = finished(b);
 
-    assert_eq!(run(&mut func, &table(), &mut Vec::new()).asserts_removed, 1);
+    assert_eq!(
+        run(&mut func, &table(), &mut WitnessBatch::new()).asserts_removed,
+        1
+    );
     assert_eq!(asserts(&func), 0);
 }
 
@@ -314,18 +320,18 @@ fn a_masked_index_against_a_constant_length_is_numeric() {
     let ret = constant(&mut b, entry, 0);
     b.terminate(entry, RTerm::Return(Some(ret)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 1);
     assert_eq!(asserts(&func), 0);
     assert!(matches!(
-        witnesses.as_slice(),
-        [Witness::BoundsRemoved {
+        witnesses.anchored.as_slice(),
+        [AnchoredWitness::BoundsRemoved {
             fact: BoundsFact::Numeric(bound),
             ..
         }] if bound.index_hi() == 7 && bound.length_lo() == 8
     ));
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 #[test]
@@ -344,7 +350,7 @@ fn a_constant_mask_bounds_an_unknown_operand() {
 /// The guarded-body shape: `if i < s.len() { s[i] }`, with the assert re-reading the
 /// length through a second `PtrMetadata`. Value numbering equates the two reads and the
 /// edge fact proves the assert.
-fn guarded(effectful: bool) -> (Func, Vec<Witness>, u32) {
+fn guarded(effectful: bool) -> (Func, WitnessBatch, u32) {
     let mut b = builder();
     let entry = FuncBuilder::ENTRY;
     let i = b.param(U32, NO_ORIGIN);
@@ -372,7 +378,7 @@ fn guarded(effectful: bool) -> (Func, Vec<Witness>, u32) {
     let zero = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(zero)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let removed = run(&mut func, &table(), &mut witnesses).asserts_removed;
     (func, witnesses, removed)
 }
@@ -384,8 +390,8 @@ fn a_dominating_guard_removes_the_assert() {
     assert_eq!(removed, 1);
     assert_eq!(asserts(&func), 0);
     assert!(matches!(
-        witnesses.as_slice(),
-        [Witness::BoundsRemoved {
+        witnesses.anchored.as_slice(),
+        [AnchoredWitness::BoundsRemoved {
             fact: BoundsFact::Dominating {
                 offset_index: 0,
                 offset_fact: 0,
@@ -395,7 +401,7 @@ fn a_dominating_guard_removes_the_assert() {
             ..
         }]
     ));
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 /// An observable op between the guard and the assert refuses the removal (the ruling's
@@ -413,8 +419,8 @@ fn an_observable_op_between_keeps_the_assert() {
 fn a_corrupted_bounds_witness_is_rejected() {
     let (func, mut witnesses, removed) = guarded(false);
     assert_eq!(removed, 1);
-    for witness in &mut witnesses {
-        if let Witness::BoundsRemoved { fact, .. } = witness {
+    for witness in &mut witnesses.anchored {
+        if let AnchoredWitness::BoundsRemoved { fact, .. } = witness {
             *fact = BoundsFact::Dominating {
                 guard: super::super::witness::GuardSite {
                     block: RBlockId(0),
@@ -426,7 +432,7 @@ fn a_corrupted_bounds_witness_is_rejected() {
             };
         }
     }
-    assert!(super::super::witness::check_all(&witnesses, &func, &table()).is_err());
+    assert!(witnesses.check(&func, &table()).is_err());
 }
 
 /// The chunked-guard shape: `i` bounded, guard `i + 2 <= n`, asserts on `i`, `i + 1` and
@@ -498,11 +504,11 @@ fn a_le_guard_covers_smaller_offsets_only() {
     let zero = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(zero)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 2);
     assert_eq!(asserts(&func), 1, "the k = 2 assert stays");
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 /// A length read from a different slice proves nothing.
@@ -534,7 +540,10 @@ fn a_different_slice_length_proves_nothing() {
     b.terminate(exit, RTerm::Return(Some(zero)));
     let mut func = finished(b);
 
-    assert_eq!(run(&mut func, &table(), &mut Vec::new()).asserts_removed, 0);
+    assert_eq!(
+        run(&mut func, &table(), &mut WitnessBatch::new()).asserts_removed,
+        0
+    );
     assert_eq!(asserts(&func), 1);
 }
 
@@ -595,11 +604,11 @@ fn a_counted_loop_guard_removes_the_body_assert() {
     let ret = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(ret)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 1);
     assert_eq!(asserts(&func), 0);
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 /// A length carried unchanged through a loop header remains the same numbered scalar fact.
@@ -651,7 +660,10 @@ fn an_unchanged_loop_carried_length_keeps_its_exact_fact() {
     b.terminate(exit, RTerm::Return(Some(ret)));
     let mut func = finished(b);
 
-    assert_eq!(run(&mut func, &table(), &mut Vec::new()).asserts_removed, 1);
+    assert_eq!(
+        run(&mut func, &table(), &mut WitnessBatch::new()).asserts_removed,
+        1
+    );
     assert_eq!(asserts(&func), 0);
 }
 
@@ -711,7 +723,10 @@ fn a_counted_loop_with_a_call_keeps_the_assert() {
     b.terminate(exit, RTerm::Return(Some(ret)));
     let mut func = finished(b);
 
-    assert_eq!(run(&mut func, &table(), &mut Vec::new()).asserts_removed, 0);
+    assert_eq!(
+        run(&mut func, &table(), &mut WitnessBatch::new()).asserts_removed,
+        0
+    );
     assert_eq!(asserts(&func), 1);
 }
 
@@ -752,7 +767,7 @@ fn an_aligned_slice_prefix_folds_only_its_two_proven_relations() {
     let maybe_equal = compare(&mut b, entry, BinaryOp::Eq, prefix, length);
     b.terminate(entry, RTerm::Return(Some(within_length)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     let stats = run(&mut func, &table(), &mut witnesses);
     assert_eq!(
@@ -785,7 +800,7 @@ fn an_aligned_slice_prefix_folds_only_its_two_proven_relations() {
             ..
         }
     ));
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 #[test]
@@ -817,11 +832,11 @@ fn a_dominating_constant_bound_removes_smaller_constant_asserts() {
     let zero = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(zero)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 4);
     assert_eq!(asserts(&func), 1, "16 < len is not implied by 15 < len");
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 #[test]
@@ -862,11 +877,11 @@ fn a_dominating_ge_or_eq_constant_bound_removes_constant_asserts() {
         let zero = constant(&mut b, exit, 0);
         b.terminate(exit, RTerm::Return(Some(zero)));
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
 
         assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 2);
         assert_eq!(asserts(&func), 1, "16 < len stays");
-        super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+        witnesses.check(&func, &table()).expect("witness checks");
     }
 }
 
@@ -896,11 +911,11 @@ fn a_switch_matched_constant_length_removes_constant_asserts() {
     let zero = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(zero)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &table(), &mut witnesses).asserts_removed, 2);
     assert_eq!(asserts(&func), 1);
-    super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
+    witnesses.check(&func, &table()).expect("witness checks");
 }
 
 fn str_and_raw_table() -> (TypeTable, TypeId, TypeId, TypeId) {
@@ -1018,11 +1033,11 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
         b.terminate(entry, RTerm::Return(Some(meta)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let res = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
         assert_eq!(res.asserts_removed, 1, "15 < 16 eliminated, 16 < 16 kept");
         assert_eq!(asserts(&func), 1);
-        super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+        witnesses.check(&func, &tbl).expect("witness checks");
     }
 
     // Negative controls: `sysroot: false`, `RCallee::Foreign`, and unknown sysroot fn must NOT peel.
@@ -1072,7 +1087,7 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
         bounds_assert(&mut b, entry, idx15, meta);
         b.terminate(entry, RTerm::Return(Some(meta)));
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let res = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
         assert_eq!(
             res.asserts_removed, 0,
@@ -1141,14 +1156,14 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
         b.terminate(exit, RTerm::Return(Some(ret)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let res = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
         assert_eq!(
             res.asserts_removed, 2,
             "both i + 40 < 50 asserts should fold"
         );
         assert_eq!(asserts(&func), 0);
-        super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+        witnesses.check(&func, &tbl).expect("witness checks");
     }
 
     // 2. Signed peel across loop `16..64`: `assert(p - 2 < len)` dominates `assert(p - 7 < len)`
@@ -1230,14 +1245,14 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
         b.terminate(exit, RTerm::Return(Some(ret)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let res = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
         assert_eq!(
             res.asserts_removed, 2,
             "p - 7 < len and p - 16 < len must be eliminated from p - 2 < len"
         );
         assert_eq!(asserts(&func), 1);
-        super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+        witnesses.check(&func, &tbl).expect("witness checks");
     }
 }
 
@@ -1337,11 +1352,11 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
     let zero = constant(&mut b, entry, 0);
     b.terminate(entry, RTerm::Return(Some(zero)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
 
     assert_eq!(run(&mut func, &tbl, &mut witnesses).asserts_removed, 1);
     assert_eq!(asserts(&func), 1);
-    super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+    witnesses.check(&func, &tbl).expect("witness checks");
 }
 
 #[test]
@@ -1476,17 +1491,17 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
         let zero = constant(&mut b, entry, 0);
         b.terminate(entry, RTerm::Return(Some(zero)));
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         assert_eq!(run(&mut func, &tbl, &mut witnesses).asserts_removed, 1);
         assert_eq!(asserts(&func), 0);
         assert!(matches!(
-            witnesses.as_slice(),
-            [Witness::BoundsRemoved {
+            witnesses.anchored.as_slice(),
+            [AnchoredWitness::BoundsRemoved {
                 fact: BoundsFact::Bitmask { .. },
                 ..
             }]
         ));
-        super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+        witnesses.check(&func, &tbl).expect("witness checks");
     }
 
     // Adversarial A: `mask = sl.len() - 1` when `sl.len()` may be `0` -> MUST keep assert!
@@ -1503,7 +1518,10 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
         let zero = constant(&mut b, entry, 0);
         b.terminate(entry, RTerm::Return(Some(zero)));
         let mut func = finished(b);
-        assert_eq!(run(&mut func, &tbl, &mut Vec::new()).asserts_removed, 0);
+        assert_eq!(
+            run(&mut func, &tbl, &mut WitnessBatch::new()).asserts_removed,
+            0
+        );
         assert_eq!(asserts(&func), 1);
     }
 
@@ -1520,7 +1538,10 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
         let zero = constant(&mut b, entry, 0);
         b.terminate(entry, RTerm::Return(Some(zero)));
         let mut func = finished(b);
-        assert_eq!(run(&mut func, &tbl, &mut Vec::new()).asserts_removed, 0);
+        assert_eq!(
+            run(&mut func, &tbl, &mut WitnessBatch::new()).asserts_removed,
+            0
+        );
         assert_eq!(asserts(&func), 1);
     }
 }
@@ -1695,14 +1716,15 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
     b.terminate(exit_blk, RTerm::Return(Some(zero)));
 
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let res = run_with_facts(&mut func, &tbl, &facts, &mut witnesses);
     assert_eq!(
         res.asserts_removed, 2,
         "AlwaysValid and guarded ValidOrSentinel removed; unguarded ValidOrSentinel stays"
     );
     assert_eq!(asserts(&func), 1);
-    super::super::witness::check_all_with_context(&witnesses, &func, &tbl, Some(&facts))
+    witnesses
+        .check_with_context(&func, &tbl, Some(&facts))
         .expect("MonotoneArena witnesses must verify");
 }
 
@@ -1770,14 +1792,15 @@ fn downward_bound_skips_deleted_assert_witness_and_stays_checkable() {
     b.terminate(exit, RTerm::Return(Some(ret)));
 
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let res = run(&mut func, &tbl, &mut witnesses);
     assert_eq!(
         res.asserts_removed, 2,
         "both the pre-loop redundant assert and the downward-loop assert should be removed"
     );
     assert_eq!(asserts(&func), 0);
-    super::super::witness::check_all(&witnesses, &func, &tbl)
+    witnesses
+        .check(&func, &tbl)
         .expect("DownwardBound witnesses must skip deleted asserts and verify cleanly");
 }
 
@@ -1907,7 +1930,7 @@ mod corpus {
             };
             counts.functions += 1;
             let mut after = before.as_func().clone();
-            let range = super::run(&mut after, table, &mut Vec::new());
+            let range = super::run(&mut after, table, &mut super::WitnessBatch::new());
             if !range.changed() {
                 continue;
             }
@@ -2247,17 +2270,12 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
     let before = b.finish();
     before.verify(&interns.types).expect("pre verify");
     let mut after = before.clone();
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let res = run_with_facts(&mut after, &interns.types, &facts, &mut witnesses);
     assert_eq!(res.asserts_removed, 2, "both arena bounds checks removed");
-    super::super::witness::check_all_with_interns(
-        &witnesses,
-        &after,
-        &interns.types,
-        Some(&interns),
-        Some(&facts),
-    )
-    .expect("ProgramBoundsFacts witnesses must verify");
+    witnesses
+        .check_with_interns(&after, &interns.types, Some(&interns), Some(&facts))
+        .expect("ProgramBoundsFacts witnesses must verify");
 
     let mk_node = |a: u32, b: u32| mires_interp::Value::Aggregate {
         ty: NODE_TY,
@@ -2371,13 +2389,13 @@ fn witness_records_cond_operands_when_msg_payload_reloads_cell() {
 
     let mut func = finished(b);
     let tbl = table();
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run(&mut func, &tbl, &mut witnesses);
     assert_eq!(stats.asserts_removed, 1);
     assert_eq!(asserts(&func), 1);
     assert!(matches!(
-        witnesses.as_slice(),
-        [Witness::BoundsRemoved {
+        witnesses.anchored.as_slice(),
+        [AnchoredWitness::BoundsRemoved {
             block,
             index,
             length,
@@ -2388,7 +2406,8 @@ fn witness_records_cond_operands_when_msg_payload_reloads_cell() {
             && bound.index_hi() == 0
             && bound.length_lo() == 1
     ));
-    super::super::witness::check_all(&witnesses, &func, &tbl)
+    witnesses
+        .check(&func, &tbl)
         .expect("witness must verify against cond's operands");
 }
 
@@ -2571,7 +2590,7 @@ fn masked_subrange_comparisons_and_switches_fold_with_valid_witnesses_and_interp
     let before = finished(b);
     before.verify(tbl).expect("pre verify");
     let mut after = before.clone();
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run(&mut after, tbl, &mut witnesses);
 
     assert_eq!(stats.asserts_removed, 0);
@@ -2583,7 +2602,8 @@ fn masked_subrange_comparisons_and_switches_fold_with_valid_witnesses_and_interp
     assert_eq!(after.blocks[ok1].term, RTerm::Goto(BlockTarget::bare(ok2)));
     assert_eq!(after.blocks[ok2].term, RTerm::Goto(BlockTarget::bare(ok3)));
     after.verify(tbl).expect("post verify");
-    super::super::witness::check_all(&witnesses, &after, tbl)
+    witnesses
+        .check(&after, tbl)
         .expect("all ConstFold and BranchFold witnesses must check");
 
     let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
@@ -2655,7 +2675,7 @@ fn unsigned_wrapping_add_does_not_fold_overflow_comparison() {
     b.terminate(wrapped, RTerm::Return(Some(one)));
 
     let mut after = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run(&mut after, tbl, &mut witnesses);
     assert_eq!(stats, RangeStats::default());
     assert!(matches!(after.blocks[entry].term, RTerm::Switch { .. }));
@@ -2720,7 +2740,7 @@ fn interval_out_of_range_switch_folds_directly_to_default_with_witness() {
 
         let before = finished(b);
         let mut after = before.clone();
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run(&mut after, tbl, &mut witnesses);
         assert_eq!(stats.comparisons_folded, 1);
         assert_eq!(
@@ -2728,7 +2748,8 @@ fn interval_out_of_range_switch_folds_directly_to_default_with_witness() {
             RTerm::Goto(BlockTarget::bare(def))
         );
         after.verify(tbl).expect("post verify");
-        super::super::witness::check_all(&witnesses, &after, tbl)
+        witnesses
+            .check(&after, tbl)
             .expect("BranchFold witness checks");
 
         let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
@@ -2797,7 +2818,7 @@ fn interval_out_of_range_switch_folds_directly_to_default_with_witness() {
         b.terminate(def, RTerm::Return(Some(kd)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run(&mut func, tbl, &mut witnesses);
         assert_eq!(stats, RangeStats::default());
         assert!(matches!(func.blocks[entry].term, RTerm::Switch { .. }));
@@ -2923,7 +2944,7 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
 
         let before = finished(b);
         let mut after = before.clone();
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run(&mut after, tbl, &mut witnesses);
         assert_eq!(stats.comparisons_folded, 2);
         assert_eq!(
@@ -2932,7 +2953,9 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
         );
         assert_eq!(after.blocks[ok1].term, RTerm::Goto(BlockTarget::bare(ok2)));
         after.verify(tbl).expect("post verify");
-        super::super::witness::check_all(&witnesses, &after, tbl).expect("signed witnesses check");
+        witnesses
+            .check(&after, tbl)
+            .expect("signed witnesses check");
 
         let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
             Err(mires_interp::Trap::Hook("unexpected".to_owned()))
@@ -3051,7 +3074,7 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
         b.terminate(entry, RTerm::Return(Some(combined)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run(&mut func, tbl, &mut witnesses);
         assert_eq!(
             stats,
@@ -3204,14 +3227,14 @@ fn sibling_branch_narrowing_never_leaks_across_gvn_classes() {
 
     let before = finished(b);
     let mut after = before.clone();
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run(&mut after, tbl, &mut witnesses);
 
     // Only `a_lt` in `bb_narrow` folds; `b_lt` and `bb_wide`'s switch MUST stay intact.
     assert_eq!(stats.comparisons_folded, 1);
     assert!(matches!(after.blocks[bb_wide].term, RTerm::Switch { .. }));
     after.verify(tbl).expect("post verify");
-    super::super::witness::check_all(&witnesses, &after, tbl).expect("witnesses check");
+    witnesses.check(&after, tbl).expect("witnesses check");
 
     let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
         Err(mires_interp::Trap::Hook("unexpected".to_owned()))
@@ -3359,7 +3382,7 @@ fn mutated_ssa_native_vec_never_folds_bounds_check_to_false() {
     b.terminate(entry, RTerm::Return(Some(in_bounds)));
 
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run(&mut func, &tbl, &mut witnesses);
     assert_eq!(
         stats.comparisons_folded, 0,
@@ -3420,14 +3443,14 @@ fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
     b.terminate(exit, RTerm::Return(Some(one)));
 
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
     assert_eq!(
         stats.asserts_removed, 2,
         "expected both 8*h+7 < 128 and wrapping_mul(h,8)+7 < 128 bounds checks eliminated"
     );
     assert_eq!(asserts(&func), 0);
-    super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+    witnesses.check(&func, &tbl).expect("witness checks");
 
     // 2. Positive (SmiEstimate without Vec): `nonneg_i31_u32_values` proves `8 * h` (h < 16)
     //    fits in `[0, i32::MAX]` while skipping VecLenTracker.
@@ -3464,7 +3487,7 @@ fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
     let o1 = constant(&mut ovf, ox, 1);
     ovf.terminate(ox, RTerm::Return(Some(o1)));
     let mut ovf_func = finished(ovf);
-    let mut ovf_w = Vec::new();
+    let mut ovf_w = WitnessBatch::new();
     let ovf_stats = run(&mut ovf_func, &tbl, &mut ovf_w);
     assert_eq!(
         ovf_stats.asserts_removed, 0,
@@ -3485,13 +3508,14 @@ fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
     let sz = constant(&mut sb, se, 0);
     sb.terminate(se, RTerm::Return(Some(sz)));
     let mut sb_func = finished(sb);
-    let mut sb_w = Vec::new();
+    let mut sb_w = WitnessBatch::new();
     let sb_stats = run(&mut sb_func, &tbl, &mut sb_w);
     assert_eq!(
         sb_stats.asserts_removed, 1,
         "same-block dominating assert!(h < 16) must prove MulUnchecked(h, 8) < 128"
     );
-    super::super::witness::check_all(&sb_w, &sb_func, &tbl).expect("same-block witness checks");
+    sb_w.check(&sb_func, &tbl)
+        .expect("same-block witness checks");
 }
 
 #[test]
@@ -3573,14 +3597,15 @@ fn range_folds_from_fn_scaled_slice_bounds_checks() {
     b.terminate(exit, RTerm::Return(Some(ret)));
 
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
     assert_eq!(
         stats.asserts_removed, 2,
         "both wrapping_add(8*i, 7) < 128 and unchecked_add(8*i, 7) < 128 must fold"
     );
     assert_eq!(asserts(&func), 0);
-    super::super::witness::check_all(&witnesses, &func, &tbl)
+    witnesses
+        .check(&func, &tbl)
         .expect("from_fn scaled bounds witnesses must replay cleanly");
 
     // 2. Negative: `wrapping_add` that CAN wrap (`x < u32::MAX`, `wrapping_add(x, 2) < 10`)
@@ -3621,7 +3646,7 @@ fn range_folds_from_fn_scaled_slice_bounds_checks() {
     let o1 = constant(&mut ovf, ox, 1);
     ovf.terminate(ox, RTerm::Return(Some(o1)));
     let mut ovf_func = finished(ovf);
-    let mut ovf_w = Vec::new();
+    let mut ovf_w = WitnessBatch::new();
     let ovf_stats = run_with_interns_and_facts(&mut ovf_func, &tbl, &interns, None, &mut ovf_w);
     assert_eq!(
         ovf_stats.asserts_removed, 0,
@@ -3827,19 +3852,19 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
 
     // 1. Positive: sibling-field mutation + self-looping slice param proves `len == 8`, removing assert!
     let mut f_ok = build_case(false);
-    let mut w_ok = Vec::new();
+    let mut w_ok = WitnessBatch::new();
     let res_ok = run(&mut f_ok, &tbl, &mut w_ok);
     assert_eq!(
         res_ok.asserts_removed, 1,
         "sibling field mutation and self-looping slice param must still prove i < len == 8"
     );
     assert_eq!(asserts(&f_ok), 0);
-    super::super::witness::check_all(&w_ok, &f_ok, &tbl)
+    w_ok.check(&f_ok, &tbl)
         .expect("metadata_param_interval witnesses must verify cleanly");
 
     // 2. Negative: mutating field 0 (`guard.slice`) invalidates peeling -> assert MUST stay!
     let mut f_bad = build_case(true);
-    let mut w_bad = Vec::new();
+    let mut w_bad = WitnessBatch::new();
     let res_bad = run(&mut f_bad, &tbl, &mut w_bad);
     assert_eq!(
         res_bad.asserts_removed, 0,
@@ -3922,7 +3947,7 @@ fn gvn_ignores_non_vec_slice_cell_stores() {
     b.terminate(e, RTerm::Return(Some(cur_len)));
 
     let mut f = finished(b);
-    let mut w = Vec::new();
+    let mut w = WitnessBatch::new();
     let res = run(&mut f, &tbl, &mut w);
     assert_eq!(
         res.asserts_removed, 0,
@@ -4075,7 +4100,7 @@ fn mutated_const_aggregate_array_never_folds_element_comparison() {
 
     // 1. Negative: mutably borrowed by-value `ConstTree::Aggregate` (`bs58` regression) MUST NOT fold.
     let mut mutated = build_case(true);
-    let mut w1 = Vec::new();
+    let mut w1 = WitnessBatch::new();
     let s1 = run(&mut mutated, &tbl, &mut w1);
     assert_eq!(
         s1.comparisons_folded, 0,
@@ -4084,13 +4109,13 @@ fn mutated_const_aggregate_array_never_folds_element_comparison() {
 
     // 2. Positive: unmutated by-value `ConstTree::Aggregate` still proves `[126, 126]` and folds.
     let mut unmutated = build_case(false);
-    let mut w2 = Vec::new();
+    let mut w2 = WitnessBatch::new();
     let s2 = run(&mut unmutated, &tbl, &mut w2);
     assert_eq!(
         s2.comparisons_folded, 1,
         "unmutated by-value ConstTree::Aggregate should still prove `[126, 126]`"
     );
-    super::super::witness::check_all(&w2, &unmutated, &tbl).expect("witness checks");
+    w2.check(&unmutated, &tbl).expect("witness checks");
 }
 
 #[test]
@@ -4351,7 +4376,7 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
     };
 
     let (mut func_lt, in_bb, split_bb, ok_bb, nonempty_bb) = build_unsigned(BinaryOp::Lt);
-    let mut w_lt = Vec::new();
+    let mut w_lt = WitnessBatch::new();
     let s_lt =
         run_with_interns_facts_and_effects(&mut func_lt, &tbl, &interns, None, None, &mut w_lt);
     assert_eq!(
@@ -4362,13 +4387,13 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
     assert!(matches!(func_lt.blocks[split_bb].term, RTerm::Goto(ref t) if t.block == ok_bb));
     assert!(matches!(func_lt.blocks[ok_bb].term, RTerm::Goto(ref t) if t.block == nonempty_bb));
     func_lt.verify(&tbl).expect("folded unsigned func verifies");
-    super::super::witness::check_all(&w_lt, &func_lt, &tbl).expect("witness checks");
+    w_lt.check(&func_lt, &tbl).expect("witness checks");
 
     // 2. Negative: under `i <= len`, `i <= len` folds, but `rem = len - i` can be `0`, so
     //    `rest_len >= 1` MUST NOT fold (and `ok_le` is inside `rest_len >= 1` so its `Switch`
     //    folds legitimately from the `>= 1` edge!).
     let (mut func_le, in_le, split_le, ok_le, nonempty_le) = build_unsigned(BinaryOp::Le);
-    let mut w_le = Vec::new();
+    let mut w_le = WitnessBatch::new();
     let _s_le =
         run_with_interns_facts_and_effects(&mut func_le, &tbl, &interns, None, None, &mut w_le);
     assert!(matches!(func_le.blocks[in_le].term, RTerm::Goto(ref t) if t.block == split_le));
@@ -4377,7 +4402,7 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         "rem >= 1 must NOT fold when only i <= len holds"
     );
     assert!(matches!(func_le.blocks[ok_le].term, RTerm::Goto(ref t) if t.block == nonempty_le));
-    super::super::witness::check_all(&w_le, &func_le, &tbl).expect("negative witness checks");
+    w_le.check(&func_le, &tbl).expect("negative witness checks");
 
     // 2b. Direct `Switch(rem, 0)` without a dominating `rem >= 1` guard: folds under `i < len`,
     //     MUST NOT fold under `i <= len`.
@@ -4471,15 +4496,17 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         (finished(b), in_bb, nonempty_bb)
     };
     let (mut sw_lt, sw_in_lt, sw_nonempty_lt) = build_direct_switch(BinaryOp::Lt);
-    let mut w_sw_lt = Vec::new();
+    let mut w_sw_lt = WitnessBatch::new();
     let s_sw_lt =
         run_with_interns_facts_and_effects(&mut sw_lt, &tbl, &interns, None, None, &mut w_sw_lt);
     assert_eq!(s_sw_lt.comparisons_folded, 1);
     assert!(matches!(sw_lt.blocks[sw_in_lt].term, RTerm::Goto(ref t) if t.block == sw_nonempty_lt));
-    super::super::witness::check_all(&w_sw_lt, &sw_lt, &tbl).expect("direct switch lt witness");
+    w_sw_lt
+        .check(&sw_lt, &tbl)
+        .expect("direct switch lt witness");
 
     let (mut sw_le, sw_in_le, _) = build_direct_switch(BinaryOp::Le);
-    let mut w_sw_le = Vec::new();
+    let mut w_sw_le = WitnessBatch::new();
     let s_sw_le =
         run_with_interns_facts_and_effects(&mut sw_le, &tbl, &interns, None, None, &mut w_sw_le);
     assert_eq!(s_sw_le.comparisons_folded, 0);
@@ -4557,13 +4584,13 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         finished(b)
     };
     let mut s_pos = build_signed(BinaryOp::Lt, BinaryOp::Le);
-    let mut ws = Vec::new();
+    let mut ws = WitnessBatch::new();
     let stats_pos = run(&mut s_pos, &tbl, &mut ws);
     assert_eq!(stats_pos.comparisons_folded, 1);
-    super::super::witness::check_all(&ws, &s_pos, &tbl).expect("signed positive witness");
+    ws.check(&s_pos, &tbl).expect("signed positive witness");
 
     let mut s_neg = build_signed(BinaryOp::Le, BinaryOp::Lt);
-    let mut wn = Vec::new();
+    let mut wn = WitnessBatch::new();
     let stats_neg = run(&mut s_neg, &tbl, &mut wn);
     assert_eq!(
         stats_neg.comparisons_folded, 0,
@@ -4730,11 +4757,12 @@ fn precise_effect_between_allows_same_ssa_scalar_across_effectful_call_and_block
     b_same.terminate(body, RTerm::Return(Some(idx)));
     b_same.terminate(exit, RTerm::Return(Some(len)));
     let mut f_same = finished(b_same);
-    let mut w_same = Vec::new();
+    let mut w_same = WitnessBatch::new();
     let stats_same = run(&mut f_same, &tbl, &mut w_same);
     assert_eq!(stats_same.asserts_removed, 1);
     assert_eq!(asserts(&f_same), 0);
-    super::super::witness::check_all(&w_same, &f_same, &tbl)
+    w_same
+        .check(&f_same, &tbl)
         .expect("same-SSA scalar witness verifies");
 
     // Negative: distinct `PtrMetadata(slice)` re-read across an effectful call must stay blocked!
@@ -4761,7 +4789,7 @@ fn precise_effect_between_allows_same_ssa_scalar_across_effectful_call_and_block
     b_reread.terminate(body, RTerm::Return(Some(idx)));
     b_reread.terminate(exit, RTerm::Return(Some(len1)));
     let mut f_reread = finished(b_reread);
-    let mut w_reread = Vec::new();
+    let mut w_reread = WitnessBatch::new();
     let stats_reread = run(&mut f_reread, &tbl, &mut w_reread);
     assert_eq!(
         stats_reread.asserts_removed, 0,
@@ -4863,13 +4891,13 @@ fn static_lut_512_cap_bounds_259_element_array() {
     b.terminate(entry, RTerm::Return(Some(elem_u32)));
 
     let mut func = finished(b);
-    let mut ws = Vec::new();
+    let mut ws = WitnessBatch::new();
     let stats = run(&mut func, &tbl, &mut ws);
     assert_eq!(
         stats.asserts_removed, 1,
         "259-element inline LUT must be bounded by the 512 cap"
     );
-    super::super::witness::check_all(&ws, &func, &tbl).expect("LUT bounds witness verifies");
+    ws.check(&func, &tbl).expect("LUT bounds witness verifies");
 }
 
 #[test]
@@ -4969,38 +4997,38 @@ fn chain_add_sub_monotone_proves_and_rejects_unbounded_wrap() {
     };
 
     let mut f_ok = build(true);
-    let mut w_ok = Vec::new();
+    let mut w_ok = WitnessBatch::new();
     let stats_ok = run(&mut f_ok, &tbl, &mut w_ok);
     assert_eq!(stats_ok.asserts_removed, 1);
     assert!(
-        w_ok.iter().any(|w| matches!(
+        w_ok.anchored.iter().any(|w| matches!(
             w,
-            Witness::BoundsRemoved {
+            AnchoredWitness::BoundsRemoved {
                 fact: BoundsFact::Chain(steps),
                 ..
             } if steps.iter().any(|s| matches!(s, ChainStep::AddSubMonotone { offset: 2, .. }))
         )),
         "expected AddSubMonotone chain witness, got {w_ok:?}"
     );
-    super::super::witness::check_all(&w_ok, &f_ok, &tbl)
+    w_ok.check(&f_ok, &tbl)
         .expect("AddSubMonotone witness must verify");
 
     // Corrupted witness (wrong offset) must be rejected.
     let mut w_bad = w_ok.clone();
-    if let Witness::BoundsRemoved {
+    if let AnchoredWitness::BoundsRemoved {
         fact: BoundsFact::Chain(steps),
         ..
-    } = &mut w_bad[0]
+    } = &mut w_bad.anchored[0]
     {
         if let ChainStep::AddSubMonotone { offset, .. } = &mut steps[0] {
             *offset = 3;
         }
     }
-    assert!(super::super::witness::check_all(&w_bad, &f_ok, &tbl).is_err());
+    assert!(w_bad.check(&f_ok, &tbl).is_err());
 
     // Negative: without `pos < len` bounding `pos <= u32::MAX - 2`, `pos + 2` could wrap!
     let mut f_wrap = build(false);
-    let mut w_wrap = Vec::new();
+    let mut w_wrap = WitnessBatch::new();
     let stats_wrap = run(&mut f_wrap, &tbl, &mut w_wrap);
     assert_eq!(
         stats_wrap.asserts_removed, 0,
@@ -5123,10 +5151,10 @@ fn loop_16_to_64_and_downward_loop_and_max_update_preserve_lower_bounds() {
             smi.contains(&sub),
             "j - 16 in 16..64 loop must preserve lo == 16 and be SmiI31"
         );
-        let mut ws = Vec::new();
+        let mut ws = WitnessBatch::new();
         let stats = run(&mut func, &tbl, &mut ws);
         assert_eq!(stats.asserts_removed, 1);
-        super::super::witness::check_all(&ws, &func, &tbl).expect("16..64 witness verifies");
+        ws.check(&func, &tbl).expect("16..64 witness verifies");
     }
 
     // 2. Downward loop `nl = 286; while nl > 2 { nl -= 1 }` preserves `nl.lo() == 2` via `stepped_sub`.
@@ -5631,13 +5659,13 @@ fn post_push_vec_len_ge_1_and_vec_from_elem_with_drop() {
         b.terminate(body, RTerm::Return(Some(idx)));
         b.terminate(exit, RTerm::Return(Some(m)));
         let mut func = finished(b);
-        let mut ws = Vec::new();
+        let mut ws = WitnessBatch::new();
         let stats = run(&mut func, &tbl, &mut ws);
         assert_eq!(
             stats.asserts_removed, 1,
             "SSA VecFromElem with whole-Vec Drop must unify length with m"
         );
-        super::super::witness::check_all(&ws, &func, &tbl)
+        ws.check(&func, &tbl)
             .expect("SSA VecFromElem witness must verify");
     }
 }
@@ -5722,23 +5750,23 @@ fn single_predecessor_min_diamond_proves_chain_with_witness() {
     b.terminate(exit, RTerm::Return(Some(m)));
 
     let mut func = finished(b);
-    let mut ws = Vec::new();
+    let mut ws = WitnessBatch::new();
     let stats = run(&mut func, &tbl, &mut ws);
     assert_eq!(
         stats.asserts_removed, 1,
         "single-predecessor min(a, len) diamond must prove i < m <= len"
     );
     assert!(
-        ws.iter().any(|w| matches!(
+        ws.anchored.iter().any(|w| matches!(
             w,
-            Witness::BoundsRemoved {
+            AnchoredWitness::BoundsRemoved {
                 fact: BoundsFact::Chain(steps),
                 ..
             } if steps.iter().any(|s| matches!(s, ChainStep::MinParam { .. }))
         )),
         "expected MinParam chain witness, got {ws:?}"
     );
-    super::super::witness::check_all(&ws, &func, &tbl)
+    ws.check(&func, &tbl)
         .expect("single-predecessor MinParam witness must verify");
 }
 
@@ -5798,7 +5826,7 @@ fn native_map_with_capacity_range_check_elision_and_witness() {
     };
 
     let (mut f_js, work_js, _) = build(NativeMapKind::JsMap, true);
-    let mut w_js = Vec::new();
+    let mut w_js = WitnessBatch::new();
     let stats_js = run(&mut f_js, &tbl, &mut w_js);
     assert_eq!(stats_js.comparisons_folded, 1);
     match &f_js.blocks[work_js].plain_ops[0].kind {
@@ -5808,12 +5836,12 @@ fn native_map_with_capacity_range_check_elision_and_witness() {
         }
         other => panic!("expected NativeMap, got {other:?}"),
     }
-    super::super::witness::check_all(&w_js, &f_js, &tbl)
+    w_js.check(&f_js, &tbl)
         .expect("JsMap HashCapacityCheckElided witness must verify");
 
     // Positive 2: Tier1Map clears `checks_hash_capacity` while preserving `WithCapacity { cap }`.
     let (mut f_t1, work_t1, cap_t1) = build(NativeMapKind::Tier1Map, true);
-    let mut w_t1 = Vec::new();
+    let mut w_t1 = WitnessBatch::new();
     let stats_t1 = run(&mut f_t1, &tbl, &mut w_t1);
     assert_eq!(stats_t1.comparisons_folded, 1);
     match &f_t1.blocks[work_t1].plain_ops[0].kind {
@@ -5823,12 +5851,12 @@ fn native_map_with_capacity_range_check_elision_and_witness() {
         }
         other => panic!("expected NativeMap, got {other:?}"),
     }
-    super::super::witness::check_all(&w_t1, &f_t1, &tbl)
+    w_t1.check(&f_t1, &tbl)
         .expect("Tier1Map HashCapacityCheckElided witness must verify");
 
     // Negative 1: unconstrained `u32` capacity must keep `checks_hash_capacity == true`.
     let (mut f_unb, work_unb, cap_unb) = build(NativeMapKind::JsMap, false);
-    let mut w_unb = Vec::new();
+    let mut w_unb = WitnessBatch::new();
     let stats_unb = run(&mut f_unb, &tbl, &mut w_unb);
     assert_eq!(stats_unb.comparisons_folded, 0);
     match &f_unb.blocks[work_unb].plain_ops[0].kind {
@@ -5837,8 +5865,8 @@ fn native_map_with_capacity_range_check_elision_and_witness() {
     }
 
     // Negative 2: corrupted witness (`cap_hi > 0x2fff_ffff` or unconstrained entry param) fails.
-    assert!(super::super::witness::check_all(
-        &[Witness::HashCapacityCheckElided {
+    assert!(super::super::witness::check_anchored(
+        &[AnchoredWitness::HashCapacityCheckElided {
             block: work_unb,
             cap: cap_unb,
             cap_hi: 1024,
@@ -5847,8 +5875,8 @@ fn native_map_with_capacity_range_check_elision_and_witness() {
         &tbl,
     )
     .is_err());
-    assert!(super::super::witness::check_all(
-        &[Witness::HashCapacityCheckElided {
+    assert!(super::super::witness::check_anchored(
+        &[AnchoredWitness::HashCapacityCheckElided {
             block: work_js,
             cap: cap_t1,
             cap_hi: 0x3000_0000,
@@ -6049,14 +6077,15 @@ fn bitmask_and_const_add_bounds_fixed_arrays_with_witness() {
 
     b.terminate(e, RTerm::Return(Some(huff_idx)));
     let mut func = finished(b);
-    let mut witnesses = Vec::new();
+    let mut witnesses = WitnessBatch::new();
     let stats = run(&mut func, &tbl, &mut witnesses);
     assert_eq!(
         stats.asserts_removed, 3,
         "all 3 non-negative bitmask bounds checks must elide while negative mask stays: {stats:?}"
     );
     assert_eq!(asserts(&func), 1);
-    super::super::witness::check_all(&witnesses, &func, &tbl)
+    witnesses
+        .check(&func, &tbl)
         .expect("bitmask bounds witnesses must verify");
 }
 
@@ -6293,25 +6322,20 @@ fn integer_min_sum_cancel_and_sub_base_elide_with_witness() {
         b.terminate(b_exit, RTerm::Return(Some(len)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
         assert_eq!(
             stats.asserts_removed, 3,
             "all 3 integer_min SumCancel bounds checks (Same, SubMonotone, LeGuard) must elide: {stats:?}"
         );
         assert_eq!(asserts(&func), 0);
-        super::super::witness::check_all_with_interns(
-            &witnesses,
-            &func,
-            &tbl,
-            Some(&interns),
-            None,
-        )
-        .expect("all integer_min SumCancel witnesses must verify");
+        witnesses
+            .check_with_interns(&func, &tbl, Some(&interns), None)
+            .expect("all integer_min SumCancel witnesses must verify");
 
         // Corrupted witness: dropping `interns` must fail closed on `MinIntrinsic`!
         assert!(
-            super::super::witness::check_all(&witnesses, &func, &tbl).is_err(),
+            witnesses.check(&func, &tbl).is_err(),
             "MinIntrinsic witness without interns must fail closed"
         );
     }
@@ -6416,14 +6440,15 @@ fn one_sided_if_clamp_sum_cancel_elides_with_witness() {
         b.terminate(b_exit, RTerm::Return(Some(len)));
 
         let mut func = finished(b);
-        let mut witnesses = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         let stats = run(&mut func, &tbl, &mut witnesses);
         assert_eq!(
             stats.asserts_removed, 1,
             "one-sided if-clamp min(258, r - i) must elide buf[i + h]: {stats:?}"
         );
         assert_eq!(asserts(&func), 0);
-        super::super::witness::check_all(&witnesses, &func, &tbl)
+        witnesses
+            .check(&func, &tbl)
             .expect("one-sided if-clamp witness must verify");
     }
 }

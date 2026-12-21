@@ -26,8 +26,7 @@ use crate::jir::semantic::{
 use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::callbacks::*;
 use super::common::*;
@@ -5626,287 +5625,289 @@ pub(super) fn elide_memo_host_box_clones_with_count(
             eq_map.insert((e.block, e.oi), idx);
         }
 
-        let outcome = try_rewrite_func(
-            func,
-            &next_interns.types,
-            |candidate| {
-                let n_blocks = candidate.blocks.len();
-                for bi_raw in 0..n_blocks {
-                    let bi = RBlockId(bi_raw as u32);
-                    let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
-                    let inv_oi = old_ops.len();
-                    let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
+        let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+            let n_blocks = candidate.blocks.len();
+            for bi_raw in 0..n_blocks {
+                let bi = RBlockId(bi_raw as u32);
+                let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
+                let inv_oi = old_ops.len();
+                let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
 
-                    for (oi, op) in old_ops.into_iter().enumerate() {
-                        if edits.dead.effect_ops.contains(&(bi, oi)) {
-                            continue;
-                        }
-                        if let Some(&source_val) = box_map.get(&(bi, oi)) {
-                            new_ops.push(host_marker_op(
-                                op.result,
-                                op.origin,
-                                ids.s_rawtojs,
-                                ids.s_memo_synth,
-                                vec![source_val],
-                                9,
-                            ));
-                        } else if let Some(&raw_slot_val) = hit_map.get(&(bi, oi)) {
-                            new_ops.push(host_marker_op(
-                                op.result,
-                                op.origin,
-                                ids.s_rawfromjs,
-                                ids.s_memo_synth,
-                                vec![raw_slot_val],
-                                10,
-                            ));
-                        } else if let Some(&eq_idx) = eq_map.get(&(bi, oi)) {
-                            let (prefix, call_op) = build_eq_direct_call_ops(
-                                candidate,
-                                &next_interns.types,
-                                ids,
-                                &edits.eq_boxrefs[eq_idx],
-                                eq_link_names[eq_idx],
-                                op.result,
-                                op.origin,
-                            );
-                            new_ops.extend(prefix);
-                            new_ops.push(call_op);
-                        } else {
-                            new_ops.push(op);
-                        }
+                for (oi, op) in old_ops.into_iter().enumerate() {
+                    if edits.dead.effect_ops.contains(&(bi, oi)) {
+                        continue;
                     }
-
-                    // Handle `RTerm::Invoke` rewrites or deletions at `oi == inv_oi`.
-                    if edits.dead.dead_invokes.contains(&bi) {
-                        if let RTerm::Invoke { normal, .. } = &candidate.blocks[bi].term {
-                            candidate.blocks[bi].term = RTerm::Goto(normal.clone());
-                        }
-                    } else if let Some(&source_val) = box_map.get(&(bi, inv_oi)) {
-                        if let RTerm::Invoke {
-                            op: inv, normal, ..
-                        } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
-                        {
-                            new_ops.push(host_marker_op(
-                                inv.result,
-                                inv.origin,
-                                ids.s_rawtojs,
-                                ids.s_memo_synth,
-                                vec![source_val],
-                                9,
-                            ));
-                            candidate.blocks[bi].term = RTerm::Goto(normal);
-                        }
-                    } else if let Some(&raw_slot_val) = hit_map.get(&(bi, inv_oi)) {
-                        if let RTerm::Invoke {
-                            op: inv, normal, ..
-                        } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
-                        {
-                            new_ops.push(host_marker_op(
-                                inv.result,
-                                inv.origin,
-                                ids.s_rawfromjs,
-                                ids.s_memo_synth,
-                                vec![raw_slot_val],
-                                10,
-                            ));
-                            candidate.blocks[bi].term = RTerm::Goto(normal);
-                        }
-                    } else if let Some(&eq_idx) = eq_map.get(&(bi, inv_oi)) {
-                        let inv_info = candidate.blocks[bi]
-                            .invoke_op()
-                            .map(|inv| (inv.result, inv.origin));
-                        if let Some((res, origin)) = inv_info {
-                            let (prefix, call_op) = build_eq_direct_call_ops(
-                                candidate,
-                                &next_interns.types,
-                                ids,
-                                &edits.eq_boxrefs[eq_idx],
-                                eq_link_names[eq_idx],
-                                res,
-                                origin,
-                            );
-                            new_ops.extend(prefix);
-                            let next_inv = InvokeOp::try_from_op(call_op).ok()?;
-                            if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
-                                **inv = next_inv;
-                            }
-                        }
+                    if let Some(&source_val) = box_map.get(&(bi, oi)) {
+                        new_ops.push(host_marker_op(
+                            op.result,
+                            op.origin,
+                            ids.s_rawtojs,
+                            ids.s_memo_synth,
+                            vec![source_val],
+                            9,
+                        ));
+                    } else if let Some(&raw_slot_val) = hit_map.get(&(bi, oi)) {
+                        new_ops.push(host_marker_op(
+                            op.result,
+                            op.origin,
+                            ids.s_rawfromjs,
+                            ids.s_memo_synth,
+                            vec![raw_slot_val],
+                            10,
+                        ));
+                    } else if let Some(&eq_idx) = eq_map.get(&(bi, oi)) {
+                        let (prefix, call_op) = build_eq_direct_call_ops(
+                            candidate,
+                            &next_interns.types,
+                            ids,
+                            &edits.eq_boxrefs[eq_idx],
+                            eq_link_names[eq_idx],
+                            op.result,
+                            op.origin,
+                        );
+                        new_ops.extend(prefix);
+                        new_ops.push(call_op);
+                    } else {
+                        new_ops.push(op);
                     }
-
-                    candidate.blocks[bi].plain_ops = new_ops;
                 }
 
-                // Sweep dead clone value producers (`NativeVecAsMutPtr`, `NativeVecWithCapacity`,
-                // `NativeVecAsSlice`, pure `Clone::clone`, etc.) BEFORE `dce::run_with_interns`
-                // runs, because `dce` strips `op.result = None` from unused non-pure calls without
-                // deleting them.
-                if !edits.dead.dead_values.is_empty() {
-                    for _ in 0..12 {
-                        let mut changed = false;
-                        // 1. Fold trivial diamond `Switch`es whose every arm reaches the exact
-                        // same target (possibly via an empty 0-param `Goto` block) — e.g. empty
-                        // `if (len > 0) {}` left after deleting `copy_nonoverlapping`.
-                        let resolve_empty_goto = |blocks: &IndexVec<RBlockId, RBlock>,
-                                                  cur: RBlockId,
-                                                  t: &BlockTarget|
-                         -> BlockTarget {
-                            let mut out = t.clone();
-                            let mut hop_seen = BTreeSet::from([cur]);
-                            for _ in 0..6 {
-                                if !out.args.is_empty() || !hop_seen.insert(out.block) {
-                                    break;
-                                }
-                                let b = &blocks[out.block];
-                                if b.params.is_empty() && b.plain_ops.is_empty() {
-                                    if let RTerm::Goto(next) = &b.term {
-                                        if next.block != cur {
-                                            out = next.clone();
-                                            continue;
-                                        }
-                                    }
-                                }
+                // Handle `RTerm::Invoke` rewrites or deletions at `oi == inv_oi`.
+                if edits.dead.dead_invokes.contains(&bi) {
+                    if let RTerm::Invoke { normal, .. } = &candidate.blocks[bi].term {
+                        candidate.blocks[bi].term = RTerm::Goto(normal.clone());
+                    }
+                } else if let Some(&source_val) = box_map.get(&(bi, inv_oi)) {
+                    if let RTerm::Invoke {
+                        op: inv, normal, ..
+                    } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
+                    {
+                        new_ops.push(host_marker_op(
+                            inv.result,
+                            inv.origin,
+                            ids.s_rawtojs,
+                            ids.s_memo_synth,
+                            vec![source_val],
+                            9,
+                        ));
+                        candidate.blocks[bi].term = RTerm::Goto(normal);
+                    }
+                } else if let Some(&raw_slot_val) = hit_map.get(&(bi, inv_oi)) {
+                    if let RTerm::Invoke {
+                        op: inv, normal, ..
+                    } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
+                    {
+                        new_ops.push(host_marker_op(
+                            inv.result,
+                            inv.origin,
+                            ids.s_rawfromjs,
+                            ids.s_memo_synth,
+                            vec![raw_slot_val],
+                            10,
+                        ));
+                        candidate.blocks[bi].term = RTerm::Goto(normal);
+                    }
+                } else if let Some(&eq_idx) = eq_map.get(&(bi, inv_oi)) {
+                    let inv_info = candidate.blocks[bi]
+                        .invoke_op()
+                        .map(|inv| (inv.result, inv.origin));
+                    if let Some((res, origin)) = inv_info {
+                        let (prefix, call_op) = build_eq_direct_call_ops(
+                            candidate,
+                            &next_interns.types,
+                            ids,
+                            &edits.eq_boxrefs[eq_idx],
+                            eq_link_names[eq_idx],
+                            res,
+                            origin,
+                        );
+                        new_ops.extend(prefix);
+                        let next_inv = InvokeOp::try_from_op(call_op).ok()?;
+                        if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
+                            **inv = next_inv;
+                        }
+                    }
+                }
+
+                candidate.blocks[bi].plain_ops = new_ops;
+            }
+
+            // Sweep dead clone value producers (`NativeVecAsMutPtr`, `NativeVecWithCapacity`,
+            // `NativeVecAsSlice`, pure `Clone::clone`, etc.) BEFORE `dce::run_with_interns`
+            // runs, because `dce` strips `op.result = None` from unused non-pure calls without
+            // deleting them.
+            if !edits.dead.dead_values.is_empty() {
+                for _ in 0..12 {
+                    let mut changed = false;
+                    // 1. Fold trivial diamond `Switch`es whose every arm reaches the exact
+                    // same target (possibly via an empty 0-param `Goto` block) — e.g. empty
+                    // `if (len > 0) {}` left after deleting `copy_nonoverlapping`.
+                    let resolve_empty_goto = |blocks: &IndexVec<RBlockId, RBlock>,
+                                              cur: RBlockId,
+                                              t: &BlockTarget|
+                     -> BlockTarget {
+                        let mut out = t.clone();
+                        let mut hop_seen = BTreeSet::from([cur]);
+                        for _ in 0..6 {
+                            if !out.args.is_empty() || !hop_seen.insert(out.block) {
                                 break;
                             }
-                            out
-                        };
-                        let mut switch_folds: Vec<(RBlockId, BlockTarget)> = Vec::new();
-                        for (bi, blk) in candidate.blocks.iter_enumerated() {
-                            if let RTerm::Switch { cases, default, .. } = &blk.term {
-                                let d = resolve_empty_goto(&candidate.blocks, bi, default);
-                                if cases.iter().all(|c| {
-                                    resolve_empty_goto(&candidate.blocks, bi, &c.target) == d
-                                }) {
-                                    switch_folds.push((bi, d));
+                            let b = &blocks[out.block];
+                            if b.params.is_empty() && b.plain_ops.is_empty() {
+                                if let RTerm::Goto(next) = &b.term {
+                                    if next.block != cur {
+                                        out = next.clone();
+                                        continue;
+                                    }
                                 }
                             }
+                            break;
                         }
-                        for (bi, tgt) in switch_folds {
-                            candidate.blocks[bi].term = RTerm::Goto(tgt);
+                        out
+                    };
+                    let mut switch_folds: Vec<(RBlockId, BlockTarget)> = Vec::new();
+                    for (bi, blk) in candidate.blocks.iter_enumerated() {
+                        if let RTerm::Switch { cases, default, .. } = &blk.term {
+                            let d = resolve_empty_goto(&candidate.blocks, bi, default);
+                            if cases
+                                .iter()
+                                .all(|c| resolve_empty_goto(&candidate.blocks, bi, &c.target) == d)
+                            {
+                                switch_folds.push((bi, d));
+                            }
+                        }
+                    }
+                    for (bi, tgt) in switch_folds {
+                        candidate.blocks[bi].term = RTerm::Goto(tgt);
+                        changed = true;
+                    }
+
+                    // 2. Count SSA uses and prune unused non-entry block parameters.
+                    let mut use_counts = IndexVec::from_elem(0u32, candidate.values.len());
+                    for blk in &candidate.blocks {
+                        for op in blk.all_ops() {
+                            op.kind.for_each_use(|v| use_counts[v] += 1);
+                        }
+                        blk.term.for_each_use(|v| use_counts[v] += 1);
+                    }
+                    let mut pruned_params = false;
+                    for bi_raw in 1..candidate.blocks.len() {
+                        let bi = RBlockId(bi_raw as u32);
+                        let drop_pos: Vec<usize> = candidate.blocks[bi]
+                            .params
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(pos, &p)| (use_counts[p] == 0).then_some(pos))
+                            .collect();
+                        if !drop_pos.is_empty() {
+                            for &pos in drop_pos.iter().rev() {
+                                candidate.blocks[bi].params.remove(pos);
+                            }
+                            for pblk in &mut candidate.blocks {
+                                pblk.term.for_each_target_mut(|t| {
+                                    if t.block == bi {
+                                        for &pos in drop_pos.iter().rev() {
+                                            if pos < t.args.len() {
+                                                t.args.remove(pos);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            pruned_params = true;
                             changed = true;
                         }
-
-                        // 2. Count SSA uses and prune unused non-entry block parameters.
-                        let mut use_counts = IndexVec::from_elem(0u32, candidate.values.len());
+                    }
+                    if pruned_params {
+                        use_counts = IndexVec::from_elem(0u32, candidate.values.len());
                         for blk in &candidate.blocks {
                             for op in blk.all_ops() {
                                 op.kind.for_each_use(|v| use_counts[v] += 1);
                             }
                             blk.term.for_each_use(|v| use_counts[v] += 1);
                         }
-                        let mut pruned_params = false;
-                        for bi_raw in 1..candidate.blocks.len() {
-                            let bi = RBlockId(bi_raw as u32);
-                            let drop_pos: Vec<usize> = candidate.blocks[bi]
-                                .params
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(pos, &p)| (use_counts[p] == 0).then_some(pos))
-                                .collect();
-                            if !drop_pos.is_empty() {
-                                for &pos in drop_pos.iter().rev() {
-                                    candidate.blocks[bi].params.remove(pos);
-                                }
-                                for pblk in &mut candidate.blocks {
-                                    pblk.term.for_each_target_mut(|t| {
-                                        if t.block == bi {
-                                            for &pos in drop_pos.iter().rev() {
-                                                if pos < t.args.len() {
-                                                    t.args.remove(pos);
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                                pruned_params = true;
-                                changed = true;
-                            }
-                        }
-                        if pruned_params {
-                            use_counts = IndexVec::from_elem(0u32, candidate.values.len());
-                            for blk in &candidate.blocks {
-                                for op in blk.all_ops() {
-                                    op.kind.for_each_use(|v| use_counts[v] += 1);
-                                }
-                                blk.term.for_each_use(|v| use_counts[v] += 1);
-                            }
-                        }
+                    }
 
-                        // 3. Sweep dead values in `dead_values` and trivially pure non-trapping
-                        // bridge ops (`Copy`/`Move`/`Cast`/`BorrowView`/`Field`/`Aggregate`/cmp)
-                        // that connect dead clone ops.
-                        for blk in &mut candidate.blocks {
-                            let before = blk.plain_ops.len();
-                            blk.plain_ops.retain(|op| {
-                                let Some(r) = op.result else { return true };
-                                if use_counts[r] != 0 {
-                                    return true;
-                                }
-                                if edits.dead.dead_values.contains(&r) {
-                                    return false;
-                                }
-                                !matches!(
-                                    op.kind,
-                                    OpKind::Const(_)
-                                        | OpKind::Copy(_)
-                                        | OpKind::Move(_)
-                                        | OpKind::BorrowView { .. }
-                                        | OpKind::RawView { .. }
-                                        | OpKind::Field { .. }
-                                        | OpKind::Aggregate { .. }
-                                        | OpKind::Unary {
-                                            op: UnaryOp::PtrMetadata,
-                                            ..
-                                        }
-                                        | OpKind::Cast {
-                                            kind: CastKind::PtrToPtr
-                                                | CastKind::Subtype
-                                                | CastKind::PointerCoercion,
-                                            ..
-                                        }
-                                        | OpKind::Binary {
-                                            op: BinaryOp::Eq
-                                                | BinaryOp::Ne
-                                                | BinaryOp::Lt
-                                                | BinaryOp::Le
-                                                | BinaryOp::Gt
-                                                | BinaryOp::Ge,
-                                            ..
-                                        }
-                                )
-                            });
-                            if blk.plain_ops.len() != before {
+                    // 3. Sweep dead values in `dead_values` and trivially pure non-trapping
+                    // bridge ops (`Copy`/`Move`/`Cast`/`BorrowView`/`Field`/`Aggregate`/cmp)
+                    // that connect dead clone ops.
+                    for blk in &mut candidate.blocks {
+                        let before = blk.plain_ops.len();
+                        blk.plain_ops.retain(|op| {
+                            let Some(r) = op.result else { return true };
+                            if use_counts[r] != 0 {
+                                return true;
+                            }
+                            if edits.dead.dead_values.contains(&r) {
+                                return false;
+                            }
+                            !matches!(
+                                op.kind,
+                                OpKind::Const(_)
+                                    | OpKind::Copy(_)
+                                    | OpKind::Move(_)
+                                    | OpKind::BorrowView { .. }
+                                    | OpKind::RawView { .. }
+                                    | OpKind::Field { .. }
+                                    | OpKind::Aggregate { .. }
+                                    | OpKind::Unary {
+                                        op: UnaryOp::PtrMetadata,
+                                        ..
+                                    }
+                                    | OpKind::Cast {
+                                        kind: CastKind::PtrToPtr
+                                            | CastKind::Subtype
+                                            | CastKind::PointerCoercion,
+                                        ..
+                                    }
+                                    | OpKind::Binary {
+                                        op: BinaryOp::Eq
+                                            | BinaryOp::Ne
+                                            | BinaryOp::Lt
+                                            | BinaryOp::Le
+                                            | BinaryOp::Gt
+                                            | BinaryOp::Ge,
+                                        ..
+                                    }
+                            )
+                        });
+                        if blk.plain_ops.len() != before {
+                            changed = true;
+                        }
+                        if let RTerm::Invoke {
+                            op: inv, normal, ..
+                        } = &blk.term
+                        {
+                            if inv.result.is_some_and(|r| {
+                                edits.dead.dead_values.contains(&r) && use_counts[r] == 0
+                            }) {
+                                blk.term = RTerm::Goto(normal.clone());
                                 changed = true;
                             }
-                            if let RTerm::Invoke {
-                                op: inv, normal, ..
-                            } = &blk.term
-                            {
-                                if inv.result.is_some_and(|r| {
-                                    edits.dead.dead_values.contains(&r) && use_counts[r] == 0
-                                }) {
-                                    blk.term = RTerm::Goto(normal.clone());
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if !changed {
-                            break;
                         }
                     }
+                    if !changed {
+                        break;
+                    }
                 }
-                let mut witnesses = Vec::new();
-                let dce_opts = crate::opt::dce::Options::default();
-                crate::opt::dce::run_with_interns(
-                    candidate,
-                    &next_interns.types,
-                    &next_interns,
-                    &dce_opts,
-                    &mut witnesses,
-                );
-                Some(())
-            },
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+            }
+            let mut witnesses = Vec::new();
+            let dce_opts = crate::opt::dce::Options::default();
+            crate::opt::dce::run_with_interns(
+                candidate,
+                &next_interns.types,
+                &next_interns,
+                &dce_opts,
+                &mut witnesses,
+            );
+            Some((
+                (),
+                Evidence::closed_or_structural(
+                    witnesses,
+                    "React zero-copy HostBox rewrite with dead-op DCE produced no fold witnesses",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(&fname) {
                 item.jir.use_interns(next_interns);

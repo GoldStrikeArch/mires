@@ -6,8 +6,9 @@ use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use mires_object::jir::semantic::{BinaryOp, CastKind};
 
 use super::super::i64_pair::{materialize, Int32Expr};
+use super::super::value::OrderingExprs;
 use super::super::JsCx;
-use super::bitwise::{fold_bit_or_i32, fold_shl_i32, shl_limbs_typed};
+use super::bitwise::{fold_bit_or_i32, fold_shl_i32, shl_limbs};
 use super::carriers::{discard_i32_effect, discard_limbs_effects, I128LimbsExpr};
 
 #[derive(Clone, Copy)]
@@ -267,12 +268,8 @@ fn add_one_limb(
                     rk.as_expr().clone(),
                     ak.as_expr().clone(),
                 );
-                let eq_carry = jsast::cond(eq, cin.as_expr().clone(), jsast::num(0.0));
-                Some(Int32Expr::from_i32(jsast::cond(
-                    lt,
-                    jsast::num(1.0),
-                    eq_carry,
-                )))
+                let eq_carry = Int32Expr::cond(eq, cin.clone(), Int32Expr::zero());
+                Some(Int32Expr::cond(lt, Int32Expr::lit(1), eq_carry))
             } else {
                 None
             };
@@ -316,28 +313,13 @@ fn signed_add_ovf(a3: Int32Expr, b3: Int32Expr, r3: Int32Expr) -> Expr {
     )
 }
 
-fn add_limbs_typed(
+pub fn add_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     a: I128LimbsExpr,
     b: I128LimbsExpr,
 ) -> I128LimbsExpr {
     add_limbs_core(cx, stmts, a, b, false, false).0
-}
-
-pub fn add_limbs(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> [Expr; 4] {
-    add_limbs_typed(
-        cx,
-        stmts,
-        I128LimbsExpr::from_array(a),
-        I128LimbsExpr::from_array(b),
-    )
-    .into_array()
 }
 
 fn sub_limbs_core(
@@ -498,11 +480,11 @@ fn sub_one_limb(
                     diff
                 };
                 let next_borrow = if need_borrow {
-                    Some(Int32Expr::from_i32(jsast::cond(
+                    Some(Int32Expr::cond(
                         jsast::binary(JsBinOp::StrictEq, ak.as_expr().clone(), jsast::num(0.0)),
-                        bin.as_expr().clone(),
-                        jsast::num(0.0),
-                    )))
+                        bin.clone(),
+                        Int32Expr::zero(),
+                    ))
                 } else {
                     None
                 };
@@ -556,12 +538,8 @@ fn sub_one_limb(
                     ak.as_expr().clone(),
                     bk.as_expr().clone(),
                 );
-                let eq_borrow = jsast::cond(eq, bin.as_expr().clone(), jsast::num(0.0));
-                Some(Int32Expr::from_i32(jsast::cond(
-                    lt,
-                    jsast::num(1.0),
-                    eq_borrow,
-                )))
+                let eq_borrow = Int32Expr::cond(eq, bin.clone(), Int32Expr::zero());
+                Some(Int32Expr::cond(lt, Int32Expr::lit(1), eq_borrow))
             } else {
                 None
             };
@@ -610,22 +588,13 @@ fn signed_sub_ovf(a3: Int32Expr, b3: Int32Expr, r3: Int32Expr) -> Expr {
 pub fn sub_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> [Expr; 4] {
-    sub_limbs_core(
-        cx,
-        stmts,
-        I128LimbsExpr::from_array(a),
-        I128LimbsExpr::from_array(b),
-        false,
-        false,
-    )
-    .0
-    .into_array()
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+) -> I128LimbsExpr {
+    sub_limbs_core(cx, stmts, a, b, false, false).0
 }
 
-fn neg_limbs_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: I128LimbsExpr) -> I128LimbsExpr {
+pub fn neg_limbs(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: I128LimbsExpr) -> I128LimbsExpr {
     if let Some(av) = a.const_u128() {
         return I128LimbsExpr::literal(av.wrapping_neg());
     }
@@ -645,11 +614,11 @@ fn neg_limbs_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: I128LimbsExpr) -
         jsast::bit_not(a1.as_expr().clone()),
         c0.as_expr().clone(),
     ));
-    let c1 = Int32Expr::from_i32(jsast::cond(
+    let c1 = Int32Expr::cond(
         jsast::binary(JsBinOp::StrictEq, a1.into_expr(), jsast::num(0.0)),
-        c0.into_expr(),
-        jsast::num(0.0),
-    ))
+        c0,
+        Int32Expr::zero(),
+    )
     .materialize(cx, stmts);
 
     let a2 = a2.materialize(cx, stmts);
@@ -658,11 +627,11 @@ fn neg_limbs_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: I128LimbsExpr) -
         jsast::bit_not(a2.as_expr().clone()),
         c1.as_expr().clone(),
     ));
-    let c2 = Int32Expr::from_i32(jsast::cond(
+    let c2 = Int32Expr::cond(
         jsast::binary(JsBinOp::StrictEq, a2.into_expr(), jsast::num(0.0)),
-        c1.into_expr(),
-        jsast::num(0.0),
-    ));
+        c1,
+        Int32Expr::zero(),
+    );
 
     let r3 = Int32Expr::wrap(jsast::binary(
         JsBinOp::Add,
@@ -672,26 +641,20 @@ fn neg_limbs_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: I128LimbsExpr) -
     I128LimbsExpr::new([r0, r1, r2, r3])
 }
 
-pub fn neg_limbs(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: [Expr; 4]) -> [Expr; 4] {
-    neg_limbs_typed(cx, stmts, I128LimbsExpr::from_array(a)).into_array()
-}
-
 pub fn with_overflow_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     op: BinaryOp,
     signed: bool,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> ([Expr; 4], Expr) {
-    let a = I128LimbsExpr::from_array(a);
-    let b = I128LimbsExpr::from_array(b);
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+) -> (I128LimbsExpr, Expr) {
     let (res, ovf) = match op {
         BinaryOp::AddWithOverflow => add_limbs_core(cx, stmts, a, b, true, signed),
         BinaryOp::SubWithOverflow => sub_limbs_core(cx, stmts, a, b, true, signed),
         _ => unreachable!(),
     };
-    (res.into_array(), ovf.expect("overflow requested"))
+    (res, ovf.expect("overflow requested"))
 }
 
 pub fn saturating_limbs(
@@ -699,44 +662,35 @@ pub fn saturating_limbs(
     stmts: &mut Vec<Stmt>,
     add: bool,
     signed: bool,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> [Expr; 4] {
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+) -> I128LimbsExpr {
     let op = if add {
         BinaryOp::AddWithOverflow
     } else {
         BinaryOp::SubWithOverflow
     };
-    let (res_arr, ovf) = with_overflow_limbs(cx, stmts, op, signed, a, b);
+    let (res, ovf) = with_overflow_limbs(cx, stmts, op, signed, a, b);
     let ovf = materialize(cx, stmts, ovf);
-    let [r0, r1, r2, r3] = I128LimbsExpr::from_array(res_arr).0;
+    let [r0, r1, r2, r3] = res.0;
     if !signed {
         let sat = Int32Expr::lit(if add { -1 } else { 0 });
-        return [
-            jsast::cond(ovf.clone(), sat.as_expr().clone(), r0.into_expr()),
-            jsast::cond(ovf.clone(), sat.as_expr().clone(), r1.into_expr()),
-            jsast::cond(ovf.clone(), sat.as_expr().clone(), r2.into_expr()),
-            jsast::cond(ovf, sat.into_expr(), r3.into_expr()),
-        ];
+        return I128LimbsExpr::new([
+            Int32Expr::cond(ovf.clone(), sat.clone(), r0),
+            Int32Expr::cond(ovf.clone(), sat.clone(), r1),
+            Int32Expr::cond(ovf.clone(), sat.clone(), r2),
+            Int32Expr::cond(ovf, sat, r3),
+        ]);
     }
     let r3 = r3.materialize(cx, stmts);
-    let sign_mask = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::Shr,
-        r3.as_expr().clone(),
-        jsast::num(31.0),
-    ))
-    .materialize(cx, stmts);
-    let sat_hi = jsast::binary(
-        JsBinOp::BitXor,
-        sign_mask.as_expr().clone(),
-        jsast::num(f64::from(i32::MIN)),
-    );
-    [
-        jsast::cond(ovf.clone(), sign_mask.as_expr().clone(), r0.into_expr()),
-        jsast::cond(ovf.clone(), sign_mask.as_expr().clone(), r1.into_expr()),
-        jsast::cond(ovf.clone(), sign_mask.into_expr(), r2.into_expr()),
-        jsast::cond(ovf, sat_hi, r3.into_expr()),
-    ]
+    let sign_mask = Int32Expr::shr(r3.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
+    let sat_hi = Int32Expr::bit_xor(sign_mask.as_expr().clone(), jsast::num(f64::from(i32::MIN)));
+    I128LimbsExpr::new([
+        Int32Expr::cond(ovf.clone(), sign_mask.clone(), r0),
+        Int32Expr::cond(ovf.clone(), sign_mask.clone(), r1),
+        Int32Expr::cond(ovf.clone(), sign_mask, r2),
+        Int32Expr::cond(ovf, sat_hi, r3),
+    ])
 }
 
 fn canonical_mul128_source(cx: &JsCx<'_>, mut v: ValueId) -> Option<ValueId> {
@@ -802,40 +756,23 @@ fn split_limb_u16_halves(
         return (Int32Expr::ident(id0), Int32Expr::ident(id1));
     }
     let lane = lane.materialize(cx, stmts);
-    let lo16 = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        lane.as_expr().clone(),
-        jsast::num(65535.0),
-    ))
-    .materialize(cx, stmts);
-    let hi16 = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::UShr,
-        lane.into_expr(),
-        jsast::num(16.0),
-    ))
-    .materialize(cx, stmts);
+    let lo16 =
+        Int32Expr::bit_and(lane.as_expr().clone(), jsast::num(65535.0)).materialize(cx, stmts);
+    let hi16 = Int32Expr::ushr_pos(lane.into_expr(), 16).materialize(cx, stmts);
     (lo16, hi16)
 }
 
 fn mask16_i32(x: Int32Expr) -> Int32Expr {
     match x.const_val() {
         Some(v) => Int32Expr::lit(v & 0xffff),
-        None => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitAnd,
-            x.into_expr(),
-            jsast::num(65535.0),
-        )),
+        None => Int32Expr::bit_and(x.into_expr(), jsast::num(65535.0)),
     }
 }
 
 fn ushr16_i32(x: Int32Expr) -> Int32Expr {
     match x.const_val() {
         Some(v) => Int32Expr::lit(((v as u32) >> 16) as i32),
-        None => Int32Expr::from_i32(jsast::binary(
-            JsBinOp::UShr,
-            x.into_expr(),
-            jsast::num(16.0),
-        )),
+        None => Int32Expr::ushr_pos(x.into_expr(), 16),
     }
 }
 
@@ -845,7 +782,7 @@ fn imul16_i32(x: Int32Expr, y: Int32Expr) -> Int32Expr {
         (Some(1), _) => y,
         (_, Some(1)) => x,
         (Some(xv), Some(yv)) => Int32Expr::lit(xv.wrapping_mul(yv)),
-        _ => Int32Expr::from_i32(jsast::imul(x.into_expr(), y.into_expr())),
+        _ => Int32Expr::imul(x.into_expr(), y.into_expr()),
     }
 }
 
@@ -866,7 +803,7 @@ fn apply_zero_mask(stmts: &mut Vec<Stmt>, mut limbs: I128LimbsExpr, mask: u8) ->
 /// product `p` is immediately decomposed into non-negative `p & 65535` (in `[0, 65535]`) and
 /// `p >>> 16` (in `[0, 65534]`). Peak column sum is at most `983,031 < 2^20` (pure V8/JSC Smi,
 /// zero `Float64`, zero overflow).
-fn mul_limbs_typed(
+fn mul_limbs_core(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     a: I128LimbsExpr,
@@ -894,16 +831,16 @@ fn mul_limbs_typed(
         return b;
     }
     if b.const_u128() == Some(u128::MAX) {
-        return neg_limbs_typed(cx, stmts, a);
+        return neg_limbs(cx, stmts, a);
     }
     if a.const_u128() == Some(u128::MAX) {
-        return neg_limbs_typed(cx, stmts, b);
+        return neg_limbs(cx, stmts, b);
     }
     if let Some(c) = b.const_u128().filter(|c| c.is_power_of_two()) {
-        return shl_limbs_typed(cx, stmts, a, Int32Expr::lit(c.trailing_zeros() as i32));
+        return shl_limbs(cx, stmts, a, jsast::num(f64::from(c.trailing_zeros())));
     }
     if let Some(c) = a.const_u128().filter(|c| c.is_power_of_two()) {
-        return shl_limbs_typed(cx, stmts, b, Int32Expr::lit(c.trailing_zeros() as i32));
+        return shl_limbs(cx, stmts, b, jsast::num(f64::from(c.trailing_zeros())));
     }
 
     // Identify which 16-bit halves can possibly be non-zero before emitting splits.
@@ -1063,18 +1000,10 @@ fn mul_limbs_typed(
 pub fn mul_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> [Expr; 4] {
-    mul_limbs_typed(
-        cx,
-        stmts,
-        I128LimbsExpr::from_array(a),
-        I128LimbsExpr::from_array(b),
-        None,
-        None,
-    )
-    .into_array()
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+) -> I128LimbsExpr {
+    mul_limbs_core(cx, stmts, a, b, None, None)
 }
 
 pub fn mul_limbs_values(
@@ -1082,21 +1011,13 @@ pub fn mul_limbs_values(
     stmts: &mut Vec<Stmt>,
     lhs_val: ValueId,
     rhs_val: ValueId,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> [Expr; 4] {
-    mul_limbs_typed(
-        cx,
-        stmts,
-        I128LimbsExpr::from_array(a),
-        I128LimbsExpr::from_array(b),
-        Some(lhs_val),
-        Some(rhs_val),
-    )
-    .into_array()
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+) -> I128LimbsExpr {
+    mul_limbs_core(cx, stmts, a, b, Some(lhs_val), Some(rhs_val))
 }
 
-fn cmp_limbs_typed(
+pub fn cmp_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     op: BinaryOp,
@@ -1211,58 +1132,40 @@ fn cmp_limbs_typed(
     acc
 }
 
-pub fn cmp_limbs(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    op: BinaryOp,
-    signed: bool,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> Expr {
-    cmp_limbs_typed(
-        cx,
-        stmts,
-        op,
-        signed,
-        I128LimbsExpr::from_array(a),
-        I128LimbsExpr::from_array(b),
-    )
-}
-
 pub fn min_max_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     is_max: bool,
     signed: bool,
-    a: [Expr; 4],
-    b: [Expr; 4],
-) -> [Expr; 4] {
-    let a = I128LimbsExpr::from_array(a).materialize(cx, stmts);
-    let b = I128LimbsExpr::from_array(b).materialize(cx, stmts);
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+) -> I128LimbsExpr {
+    let a = a.materialize(cx, stmts);
+    let b = b.materialize(cx, stmts);
     let cmp_op = if is_max { BinaryOp::Gt } else { BinaryOp::Lt };
-    let cmp = cmp_limbs_typed(cx, stmts, cmp_op, signed, a.clone(), b.clone());
+    let cmp = cmp_limbs(cx, stmts, cmp_op, signed, a.clone(), b.clone());
     let pick_a = materialize(cx, stmts, cmp);
     let [a0, a1, a2, a3] = a.0;
     let [b0, b1, b2, b3] = b.0;
-    [
-        jsast::cond(pick_a.clone(), a0.into_expr(), b0.into_expr()),
-        jsast::cond(pick_a.clone(), a1.into_expr(), b1.into_expr()),
-        jsast::cond(pick_a.clone(), a2.into_expr(), b2.into_expr()),
-        jsast::cond(pick_a, a3.into_expr(), b3.into_expr()),
-    ]
+    I128LimbsExpr::new([
+        Int32Expr::cond(pick_a.clone(), a0, b0),
+        Int32Expr::cond(pick_a.clone(), a1, b1),
+        Int32Expr::cond(pick_a.clone(), a2, b2),
+        Int32Expr::cond(pick_a, a3, b3),
+    ])
 }
 
 pub fn three_way_ordering_limbs(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
-    a: [Expr; 4],
-    b: [Expr; 4],
-    [less, equal, greater]: [Expr; 3],
+    a: I128LimbsExpr,
+    b: I128LimbsExpr,
+    ordering: OrderingExprs,
 ) -> Expr {
-    let a = I128LimbsExpr::from_array(a).materialize(cx, stmts);
-    let b = I128LimbsExpr::from_array(b).materialize(cx, stmts);
-    let mut acc = equal;
+    let a = a.materialize(cx, stmts);
+    let b = b.materialize(cx, stmts);
+    let mut acc = ordering.equal;
     for idx in 0..4usize {
         let la = &a.0[idx];
         let lb = &b.0[idx];
@@ -1280,7 +1183,11 @@ pub fn three_way_ordering_limbs(
                 lb.clone().into_u32_expr(),
             )
         };
-        acc = jsast::cond(ne, jsast::cond(lt, less.clone(), greater.clone()), acc);
+        acc = jsast::cond(
+            ne,
+            jsast::cond(lt, ordering.less.clone(), ordering.greater.clone()),
+            acc,
+        );
     }
     acc
 }

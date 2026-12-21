@@ -11,9 +11,10 @@ use syn::{
 };
 
 use crate::attr_common::{
-    check_existing_repr, emit_extends_impls, parse_extends_arg, parse_ts_attr, push_extends_bases,
-    rt_support_path, set_once, try_parse_crate_attr, unwrap_type_group, validate_and_set_ts,
-    ExtendsAttrSyntax, ExtendsFromStyle, TsEmptyPolicy,
+    check_existing_repr, emit_extends_impls, extract_cfg_attrs, parse_extends_arg, parse_ts_attr,
+    parse_ts_import_attr, push_extends_bases, rt_support_path, set_once, try_parse_crate_attr,
+    unwrap_type_group, validate_and_set_ts, validate_ts_import, ExtendsAttrSyntax,
+    ExtendsFromStyle, OpaqueTsSpec, TsEmptyPolicy,
 };
 
 const OPAQUE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
@@ -24,8 +25,7 @@ const OPAQUE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
 
 /// Arguments parsed from `#[js_opaque(..)]`.
 struct OpaqueAttr {
-    ts: Option<String>,
-    ts_import: Option<(Span, String)>,
+    ts: OpaqueTsSpec,
     extends: Vec<TypePath>,
     crate_path: Option<Path>,
 }
@@ -51,16 +51,8 @@ impl Parse for OpaqueEntry {
                 Ok(Self::Ts(span, value))
             }
             "ts_import" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`#[js_opaque(ts_import = \"..\")]` requires a TypeScript import clause, \
-                         e.g. `#[js_opaque(ts = \"React.ReactElement\", ts_import = \"* as React from \\\"react\\\"\")]`",
-                    ));
-                }
-                let _: Token![=] = input.parse()?;
-                let lit: syn::LitStr = input.parse()?;
-                Ok(Self::TsImport(lit.span(), lit.value()))
+                let (span, value) = parse_ts_import_attr(key.span(), input, "js_opaque")?;
+                Ok(Self::TsImport(span, value))
             }
             "extends" => {
                 parse_extends_arg(key.span(), input, OPAQUE_EXTENDS_SYNTAX).map(Self::Extends)
@@ -74,38 +66,6 @@ impl Parse for OpaqueEntry {
             )),
         }
     }
-}
-
-fn validate_ts_import(span: Span, raw: String) -> syn::Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(syn::Error::new(
-            span,
-            "`#[js_opaque(ts_import = \"..\")]` must not be empty",
-        ));
-    }
-    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains(';') {
-        return Err(syn::Error::new(
-            span,
-            "`#[js_opaque(ts_import = \"..\")]` must be a single clause without newlines or `;`, \
-             e.g. `ts_import = \"* as React from \\\"react\\\"\"`",
-        ));
-    }
-    if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
-        return Err(syn::Error::new(
-            span,
-            "`#[js_opaque(ts_import = \"..\")]` takes the clause after `import type`, \
-             e.g. `ts_import = \"* as React from \\\"react\\\"\"`",
-        ));
-    }
-    if !trimmed.contains(" from ") {
-        return Err(syn::Error::new(
-            span,
-            "`#[js_opaque(ts_import = \"..\")]` must contain ` from `, \
-             e.g. `ts_import = \"* as React from \\\"react\\\"\"`",
-        ));
-    }
-    Ok(trimmed.to_owned())
 }
 
 impl Parse for OpaqueAttr {
@@ -128,7 +88,7 @@ impl Parse for OpaqueAttr {
                     },
                 )?,
                 OpaqueEntry::TsImport(span, value) => {
-                    let validated = validate_ts_import(span, value)?;
+                    let validated = validate_ts_import(span, value, "js_opaque")?;
                     set_once(
                         &mut ts_import,
                         span,
@@ -146,18 +106,14 @@ impl Parse for OpaqueAttr {
             }
         }
 
-        if let Some((span, _)) = &ts_import {
-            if ts.is_none() {
-                return Err(syn::Error::new(
-                    *span,
-                    "`#[js_opaque(ts_import = \"..\")]` requires `ts = \"..\"`",
-                ));
-            }
-        }
+        let ts = OpaqueTsSpec::from_raw(
+            ts,
+            ts_import,
+            "`#[js_opaque(ts_import = \"..\")]` requires `ts = \"..\"`",
+        )?;
 
         Ok(Self {
             ts,
-            ts_import,
             extends,
             crate_path,
         })
@@ -238,18 +194,25 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         .skip(1)
         .all(|field| is_phantom_data_type(&field.ty));
 
+    let cfg_attrs = extract_cfg_attrs(&item_struct.attrs);
     let rt = rt_support_path(args.crate_path.as_ref());
     let ident = &item_struct.ident;
     let (impl_generics, ty_generics, where_clause) = item_struct.generics.split_for_impl();
     let ts_const_ident = Ident::new(OPAQUE_TS_CONST_NAME, Span::call_site());
-    let ts_literal = args.ts.as_deref().unwrap_or("");
-    let ts_import_const = args.ts_import.as_ref().map(|(_, imp)| {
-        let ts_import_const_ident = Ident::new(OPAQUE_TS_IMPORT_CONST_NAME, Span::call_site());
-        quote! {
-            #[doc(hidden)]
-            pub const #ts_import_const_ident: &'static str = #imp;
-        }
-    });
+    let (ts_literal, ts_import_const) = match &args.ts {
+        OpaqueTsSpec::Branded => ("", None),
+        OpaqueTsSpec::Explicit { ts, ts_import } => (
+            ts.as_str(),
+            ts_import.as_ref().map(|imp| {
+                let ts_import_const_ident =
+                    Ident::new(OPAQUE_TS_IMPORT_CONST_NAME, Span::call_site());
+                quote! {
+                    #[doc(hidden)]
+                    pub const #ts_import_const_ident: &'static str = #imp;
+                }
+            }),
+        ),
+    };
 
     let (from_value_unchecked, host_value_impl) = if all_trailing_phantom {
         let phantom_inits = (0..trailing_count).map(|_| quote! { ::core::marker::PhantomData });
@@ -271,7 +234,9 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
                 }
             },
             quote! {
+                #(#cfg_attrs)*
                 impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
+                #(#cfg_attrs)*
                 impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
                     #[inline(always)]
                     fn accepts(_value: #rt::JsValue) -> bool {
@@ -290,12 +255,14 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         &args.extends,
         "#[js_opaque]",
         ExtendsFromStyle::Plain,
+        &cfg_attrs,
     )?;
 
     Ok(quote! {
         #repr_attr
         #item_struct
 
+        #(#cfg_attrs)*
         impl #impl_generics #ident #ty_generics #where_clause {
             #[doc(hidden)]
             pub const #ts_const_ident: &'static str = #ts_literal;
@@ -311,6 +278,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
             #from_value_unchecked
         }
 
+        #(#cfg_attrs)*
         impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsValue #where_clause {
             #[inline(always)]
             fn from(value: #ident #ty_generics) -> Self {
@@ -666,6 +634,41 @@ mod tests {
             assert!(
                 err.contains(expected),
                 "expected `{expected}` for `#[js_opaque({attr})] {item}`, got `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn js_opaque_propagates_cfg_and_cfg_attr_to_every_generated_impl() {
+        let expanded = expand_str(
+            "extends = Base",
+            r#"
+            #[cfg(feature = "dom")]
+            #[cfg_attr(feature = "extra", cfg(feature = "sub"), derive(Debug))]
+            #[cfg_attr(feature = "only_derive", derive(Clone))]
+            pub struct Widget(HostHandle);
+            "#,
+        )
+        .unwrap();
+        let file = syn::parse_file(&expanded).expect("parses as valid Rust");
+        // Struct + inherent impl + From<JsValue> + From<Base> + HostSealed + HostValue = 6 items.
+        assert_eq!(file.items.len(), 6, "{expanded}");
+        for item in &file.items[1..] {
+            let syn::Item::Impl(item_impl) = item else {
+                panic!("expected impl item: {expanded}");
+            };
+            let rendered: Vec<String> = item_impl
+                .attrs
+                .iter()
+                .map(|a| quote!(#a).to_string())
+                .collect();
+            assert_eq!(
+                rendered,
+                vec![
+                    r#"# [cfg (feature = "dom")]"#,
+                    r#"# [cfg_attr (feature = "extra" , cfg (feature = "sub"))]"#,
+                ],
+                "every generated impl must mirror cfg gates without leaking derive: {expanded}"
             );
         }
     }

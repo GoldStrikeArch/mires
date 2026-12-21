@@ -39,6 +39,48 @@ const MIN_SIZE_CLONED_STRUCT_LIVE_FIELDS: usize = 6;
 /// medium deep-cloning enums and large deep-cloning structs.
 pub const LARGE_ENUM_CLONE_PREFIX: &str = "$__mires_clone_";
 
+/// Lowered JavaScript expressions for the three `core::cmp::Ordering` variants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderingExprs {
+    pub less: Expr,
+    pub equal: Expr,
+    pub greater: Expr,
+}
+
+impl OrderingExprs {
+    /// Resolves `Ordering::{Less, Equal, Greater}` expressions for `ordering_ty`.
+    pub fn from_type(table: &TypeTable, interns: &Interns, ordering_ty: TypeId) -> Option<Self> {
+        let variants = enum_variants(table, ordering_ty);
+        let variant = |wanted: &str| -> Option<Expr> {
+            let index = variants
+                .iter()
+                .position(|variant| variant_name(interns, variant) == wanted)?;
+            enum_value(table, interns, ordering_ty, index as u32, Vec::new())
+        };
+        Some(Self {
+            less: variant("Less")?,
+            equal: variant("Equal")?,
+            greater: variant("Greater")?,
+        })
+    }
+
+    /// Numeric `-1 | 0 | 1` three-way ordering outcomes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "numeric three-way ordering constructor retained for lowering tests and extensions"
+        )
+    )]
+    pub fn signs() -> Self {
+        Self {
+            less: jsast::num(-1.0),
+            equal: jsast::num(0.0),
+            greater: jsast::num(1.0),
+        }
+    }
+}
+
 /// Outlining policy for structural deep clones in [`clone_expr_with_policy`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ClonePolicy {

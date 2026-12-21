@@ -15,7 +15,7 @@
 //!   closure reads only a strict subset of struct fields (`DerivedStructState`, `ReducerDispatch`).
 //! - Uses structural value-equality output retention on non-JSX derived collections/aggregates so
 //!   downstream scopes hit in O(1) when recomputation yields an equal value (`DerivedValueEqual`).
-//! - Commits every function transactionally via `try_rewrite_func` + `witness::check_all` and
+//! - Commits every function transactionally via `try_rewrite_func` (structural SSA verification) and
 //!   removes unused `c(0)` anchors when a component requires zero cache slots.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +36,7 @@ use crate::jir::repr::{
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::analysis::{
     eq_class_of, field_path_ty, is_raw_js_slot_storable, match_react_element_objlit,
@@ -166,15 +165,15 @@ pub(super) fn strip_unused_c0_anchors(
         else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &interns.types,
-            |candidate| {
-                remove_c0_anchor(candidate, &interns.types, anchor);
-                Some(())
-            },
-            |verified, _| witness::check_all(&[], verified, &interns.types).is_ok(),
-        );
+        let outcome = try_rewrite_func(func_mut, &interns.types, |candidate| {
+            remove_c0_anchor(candidate, &interns.types, anchor);
+            Some((
+                (),
+                Evidence::StructuralOnly(
+                    "strip unused React c(0) anchor; structural SSA transformation",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             *func_mut = updated;
             touched.insert(fn_name.clone());
@@ -218,12 +217,14 @@ fn memoize_c0_components_impl(
             let Some(Ok(func_mut)) = funcs.get_mut(&fn_name) else {
                 continue;
             };
-            let cleanup_outcome = try_rewrite_func(
-                func_mut,
-                &orig_interns.types,
-                |candidate| cleanup_c0_cfg_and_params(candidate).then_some(()),
-                |verified, _| witness::check_all(&[], verified, &orig_interns.types).is_ok(),
-            );
+            let cleanup_outcome = try_rewrite_func(func_mut, &orig_interns.types, |candidate| {
+                cleanup_c0_cfg_and_params(candidate).then_some((
+                    (),
+                    Evidence::StructuralOnly(
+                        "React c(0) pre-planning CFG/param cleanup; structural SSA transformation",
+                    ),
+                ))
+            });
             if let TxOutcome::Committed { func: updated, .. } = cleanup_outcome {
                 work_anchor.result =
                     updated.blocks[work_anchor.block].plain_ops[work_anchor.op_idx].result;
@@ -270,32 +271,35 @@ fn memoize_c0_components_impl(
             if !strip_empty_c0 {
                 continue;
             }
-            try_rewrite_func(
-                func_mut,
-                &next_interns.types,
-                |candidate| {
-                    remove_c0_anchor(candidate, &next_interns.types, work_anchor);
-                    Some(())
-                },
-                |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-            )
+            try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+                remove_c0_anchor(candidate, &next_interns.types, work_anchor);
+                Some((
+                    (),
+                    Evidence::StructuralOnly(
+                        "strip empty React c(0) anchor; structural SSA transformation",
+                    ),
+                ))
+            })
         } else {
-            try_rewrite_func(
-                func_mut,
-                &next_interns.types,
-                |candidate| {
-                    apply_planned_scopes(
-                        candidate,
-                        &next_interns,
-                        heap,
-                        &ids,
-                        work_anchor,
-                        &scopes,
-                        total_slots,
+            try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+                apply_planned_scopes(
+                    candidate,
+                    &next_interns,
+                    heap,
+                    &ids,
+                    work_anchor,
+                    &scopes,
+                    total_slots,
+                )
+                .map(|()| {
+                    (
+                        (),
+                        Evidence::StructuralOnly(
+                            "React c(N) memo scope instrumentation; structural SSA transformation",
+                        ),
                     )
-                },
-                |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-            )
+                })
+            })
         };
 
         if let TxOutcome::Committed { func: updated, .. } = outcome {

@@ -54,6 +54,7 @@ globalThis.__rt.nstr_into_vec = (s) => {
       zeroed: false,
       sk: "u8",
       ind1: false,
+      nb1: 0,
       cl: undefined,
       typed: undefined,
       raw: undefined,

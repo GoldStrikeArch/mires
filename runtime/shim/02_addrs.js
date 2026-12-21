@@ -768,6 +768,9 @@ globalThis.__rt.resolve_addr = (() => {
       return addr;
     }
     const es = entry.es;
+    if (typeof buf === "function") {
+      return byteOff === 0 && (elemSize === undefined || elemSize === 1) ? buf : addr;
+    }
     if (entry.isObj) {
       if (byteOff === 0 && (elemSize === undefined || elemSize === es)) {
         if (globalThis.__rt._boxes !== null) {
@@ -923,9 +926,10 @@ let _addr_unexposed = null;
 globalThis.__rt._addr_mint = (key, es, expose, existingBase) => {
   const free = globalThis.__rt._addrFree;
   const block = globalThis.__rt._blk_get(key);
+  const isFn = typeof key === "function";
   const elemSize = block !== undefined ? block.es : (es > 0 ? es : 1);
   const bytes = block !== undefined ? block.bytes
-    : (typeof key.length === "number" ? key.length : 1) * elemSize;
+    : (isFn ? 1 : (typeof key.length === "number" ? key.length : 1) * elemSize);
   const reqAlign = block !== undefined && block.align > 16 ? block.align : 16;
   const addrTop = globalThis.__rt._w2 !== null && globalThis.__rt._w2.active ? 2147483648 : 4294967296;
   let k = 4;
@@ -1002,7 +1006,7 @@ globalThis.__rt._addr_mint = (key, es, expose, existingBase) => {
       const needReclaim =
         span > 4096 ||
         globalThis.__rt._addrNext > 0x40000000 ||
-        (_has_resolve_addr && globalThis.__rt._need_live_addrs && expose !== 0);
+        (_has_resolve_addr && globalThis.__rt._need_live_addrs && (expose !== 0 || isFn));
       if (needReclaim && (span > 4096 || _addr_turn_regs < 262144)) {
         _addr_turn_regs += 1;
         globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
@@ -1025,7 +1029,7 @@ globalThis.__rt._addr_mint = (key, es, expose, existingBase) => {
     }
   }
   if (_has_resolve_addr && globalThis.__rt._need_live_addrs) {
-    if (expose === 0) {
+    if (expose === 0 && !isFn) {
       if (existingBase === undefined) {
         if (_addr_unexposed === null) _addr_unexposed = new WeakSet();
         _addr_unexposed.add(key);

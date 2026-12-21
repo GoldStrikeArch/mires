@@ -23,7 +23,7 @@ use crate::jir::TypeTable;
 
 use super::cfg::Cfg;
 use super::copy_elide::FreshOwnedTypeCache;
-use super::witness::Witness;
+use super::witness::ClosedWitness;
 
 const ROUNDS: usize = 4;
 
@@ -755,7 +755,7 @@ pub(crate) fn pre_inline_collapse_atomic_switches(
     func: &mut Func,
     table: &TypeTable,
     interns: &Interns,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
     if !switch_collapse::func_has_switch_and_atomic_intrinsic(func, interns) {
         return false;
@@ -881,7 +881,7 @@ pub fn run_with(
     func: &mut Func,
     table: &TypeTable,
     options: &Options<'_>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
     let mut workspace = DceWorkspace::default();
     run_with_workspace(func, table, options, witnesses, &mut workspace)
@@ -894,7 +894,7 @@ pub fn run_with_interns(
     table: &TypeTable,
     interns: &Interns,
     options: &Options<'_>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
     let mut workspace = DceWorkspace::default();
     let mut fresh_cache = FreshOwnedTypeCache::default();
@@ -916,7 +916,7 @@ pub(crate) fn run_with_workspace(
     func: &mut Func,
     table: &TypeTable,
     options: &Options<'_>,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     workspace: &mut DceWorkspace,
 ) -> bool {
     let mut fresh_cache = FreshOwnedTypeCache::default();
@@ -942,7 +942,7 @@ pub(crate) fn run_scoped_with(
     options: &Options<'_>,
     scope: DceScope,
     fresh_cache: &mut FreshOwnedTypeCache,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
 ) -> DceRunOutcome {
     let mut workspace = DceWorkspace::default();
     run_scoped_with_workspace_and_interns(
@@ -965,7 +965,7 @@ pub(crate) fn run_scoped_with_workspace(
     options: &Options<'_>,
     scope: DceScope,
     fresh_cache: &mut FreshOwnedTypeCache,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     workspace: &mut DceWorkspace,
 ) -> DceRunOutcome {
     run_scoped_with_workspace_and_interns(
@@ -1082,7 +1082,7 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
     options: &Options<'_>,
     scope: DceScope,
     fresh_cache: &mut FreshOwnedTypeCache,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     workspace: &mut DceWorkspace,
 ) -> DceRunOutcome {
     let policy = options.policy();

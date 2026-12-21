@@ -22,6 +22,24 @@ use super::{
 #[repr(transparent)]
 pub(in super::super) struct SlotExpr(Expr);
 
+/// Unpacked `{ $b: buf, $o: off }` slot expression pair.
+///
+/// Replaces raw `(Expr, Expr)` tuples when unpacking, unwrapping, or guarding `{ $b, $o }` slot
+/// pointers so buffer and offset expressions cannot be accidentally transposed.
+#[derive(Clone, Debug, PartialEq)]
+pub(in super::super) struct SlotParts {
+    pub buf: Expr,
+    pub off: Expr,
+}
+
+impl SlotParts {
+    #[inline]
+    #[must_use]
+    pub(in super::super) fn new(buf: Expr, off: Expr) -> Self {
+        Self { buf, off }
+    }
+}
+
 /// Byte-scaled `{ $b, $o, $s }` slot (or scalar byte-view proxy) whose `$o` is measured in bytes
 /// against element size `$s`.
 ///

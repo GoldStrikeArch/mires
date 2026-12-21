@@ -28,6 +28,7 @@ use mires_object::jir::types::{
 };
 
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
+use crate::analysis::vocab::Mutability;
 use crate::item::LinkItem;
 use crate::jir::decline::Decline;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
@@ -77,18 +78,18 @@ pub(crate) enum HostStrRegion {
 
 /// Whether `HostUtf16` string region planning is enabled (`MIRES_HOST_STR` not explicitly off).
 pub(crate) fn env_enabled() -> bool {
-    !std::env::var("MIRES_HOST_STR").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false"
-        )
-    })
+    crate::env::read_bool_knob(crate::env::EnvKnob::HostStr) != Some(false)
 }
 
 fn host_str_debug_enabled() -> bool {
-    std::env::var("MIRES_HOST_STR_DEBUG")
-        .ok()
-        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+    crate::env::knob_enabled(crate::env::EnvKnob::HostStrDebug)
+}
+
+fn host_str_debug_verbose() -> bool {
+    crate::env::read_knob(crate::env::EnvKnob::HostStrDebug)
+        .as_deref()
+        .map(str::trim)
+        == Some("2")
 }
 
 /// Whether `ty` is owned `alloc::string::String`.
@@ -106,8 +107,8 @@ fn is_shared_string_ref(table: &TypeTable, ty: TypeId) -> bool {
         table.get(peeled).map(|d| &d.kind),
         Some(TypeKind::Reference {
             pointee,
-            mutable: false
-        }) if is_owned_string(table, *pointee)
+            mutable,
+        }) if !Mutability::from_bool(*mutable).is_mut() && is_owned_string(table, *pointee)
     )
 }
 
@@ -1942,7 +1943,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                             .any(|rt| bytes_repr_types.contains(rt))
                         || scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci))
                     {
-                        if std::env::var("MIRES_HOST_STR_DEBUG").ok().as_deref() == Some("2") {
+                        if host_str_debug_verbose() {
                             eprintln!(
                                     "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={}",
                                     if taint_conditional_in_loop { 1 } else { 2 },
@@ -1967,7 +1968,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                             CallHotness::UnconditionalInLoop => true,
                         };
                         if hot_taint || bridge_spec(callee).is_none() {
-                            if std::env::var("MIRES_HOST_STR_DEBUG").ok().as_deref() == Some("2") {
+                            if host_str_debug_verbose() {
                                 eprintln!(
                                         "[host-str]   taint(pass={}) {} via callee {} (hot={:?}, bridge={})",
                                         if taint_conditional_in_loop { 1 } else { 2 },
@@ -2177,7 +2178,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
             bytes_items.len(),
             h2b_adapters.len()
         );
-        if std::env::var("MIRES_HOST_STR_DEBUG").ok().as_deref() == Some("2") {
+        if host_str_debug_verbose() {
             for name in &host_items {
                 eprintln!("[host-str]   HOST: {}", name.as_str());
             }

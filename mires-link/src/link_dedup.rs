@@ -45,66 +45,15 @@
 //! rebases each caller's source-map column offsets in lockstep with the text so deduplication
 //! stays active when source maps are enabled.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
+
+use crate::fast_hash::{LookupMap, LookupSet};
 
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir};
 use crate::jir::conflict::{self, ConflictRecord, ConflictRelation};
 use crate::jir::summary::{merge_aliases, MergeDecision, Side};
 use crate::opt::pass_config::PassConfig;
-
-/// Fast fixed-key 64-bit hasher for ephemeral in-memory dedup lookup tables (never serialized).
-#[derive(Default)]
-struct FastHasher(u64);
-
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0 ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        self.mix(bytes.len() as u64);
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            self.mix(tail);
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-type FastBuildHasher = BuildHasherDefault<FastHasher>;
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 /// Identity hasher for keys that are already well-mixed 64-bit body digests.
 #[derive(Default)]
@@ -219,8 +168,7 @@ impl DedupSummary {
 
     /// Drops records whose surviving item the final reachability pass removed.
     pub(crate) fn retain_reachable(&mut self, reachable: &[JsName]) {
-        let mut live: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(reachable.len(), FastBuildHasher::default());
+        let mut live: LookupSet<&str> = LookupSet::with_capacity(reachable.len());
         for name in reachable {
             live.insert(name.as_str());
         }
@@ -270,7 +218,7 @@ enum BodyView<'a> {
 struct CallerGraph {
     offsets: Vec<u32>,
     edges: Vec<u32>,
-    extra: FastMap<u32, Vec<u32>>,
+    extra: LookupMap<u32, Vec<u32>>,
 }
 
 impl CallerGraph {
@@ -278,8 +226,7 @@ impl CallerGraph {
         let _prof = crate::profile::scope("link.dedup.rev_graph");
         let n_live = live_items.len();
         let mergeable_count = mergeable.iter().filter(|&&m| m).count();
-        let mut name_to_id: FastMap<&str, u32> =
-            FastMap::with_capacity_and_hasher(mergeable_count, FastBuildHasher::default());
+        let mut name_to_id: LookupMap<&str, u32> = LookupMap::with_capacity(mergeable_count);
         for (idx, (&name, &is_m)) in names.iter().zip(mergeable).enumerate() {
             if is_m {
                 name_to_id.insert(name.as_str(), idx as u32);
@@ -349,7 +296,7 @@ impl CallerGraph {
         Self {
             offsets,
             edges,
-            extra: FastMap::default(),
+            extra: LookupMap::default(),
         }
     }
 
@@ -402,13 +349,11 @@ pub(crate) fn merge_duplicates(
         mut caller_graph,
     ) = {
         let _prof = crate::profile::scope("link.dedup.index");
-        let mut reach_map: FastMap<&str, &JsName> =
-            FastMap::with_capacity_and_hasher(reachable.len(), FastBuildHasher::default());
+        let mut reach_map: LookupMap<&str, &JsName> = LookupMap::with_capacity(reachable.len());
         for name in reachable {
             reach_map.entry(name.as_str()).or_insert(name);
         }
-        let mut extra_roots_set: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(opts.roots.len(), FastBuildHasher::default());
+        let mut extra_roots_set: LookupSet<&str> = LookupSet::with_capacity(opts.roots.len());
         for root in &opts.roots {
             extra_roots_set.insert(root.as_str());
         }
@@ -663,8 +608,7 @@ fn commit_round(
 ) -> Vec<u32> {
     let _prof = crate::profile::scope("link.dedup.commit");
     let victim_count: usize = groups.iter().map(|group| group.victims.len()).sum();
-    let mut survivor: FastMap<&str, (u32, u32)> =
-        FastMap::with_capacity_and_hasher(victim_count, FastBuildHasher::default());
+    let mut survivor: LookupMap<&str, (u32, u32)> = LookupMap::with_capacity(victim_count);
     let mut min_victim_len = usize::MAX;
     let mut max_victim_len = 0usize;
     for group in groups {
@@ -1008,8 +952,7 @@ fn commit(
     mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) {
     let victim_count: usize = groups.iter().map(|group| group.victims.len()).sum();
-    let mut survivor: FastMap<&str, &JsName> =
-        FastMap::with_capacity_and_hasher(victim_count, FastBuildHasher::default());
+    let mut survivor: LookupMap<&str, &JsName> = LookupMap::with_capacity(victim_count);
     for group in groups {
         for victim in &group.victims {
             survivor.insert(victim.as_str(), &group.winner);
@@ -1222,8 +1165,7 @@ fn duplicate_groups(
         }
         buckets.entry(body(item)).or_default().push((name, item));
     }
-    let mut extra_roots_set: FastSet<&str> =
-        FastSet::with_capacity_and_hasher(extra_roots.len(), FastBuildHasher::default());
+    let mut extra_roots_set: LookupSet<&str> = LookupSet::with_capacity(extra_roots.len());
     for root in extra_roots {
         extra_roots_set.insert(root.as_str());
     }
@@ -1274,7 +1216,7 @@ fn is_mergeable(
     item: &LinkItem,
     name: &JsName,
     pinned: &BTreeSet<JsName>,
-    extra_roots: &FastSet<&str>,
+    extra_roots: &LookupSet<&str>,
 ) -> bool {
     item.linkage.is_internal() && !pinned.contains(name) && !extra_roots.contains(name.as_str())
 }

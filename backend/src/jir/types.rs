@@ -100,6 +100,13 @@ impl Drop for TypeTxn<'_> {
     }
 }
 
+/// Whether a pointer type originates from a Rust reference or a raw pointer.
+#[derive(Clone, Copy)]
+enum PointerOrigin {
+    Ref(rustc_hir::Mutability),
+    Raw,
+}
+
 /// The state one type-encoding session shares with the body encoder.
 pub(crate) struct TypeCx<'a, 'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
@@ -786,8 +793,10 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         };
         let enum_repr = value::jir_enum_repr(tcx, ty);
         let pointer_form = match ty.kind() {
-            ty::Ref(_, pointee, mutbl) => Some(self.pointer_form(pointee, false, mutbl.is_mut())),
-            ty::RawPtr(pointee, mutbl) => Some(self.pointer_form(pointee, true, mutbl.is_mut())),
+            ty::Ref(_, pointee, mutbl) => {
+                Some(self.pointer_form(pointee, PointerOrigin::Ref(mutbl)))
+            }
+            ty::RawPtr(pointee, _) => Some(self.pointer_form(pointee, PointerOrigin::Raw)),
             _ => None,
         };
         let fields = self.aggregate_fields(ty, kind)?;
@@ -812,16 +821,17 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     /// every raw `str` pointer (`*const str`, `*mut str`, and transparent wrappers over them such
     /// as `NonNull<str>`, `Unique<str>`, `Box<str>`) are live `{ buf, off, len }` UTF-8 byte
     /// slices (`PointerForm::FatSlice`) aliasing their backing buffer.
-    fn pointer_form(&self, pointee: Ty<'tcx>, raw: bool, mutable: bool) -> PointerForm {
+    fn pointer_form(&self, pointee: Ty<'tcx>, origin: PointerOrigin) -> PointerForm {
         let tcx = self.tcx;
         // A transparent wrapper over an unsized type (`CStr` over `[c_char]`) is that type.
         let peeled = value::peel_transparent(tcx, pointee);
         match peeled.kind() {
             ty::Str => {
-                return if raw || mutable {
-                    PointerForm::FatSlice
-                } else {
-                    PointerForm::Str
+                return match origin {
+                    PointerOrigin::Ref(rustc_hir::Mutability::Not) => PointerForm::Str,
+                    PointerOrigin::Ref(rustc_hir::Mutability::Mut) | PointerOrigin::Raw => {
+                        PointerForm::FatSlice
+                    }
                 };
             }
             ty::Slice(_) => return PointerForm::FatSlice,
@@ -831,16 +841,21 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         if value::unsized_tail(tcx, pointee).is_some() {
             return PointerForm::FatTail;
         }
-        if raw {
-            if value::is_slot_pointee(tcx, pointee) {
-                PointerForm::Slot
-            } else {
-                PointerForm::Thin
+        match origin {
+            PointerOrigin::Raw => {
+                if value::is_slot_pointee(tcx, pointee) {
+                    PointerForm::Slot
+                } else {
+                    PointerForm::Thin
+                }
             }
-        } else if value::is_indirect(tcx, pointee) {
-            PointerForm::Thin
-        } else {
-            PointerForm::Slot
+            PointerOrigin::Ref(_) => {
+                if value::is_indirect(tcx, pointee) {
+                    PointerForm::Thin
+                } else {
+                    PointerForm::Slot
+                }
+            }
         }
     }
 

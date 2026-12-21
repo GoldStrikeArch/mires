@@ -16,9 +16,9 @@ use crate::jir::TypeTable;
 
 use super::facts::{simple_binop_tag, simple_cast_tag, simple_unop_tag, SimpleGvnKey};
 use super::{
-    is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, FastMap, RangeInputs,
-    VecRootKey,
+    is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, RangeInputs, VecRootKey,
 };
+use crate::fast_hash::LookupMap;
 
 /// Exact length provenance for a `Vec`, slice, or length SSA value / cell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -916,7 +916,7 @@ impl Analysis {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
-        let mut classes: FastMap<SimpleGvnKey, ValueId> = FastMap::default();
+        let mut classes: LookupMap<SimpleGvnKey, ValueId> = LookupMap::new();
         // Lazily precompute `defs` as `(RBlockId, usize)` pairs only if any Vec cell is mutated.
         let rdefs: Option<Vec<Option<(RBlockId, usize)>>> = (!tracker.cell_len_mutated.is_empty())
             .then(|| {

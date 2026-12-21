@@ -69,7 +69,7 @@ pub fn parse_with_directives(
     references: Vec<String>,
 ) -> Result<DtsFile, ParseError> {
     let mut parser = Parser::new(tokens);
-    let mut items = parser.parse_items(false)?;
+    let mut items = parser.parse_items(ItemScope::FileTop)?;
     normalize_react_import_aliases(&parser.imports, &mut items);
     Ok(DtsFile {
         items,
@@ -80,31 +80,101 @@ pub fn parse_with_directives(
     })
 }
 
+/// Whether we are parsing top-level items in a file or declarations nested inside `{ ... }`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ItemScope {
+    /// Top level of a `.d.ts` file: stops at EOF and records `import`/`export` directives.
+    FileTop,
+    /// Inside `declare global { ... }`, `declare module "..." { ... }`, or `namespace ... { ... }`.
+    NestedBlock,
+}
+
+impl ItemScope {
+    const fn stops_at_rbrace(self) -> bool {
+        matches!(self, Self::NestedBlock)
+    }
+
+    const fn records_directives(self) -> bool {
+        matches!(self, Self::FileTop)
+    }
+}
+
+/// Whether `T extends U ? X : Y` conditional types are permitted at the current parse position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConditionalMode {
+    Allowed,
+    Disallowed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DeclExport {
+    #[default]
+    Local,
+    Exported,
+    Default {
+        has_export: bool,
+    },
+}
+
+impl DeclExport {
+    fn mark_exported(&mut self) {
+        *self = match *self {
+            Self::Local => Self::Exported,
+            Self::Exported => Self::Exported,
+            Self::Default { .. } => Self::Default { has_export: true },
+        };
+    }
+
+    fn mark_default(&mut self) {
+        *self = match *self {
+            Self::Local => Self::Default { has_export: false },
+            Self::Exported => Self::Default { has_export: true },
+            Self::Default { has_export } => Self::Default { has_export },
+        };
+    }
+
+    const fn is_default(self) -> bool {
+        matches!(self, Self::Default { .. })
+    }
+}
+
 #[derive(Default)]
 struct DeclModifiers {
-    is_exported: bool,
-    is_default: bool,
+    export: DeclExport,
     is_abstract: bool,
 }
 
 impl DeclModifiers {
     fn export_kind(&self) -> ExportKind {
-        if self.is_default {
-            ExportKind::Default
-        } else if self.is_exported {
-            ExportKind::Named { alias: None }
-        } else {
-            ExportKind::Local
+        match self.export {
+            DeclExport::Default { .. } => ExportKind::Default,
+            DeclExport::Exported => ExportKind::Named { alias: None },
+            DeclExport::Local => ExportKind::Local,
         }
     }
 
     fn type_export_kind(&self) -> ExportKind {
-        if self.is_exported {
-            ExportKind::Named { alias: None }
-        } else {
-            ExportKind::Local
+        match self.export {
+            DeclExport::Exported | DeclExport::Default { has_export: true } => {
+                ExportKind::Named { alias: None }
+            }
+            DeclExport::Local | DeclExport::Default { has_export: false } => ExportKind::Local,
         }
     }
+}
+
+struct ParsedIndexSignature {
+    doc: Option<String>,
+    key_name: String,
+    key_type: TsType,
+    value_type: TsType,
+    readonly: bool,
+}
+
+struct ParsedSignature {
+    type_params: Vec<TsTypeParam>,
+    params: Vec<TsParam>,
+    return_type: Option<TsType>,
 }
 
 #[derive(Default)]
@@ -226,17 +296,17 @@ impl Parser {
         ));
     }
 
-    fn parse_items(&mut self, stop_at_rbrace: bool) -> Result<Vec<DtsItem>, ParseError> {
+    fn parse_items(&mut self, scope: ItemScope) -> Result<Vec<DtsItem>, ParseError> {
         let mut items = Vec::new();
         while !self.at_eof() {
-            if stop_at_rbrace && self.at(&TokenKind::RBrace) {
+            if scope.stops_at_rbrace() && self.at(&TokenKind::RBrace) {
                 break;
             }
             if self.eat(&TokenKind::Semi) {
                 continue;
             }
             let start_pos = self.pos;
-            if let Some(parsed) = self.parse_top_item(!stop_at_rbrace)? {
+            if let Some(parsed) = self.parse_top_item(scope)? {
                 items.extend(parsed);
             }
             if self.pos == start_pos {
@@ -250,13 +320,13 @@ impl Parser {
         Ok(items)
     }
 
-    fn parse_top_item(&mut self, at_file_top: bool) -> Result<Option<Vec<DtsItem>>, ParseError> {
+    fn parse_top_item(&mut self, scope: ItemScope) -> Result<Option<Vec<DtsItem>>, ParseError> {
         let doc = self.current().doc.clone();
 
         // Capture top-level `import ...` statements cleanly.
         if self.is_ident("import") {
             if let Some(imp) = self.parse_import_statement() {
-                if at_file_top {
+                if scope.records_directives() {
                     self.imports.push(imp);
                 }
             }
@@ -267,29 +337,16 @@ impl Parser {
         // `export = Foo`, `export as namespace Foo`, `export type { ... }`).
         if self.is_ident("export") && self.is_reexport_or_export_directive() {
             if let Some(exp) = self.parse_export_directive() {
-                if at_file_top {
+                if scope.records_directives() {
                     self.exports.push(exp);
                 }
             }
             return Ok(None);
         }
 
-        let mut mods = DeclModifiers::default();
-        loop {
-            if self.eat_ident("export") {
-                mods.is_exported = true;
-            } else if self.eat_ident("declare") || self.eat_ident("async") {
-                continue;
-            } else if self.eat_ident("default") {
-                mods.is_default = true;
-            } else if self.eat_ident("abstract") {
-                mods.is_abstract = true;
-            } else {
-                break;
-            }
-        }
+        let mods = self.parse_decl_modifiers();
 
-        if mods.is_default && !self.starts_declaration_keyword() {
+        if mods.export.is_default() && !self.starts_declaration_keyword() {
             // `export default SomeIdentifier;`
             if let TokenKind::Ident(name) = &self.current().kind {
                 if matches!(
@@ -299,7 +356,7 @@ impl Parser {
                     let name = name.clone();
                     self.bump();
                     let _ = self.eat(&TokenKind::Semi);
-                    if at_file_top {
+                    if scope.records_directives() {
                         self.exports.push(TsExportDirective::DefaultIdent(name));
                     }
                     return Ok(None);
@@ -309,42 +366,68 @@ impl Parser {
             return Ok(None);
         }
 
+        self.parse_declaration_after_modifiers(doc, &mods)
+    }
+
+    fn parse_decl_modifiers(&mut self) -> DeclModifiers {
+        let mut mods = DeclModifiers::default();
+        loop {
+            if self.eat_ident("export") {
+                mods.export.mark_exported();
+            } else if self.eat_ident("declare") || self.eat_ident("async") {
+                continue;
+            } else if self.eat_ident("default") {
+                mods.export.mark_default();
+            } else if self.eat_ident("abstract") {
+                mods.is_abstract = true;
+            } else {
+                break;
+            }
+        }
+        mods
+    }
+
+    fn parse_declaration_after_modifiers(
+        &mut self,
+        doc: Option<String>,
+        mods: &DeclModifiers,
+    ) -> Result<Option<Vec<DtsItem>>, ParseError> {
         if self.is_ident("function") {
-            let func = self.parse_function(doc, &mods)?;
+            let func = self.parse_function(doc, mods)?;
             return Ok(Some(vec![DtsItem::Function(func)]));
         }
         if self.is_ident("const") && self.peek_is_ident(1, "enum") {
             self.bump(); // const
-            let ts_enum = self.parse_enum(doc, &mods)?;
+            let ts_enum = self.parse_enum(doc, mods)?;
             return Ok(Some(vec![DtsItem::Enum(ts_enum)]));
         }
         if self.is_ident("const") || self.is_ident("let") || self.is_ident("var") {
-            let consts = self.parse_var_decl(doc, &mods)?;
+            let consts = self.parse_var_decl(doc, mods)?;
             return Ok(Some(consts.into_iter().map(DtsItem::Const).collect()));
         }
         if self.is_ident("class") {
-            let cls = self.parse_class(doc, &mods)?;
+            let cls = self.parse_class(doc, mods)?;
             return Ok(Some(vec![DtsItem::Class(cls)]));
         }
         if self.is_ident("interface") {
-            let iface = self.parse_interface(doc, &mods)?;
+            let iface = self.parse_interface(doc, mods)?;
             return Ok(Some(vec![DtsItem::Interface(iface)]));
         }
         if self.is_ident("type") {
-            let alias = self.parse_type_alias(doc, &mods)?;
+            let alias = self.parse_type_alias(doc, mods)?;
             return Ok(Some(vec![DtsItem::TypeAlias(alias)]));
         }
         if self.is_ident("enum") {
-            let ts_enum = self.parse_enum(doc, &mods)?;
+            let ts_enum = self.parse_enum(doc, mods)?;
             return Ok(Some(vec![DtsItem::Enum(ts_enum)]));
         }
         if self.is_ident("namespace") || self.is_ident("module") {
-            return self.parse_namespace_or_module(doc, &mods);
+            return self.parse_namespace_or_module(doc, mods);
         }
         if self.is_ident("global") && self.peek(1).kind == TokenKind::LBrace {
             self.bump(); // global
             self.expect(&TokenKind::LBrace)?;
-            let inner = self.parse_items(true)?;
+            let inner = self.parse_items(ItemScope::NestedBlock)?;
             self.expect(&TokenKind::RBrace)?;
             return Ok(Some(vec![DtsItem::Global(inner)]));
         }
@@ -381,68 +464,78 @@ impl Parser {
         // `import Foo = require("./spec");` or `import Foo = A.B;`
         if matches!(self.current().kind, TokenKind::Ident(_)) && self.peek(1).kind == TokenKind::Eq
         {
-            let alias = self.expect_ident().ok()?;
-            self.bump(); // `=`
-            if self.eat_ident("require") && self.eat(&TokenKind::LParen) {
-                let spec = match &self.current().kind {
-                    TokenKind::StringLit(s) => {
-                        let s = s.clone();
-                        self.bump();
-                        Some(s)
-                    }
-                    _ => None,
-                };
-                let _ = self.eat(&TokenKind::RParen);
-                let _ = self.eat(&TokenKind::Semi);
-                return spec.map(|specifier| TsImport::EqualsRequire { alias, specifier });
+            return self.parse_import_equals_require();
+        }
+
+        let bindings = self.parse_import_bindings_clause()?;
+        let specifier = self.parse_from_specifier()?;
+        Some(TsImport::Clause {
+            specifier,
+            is_type,
+            bindings,
+        })
+    }
+
+    fn parse_import_equals_require(&mut self) -> Option<TsImport> {
+        let alias = self.expect_ident().ok()?;
+        self.bump(); // `=`
+        if self.eat_ident("require") && self.eat(&TokenKind::LParen) {
+            let spec = match &self.current().kind {
+                TokenKind::StringLit(s) => {
+                    let s = s.clone();
+                    self.bump();
+                    Some(s)
+                }
+                _ => None,
+            };
+            let _ = self.eat(&TokenKind::RParen);
+            let _ = self.eat(&TokenKind::Semi);
+            return spec.map(|specifier| TsImport::EqualsRequire { alias, specifier });
+        }
+        self.skip_statement();
+        None
+    }
+
+    fn parse_import_bindings_clause(&mut self) -> Option<ImportBindings> {
+        if self.eat(&TokenKind::Star) {
+            if self.eat_ident("as") {
+                if let Ok(ns) = self.expect_ident() {
+                    return Some(ImportBindings::Namespace(ns));
+                }
             }
             self.skip_statement();
             return None;
         }
-
-        let bindings = if self.eat(&TokenKind::Star) {
-            if self.eat_ident("as") {
-                if let Ok(ns) = self.expect_ident() {
-                    ImportBindings::Namespace(ns)
-                } else {
-                    self.skip_statement();
-                    return None;
-                }
-            } else {
-                self.skip_statement();
-                return None;
-            }
-        } else if self.at(&TokenKind::LBrace) {
-            ImportBindings::Named(self.parse_named_bindings())
-        } else if matches!(self.current().kind, TokenKind::Ident(_)) {
+        if self.at(&TokenKind::LBrace) {
+            return Some(ImportBindings::Named(self.parse_named_bindings()));
+        }
+        if matches!(self.current().kind, TokenKind::Ident(_)) {
             let default = self.expect_ident().ok()?;
             if self.eat(&TokenKind::Comma) {
                 if self.eat(&TokenKind::Star) {
                     if self.eat_ident("as") {
                         if let Ok(namespace) = self.expect_ident() {
-                            ImportBindings::DefaultAndNamespace { default, namespace }
-                        } else {
-                            ImportBindings::Default(default)
+                            return Some(ImportBindings::DefaultAndNamespace {
+                                default,
+                                namespace,
+                            });
                         }
-                    } else {
-                        ImportBindings::Default(default)
                     }
                 } else if self.at(&TokenKind::LBrace) {
-                    ImportBindings::DefaultAndNamed {
+                    return Some(ImportBindings::DefaultAndNamed {
                         default,
                         named: self.parse_named_bindings(),
-                    }
-                } else {
-                    ImportBindings::Default(default)
+                    });
                 }
-            } else {
-                ImportBindings::Default(default)
             }
-        } else {
-            self.skip_statement();
-            return None;
-        };
+            return Some(ImportBindings::Default(default));
+        }
+        self.skip_statement();
+        None
+    }
 
+    /// Consumes `from "<specifier>" [with/assert { ... }] [;]` or skips the rest of the statement.
+    fn parse_from_specifier(&mut self) -> Option<String> {
         if !self.eat_ident("from") {
             self.skip_statement();
             return None;
@@ -459,11 +552,7 @@ impl Parser {
             }
         };
         self.skip_import_attributes_and_semi();
-        Some(TsImport::Clause {
-            specifier,
-            is_type,
-            bindings,
-        })
+        Some(specifier)
     }
 
     fn parse_export_directive(&mut self) -> Option<TsExportDirective> {
@@ -502,22 +591,7 @@ impl Parser {
             } else {
                 None
             };
-            if !self.eat_ident("from") {
-                self.skip_statement();
-                return None;
-            }
-            let specifier = match &self.current().kind {
-                TokenKind::StringLit(s) => {
-                    let s = s.clone();
-                    self.bump();
-                    s
-                }
-                _ => {
-                    self.skip_statement();
-                    return None;
-                }
-            };
-            self.skip_import_attributes_and_semi();
+            let specifier = self.parse_from_specifier()?;
             return Some(match alias {
                 Some(alias) => TsExportDirective::NamespaceFrom {
                     alias,
@@ -531,19 +605,8 @@ impl Parser {
         // `export [type] { A, B as C } [from "./spec"];`
         if self.at(&TokenKind::LBrace) {
             let bindings = self.parse_named_bindings();
-            if self.eat_ident("from") {
-                let specifier = match &self.current().kind {
-                    TokenKind::StringLit(s) => {
-                        let s = s.clone();
-                        self.bump();
-                        s
-                    }
-                    _ => {
-                        self.skip_statement();
-                        return None;
-                    }
-                };
-                self.skip_import_attributes_and_semi();
+            if self.is_ident("from") {
+                let specifier = self.parse_from_specifier()?;
                 return Some(TsExportDirective::NamedFrom {
                     specifier,
                     is_type,
@@ -661,7 +724,7 @@ impl Parser {
         self.bump(); // `function`
         let name = if matches!(self.current().kind, TokenKind::Ident(_)) {
             self.expect_ident()?
-        } else if mods.is_default {
+        } else if mods.export.is_default() {
             "default".to_owned()
         } else {
             return Err(ParseError {
@@ -740,7 +803,7 @@ impl Parser {
         self.bump(); // `class`
         let name = if matches!(self.current().kind, TokenKind::Ident(_)) {
             self.expect_ident()?
-        } else if mods.is_default {
+        } else if mods.export.is_default() {
             "default".to_owned()
         } else {
             return Err(ParseError {
@@ -835,28 +898,10 @@ impl Parser {
             return Ok(None);
         }
 
-        // Index signature vs computed property key: `[ ... ]`.
         if self.at(&TokenKind::LBracket) {
-            if self.is_index_signature_start() {
-                let sig = self.parse_index_signature(doc, mods.is_readonly)?;
-                return Ok((!mods.is_private).then_some(TsClassMember::IndexSignature {
-                    doc: sig.0,
-                    key_name: sig.1,
-                    key_type: sig.2,
-                    value_type: sig.3,
-                    readonly: sig.4,
-                }));
-            }
-            let span = self.current().span;
-            self.skip_balanced(&TokenKind::LBracket, &TokenKind::RBracket);
-            self.skip_member_tail();
-            if !mods.is_private {
-                self.warn(span, "skipped computed class member key `[...]`");
-            }
-            return Ok(None);
+            return self.parse_class_bracket_member(doc, &mods);
         }
 
-        // Constructor.
         if self.is_ident("constructor")
             && matches!(self.peek(1).kind, TokenKind::LParen | TokenKind::Lt)
         {
@@ -867,51 +912,96 @@ impl Parser {
             return Ok((!mods.is_private).then_some(TsClassMember::Constructor { doc, params }));
         }
 
-        // Getter accessor (`get prop(): T`).
         if self.is_ident("get") && self.is_accessor_follow(1) {
-            self.bump();
-            let Some(name) = self.parse_property_key_or_skip_computed() else {
-                self.skip_member_tail();
-                return Ok(None);
-            };
-            let _ = self.parse_params()?;
-            let ty = if self.eat(&TokenKind::Colon) {
-                self.parse_type()?
-            } else {
-                TsType::Primitive(TsPrimitive::Any)
-            };
-            self.eat_optional_body_or_semi();
-            return Ok((!mods.is_private).then_some(TsClassMember::Getter {
-                doc,
-                name,
-                ty,
-                is_static: mods.is_static,
-            }));
+            return self.parse_class_getter(doc, &mods);
         }
 
-        // Setter accessor (`set prop(v: T)`).
         if self.is_ident("set") && self.is_accessor_follow(1) {
-            self.bump();
-            let Some(name) = self.parse_property_key_or_skip_computed() else {
-                self.skip_member_tail();
-                return Ok(None);
-            };
-            let params = self.parse_params()?;
-            self.eat_optional_body_or_semi();
-            let param = params.into_iter().next().unwrap_or(TsParam {
-                name: "value".to_owned(),
-                ty: TsType::Primitive(TsPrimitive::Any),
-                kind: ParamKind::Required,
-            });
-            return Ok((!mods.is_private).then_some(TsClassMember::Setter {
-                doc,
-                name,
-                param,
-                is_static: mods.is_static,
-            }));
+            return self.parse_class_setter(doc, &mods);
         }
 
-        // Named property or method.
+        self.parse_class_named_member(doc, &mods)
+    }
+
+    fn parse_class_bracket_member(
+        &mut self,
+        doc: Option<String>,
+        mods: &MemberModifiers,
+    ) -> Result<Option<TsClassMember>, ParseError> {
+        if self.is_index_signature_start() {
+            let sig = self.parse_index_signature(doc, mods.is_readonly)?;
+            return Ok((!mods.is_private).then_some(TsClassMember::IndexSignature {
+                doc: sig.doc,
+                key_name: sig.key_name,
+                key_type: sig.key_type,
+                value_type: sig.value_type,
+                readonly: sig.readonly,
+            }));
+        }
+        let span = self.current().span;
+        self.skip_balanced(&TokenKind::LBracket, &TokenKind::RBracket);
+        self.skip_member_tail();
+        if !mods.is_private {
+            self.warn(span, "skipped computed class member key `[...]`");
+        }
+        Ok(None)
+    }
+
+    fn parse_class_getter(
+        &mut self,
+        doc: Option<String>,
+        mods: &MemberModifiers,
+    ) -> Result<Option<TsClassMember>, ParseError> {
+        self.bump();
+        let Some(name) = self.parse_property_key_or_skip_computed() else {
+            self.skip_member_tail();
+            return Ok(None);
+        };
+        let _ = self.parse_params()?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            self.parse_type()?
+        } else {
+            TsType::Primitive(TsPrimitive::Any)
+        };
+        self.eat_optional_body_or_semi();
+        Ok((!mods.is_private).then_some(TsClassMember::Getter {
+            doc,
+            name,
+            ty,
+            is_static: mods.is_static,
+        }))
+    }
+
+    fn parse_class_setter(
+        &mut self,
+        doc: Option<String>,
+        mods: &MemberModifiers,
+    ) -> Result<Option<TsClassMember>, ParseError> {
+        self.bump();
+        let Some(name) = self.parse_property_key_or_skip_computed() else {
+            self.skip_member_tail();
+            return Ok(None);
+        };
+        let params = self.parse_params()?;
+        self.eat_optional_body_or_semi();
+        let param = params.into_iter().next().unwrap_or(TsParam {
+            name: "value".to_owned(),
+            ty: TsType::Primitive(TsPrimitive::Any),
+            kind: ParamKind::Required,
+        });
+        Ok((!mods.is_private).then_some(TsClassMember::Setter {
+            doc,
+            name,
+            param,
+            is_static: mods.is_static,
+        }))
+    }
+
+    fn parse_class_named_member(
+        &mut self,
+        doc: Option<String>,
+        mods: &MemberModifiers,
+    ) -> Result<Option<TsClassMember>, ParseError> {
         let Some(name) = self.parse_property_key() else {
             let span = self.current().span;
             self.warn(span, "skipped unrecognized class member");
@@ -923,20 +1013,14 @@ impl Parser {
         let _ = self.eat(&TokenKind::Bang);
 
         if self.at(&TokenKind::Lt) || self.at(&TokenKind::LParen) {
-            let type_params = self.parse_optional_type_params()?;
-            let params = self.parse_params()?;
-            let return_type = if self.eat(&TokenKind::Colon) {
-                Some(self.parse_return_type()?)
-            } else {
-                None
-            };
+            let sig = self.parse_signature_tail()?;
             self.eat_optional_body_or_semi();
             return Ok((!mods.is_private).then_some(TsClassMember::Method {
                 doc,
                 name,
-                type_params,
-                params,
-                return_type,
+                type_params: sig.type_params,
+                params: sig.params,
+                return_type: sig.return_type,
                 is_static: mods.is_static,
             }));
         }
@@ -964,6 +1048,21 @@ impl Parser {
             readonly: mods.is_readonly,
             is_static: mods.is_static,
         }))
+    }
+
+    fn parse_signature_tail(&mut self) -> Result<ParsedSignature, ParseError> {
+        let type_params = self.parse_optional_type_params()?;
+        let params = self.parse_params()?;
+        let return_type = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_return_type()?)
+        } else {
+            None
+        };
+        Ok(ParsedSignature {
+            type_params,
+            params,
+            return_type,
+        })
     }
 
     fn parse_member_modifiers(&mut self) -> MemberModifiers {
@@ -1045,7 +1144,7 @@ impl Parser {
         &mut self,
         doc: Option<String>,
         readonly: bool,
-    ) -> Result<(Option<String>, String, TsType, TsType, bool), ParseError> {
+    ) -> Result<ParsedIndexSignature, ParseError> {
         self.expect(&TokenKind::LBracket)?;
         let key_name = self.expect_ident()?;
         self.expect(&TokenKind::Colon)?;
@@ -1057,7 +1156,13 @@ impl Parser {
             TsType::Primitive(TsPrimitive::Any)
         };
         let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
-        Ok((doc, key_name, key_type, value_type, readonly))
+        Ok(ParsedIndexSignature {
+            doc,
+            key_name,
+            key_type,
+            value_type,
+            readonly,
+        })
     }
 
     fn parse_interface(
@@ -1125,62 +1230,65 @@ impl Parser {
 
         // Call signature: `<T>(...): Ret` or `(...): Ret`.
         if self.at(&TokenKind::Lt) || self.at(&TokenKind::LParen) {
-            let type_params = self.parse_optional_type_params()?;
-            let params = self.parse_params()?;
-            let return_type = if self.eat(&TokenKind::Colon) {
-                Some(self.parse_return_type()?)
-            } else {
-                None
-            };
+            let sig = self.parse_signature_tail()?;
             let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
             return Ok(Some(TsInterfaceMember::CallSignature {
-                type_params,
-                params,
-                return_type,
+                type_params: sig.type_params,
+                params: sig.params,
+                return_type: sig.return_type,
             }));
         }
 
         // Construct signature: `new <T>(...): Ret` or `new (...): Ret`.
         if self.is_ident("new") && matches!(self.peek(1).kind, TokenKind::LParen | TokenKind::Lt) {
             self.bump();
-            let type_params = self.parse_optional_type_params()?;
-            let params = self.parse_params()?;
-            let return_type = if self.eat(&TokenKind::Colon) {
-                Some(self.parse_return_type()?)
-            } else {
-                None
-            };
+            let sig = self.parse_signature_tail()?;
             let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
             return Ok(Some(TsInterfaceMember::ConstructSignature {
-                type_params,
-                params,
-                return_type,
+                type_params: sig.type_params,
+                params: sig.params,
+                return_type: sig.return_type,
             }));
         }
 
-        // Index signature vs computed property key: `[ ... ]`.
         if self.at(&TokenKind::LBracket) {
-            if self.is_index_signature_start() {
-                let (doc, key_name, key_type, value_type, readonly) =
-                    self.parse_index_signature(doc, readonly)?;
-                return Ok(Some(TsInterfaceMember::IndexSignature {
-                    doc,
-                    key_name,
-                    key_type,
-                    value_type,
-                    readonly,
-                }));
-            }
-            let span = self.current().span;
-            self.skip_balanced(&TokenKind::LBracket, &TokenKind::RBracket);
-            self.skip_member_tail();
-            self.warn(span, "skipped computed interface member key `[...]`");
-            return Ok(None);
+            return self.parse_interface_bracket_member(doc, readonly);
         }
 
-        // Interface getter/setter (`get foo(): T` / `set foo(v: T)`).
-        if self.is_ident("get") && self.is_accessor_follow(1) {
-            self.bump();
+        if (self.is_ident("get") || self.is_ident("set")) && self.is_accessor_follow(1) {
+            return self.parse_interface_accessor(doc);
+        }
+
+        self.parse_interface_named_member(doc, readonly)
+    }
+
+    fn parse_interface_bracket_member(
+        &mut self,
+        doc: Option<String>,
+        readonly: bool,
+    ) -> Result<Option<TsInterfaceMember>, ParseError> {
+        if self.is_index_signature_start() {
+            let sig = self.parse_index_signature(doc, readonly)?;
+            return Ok(Some(TsInterfaceMember::IndexSignature {
+                doc: sig.doc,
+                key_name: sig.key_name,
+                key_type: sig.key_type,
+                value_type: sig.value_type,
+                readonly: sig.readonly,
+            }));
+        }
+        let span = self.current().span;
+        self.skip_balanced(&TokenKind::LBracket, &TokenKind::RBracket);
+        self.skip_member_tail();
+        self.warn(span, "skipped computed interface member key `[...]`");
+        Ok(None)
+    }
+
+    fn parse_interface_accessor(
+        &mut self,
+        doc: Option<String>,
+    ) -> Result<Option<TsInterfaceMember>, ParseError> {
+        if self.eat_ident("get") {
             let Some(name) = self.parse_property_key_or_skip_computed() else {
                 self.skip_member_tail();
                 return Ok(None);
@@ -1200,14 +1308,18 @@ impl Parser {
                 readonly: true,
             }));
         }
-        if self.is_ident("set") && self.is_accessor_follow(1) {
-            self.bump();
-            let _ = self.parse_property_key_or_skip_computed();
-            let _ = self.parse_params()?;
-            let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
-            return Ok(None);
-        }
+        self.bump(); // `set`
+        let _ = self.parse_property_key_or_skip_computed();
+        let _ = self.parse_params()?;
+        let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
+        Ok(None)
+    }
 
+    fn parse_interface_named_member(
+        &mut self,
+        doc: Option<String>,
+        readonly: bool,
+    ) -> Result<Option<TsInterfaceMember>, ParseError> {
         let Some(name) = self.parse_property_key() else {
             let span = self.current().span;
             self.warn(span, "skipped unrecognized interface member");
@@ -1218,20 +1330,14 @@ impl Parser {
         let optional = self.eat(&TokenKind::Question);
 
         if self.at(&TokenKind::Lt) || self.at(&TokenKind::LParen) {
-            let type_params = self.parse_optional_type_params()?;
-            let params = self.parse_params()?;
-            let return_type = if self.eat(&TokenKind::Colon) {
-                Some(self.parse_return_type()?)
-            } else {
-                None
-            };
+            let sig = self.parse_signature_tail()?;
             let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
             return Ok(Some(TsInterfaceMember::Method {
                 doc,
                 name,
-                type_params,
-                params,
-                return_type,
+                type_params: sig.type_params,
+                params: sig.params,
+                return_type: sig.return_type,
                 optional,
             }));
         }
@@ -1407,7 +1513,7 @@ impl Parser {
                 return Ok(None);
             }
             self.expect(&TokenKind::LBrace)?;
-            let items = self.parse_items(true)?;
+            let items = self.parse_items(ItemScope::NestedBlock)?;
             self.expect(&TokenKind::RBrace)?;
             let _ = self.eat(&TokenKind::Semi);
             return Ok(Some(vec![DtsItem::Module(TsModule { specifier, items })]));
@@ -1420,7 +1526,7 @@ impl Parser {
             name.push_str(&self.expect_ident()?);
         }
         self.expect(&TokenKind::LBrace)?;
-        let items = self.parse_items(true)?;
+        let items = self.parse_items(ItemScope::NestedBlock)?;
         self.expect(&TokenKind::RBrace)?;
         let _ = self.eat(&TokenKind::Semi);
 
@@ -1548,10 +1654,10 @@ impl Parser {
     }
 
     fn parse_return_type(&mut self) -> Result<TsType, ParseError> {
-        self.parse_return_type_impl(true)
+        self.parse_return_type_impl(ConditionalMode::Allowed)
     }
 
-    fn parse_return_type_impl(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
+    fn parse_return_type_impl(&mut self, mode: ConditionalMode) -> Result<TsType, ParseError> {
         // `asserts x` or `asserts x is Foo` (including `asserts this` / `asserts this is Foo`)
         if self.is_ident("asserts")
             && matches!(self.peek(1).kind, TokenKind::Ident(_))
@@ -1563,7 +1669,7 @@ impl Parser {
             self.bump(); // `asserts`
             let _param = self.expect_ident()?;
             let ty = if self.eat_ident("is") {
-                Some(Box::new(self.parse_type_impl(allow_conditional)?))
+                Some(Box::new(self.parse_type_impl(mode)?))
             } else {
                 None
             };
@@ -1574,27 +1680,27 @@ impl Parser {
         if matches!(self.current().kind, TokenKind::Ident(_)) && self.peek_is_ident(1, "is") {
             let _param = self.expect_ident()?;
             self.bump(); // `is`
-            let ty = self.parse_type_impl(allow_conditional)?;
+            let ty = self.parse_type_impl(mode)?;
             return Ok(TsType::TypePredicate(TypePredicate::Is(Box::new(ty))));
         }
 
-        self.parse_type_impl(allow_conditional)
+        self.parse_type_impl(mode)
     }
 
     fn parse_type(&mut self) -> Result<TsType, ParseError> {
-        self.parse_type_impl(true)
+        self.parse_type_impl(ConditionalMode::Allowed)
     }
 
     fn parse_non_conditional_type(&mut self) -> Result<TsType, ParseError> {
-        self.parse_type_impl(false)
+        self.parse_type_impl(ConditionalMode::Disallowed)
     }
 
-    fn parse_type_impl(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
+    fn parse_type_impl(&mut self, mode: ConditionalMode) -> Result<TsType, ParseError> {
         if self.is_function_type_start() {
-            return self.parse_function_type(allow_conditional);
+            return self.parse_function_type(mode);
         }
         if self.is_constructor_type_start() {
-            return self.parse_constructor_type(allow_conditional);
+            return self.parse_constructor_type(mode);
         }
 
         let check_span = self.current().span;
@@ -1603,7 +1709,7 @@ impl Parser {
         // Conditional type: `T extends U ? X : Y`
         // Note: `U` may itself be a function/constructor type such as
         // `Function_ extends (this: infer This, ...parameters: infer Arguments) => infer Return ? ... : ...`
-        if allow_conditional && self.eat_ident("extends") {
+        if mode == ConditionalMode::Allowed && self.eat_ident("extends") {
             let extends_ty = self.parse_non_conditional_type()?;
             if self.eat(&TokenKind::Question) {
                 let true_ty = self.parse_type()?;
@@ -1671,11 +1777,11 @@ impl Parser {
         self.is_ident("new") && matches!(self.peek(1).kind, TokenKind::LParen | TokenKind::Lt)
     }
 
-    fn parse_function_type(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
+    fn parse_function_type(&mut self, mode: ConditionalMode) -> Result<TsType, ParseError> {
         let type_params = self.parse_optional_type_params()?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::Arrow)?;
-        let return_type = self.parse_return_type_impl(allow_conditional)?;
+        let return_type = self.parse_return_type_impl(mode)?;
         Ok(TsType::Function {
             type_params,
             params,
@@ -1683,13 +1789,13 @@ impl Parser {
         })
     }
 
-    fn parse_constructor_type(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
+    fn parse_constructor_type(&mut self, mode: ConditionalMode) -> Result<TsType, ParseError> {
         let _ = self.eat_ident("abstract");
         self.bump(); // `new`
         let type_params = self.parse_optional_type_params()?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::Arrow)?;
-        let return_type = self.parse_type_impl(allow_conditional)?;
+        let return_type = self.parse_type_impl(mode)?;
         Ok(TsType::Constructor {
             type_params,
             params,
@@ -1947,15 +2053,6 @@ impl Parser {
 
     fn parse_mapped_type_body(&mut self, open_span: Span) -> TsType {
         let mut depth = 1usize;
-        let skip_rest = |p: &mut Self, mut d: usize| {
-            while d > 0 && !p.at_eof() {
-                match p.bump().kind {
-                    TokenKind::LBrace => d += 1,
-                    TokenKind::RBrace => d -= 1,
-                    _ => {}
-                }
-            }
-        };
 
         // Optional `[+|-]? readonly`
         if matches!(self.current().kind, TokenKind::Plus | TokenKind::Minus)
@@ -1968,7 +2065,7 @@ impl Parser {
         }
 
         if !self.eat(&TokenKind::LBracket) {
-            skip_rest(self, depth);
+            self.skip_remaining_braces(depth);
             self.warn(
                 open_span,
                 "mapped type `{ [K in ...]: ... }` degraded to `JsValue`",
@@ -1976,15 +2073,15 @@ impl Parser {
             return TsType::Unknown("mapped type".to_owned());
         }
         let Ok(param) = self.expect_ident() else {
-            skip_rest(self, depth);
+            self.skip_remaining_braces(depth);
             return TsType::Unknown("mapped type".to_owned());
         };
         if !self.eat_ident("in") {
-            skip_rest(self, depth);
+            self.skip_remaining_braces(depth);
             return TsType::Unknown("mapped type".to_owned());
         }
         let Ok(constraint) = self.parse_type() else {
-            skip_rest(self, depth);
+            self.skip_remaining_braces(depth);
             return TsType::Unknown("mapped type".to_owned());
         };
         let has_as_remap = if self.eat_ident("as") {
@@ -1994,25 +2091,17 @@ impl Parser {
             false
         };
         if !self.eat(&TokenKind::RBracket) {
-            skip_rest(self, depth);
+            self.skip_remaining_braces(depth);
             return TsType::Unknown("mapped type".to_owned());
         }
 
-        let optional = if self.eat(&TokenKind::Minus) && self.eat(&TokenKind::Question) {
-            crate::ast::MappedOptional::Remove
-        } else if (self.eat(&TokenKind::Plus) && self.eat(&TokenKind::Question))
-            || self.eat(&TokenKind::Question)
-        {
-            crate::ast::MappedOptional::Add
-        } else {
-            crate::ast::MappedOptional::Preserve
-        };
+        let optional = self.parse_mapped_optional_modifier();
 
         let value = if self.eat(&TokenKind::Colon) {
             match self.parse_type() {
                 Ok(v) => v,
                 Err(_) => {
-                    skip_rest(self, depth);
+                    self.skip_remaining_braces(depth);
                     return TsType::Unknown("mapped type".to_owned());
                 }
             }
@@ -2025,7 +2114,7 @@ impl Parser {
             depth = 0;
         }
         if depth > 0 || has_as_remap {
-            skip_rest(self, depth);
+            self.skip_remaining_braces(depth);
             self.warn(
                 open_span,
                 "mapped type `{ [K in ...]: ... }` degraded to `JsValue`",
@@ -2038,6 +2127,28 @@ impl Parser {
             constraint: Box::new(constraint),
             value: Box::new(value),
             optional,
+        }
+    }
+
+    fn parse_mapped_optional_modifier(&mut self) -> crate::ast::MappedOptional {
+        if self.eat(&TokenKind::Minus) && self.eat(&TokenKind::Question) {
+            crate::ast::MappedOptional::Remove
+        } else if (self.eat(&TokenKind::Plus) && self.eat(&TokenKind::Question))
+            || self.eat(&TokenKind::Question)
+        {
+            crate::ast::MappedOptional::Add
+        } else {
+            crate::ast::MappedOptional::Preserve
+        }
+    }
+
+    fn skip_remaining_braces(&mut self, mut depth: usize) {
+        while depth > 0 && !self.at_eof() {
+            match self.bump().kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth -= 1,
+                _ => {}
+            }
         }
     }
 

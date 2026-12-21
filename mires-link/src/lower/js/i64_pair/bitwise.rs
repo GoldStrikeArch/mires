@@ -3,9 +3,13 @@
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 
 use super::super::JsCx;
-use super::carriers::{discard_i32_effect, keep_effect_i32, materialize, I64PairExpr, Int32Expr};
+use super::carriers::{
+    const_i32, discard_effect, discard_i32_effect, keep_effect_i32, materialize, I64PairExpr,
+    Int32Expr,
+};
 
-pub(super) fn bitwise_pair_typed(op: JsBinOp, a: I64PairExpr, b: I64PairExpr) -> I64PairExpr {
+/// Computes [`I64PairExpr`] for bitwise `&`, `|`, `^`.
+pub fn bitwise_pair(op: JsBinOp, a: I64PairExpr, b: I64PairExpr) -> I64PairExpr {
     let half = |l: Int32Expr, r: Int32Expr| match (op, l.const_val(), r.const_val()) {
         (JsBinOp::BitAnd, Some(0), _) => keep_effect_i32(r.into_expr(), Int32Expr::zero()),
         (JsBinOp::BitAnd, _, Some(0)) => keep_effect_i32(l.into_expr(), Int32Expr::zero()),
@@ -17,8 +21,8 @@ pub(super) fn bitwise_pair_typed(op: JsBinOp, a: I64PairExpr, b: I64PairExpr) ->
         (JsBinOp::BitOr, _, Some(-1)) => keep_effect_i32(l.into_expr(), Int32Expr::lit(-1)),
         (JsBinOp::BitXor, Some(0), _) => r,
         (JsBinOp::BitXor, _, Some(0)) => l,
-        (JsBinOp::BitXor, Some(-1), _) => Int32Expr::from_i32(jsast::bit_not(r.into_expr())),
-        (JsBinOp::BitXor, _, Some(-1)) => Int32Expr::from_i32(jsast::bit_not(l.into_expr())),
+        (JsBinOp::BitXor, Some(-1), _) => Int32Expr::bit_not(r.into_expr()),
+        (JsBinOp::BitXor, _, Some(-1)) => Int32Expr::bit_not(l.into_expr()),
         (_, Some(lv), Some(rv)) => {
             let v = match op {
                 JsBinOp::BitAnd => lv & rv,
@@ -33,31 +37,18 @@ pub(super) fn bitwise_pair_typed(op: JsBinOp, a: I64PairExpr, b: I64PairExpr) ->
     I64PairExpr::new(half(a.lo, b.lo), half(a.hi, b.hi))
 }
 
-/// Computes `(lo, hi)` for bitwise `&`, `|`, `^`.
-pub fn bitwise_pair(op: JsBinOp, a: (Expr, Expr), b: (Expr, Expr)) -> (Expr, Expr) {
-    bitwise_pair_typed(op, I64PairExpr::from_pair(a), I64PairExpr::from_pair(b)).into_pair()
-}
-
-fn bit_not_pair_typed(a: I64PairExpr) -> I64PairExpr {
+/// Computes [`I64PairExpr`] for bitwise `Not` (`~x`).
+pub fn bit_not_pair(a: I64PairExpr) -> I64PairExpr {
     let half = |x: Int32Expr| match x.const_val() {
         Some(v) => Int32Expr::lit(!v),
-        None => Int32Expr::from_i32(jsast::bit_not(x.into_expr())),
+        None => Int32Expr::bit_not(x.into_expr()),
     };
     I64PairExpr::new(half(a.lo), half(a.hi))
 }
 
-/// Computes `(lo, hi)` for bitwise `Not` (`~x`).
-pub fn bit_not_pair(a: (Expr, Expr)) -> (Expr, Expr) {
-    bit_not_pair_typed(I64PairExpr::from_pair(a)).into_pair()
-}
-
-/// Masks a shift amount `& 63` as a normalized signed `Int32Expr`.
-fn mask_shift_63(amount: Int32Expr) -> Int32Expr {
-    Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        amount.into_expr(),
-        jsast::num(63.0),
-    ))
+/// Masks a shift amount `& 63` as a normalized signed [`Int32Expr`].
+fn mask_shift_63(amount: Expr) -> Int32Expr {
+    Int32Expr::bit_and(amount, jsast::num(63.0))
 }
 
 pub(super) fn fold_shl(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
@@ -187,13 +178,14 @@ pub(super) fn fold_cond_i32(cond: Expr, then_expr: Int32Expr, else_expr: Int32Ex
     ))
 }
 
-pub(super) fn shl_pair_typed(
+/// Computes [`I64PairExpr`] for 64-bit left shift `(a << (amount & 63))`.
+pub fn shl_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     a: I64PairExpr,
-    shift_amount: Int32Expr,
+    shift_amount: Expr,
 ) -> I64PairExpr {
-    if let Some(k) = shift_amount.const_val().map(|s| (s & 63) as u32) {
+    if let Some(k) = const_i32(&shift_amount).map(|s| (s & 63) as u32) {
         if k == 0 {
             return a;
         }
@@ -233,7 +225,7 @@ pub(super) fn shl_pair_typed(
         return I64PairExpr::new(Int32Expr::zero(), hi);
     }
     if a.is_zero() {
-        discard_i32_effect(stmts, shift_amount);
+        discard_effect(stmts, shift_amount);
         return I64PairExpr::zero();
     }
     let a = a.materialize(cx, stmts);
@@ -264,28 +256,13 @@ pub(super) fn shl_pair_typed(
     I64PairExpr::new(lo, hi)
 }
 
-/// Computes `(lo, hi)` for 64-bit left shift `(a << (amount & 63))`.
-pub fn shl_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    a: (Expr, Expr),
-    shift_amount: Expr,
-) -> (Expr, Expr) {
-    shl_pair_typed(
-        cx,
-        stmts,
-        I64PairExpr::from_pair(a),
-        Int32Expr::from_i32(shift_amount),
-    )
-    .into_pair()
-}
-
-pub(super) fn shr_pair_typed(
+/// Computes [`I64PairExpr`] for 64-bit right shift (`>>` arithmetic if `signed`, `>>>` logical else).
+pub fn shr_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     a: I64PairExpr,
-    shift_amount: Int32Expr,
+    shift_amount: Expr,
 ) -> I64PairExpr {
     let shift_hi = |expr: Int32Expr, amt: Int32Expr| {
         if signed {
@@ -302,7 +279,7 @@ pub(super) fn shr_pair_typed(
         }
     };
 
-    if let Some(k) = shift_amount.const_val().map(|s| (s & 63) as u32) {
+    if let Some(k) = const_i32(&shift_amount).map(|s| (s & 63) as u32) {
         if k == 0 {
             return a;
         }
@@ -335,7 +312,7 @@ pub(super) fn shr_pair_typed(
     }
 
     if a.is_zero() {
-        discard_i32_effect(stmts, shift_amount);
+        discard_effect(stmts, shift_amount);
         return I64PairExpr::zero();
     }
     let a = a.materialize(cx, stmts);
@@ -360,11 +337,10 @@ pub(super) fn shr_pair_typed(
     } else if a.lo.is_zero() {
         cross
     } else {
-        Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitOr,
+        Int32Expr::bit_or(
             jsast::binary(JsBinOp::UShr, a.lo.into_expr(), k.as_expr().clone()),
             cross.into_expr(),
-        ))
+        )
     };
     let lo = fold_cond_i32(
         high_flag.clone(),
@@ -375,32 +351,15 @@ pub(super) fn shr_pair_typed(
     I64PairExpr::new(lo, hi)
 }
 
-/// Computes `(lo, hi)` for 64-bit right shift (`>>` arithmetic if `signed`, `>>>` logical else).
-pub fn shr_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    signed: bool,
-    a: (Expr, Expr),
-    shift_amount: Expr,
-) -> (Expr, Expr) {
-    shr_pair_typed(
-        cx,
-        stmts,
-        signed,
-        I64PairExpr::from_pair(a),
-        Int32Expr::from_i32(shift_amount),
-    )
-    .into_pair()
-}
-
-fn rotate_pair_typed(
+/// Computes [`I64PairExpr`] for `rotate_left` or `rotate_right`.
+pub fn rotate_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     left: bool,
     a: I64PairExpr,
-    shift_amount: Int32Expr,
+    shift_amount: Expr,
 ) -> I64PairExpr {
-    if let Some(raw) = shift_amount.const_val() {
+    if let Some(raw) = const_i32(&shift_amount) {
         let k = if left {
             (raw & 63) as u32
         } else {
@@ -433,7 +392,7 @@ fn rotate_pair_typed(
     }
 
     if a.is_zero() {
-        discard_i32_effect(stmts, shift_amount);
+        discard_effect(stmts, shift_amount);
         return I64PairExpr::zero();
     }
     let a = a.materialize(cx, stmts);
@@ -441,19 +400,10 @@ fn rotate_pair_typed(
     let k = if left {
         raw_masked
     } else {
-        Int32Expr::from_i32(jsast::binary(
-            JsBinOp::BitAnd,
-            jsast::neg(raw_masked.into_expr()),
-            jsast::num(63.0),
-        ))
+        Int32Expr::bit_and(jsast::neg(raw_masked.into_expr()), jsast::num(63.0))
     }
     .materialize(cx, stmts);
-    let m = Int32Expr::from_i32(jsast::binary(
-        JsBinOp::BitAnd,
-        k.as_expr().clone(),
-        jsast::num(31.0),
-    ))
-    .materialize(cx, stmts);
+    let m = Int32Expr::bit_and(k.as_expr().clone(), jsast::num(31.0)).materialize(cx, stmts);
     let inv_m = Int32Expr::from_i32(jsast::binary(
         JsBinOp::Sub,
         jsast::num(31.0),
@@ -481,24 +431,6 @@ fn rotate_pair_typed(
     let lo = fold_cond_i32(swap.clone(), r_hi.clone(), r_lo.clone());
     let hi = fold_cond_i32(swap, r_lo, r_hi);
     I64PairExpr::new(lo, hi)
-}
-
-/// Computes `(lo, hi)` for `rotate_left` or `rotate_right`.
-pub fn rotate_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    left: bool,
-    a: (Expr, Expr),
-    shift_amount: Expr,
-) -> (Expr, Expr) {
-    rotate_pair_typed(
-        cx,
-        stmts,
-        left,
-        I64PairExpr::from_pair(a),
-        Int32Expr::from_i32(shift_amount),
-    )
-    .into_pair()
 }
 
 /// 32-bit SWAR popcount of a signed `Int32Expr` lane (consumed once into a temp).
@@ -584,7 +516,8 @@ fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Int32Expr) -> Int
     Int32Expr::from_i32(or(ushr(slot.clone(), 16), shl(slot, 16)))
 }
 
-fn bit_count_intrinsic_typed(
+/// Scalar `u32` result of `ctlz` / `ctlz_nonzero` / `cttz` / `cttz_nonzero` / `ctpop`.
+pub fn bit_count_intrinsic(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
@@ -625,17 +558,8 @@ fn bit_count_intrinsic_typed(
     }
 }
 
-/// Scalar `u32` result of `ctlz` / `ctlz_nonzero` / `cttz` / `cttz_nonzero` / `ctpop`.
-pub fn bit_count_intrinsic(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    name: &str,
-    a: (Expr, Expr),
-) -> Expr {
-    bit_count_intrinsic_typed(cx, stmts, name, I64PairExpr::from_pair(a))
-}
-
-fn bit_permute_pair_typed(
+/// 64-bit pair result of `bswap` or `bitreverse`.
+pub fn bit_permute_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
@@ -648,14 +572,4 @@ fn bit_permute_pair_typed(
         }
         _ => unreachable!(),
     }
-}
-
-/// 64-bit pair result of `bswap` or `bitreverse`.
-pub fn bit_permute_pair(
-    cx: &mut JsCx<'_>,
-    stmts: &mut Vec<Stmt>,
-    name: &str,
-    a: (Expr, Expr),
-) -> (Expr, Expr) {
-    bit_permute_pair_typed(cx, stmts, name, I64PairExpr::from_pair(a)).into_pair()
 }

@@ -233,8 +233,12 @@ fn codegen_jir_fn<'tcx>(
     let debug_path = with_no_trimmed_paths!(tcx.def_path_str(instance.def_id()));
     let dts = if linkage.is_exported() {
         let params = crate::jir::encode::dts_params(tcx, instance, mir);
-        let is_js_export = crate::jir::encode::is_js_export_fn(tcx, instance);
-        crate::dts::signature(tcx, instance, &params, is_js_export)
+        let mode = if crate::jir::encode::is_js_export_fn(tcx, instance) {
+            crate::dts::DtsRenderMode::JsExport
+        } else {
+            crate::dts::DtsRenderMode::Raw
+        };
+        crate::dts::signature(tcx, instance, &params, mode)
     } else {
         None
     };

@@ -255,7 +255,7 @@ struct CellCandidate {
 
 fn rc_cell_disabled() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| std::env::var_os("MIRES_DISABLE_RC_CELL").is_some())
+    *DISABLED.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::DisableRcCell))
 }
 
 fn deref_peeled(table: &TypeTable, ty: TypeId) -> TypeId {
@@ -5667,7 +5667,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         };
 
         // 4. Audit every reachable item.
-        let explain = std::env::var_os("MIRES_EXPLAIN_REPR").is_some();
+        let explain = crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr);
         let mut disq_rc: BTreeSet<TypeId> = BTreeSet::new();
         let mut disq_cell: BTreeSet<TypeId> = BTreeSet::new();
         let mut type_memo = RcCellTypeMemo::default();

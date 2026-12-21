@@ -7,6 +7,7 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use crate::rt_helper::ShimHelper;
 use crate::runtime_shim;
 
 mod bundle;
@@ -229,9 +230,90 @@ pub enum BoxSymMode {
     FastDirect,
 }
 
+macro_rules! define_runtime_knobs {
+    (
+        $( $(#[$meta:meta])* $var:ident => ($name:literal, $default:literal) ),* $(,)?
+    ) => {
+        /// Compile-time boolean configuration knobs defined in `runtime/shim.js`
+        /// (`globalThis.__rt.*`) and folded by dead-feature elision.
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub enum RuntimeKnob {
+            $( $(#[$meta])* $var, )*
+        }
+
+        impl RuntimeKnob {
+            /// Every canonical [`RuntimeKnob`] variant in declaration order.
+            pub const ALL: &'static [Self] = &[$( Self::$var, )*];
+
+            /// The JavaScript member name under `globalThis.__rt.<name>`.
+            #[must_use]
+            pub const fn js_name(self) -> &'static str {
+                match self {
+                    $( Self::$var => $name, )*
+                }
+            }
+
+            /// Decodes a `runtime/shim.js` knob member name into its canonical [`RuntimeKnob`]
+            /// variant.
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                Some(match name {
+                    $( $name => Self::$var, )*
+                    _ => return None,
+                })
+            }
+
+            /// Default boolean value declared for this knob in `runtime/shim.js`.
+            #[must_use]
+            pub const fn default_value(self) -> bool {
+                match self {
+                    $( Self::$var => $default, )*
+                }
+            }
+        }
+
+        impl fmt::Display for RuntimeKnob {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.js_name())
+            }
+        }
+    };
+}
+
+define_runtime_knobs! {
+    /// `_fast_sym`: direct symbol property assignment for `_boxes` and `_offset0_of`.
+    FastSym => ("_fast_sym", false),
+    /// `_has_w`: `$w` array-window slot dispatch.
+    HasW => ("_has_w", true),
+    /// `_bv_has_sk`: wide-byte-view scalar/POD-byte view support.
+    BvHasSk => ("_bv_has_sk", true),
+    /// `_bv_has_scale`: wide-byte-view `scale` hook.
+    BvHasScale => ("_bv_has_scale", true),
+    /// `_bv_has_fb`: wide-byte-view `_extract_field_back` hook.
+    BvHasFb => ("_bv_has_fb", true),
+    /// `_bv_has_slice`: wide-byte-view `slice_from_parts` hook.
+    BvHasSlice => ("_bv_has_slice", true),
+    /// `_bv_has_bsr`: wide-byte-view `byte_slice_ref` hook.
+    BvHasBsr => ("_bv_has_bsr", true),
+    /// `_bv_has_copy`: wide-byte-view `_copy_slow` hook.
+    BvHasCopy => ("_bv_has_copy", true),
+    /// `_bv_has_wb`: wide-byte-view `write_bytes` hook.
+    BvHasWb => ("_bv_has_wb", true),
+    /// `_bv_has_bytes`: wide-byte-view `_bytes` hook.
+    BvHasBytes => ("_bv_has_bytes", true),
+    /// `_bv_has_raw_buf`: wide-byte-view raw-buffer array/slice hooks.
+    BvHasRawBuf => ("_bv_has_raw_buf", true),
+    /// `_bv_has_us`: wide-byte-view `unscale_scalar` hook.
+    BvHasUs => ("_bv_has_us", true),
+    /// `_bv_has_thin`: wide-byte-view `thin` hook.
+    BvHasThin => ("_bv_has_thin", true),
+    /// `_bv_has_sign`: wide-byte-view signed-byte (`byte_sign`) hook.
+    BvHasSign => ("_bv_has_sign", true),
+}
+
 /// Canonical private runtime helper that installs Chrome DevTools / Node Inspector custom
 /// formatters on `globalThis.devtoolsFormatters`.
-pub const DEVTOOLS_FORMATTERS_MEMBER: &str = "_install_devtools_formatters";
+pub const DEVTOOLS_FORMATTERS_MEMBER: &str = ShimHelper::InstallDevtoolsFormatters.js_name();
 
 /// Code-generation and specialization options for emitted runtime shims.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -268,12 +350,13 @@ pub struct EmitRuntimeOptions {
 
 /// Emits the smallest closed subset of the bundled `runtime/shim.js` needed by `direct`.
 ///
-/// Member statements are emitted in original `runtime/shim.js` declaration order. Returns an error
-/// if any directly or transitively reached member is absent from `runtime/shim.js`.
+/// Member statements are emitted in original `runtime/shim.js` declaration order. Returns a
+/// [`RuntimeEmitError`] if any directly or transitively reached member is absent from
+/// `runtime/shim.js`.
 pub fn emit_minimal_shim(
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
-) -> Result<String, String> {
+) -> Result<String, RuntimeEmitError> {
     emit_minimal_shim_with_options(direct, format, RuntimeBundleOptions::default())
 }
 
@@ -283,10 +366,9 @@ pub fn emit_minimal_shim_with_options(
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
     options: RuntimeBundleOptions,
-) -> Result<String, String> {
+) -> Result<String, RuntimeEmitError> {
     bundle::emit_minimal_shim_from_with_options(runtime_shim::shim(), direct, format, options)
         .map(|emitted| emitted.source)
-        .map_err(|err| err.to_string())
 }
 
 /// Emits a minified inline prelude with direct lexical runtime bindings (omitting
@@ -297,14 +379,13 @@ pub fn emit_inline_direct_prelude_with_options(
     direct: &BTreeSet<String>,
     forbidden_idents: &BTreeSet<String>,
     options: RuntimeBundleOptions,
-) -> Result<DirectInlinePrelude, String> {
+) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     bundle::emit_inline_direct_prelude_from_with_options(
         runtime_shim::shim(),
         direct,
         forbidden_idents,
         options,
     )
-    .map_err(|err| err.to_string())
 }
 
 /// Emits a minified inline prelude with direct lexical runtime bindings (omitting
@@ -315,7 +396,7 @@ pub fn emit_inline_direct_prelude_with_box_sym(
     direct: &BTreeSet<String>,
     forbidden_idents: &BTreeSet<String>,
     box_sym_mode: BoxSymMode,
-) -> Result<DirectInlinePrelude, String> {
+) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     emit_inline_direct_prelude_with_options(
         direct,
         forbidden_idents,
@@ -346,7 +427,7 @@ pub fn emit_standalone_shim(
     direct: Option<&BTreeSet<String>>,
     format: RuntimeFormat,
     options: RuntimeBundleOptions,
-) -> Result<StandaloneShim, String> {
+) -> Result<StandaloneShim, RuntimeEmitError> {
     let owned_index;
     let index = match source_override {
         Some(source) => {
@@ -365,8 +446,7 @@ pub fn emit_standalone_shim(
             options,
         ),
         Some(members) => {
-            bundle::emit_minimal_shim_from_with_options(index, members, format, options)
-                .map_err(|err| err.to_string())?
+            bundle::emit_minimal_shim_from_with_options(index, members, format, options)?
         }
     };
     Ok(StandaloneShim {
@@ -396,9 +476,8 @@ pub fn emit_runtime_from_manifest_with_options(
     manifest_path: &Path,
     out_path: &Path,
     options: EmitRuntimeOptions,
-) -> Result<(), String> {
+) -> Result<(), RuntimeEmitError> {
     bundle::try_emit_runtime_from_manifest(manifest_path, out_path, options)
-        .map_err(|err| err.to_string())
 }
 
 /// Evaluation rule combining an [`ElidableTable`]'s `kept_by` list with cross-table dependencies.
@@ -418,290 +497,307 @@ enum TableKeepRule {
 /// Single-source declarative description of a dead-feature runtime table in `runtime/shim.js`
 /// that collapses to `null` whenever none of its writer/trigger members are reachable.
 struct ElidableTable {
-    table_member: &'static str,
-    kept_by: &'static [&'static str],
+    table_member: ShimHelper,
+    kept_by: &'static [ShimHelper],
     rule: TableKeepRule,
     /// Whether unpruned lexical emission explicitly replaces this table's declaration with `null`.
     replace_with_null: bool,
 }
 
 /// Members whose presence requires `tail_ref` to keep registering records in `_boxes`.
-const TAIL_REF_BOXES_READERS: &[&str] = &[
-    "retype_rc",
-    "box",
-    "addr",
-    "ptr_align_mask",
-    "_addr_resolve",
-    "resolve_addr",
-    "ptr_eq",
-    "dyn_from_raw",
-    "erase_indirect",
-    "erase_array",
-    "_extract_field_back",
-    "unproject_field",
-    "unproject_field_or",
+const TAIL_REF_BOXES_READERS: &[ShimHelper] = &[
+    ShimHelper::RetypeRc,
+    ShimHelper::Box,
+    ShimHelper::Addr,
+    ShimHelper::PtrAlignMask,
+    ShimHelper::AddrResolve,
+    ShimHelper::ResolveAddr,
+    ShimHelper::PtrEq,
+    ShimHelper::DynFromRaw,
+    ShimHelper::EraseIndirect,
+    ShimHelper::EraseArray,
+    ShimHelper::ExtractFieldBack,
+    ShimHelper::UnprojectField,
+    ShimHelper::UnprojectFieldOr,
 ];
 
 /// Canonical declarative table of all elidable dead-feature runtime tables in `runtime/shim.js`.
 ///
-/// Every `table_member` and `kept_by` entry is verified against `runtime/shim.js` by unit tests.
+/// Every `table_member` and `kept_by` entry is typed via [`ShimHelper`] and verified against
+/// `runtime/shim.js` by unit tests.
 const ELIDABLE_TABLES: &[ElidableTable] = &[
     ElidableTable {
-        table_member: "_addr_on_grow",
-        kept_by: &["_addr_mint"],
+        table_member: ShimHelper::AddrOnGrow,
+        kept_by: &[ShimHelper::AddrMint],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_addr_on_transfer",
-        kept_by: &["_addr_mint"],
+        table_member: ShimHelper::AddrOnTransfer,
+        kept_by: &[ShimHelper::AddrMint],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_unwind_panic",
+        table_member: ShimHelper::UnwindPanic,
         kept_by: &[
-            "is_panic",
-            "js_panic_error",
-            "js_catch_unwind",
-            "unwind_enter",
-            "unwind_exit",
-            "js_unwind_depth",
-            "js_set_unwind_depth",
+            ShimHelper::IsPanic,
+            ShimHelper::JsPanicError,
+            ShimHelper::JsCatchUnwind,
+            ShimHelper::UnwindEnter,
+            ShimHelper::UnwindExit,
+            ShimHelper::JsUnwindDepth,
+            ShimHelper::JsSetUnwindDepth,
         ],
         rule: TableKeepRule::DirectPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_blocks",
+        table_member: ShimHelper::Blocks,
         kept_by: &[
-            "_register",
-            "t_box_new_blk",
-            "t_box_new_blk_tracked",
-            "t_alloc_ta_blk",
-            "t_alloc_arr_blk",
+            ShimHelper::Register,
+            ShimHelper::TBoxNewBlk,
+            ShimHelper::TBoxNewBlkTracked,
+            ShimHelper::TAllocTaBlk,
+            ShimHelper::TAllocArrBlk,
         ],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_boxes",
+        table_member: ShimHelper::Boxes,
         kept_by: &[
-            "box",
-            "erase_indirect",
-            "erase_array",
-            "field_ptr",
-            "nv_box_track_slot",
-            "nv_box_track_arr",
-            "nv_zeroed_arr_fn_tracked",
-            "nv_zeroed_arr_fn_tracked_p",
-            "t_alloc_arr",
-            "t_alloc_z",
-            "_put_tracked",
+            ShimHelper::Box,
+            ShimHelper::EraseIndirect,
+            ShimHelper::EraseArray,
+            ShimHelper::FieldPtr,
+            ShimHelper::NvBoxTrackSlot,
+            ShimHelper::NvBoxTrackArr,
+            ShimHelper::NvZeroedArrFnTracked,
+            ShimHelper::NvZeroedArrFnTrackedP,
+            ShimHelper::TAllocArr,
+            ShimHelper::TAllocZ,
+            ShimHelper::PutTracked,
         ],
         rule: TableKeepRule::BoxesTable,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_bv",
-        kept_by: &["_bv_enable"],
+        table_member: ShimHelper::Bv,
+        kept_by: &[ShimHelper::BvEnable],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_w2",
+        table_member: ShimHelper::W2State,
         kept_by: &[
-            "_w2_enable",
-            "_w2_u8",
-            "_w2_i8",
-            "_w2_i16",
-            "_w2_u16",
-            "_w2_i32",
-            "_w2_u32",
-            "_w2_f32",
-            "_w2_f64",
-            "_w2_dv",
-            "_w2_live",
+            ShimHelper::W2Enable,
+            ShimHelper::W2U8,
+            ShimHelper::W2I8,
+            ShimHelper::W2I16,
+            ShimHelper::W2U16,
+            ShimHelper::W2I32,
+            ShimHelper::W2U32,
+            ShimHelper::W2F32,
+            ShimHelper::W2F64,
+            ShimHelper::W2Dv,
+            ShimHelper::W2Live,
         ],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_element_view_of",
-        kept_by: &["_element_view", "chunk_slice"],
+        table_member: ShimHelper::ElementViewOf,
+        kept_by: &[ShimHelper::ElementView, ShimHelper::ChunkSlice],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_flatten_view_of",
-        kept_by: &["_flatten_view"],
+        table_member: ShimHelper::FlattenViewOf,
+        kept_by: &[ShimHelper::FlattenView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_chunk_view_of",
-        kept_by: &["chunk_slice"],
+        table_member: ShimHelper::ChunkViewOf,
+        kept_by: &[ShimHelper::ChunkSlice],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_field_view_of",
-        kept_by: &["_field_view"],
+        table_member: ShimHelper::FieldViewOf,
+        kept_by: &[ShimHelper::FieldView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_fm_of",
-        kept_by: &["scale"],
+        table_member: ShimHelper::FmOf,
+        kept_by: &[ShimHelper::Scale],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_live_addrs",
-        kept_by: &["resolve_addr"],
+        table_member: ShimHelper::LiveAddrs,
+        kept_by: &[ShimHelper::ResolveAddr],
         rule: TableKeepRule::DirectPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_offset0_of",
-        kept_by: &["note_prefix"],
+        table_member: ShimHelper::Offset0Of,
+        kept_by: &[ShimHelper::NotePrefix],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_pod_byte_views",
-        kept_by: &["pod_byte_view"],
+        table_member: ShimHelper::PodByteViews,
+        kept_by: &[ShimHelper::PodByteView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_pod_elem_view_of",
-        kept_by: &["_pod_elem_view"],
+        table_member: ShimHelper::PodElemViewOf,
+        kept_by: &[ShimHelper::PodElemViewInternal],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_pod_unbyte_of",
-        kept_by: &["pod_unbyte_view"],
+        table_member: ShimHelper::PodUnbyteOf,
+        kept_by: &[ShimHelper::PodUnbyteView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_unbyte_elem_of",
-        kept_by: &["pod_unbyte_view"],
+        table_member: ShimHelper::UnbyteElemOf,
+        kept_by: &[ShimHelper::PodUnbyteView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_pod_unelem_of",
-        kept_by: &["pod_unelem_view"],
+        table_member: ShimHelper::PodUnelemOf,
+        kept_by: &[ShimHelper::PodUnelemView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_unelem_elem_of",
-        kept_by: &["pod_unelem_view"],
+        table_member: ShimHelper::UnelemElemOf,
+        kept_by: &[ShimHelper::PodUnelemView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_pod_view_of",
+        table_member: ShimHelper::PodViewOf,
         kept_by: &[
-            "pod_view",
-            "pod_stride_view",
-            "pod_byte_array_view",
-            "pod_elem_array_view",
+            ShimHelper::PodView,
+            ShimHelper::PodStrideView,
+            ShimHelper::PodByteArrayView,
+            ShimHelper::PodElemArrayView,
         ],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_sign_view_of",
-        kept_by: &["byte_sign"],
+        table_member: ShimHelper::SignViewOf,
+        kept_by: &[ShimHelper::ByteSign],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_scalar_view_of",
-        kept_by: &["_scalar_view"],
+        table_member: ShimHelper::ScalarViewOf,
+        kept_by: &[ShimHelper::ScalarView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_unscale_refuse_of",
-        kept_by: &["_unscale_refuse_view"],
+        table_member: ShimHelper::UnscaleRefuseOf,
+        kept_by: &[ShimHelper::UnscaleRefuseView],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_uninit_blocks",
-        kept_by: &["unscale_uninit"],
+        table_member: ShimHelper::UninitBlocks,
+        kept_by: &[ShimHelper::UnscaleUninit],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_fresh_blks",
-        kept_by: &["alloc", "alloc_zeroed", "unscale_uninit"],
+        table_member: ShimHelper::FreshBlks,
+        kept_by: &[
+            ShimHelper::Alloc,
+            ShimHelper::AllocZeroed,
+            ShimHelper::UnscaleUninit,
+        ],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_split_of",
-        kept_by: &["_split_init"],
+        table_member: ShimHelper::SplitOf,
+        kept_by: &[ShimHelper::SplitInit],
         rule: TableKeepRule::BlocksAndAnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_rg",
-        kept_by: &["_retype", "unscale_1_ind", "_bv_enable"],
+        table_member: ShimHelper::Rg,
+        kept_by: &[
+            ShimHelper::RetypeInternal,
+            ShimHelper::Unscale1Ind,
+            ShimHelper::BvEnable,
+        ],
         rule: TableKeepRule::BlocksAndAnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_region_of",
-        kept_by: &["_retype", "unscale_1_ind", "_bv_enable"],
+        table_member: ShimHelper::RegionOf,
+        kept_by: &[
+            ShimHelper::RetypeInternal,
+            ShimHelper::Unscale1Ind,
+            ShimHelper::BvEnable,
+        ],
         rule: TableKeepRule::BlocksAndAnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_op",
-        kept_by: &["scale", "resolve_addr", "_bv_enable"],
+        table_member: ShimHelper::Op,
+        kept_by: &[
+            ShimHelper::Scale,
+            ShimHelper::ResolveAddr,
+            ShimHelper::BvEnable,
+        ],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_opaque_bytes",
-        kept_by: &["_opaque_copy"],
+        table_member: ShimHelper::OpaqueBytes,
+        kept_by: &[ShimHelper::OpaqueCopy],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_uninit_owner",
-        kept_by: &["uninit_cast"],
+        table_member: ShimHelper::UninitOwner,
+        kept_by: &[ShimHelper::UninitCast],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_bsub_prop",
-        kept_by: &["bstr_bytes"],
+        table_member: ShimHelper::BsubProp,
+        kept_by: &[ShimHelper::BstrBytes],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_bsub_of",
-        kept_by: &["bstr_bytes"],
+        table_member: ShimHelper::BsubOf,
+        kept_by: &[ShimHelper::BstrBytes],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },
     ElidableTable {
-        table_member: "_str_memo_tag",
-        kept_by: &["detach_str_memo"],
+        table_member: ShimHelper::StrMemoTag,
+        kept_by: &[ShimHelper::DetachStrMemo],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: true,
     },
     ElidableTable {
-        table_member: "_nv_alias_of",
-        kept_by: &["nv_from_raw_ta", "nv_from_raw_arr"],
+        table_member: ShimHelper::NvAliasOf,
+        kept_by: &[ShimHelper::NvFromRawTa, ShimHelper::NvFromRawArr],
         rule: TableKeepRule::AnyPresent,
         replace_with_null: false,
     },

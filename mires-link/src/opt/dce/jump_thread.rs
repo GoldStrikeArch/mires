@@ -9,7 +9,7 @@ use crate::jir::repr::{BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId,
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
-use super::super::witness::{IntBytes, Witness};
+use super::super::witness::{ClosedWitness, IntBytes};
 use super::{CfgCache, CfgMutation, OpPresence, RoundCache};
 
 /// Discriminant jump-threading: a block that immediately switches on the discriminant of its own
@@ -41,7 +41,7 @@ use super::{CfgCache, CfgMutation, OpPresence, RoundCache};
 pub(super) fn thread_variant_switches(
     func: &mut Func,
     table: &TypeTable,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     cfg: &mut CfgCache,
     cache: &mut RoundCache,
 ) -> bool {
@@ -83,7 +83,7 @@ fn term_edge_args(term: &RTerm, edge: usize) -> Option<&[ValueId]> {
 pub(super) fn thread_one_merge(
     func: &mut Func,
     table: &TypeTable,
-    witnesses: &mut Vec<Witness>,
+    witnesses: &mut Vec<ClosedWitness>,
     cfg: &mut CfgCache,
     cache: &mut RoundCache,
 ) -> bool {
@@ -186,7 +186,7 @@ pub(super) fn thread_one_merge(
             let Some(mapped) = mapped else {
                 continue;
             };
-            witnesses.push(Witness::BranchFold {
+            witnesses.push(ClosedWitness::BranchFold {
                 scrut: discr as u128,
                 bytes: width,
                 cases: cases

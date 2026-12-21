@@ -311,12 +311,13 @@ impl JsCx<'_> {
         to_ty: TypeId,
         operand: ValueId,
         big_endian: bool,
-    ) -> Res<(Expr, Expr)> {
+    ) -> Res<super::i64_pair::FreshPair> {
+        use super::i64_pair::{BigIntExpr, FreshPair, I64PairExpr};
         if big_endian {
             if let Some(pair) =
                 self.try_fold_byte_splat_to_i64_pair(stmts, from_ty, to_ty, operand)?
             {
-                return Ok(pair);
+                return Ok(FreshPair::settled(pair));
             }
         }
         let table = self.table;
@@ -325,21 +326,21 @@ impl JsCx<'_> {
                 || table.peeled(from_ty) == table.peeled(to_ty)
                 || self.is_i64_ty(from_ty))
         {
-            return self.pair_of(operand);
+            return Ok(FreshPair::settled(self.pair_of(operand)?));
         }
         if !big_endian
             && self.is_null_niche_i64_value(operand)
             && super::i64_pair::is_i64(table, to_ty)
         {
-            return self.null_niche_pair_of(operand);
+            return Ok(FreshPair::settled(self.null_niche_pair_of(operand)?));
         }
         if !big_endian
             && super::i64_pair::null_niche_i64_info(table, from_ty).is_some()
             && super::i64_pair::is_i64(table, to_ty)
         {
             let src = self.expr_of(operand)?;
-            return Ok(super::i64_pair::unpack_null_niche_i64_stmts(
-                self, stmts, src,
+            return Ok(FreshPair::settled(
+                super::i64_pair::unpack_null_niche_i64_stmts(self, stmts, src),
             ));
         }
         if self.flat_byte_shape(from_ty) == Some((false, 8)) {
@@ -363,19 +364,19 @@ impl JsCx<'_> {
                             let arr: [Expr; 8] = bytes
                                 .try_into()
                                 .expect("verified 8 elements for [u8; 8] transmute");
-                            return Ok(super::i64_pair::pack_8_bytes_with(
+                            return Ok(FreshPair::settled(super::i64_pair::pack_8_bytes_with(
                                 arr, known_u8, big_endian,
-                            ));
+                            )));
                         }
                     }
                 }
             }
             let arr = self.expr_of(operand)?;
-            return Ok(if big_endian {
+            return Ok(FreshPair::settled(if big_endian {
                 super::i64_pair::bytes_expr_to_i64_pair_be(self, stmts, arr, known_u8)
             } else {
                 super::i64_pair::bytes_expr_to_i64_pair_with(self, stmts, arr, known_u8, false)
-            });
+            }));
         }
         if !big_endian {
             if let Some(info) = self.scalar_array_info(from_ty) {
@@ -388,7 +389,7 @@ impl JsCx<'_> {
                                     let lo = self.scalar_elem_to_i32(info.elem_kind, f0);
                                     let f1 = self.expr_of(fields[1])?;
                                     let hi = self.scalar_elem_to_i32(info.elem_kind, f1);
-                                    return Ok((lo, hi));
+                                    return Ok(FreshPair::settled(I64PairExpr::new(lo, hi)));
                                 }
                             }
                         }
@@ -401,7 +402,7 @@ impl JsCx<'_> {
                     );
                     let hi =
                         self.scalar_elem_to_i32(info.elem_kind, jsast::index(arr, jsast::num(1)));
-                    return Ok((lo, hi));
+                    return Ok(FreshPair::settled(I64PairExpr::new(lo, hi)));
                 }
             }
             if value::float_bits(table, table.peeled(from_ty)) == Some(64) {
@@ -411,13 +412,12 @@ impl JsCx<'_> {
         }
         let op_expr = self.expr_of(operand)?;
         let expr = self.transmute(from_ty, to_ty, op_expr)?;
-        let expr = super::i64_pair::materialize(self, stmts, expr);
-        let pair = super::i64_pair::unpack_bigint_exprs(expr);
-        Ok(if big_endian {
+        let pair = BigIntExpr::from_bigint(expr).materialize_and_unpack(self, stmts);
+        Ok(FreshPair::settled(if big_endian {
             super::i64_pair::bit_permute_pair(self, stmts, "bswap", pair)
         } else {
             pair
-        })
+        }))
     }
 
     /// Lowers `transmute` whose destination is a 64-bit integer `(lo, hi)` pair.
@@ -427,7 +427,7 @@ impl JsCx<'_> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
-    ) -> Res<(Expr, Expr)> {
+    ) -> Res<super::i64_pair::FreshPair> {
         self.transmute_to_i64_pair_endian(stmts, from_ty, to_ty, operand, false)
     }
 
@@ -438,7 +438,7 @@ impl JsCx<'_> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
-    ) -> Res<(Expr, Expr)> {
+    ) -> Res<super::i64_pair::FreshPair> {
         self.transmute_to_i64_pair_endian(stmts, from_ty, to_ty, operand, true)
     }
 
@@ -464,8 +464,7 @@ impl JsCx<'_> {
         from_ty: TypeId,
         src_bytes: ValueId,
         signed: bool,
-        int32_only: bool,
-        smi_i31: bool,
+        norm: super::rvalue::U32Norm,
     ) -> Res<Expr> {
         let known_u8 = self.is_known_u8_byte_array(from_ty, 4);
         let bytes: [Expr; 4] = 'extract: {
@@ -544,7 +543,7 @@ impl JsCx<'_> {
             mask_u8(b3),
         );
         let packed = jsast::binary(BinOp::BitOr, hi2, lo2);
-        Ok(if signed || int32_only || smi_i31 {
+        Ok(if signed || norm.uses_i32_wrap() {
             packed
         } else {
             value::mask(IntRepr::Number, false, 32, packed)
@@ -618,11 +617,11 @@ impl JsCx<'_> {
         }
         if let Some(info) = self.scalar_array_info(to_ty) {
             if info.count == 2 && info.elem_bits == 32 {
-                let (lo, hi) = self.pair_of(operand)?;
+                let pair = self.pair_of(operand)?;
                 let elems = if info.elem_signed {
-                    vec![lo, hi]
+                    vec![pair.lo.into_expr(), pair.hi.into_expr()]
                 } else {
-                    vec![jsast::u32_wrap(lo), jsast::u32_wrap(hi)]
+                    vec![pair.lo.into_u32_expr(), pair.hi.into_u32_expr()]
                 };
                 return Ok(jsast::array(elems));
             }
@@ -642,7 +641,9 @@ impl JsCx<'_> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
-    ) -> Res<[Expr; 4]> {
+    ) -> Res<super::i128_limbs::I128LimbsExpr> {
+        use super::i128_limbs::I128LimbsExpr;
+        use super::i64_pair::BigIntExpr;
         if let Some(limbs) =
             self.try_fold_byte_splat_to_i128_limbs(stmts, from_ty, to_ty, operand)?
         {
@@ -689,24 +690,30 @@ impl JsCx<'_> {
                                     let e = self.expr_of(fv)?;
                                     out.push(self.scalar_elem_to_i32(info.elem_kind, e));
                                 }
-                                return Ok(out.try_into().expect("verified 4 elements"));
+                                return Ok(I128LimbsExpr::new(
+                                    out.try_into().expect("verified 4 elements"),
+                                ));
                             }
                         }
                     }
                 }
                 let arr_expr = self.expr_of(operand)?;
                 let arr = super::i64_pair::materialize(self, stmts, arr_expr);
-                return Ok(std::array::from_fn(|i| {
+                return Ok(I128LimbsExpr::new(std::array::from_fn(|i| {
                     self.scalar_elem_to_i32(
                         info.elem_kind,
                         jsast::index(arr.clone(), jsast::num(i as f64)),
                     )
-                }));
+                })));
             }
         }
         let op_expr = self.expr_of(operand)?;
         let expr = self.transmute(from_ty, to_ty, op_expr)?;
-        Ok(super::i128_limbs::unpack_bigint_stmts(self, stmts, expr))
+        Ok(I128LimbsExpr::unpack_bigint_stmts(
+            self,
+            stmts,
+            BigIntExpr::from_bigint(expr),
+        ))
     }
 
     /// Lowers `transmute` whose source is a 128-bit 4-limb integer and whose destination is NOT
@@ -733,15 +740,20 @@ impl JsCx<'_> {
         }
         if let Some(info) = self.scalar_array_info(to_ty) {
             if info.count == 4 && info.elem_bits == 32 {
-                let [l0, l1, l2, l3] = self.limbs_of_stmts(stmts, operand)?;
+                let [l0, l1, l2, l3] = self.limbs_of_stmts(stmts, operand)?.0;
                 let elems = if info.elem_signed {
-                    vec![l0, l1, l2, l3]
+                    vec![
+                        l0.into_expr(),
+                        l1.into_expr(),
+                        l2.into_expr(),
+                        l3.into_expr(),
+                    ]
                 } else {
                     vec![
-                        jsast::u32_wrap(l0),
-                        jsast::u32_wrap(l1),
-                        jsast::u32_wrap(l2),
-                        jsast::u32_wrap(l3),
+                        l0.into_u32_expr(),
+                        l1.into_u32_expr(),
+                        l2.into_u32_expr(),
+                        l3.into_u32_expr(),
                     ]
                 };
                 return Ok(jsast::array(elems));
@@ -752,6 +764,10 @@ impl JsCx<'_> {
     }
 
     /// The scalar half of a transmute, once both sides have had their wrappers removed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches all scalar, float, int, ptr, ref, and fn-ptr transmute pairs in one ordered table"
+    )]
     fn try_transmute_scalar(
         &mut self,
         from: TypeId,
@@ -916,7 +932,19 @@ impl JsCx<'_> {
                             }
                         }
                     }
-                    _ => value,
+                    _ => {
+                        if matches!(
+                            value::kind(table, table.peeled(to)),
+                            Some(TypeKind::FnPtr { .. })
+                        ) && !matches!(
+                            value::kind(table, table.peeled(from)),
+                            Some(TypeKind::FnPtr { .. })
+                        ) {
+                            call_rt(ShimHelper::ResolveAddr, vec![value, jsast::num(1.0)])
+                        } else {
+                            value
+                        }
+                    }
                 }
             }
             // A thin pointer and a pointer sized integer.
@@ -925,11 +953,7 @@ impl JsCx<'_> {
                 value::mask(b.repr, b.signed, b.bits, address)
             }
             (ReprClass::Int(a), ReprClass::Pointer(PtrWidth::Thin)) if a.bits == POINTER_BITS => {
-                if a.signed {
-                    value::mask(a.repr, false, a.bits, value)
-                } else {
-                    value
-                }
+                self.transmute_int_to_thin_pointer(a, to, value)
             }
             // A thin pointer and a pointer-sized scalar array (`*const () <-> [u8; 4]`, reached
             // when MIR folds `ptr.addr().to_ne_bytes()` in `core::any::TypeId::as_u128`).
@@ -957,19 +981,35 @@ impl JsCx<'_> {
                     .scalar_array_info(from)
                     .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
                 {
-                    self.array_to_int(
-                        info,
-                        Repr {
-                            repr: IntRepr::Number,
-                            signed: false,
-                            bits: POINTER_BITS,
-                        },
-                        value,
-                    )
-                } else if direct_tag(table, from) == Some((POINTER_BITS, false)) {
+                    let u32_repr = Repr {
+                        repr: IntRepr::Number,
+                        signed: false,
+                        bits: POINTER_BITS,
+                    };
+                    let int_val = self.array_to_int(info, u32_repr, value);
+                    self.transmute_int_to_thin_pointer(u32_repr, to, int_val)
+                } else if let Some((POINTER_BITS, from_signed)) = direct_tag(table, from) {
                     // A fieldless enum with an integer `repr` seen as a *pointer*
-                    // (`NonNull::dangling()` transmutes an `Alignment` straight to a pointer).
-                    value
+                    // (`NonNull::dangling()` transmutes an `Alignment` straight to a raw pointer
+                    // without minting/resolving a live address; `enum -> fn()` / `enum -> &T`
+                    // still route through `transmute_int_to_thin_pointer`).
+                    if matches!(
+                        value::kind(table, table.peeled(to)),
+                        Some(TypeKind::RawPointer { .. })
+                    ) {
+                        if from_signed {
+                            value::mask(IntRepr::Number, false, POINTER_BITS, value)
+                        } else {
+                            value
+                        }
+                    } else {
+                        let enum_repr = Repr {
+                            repr: IntRepr::Number,
+                            signed: from_signed,
+                            bits: POINTER_BITS,
+                        };
+                        self.transmute_int_to_thin_pointer(enum_repr, to, value)
+                    }
                 } else {
                     return self.try_transmute_fallback(from, to, value, depth);
                 }
@@ -1026,6 +1066,65 @@ impl JsCx<'_> {
             }
             _ => return self.try_transmute_fallback(from, to, value, depth),
         }))
+    }
+
+    /// Converts a pointer-sized integer to a thin pointer (`fn(...)`, `&T`, or `*const T`).
+    fn transmute_int_to_thin_pointer(&mut self, from_repr: Repr, to: TypeId, value: Expr) -> Expr {
+        let table = self.table;
+        let addr = if from_repr.signed {
+            value::mask(from_repr.repr, false, from_repr.bits, value)
+        } else {
+            value
+        };
+        if matches!(addr, Expr::Num(n) if (0.0..4096.0).contains(&n)) {
+            return addr;
+        }
+        match value::kind(table, table.peeled(to)) {
+            Some(TypeKind::FnPtr { .. }) => {
+                call_rt(ShimHelper::ResolveAddr, vec![addr, jsast::num(1.0)])
+            }
+            Some(TypeKind::Reference { pointee, .. }) => {
+                self.resolve_int_to_thin_ref(*pointee, addr)
+            }
+            Some(TypeKind::RawPointer { pointee, .. }) => {
+                let size = value::size_of(table, table.peeled(*pointee)).unwrap_or(0);
+                if size > 0 {
+                    call_rt(ShimHelper::ResolveAddr, vec![addr, jsast::num(size as f64)])
+                } else {
+                    call_rt(ShimHelper::ResolveAddr, vec![addr])
+                }
+            }
+            _ => addr,
+        }
+    }
+
+    fn resolve_int_to_thin_ref(&mut self, pointee: TypeId, addr: Expr) -> Expr {
+        let table = self.table;
+        let size = value::size_of(table, table.peeled(pointee)).unwrap_or(0);
+        let resolved = if size > 0 {
+            call_rt(ShimHelper::ResolveAddr, vec![addr, jsast::num(size as f64)])
+        } else {
+            call_rt(ShimHelper::ResolveAddr, vec![addr])
+        };
+        if value::is_slot_pointee(table, pointee) && table.is_indirect(pointee) {
+            let r = jsast::id("$r");
+            let is_obj = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, r.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, r.clone()),
+                    jsast::string("object"),
+                ),
+            );
+            let as_ref = self.raw_to_ref(pointee, r.clone());
+            jsast::call(
+                jsast::arrow(vec!["$r".to_owned()], jsast::cond(is_obj, as_ref, r)),
+                vec![resolved],
+            )
+        } else {
+            resolved
+        }
     }
 
     /// Direct transmute between equal-length flat byte buffers when at least one side is a
@@ -1165,7 +1264,9 @@ impl JsCx<'_> {
                     kind: AdtKind::Struct { fields, .. },
                     ..
                 } => Some(AggShape::Struct { fields }),
-                TypeKind::Tuple(elems) => {
+                TypeKind::Tuple(elems)
+                | TypeKind::Closure { upvars: elems, .. }
+                | TypeKind::CoroutineClosure { upvars: elems, .. } => {
                     if desc.js.fields.len() != elems.len() {
                         return None;
                     }
@@ -1529,7 +1630,7 @@ impl JsCx<'_> {
     /// Converts a reference value (rather than a place expression) to a raw pointer.
     /// Unlike `ptr::ref_to_raw`, this never treats an enclosing `Expr::Member` or `Expr::Index`
     /// (such as `$n._0` from `niche_to_scalar` or a wrapper field) as the pointee's container.
-    fn ref_value_to_raw(&self, pointee: TypeId, reference: Expr) -> Expr {
+    pub(super) fn ref_value_to_raw(&self, pointee: TypeId, reference: Expr) -> Expr {
         if self.table.unsized_tail(pointee).is_some() {
             return call_rt(ShimHelper::TailRaw, vec![reference]);
         }
@@ -1900,7 +2001,11 @@ fn pair_word_aggregate(
                 zst_keys: Vec::new(),
             })
         }
-        TypeKind::Tuple(elems) if desc.js.fields.len() == elems.len() => {
+        TypeKind::Tuple(elems)
+        | TypeKind::Closure { upvars: elems, .. }
+        | TypeKind::CoroutineClosure { upvars: elems, .. }
+            if desc.js.fields.len() == elems.len() =>
+        {
             let mut live: Vec<&mires_object::jir::types::FieldDescriptor> = desc
                 .js
                 .fields
@@ -2364,11 +2469,11 @@ impl JsCx<'_> {
         jsast::u32_wrap(address)
     }
 
-    fn scalar_elem_to_i32(&self, kind: ScalarElemKind, read: Expr) -> Expr {
+    fn scalar_elem_to_i32(&self, kind: ScalarElemKind, read: Expr) -> super::i64_pair::Int32Expr {
         match kind {
-            ScalarElemKind::Int | ScalarElemKind::Bool => jsast::i32_wrap(read),
+            ScalarElemKind::Int | ScalarElemKind::Bool => super::i64_pair::Int32Expr::wrap(read),
             ScalarElemKind::ThinPtr { pointee, is_ref } => {
-                jsast::i32_wrap(self.thin_ptr_lane_addr(pointee, is_ref, read))
+                super::i64_pair::Int32Expr::wrap(self.thin_ptr_lane_addr(pointee, is_ref, read))
             }
         }
     }
@@ -2426,7 +2531,12 @@ impl JsCx<'_> {
     /// Transmutations between scalar/thin-pointer arrays and matching-width composite layouts:
     /// `[E1; N] <-> [E2; N]` (for 32-bit integer/pointer elements) and 128-bit `[E; N]` <->
     /// `(u64|i64, u64|i64)`.
-    fn transmute_scalar_composites(&self, from: TypeId, to: TypeId, value: &Expr) -> Option<Expr> {
+    fn transmute_scalar_composites(
+        &mut self,
+        from: TypeId,
+        to: TypeId,
+        value: &Expr,
+    ) -> Option<Expr> {
         let table = self.table;
         if let (Some(from_arr), Some(to_arr)) =
             (self.scalar_array_info(from), self.scalar_array_info(to))
@@ -2452,11 +2562,29 @@ impl JsCx<'_> {
                             ScalarElemKind::Int | ScalarElemKind::Bool => read,
                         };
                         match to_arr.elem_kind {
-                            ScalarElemKind::ThinPtr { .. } => {
-                                if from_arr.elem_signed {
+                            ScalarElemKind::ThinPtr { pointee, is_ref } => {
+                                let u = if from_arr.elem_signed {
                                     jsast::u32_wrap(raw)
                                 } else {
                                     raw
+                                };
+                                match pointee {
+                                    None => {
+                                        call_rt(ShimHelper::ResolveAddr, vec![u, jsast::num(1.0)])
+                                    }
+                                    Some(pt) if is_ref => self.resolve_int_to_thin_ref(pt, u),
+                                    Some(pt) => {
+                                        let size =
+                                            value::size_of(table, table.peeled(pt)).unwrap_or(0);
+                                        if size > 0 {
+                                            call_rt(
+                                                ShimHelper::ResolveAddr,
+                                                vec![u, jsast::num(size as f64)],
+                                            )
+                                        } else {
+                                            call_rt(ShimHelper::ResolveAddr, vec![u])
+                                        }
+                                    }
                                 }
                             }
                             ScalarElemKind::Int => {
@@ -4687,6 +4815,179 @@ mod type_id_tests {
         assert!(
             u8_to_one.contains("new Uint8Array([") && !u8_to_one.contains("data:"),
             "u8 -> 1-byte PodFlat must build Uint8Array, not object: {u8_to_one}"
+        );
+    }
+
+    #[test]
+    fn transmute_structural_closure_and_ref_to_closure() {
+        use crate::lower::js::{JsCx, ProgramPlans};
+        use mires_jir_ssa::repr::RBlock;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{AdtKind, AdtMeta};
+
+        let mut interns = Interns::default();
+        let f_a = interns.intern_str("a");
+        let f_b = interns.intern_str("b");
+        let s_pair = interns.intern_str("Pair");
+
+        let pair_ty = TypeId(500);
+        let clos_pair_ty = TypeId(501);
+        let coro_pair_ty = TypeId(502);
+        let ref_pair_ty = TypeId(503);
+        let ref_clos_ty = TypeId(504);
+
+        interns.intern_type(base_desc(UNIT, TypeKind::Tuple(Vec::new()), 0));
+        interns.intern_type(int_desc(U32, false, 32));
+
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_a),
+                ty: U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_b),
+                ty: U32,
+                offset: 4,
+            },
+        ];
+        let mut d_pair = base_desc(
+            pair_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 6,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_pair,
+                    fields: pair_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        d_pair.js.is_indirect = true;
+        d_pair.js.fields = pair_fields;
+        interns.intern_type(d_pair);
+
+        let clos_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: U32,
+                offset: 4,
+            },
+        ];
+        let mut d_clos = base_desc(
+            clos_pair_ty,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 6,
+                    local_hash: 2,
+                },
+                upvars: vec![U32, U32],
+                fn_pointer_shim: None,
+            },
+            8,
+        );
+        d_clos.js.is_indirect = true;
+        d_clos.js.fields = clos_fields.clone();
+        interns.intern_type(d_clos);
+
+        let mut d_coro = base_desc(
+            coro_pair_ty,
+            TypeKind::CoroutineClosure {
+                def: DefinitionId {
+                    crate_id: 6,
+                    local_hash: 3,
+                },
+                upvars: vec![U32, U32],
+            },
+            8,
+        );
+        d_coro.js.is_indirect = true;
+        d_coro.js.fields = clos_fields;
+        interns.intern_type(d_coro);
+
+        let mut d_ref_pair = base_desc(
+            ref_pair_ty,
+            TypeKind::Reference {
+                pointee: pair_ty,
+                mutable: false,
+            },
+            4,
+        );
+        d_ref_pair.js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(d_ref_pair);
+
+        let mut d_ref_clos = base_desc(
+            ref_clos_ty,
+            TypeKind::Reference {
+                pointee: clos_pair_ty,
+                mutable: false,
+            },
+            4,
+        );
+        d_ref_clos.js.pointer_form = Some(PointerForm::Thin);
+        interns.intern_type(d_ref_clos);
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 6,
+                    local_hash: 99,
+                },
+                instantiation: 1,
+            },
+            sig: sig(Vec::new(), UNIT),
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("clos_tx"), None);
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: host::EMPTY_ITEMS,
+                ..ProgramPlans::default()
+            },
+        );
+
+        // 1. Structural by-value transmute `Pair <-> Closure([u32, u32])` and `CoroutineClosure`.
+        let p_to_c =
+            jsast::expr_to_string(&cx.transmute(pair_ty, clos_pair_ty, jsast::id("v")).unwrap());
+        assert_eq!(p_to_c, "(($ta0) => [$ta0.a, $ta0.b])(v)");
+        let c_to_p =
+            jsast::expr_to_string(&cx.transmute(clos_pair_ty, pair_ty, jsast::id("v")).unwrap());
+        assert_eq!(c_to_p, "(($ta0) => ({ a: $ta0[0], b: $ta0[1] }))(v)");
+        let p_to_coro =
+            jsast::expr_to_string(&cx.transmute(pair_ty, coro_pair_ty, jsast::id("v")).unwrap());
+        assert_eq!(p_to_coro, "(($ta0) => [$ta0.a, $ta0.b])(v)");
+
+        // 2. Reference transmute `&Pair -> &Closure([u32, u32])` routes through pod_elem/unelem views.
+        let rp_to_rc = jsast::expr_to_string(
+            &cx.transmute(ref_pair_ty, ref_clos_ty, jsast::id("r"))
+                .unwrap(),
+        );
+        assert!(
+            rp_to_rc.contains("__rt.pod_elem_view(") && rp_to_rc.contains("__rt.pod_unelem_view("),
+            "&Pair -> &Closure([u32, u32]) must bridge through pod_elem_view + pod_unelem_view: {rp_to_rc}"
         );
     }
 }

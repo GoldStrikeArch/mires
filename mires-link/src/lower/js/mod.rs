@@ -139,7 +139,7 @@ pub(super) enum PendingReturn {
     /// Standard (or tagged/recursive/slice flat-ABI) return expression.
     Value(Expr),
     /// Signed-`Int32` `(lo, hi)` pair for a `flat_abi` `i64_pair` return.
-    I64Pair(Expr, Expr),
+    I64Pair(i64_pair::I64PairExpr),
     /// Payload for a `flat_abi` `SentinelResult` return.
     Sentinel(PendingSentinelReturn),
     /// Payload for a `flat_abi` `NicheProduct` return.
@@ -279,13 +279,16 @@ pub(super) enum SpecialValueRepr {
     /// description backed by captured scalar locals.
     TaggedExpr(Expr),
     /// Normalized signed-`Int32` `(lo, hi)` pair expressions for a 64-bit integer value.
-    I64Pair { lo: Expr, hi: Expr },
-    /// Carried 64-bit `*WithOverflow` result `(lo, hi, overflow_flag)` keyed by the pair value.
-    I64Overflow { lo: Expr, hi: Expr, ovf: Expr },
+    I64Pair(i64_pair::I64PairExpr),
+    /// Carried 64-bit `*WithOverflow` result `(pair, overflow_flag)` keyed by the pair value.
+    I64Overflow {
+        pair: i64_pair::I64PairExpr,
+        ovf: Expr,
+    },
     /// Normalized signed-`Int32` `[l0, l1, l2, l3]` limbs for a 128-bit integer value.
-    I128Limbs(Box<[Expr; 4]>),
+    I128Limbs(Box<i128_limbs::I128LimbsExpr>),
     /// Carried 128-bit `AddWithOverflow`/`SubWithOverflow` result `([l0..l3], overflow_flag)`.
-    I128Overflow(Box<([Expr; 4], Expr)>),
+    I128Overflow(Box<(i128_limbs::I128LimbsExpr, Expr)>),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -925,7 +928,7 @@ pub(super) struct EmitState {
     ptr_use_index: Option<ptr::PtrUseIndex>,
     /// Precomputed `(lo, hi)` partner expressions for the second op of a fused same-block
     /// `i64`/`u64` `Div`+`Rem` pair when the partner was not eagerly assigned at the first op.
-    pub(super) fused_divrem_pairs: BTreeMap<ValueId, (Expr, Expr)>,
+    pub(super) fused_divrem_pairs: BTreeMap<ValueId, i64_pair::I64PairExpr>,
     /// Cached `panic_location` field keys `(file, file_is_mut_str, line, col)` for this function.
     pub(super) location_field_keys: Option<Res<(String, bool, String, String)>>,
     /// Lazily-built table of whether each `ValueId`'s first op use in block/op order reads a
@@ -1061,39 +1064,44 @@ impl EmitState {
         set_dense_value(&mut self.split_i64_views, v, binding);
     }
 
-    /// Records a carried 64-bit `*WithOverflow` result `(lo, hi, ovf)` for `v`.
+    /// Records a carried 64-bit `*WithOverflow` result `(pair, ovf)` for `v`.
     #[inline]
-    pub(super) fn bind_i64_overflow(&mut self, v: ValueId, lo: Expr, hi: Expr, ovf: Expr) {
-        self.insert_special_value(v, SpecialValueRepr::I64Overflow { lo, hi, ovf });
+    pub(super) fn bind_i64_overflow(&mut self, v: ValueId, pair: i64_pair::I64PairExpr, ovf: Expr) {
+        self.insert_special_value(v, SpecialValueRepr::I64Overflow { pair, ovf });
     }
 
     /// Returns the cached `(lo, hi)` pair for a 64-bit SSA value, if bound.
     #[inline]
-    pub(super) fn i64_pair(&self, v: ValueId) -> Option<(&Expr, &Expr)> {
+    pub(super) fn i64_pair(&self, v: ValueId) -> Option<&i64_pair::I64PairExpr> {
         match self.special_value(v) {
-            Some(SpecialValueRepr::I64Pair { lo, hi }) => Some((lo, hi)),
+            Some(SpecialValueRepr::I64Pair(pair)) => Some(pair),
             _ => None,
         }
     }
 
-    /// Returns the carried 64-bit `*WithOverflow` triple `(lo, hi, ovf)` for `v`, if bound.
+    /// Returns the carried 64-bit `*WithOverflow` payload `(pair, ovf)` for `v`, if bound.
     #[inline]
-    pub(super) fn i64_overflow(&self, v: ValueId) -> Option<(&Expr, &Expr, &Expr)> {
+    pub(super) fn i64_overflow(&self, v: ValueId) -> Option<(&i64_pair::I64PairExpr, &Expr)> {
         match self.special_value(v) {
-            Some(SpecialValueRepr::I64Overflow { lo, hi, ovf }) => Some((lo, hi, ovf)),
+            Some(SpecialValueRepr::I64Overflow { pair, ovf }) => Some((pair, ovf)),
             _ => None,
         }
     }
 
     /// Records a carried 128-bit `AddWithOverflow`/`SubWithOverflow` result `([l0..l3], ovf)`.
     #[inline]
-    pub(super) fn bind_i128_overflow(&mut self, v: ValueId, limbs: [Expr; 4], ovf: Expr) {
+    pub(super) fn bind_i128_overflow(
+        &mut self,
+        v: ValueId,
+        limbs: i128_limbs::I128LimbsExpr,
+        ovf: Expr,
+    ) {
         self.insert_special_value(v, SpecialValueRepr::I128Overflow(Box::new((limbs, ovf))));
     }
 
     /// Returns the cached `[l0, l1, l2, l3]` limbs for a 128-bit SSA value, if bound.
     #[inline]
-    pub(super) fn i128_limbs(&self, v: ValueId) -> Option<&[Expr; 4]> {
+    pub(super) fn i128_limbs(&self, v: ValueId) -> Option<&i128_limbs::I128LimbsExpr> {
         match self.special_value(v) {
             Some(SpecialValueRepr::I128Limbs(limbs)) => Some(limbs.as_ref()),
             _ => None,
@@ -1102,7 +1110,7 @@ impl EmitState {
 
     /// Returns the carried 128-bit `*WithOverflow` payload `([l0..l3], ovf)` for `v`, if bound.
     #[inline]
-    pub(super) fn i128_overflow(&self, v: ValueId) -> Option<(&[Expr; 4], &Expr)> {
+    pub(super) fn i128_overflow(&self, v: ValueId) -> Option<(&i128_limbs::I128LimbsExpr, &Expr)> {
         match self.special_value(v) {
             Some(SpecialValueRepr::I128Overflow(boxed)) => Some((&boxed.0, &boxed.1)),
             _ => None,
@@ -4442,13 +4450,13 @@ impl<'a> JsCx<'a> {
     }
 
     /// Binds a 64-bit integer SSA value to its normalized signed-`Int32` `(lo, hi)` pair.
-    pub(super) fn bind_pair(&mut self, value: ValueId, lo: Expr, hi: Expr) {
+    pub(super) fn bind_pair(&mut self, value: ValueId, pair: i64_pair::I64PairExpr) {
         self.state
-            .insert_special_value(value, SpecialValueRepr::I64Pair { lo, hi });
+            .insert_special_value(value, SpecialValueRepr::I64Pair(pair));
     }
 
     /// Binds a 128-bit integer SSA value to its normalized signed-`Int32` `[l0, l1, l2, l3]` limbs.
-    pub(super) fn bind_limbs(&mut self, value: ValueId, limbs: [Expr; 4]) {
+    pub(super) fn bind_limbs(&mut self, value: ValueId, limbs: i128_limbs::I128LimbsExpr) {
         self.state
             .insert_special_value(value, SpecialValueRepr::I128Limbs(Box::new(limbs)));
     }
@@ -4624,15 +4632,15 @@ impl<'a> JsCx<'a> {
         self.state.formal_param_names.contains(name)
     }
 
-    /// Returns the normalized signed-`Int32` `(lo, hi)` expressions for a 64-bit SSA value.
-    pub fn pair_of(&mut self, v: ValueId) -> Res<(Expr, Expr)> {
-        if let Some((lo, hi)) = self.state.i64_pair(v) {
-            return Ok((lo.clone(), hi.clone()));
+    /// Returns the normalized signed-`Int32` `(lo, hi)` pair for a 64-bit SSA value.
+    pub fn pair_of(&mut self, v: ValueId) -> Res<i64_pair::I64PairExpr> {
+        if let Some(pair) = self.state.i64_pair(v) {
+            return Ok(pair.clone());
         }
         if self.env.is_bigint_native(v) {
             let expr = self.expr_of(v)?;
             if i64_pair::is_trivial(&expr) {
-                return Ok(i64_pair::unpack_bigint_exprs(expr));
+                return Ok(i64_pair::BigIntExpr::from_bigint(expr).unpack_to_pair());
             }
             return Err(decline(
                 OpClass::Operand,
@@ -4648,7 +4656,7 @@ impl<'a> JsCx<'a> {
                 ..
             }) = self.env.def_of(v)
             {
-                if let Some(pair) = self.const_i64_pair(tree, self.env.ty_of(v)?) {
+                if let Some(pair) = self.const_i64_pair_expr(tree, self.env.ty_of(v)?) {
                     return Ok(pair);
                 }
             }
@@ -4663,8 +4671,8 @@ impl<'a> JsCx<'a> {
             match &def.kind {
                 OpKind::Const(tree) => {
                     let ty = self.env.ty_of(v)?;
-                    if let Some(pair) = self.const_i64_pair(tree, ty) {
-                        self.bind_pair(v, pair.0.clone(), pair.1.clone());
+                    if let Some(pair) = self.const_i64_pair_expr(tree, ty) {
+                        self.bind_pair(v, pair.clone());
                         return Ok(pair);
                     }
                 }
@@ -4683,8 +4691,8 @@ impl<'a> JsCx<'a> {
                             _ => break,
                         }
                     }
-                    if let Some((lo, hi, _)) = self.state.i64_overflow(root) {
-                        return Ok((lo.clone(), hi.clone()));
+                    if let Some((pair, _)) = self.state.i64_overflow(root) {
+                        return Ok(pair.clone());
                     }
                 }
                 _ => {}
@@ -4695,7 +4703,7 @@ impl<'a> JsCx<'a> {
             self.state.origin = saved;
             let expr = expr?;
             let pair = if i64_pair::is_trivial(&expr) {
-                i64_pair::unpack_bigint_exprs(expr)
+                i64_pair::BigIntExpr::from_bigint(expr).unpack_to_pair()
             } else {
                 return Err(decline(
                     OpClass::Operand,
@@ -4705,13 +4713,13 @@ impl<'a> JsCx<'a> {
                     ),
                 ));
             };
-            self.bind_pair(v, pair.0.clone(), pair.1.clone());
+            self.bind_pair(v, pair.clone());
             return Ok(pair);
         }
         match self.env.name_of(v) {
             Some(name) => {
                 let (lo, hi) = i64_pair::pair_names(name);
-                Ok((jsast::id(lo), jsast::id(hi)))
+                Ok(i64_pair::I64PairExpr::from_names(lo, hi))
             }
             None => Err(decline(
                 OpClass::Operand,
@@ -4722,7 +4730,7 @@ impl<'a> JsCx<'a> {
 
     /// Returns the normalized signed-`Int32` `[l0, l1, l2, l3]` limbs for a 128-bit SSA value
     /// when it is already limb-lowered, constant, or backed by a trivial canonical `BigInt`.
-    pub fn limbs_of(&mut self, v: ValueId) -> Res<[Expr; 4]> {
+    pub fn limbs_of(&mut self, v: ValueId) -> Res<i128_limbs::I128LimbsExpr> {
         if let Some(limbs) = self.state.i128_limbs(v) {
             return Ok(limbs.clone());
         }
@@ -4735,14 +4743,16 @@ impl<'a> JsCx<'a> {
                 if let Some(raw) =
                     i128_limbs::const_u128_from_tree(self.env.table, tree, self.env.ty_of(v)?)
                 {
-                    return Ok(i128_limbs::literal_limbs(raw));
+                    return Ok(i128_limbs::I128LimbsExpr::literal(raw));
                 }
             }
         }
         if !self.env.is_i128_limbs_value(v) {
             let expr = self.expr_of(v)?;
             if i64_pair::is_trivial(&expr) {
-                return Ok(i128_limbs::unpack_bigint_exprs(expr));
+                return Ok(i128_limbs::I128LimbsExpr::unpack_bigint(
+                    i64_pair::BigIntExpr::from_bigint(expr),
+                ));
             }
             return Err(self.decline_missing_i128_limbs(v));
         }
@@ -4754,7 +4764,7 @@ impl<'a> JsCx<'a> {
                 OpKind::Const(tree) => {
                     let ty = self.env.ty_of(v)?;
                     if let Some(raw) = i128_limbs::const_u128_from_tree(self.env.table, tree, ty) {
-                        let limbs = i128_limbs::literal_limbs(raw);
+                        let limbs = i128_limbs::I128LimbsExpr::literal(raw);
                         self.bind_limbs(v, limbs.clone());
                         return Ok(limbs);
                     }
@@ -4786,24 +4796,29 @@ impl<'a> JsCx<'a> {
             self.state.origin = saved;
             let expr = expr?;
             if i64_pair::is_trivial(&expr) {
-                let limbs = i128_limbs::unpack_bigint_exprs(expr);
+                let limbs = i128_limbs::I128LimbsExpr::unpack_bigint(
+                    i64_pair::BigIntExpr::from_bigint(expr),
+                );
                 self.bind_limbs(v, limbs.clone());
                 return Ok(limbs);
             }
             return Err(self.decline_missing_i128_limbs(v));
         }
         match self.env.name_of(v) {
-            Some(name) => {
-                let [l0, l1, l2, l3] = i128_limbs::limb_names(name);
-                Ok([jsast::id(l0), jsast::id(l1), jsast::id(l2), jsast::id(l3)])
-            }
+            Some(name) => Ok(i128_limbs::I128LimbsExpr::from_names(
+                i128_limbs::limb_names(name),
+            )),
             None => Err(self.decline_missing_i128_limbs(v)),
         }
     }
 
     /// Returns the normalized signed-`Int32` `[l0, l1, l2, l3]` limbs for any 128-bit SSA value,
     /// materializing and unpacking a non-limb canonical `BigInt` expression into `stmts` if needed.
-    pub fn limbs_of_stmts(&mut self, stmts: &mut Vec<Stmt>, v: ValueId) -> Res<[Expr; 4]> {
+    pub fn limbs_of_stmts(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        v: ValueId,
+    ) -> Res<i128_limbs::I128LimbsExpr> {
         if self.env.is_i128_limbs_value(v) || self.state.i128_limbs(v).is_some() {
             return self.limbs_of(v);
         }
@@ -4816,12 +4831,16 @@ impl<'a> JsCx<'a> {
                 if let Some(raw) =
                     i128_limbs::const_u128_from_tree(self.env.table, tree, self.env.ty_of(v)?)
                 {
-                    return Ok(i128_limbs::literal_limbs(raw));
+                    return Ok(i128_limbs::I128LimbsExpr::literal(raw));
                 }
             }
         }
         let expr = self.expr_of(v)?;
-        Ok(i128_limbs::unpack_bigint_stmts(self, stmts, expr))
+        Ok(i128_limbs::I128LimbsExpr::unpack_bigint_stmts(
+            self,
+            stmts,
+            i64_pair::BigIntExpr::from_bigint(expr),
+        ))
     }
 
     /// The JavaScript expression of an SSA value: the inline expression the plan chose, or the
@@ -4908,8 +4927,8 @@ impl<'a> JsCx<'a> {
         }
         if (flags & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64 {
             let signed = (flags & VF_I64_SIGNED) != 0;
-            let (lo, hi) = self.pair_of(v)?;
-            let packed = i64_pair::pack_bigint(signed, lo, hi);
+            let pair = self.pair_of(v)?;
+            let packed = pair.into_bigint(signed).into_expr();
             if (flags & VF_INLINE) != 0 {
                 self.state.insert_expr(v, packed.clone());
             }
@@ -4918,7 +4937,7 @@ impl<'a> JsCx<'a> {
         if (flags & (VF_I128 | VF_I128_LIMBS)) == (VF_I128 | VF_I128_LIMBS) {
             let signed = (flags & VF_I128_SIGNED) != 0;
             let limbs = self.limbs_of(v)?;
-            let packed = i128_limbs::pack_bigint(signed, limbs);
+            let packed = limbs.into_bigint(signed).into_expr();
             if (flags & VF_INLINE) != 0 {
                 self.state.insert_expr(v, packed.clone());
             }

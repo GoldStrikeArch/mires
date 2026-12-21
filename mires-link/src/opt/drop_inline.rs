@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use mires_object::object::Header;
 
-use crate::analysis::type_escape::InternsKey;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
@@ -45,6 +44,7 @@ use crate::jir::types::{
     FieldDescriptor, FieldKey, RepresentationCandidate, SigAbi, SpecializedEnumRepr,
     TypeDescriptor, TypeKind, TypeTable, VariantDescriptor,
 };
+use crate::ptr_key::InternsKey;
 
 const MAX_WRAPPER_DROPS: usize = 8;
 const MAX_WRAPPER_ROUNDS: usize = 4;
@@ -94,22 +94,37 @@ pub fn run<S>(
     let mut part_interns: BTreeMap<JsName, Arc<Interns>> = BTreeMap::new();
     let modified = run_with_interns(table, &mut part_interns, funcs, Some(live), speed);
     if !part_interns.is_empty() {
-        let mut by_universe: BTreeMap<InternsKey, Arc<Interns>> = BTreeMap::new();
-        for (name, updated) in &part_interns {
-            if let Some(uk) = table
-                .get(name)
-                .and_then(|i| i.jir.interns())
-                .map(InternsKey::of)
-            {
-                by_universe.insert(uk, Arc::clone(updated));
+        let universe_updates: Vec<(usize, Arc<Interns>)> = {
+            let mut by_universe: BTreeMap<InternsKey<'_>, Arc<Interns>> = BTreeMap::new();
+            for (name, updated) in &part_interns {
+                if let Some(uk) = table
+                    .get(name)
+                    .and_then(|i| i.jir.interns())
+                    .map(InternsKey::of)
+                {
+                    by_universe.insert(uk, Arc::clone(updated));
+                }
             }
-        }
-        for item in table.values_mut() {
-            let Some(uk) = item.jir.interns().map(InternsKey::of) else {
-                continue;
-            };
-            if let Some(updated) = by_universe.get(&uk) {
-                item.jir.use_shared_interns(Arc::clone(updated));
+            table
+                .values()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let uk = InternsKey::of(item.jir.interns()?);
+                    by_universe
+                        .get(&uk)
+                        .map(|updated| (idx, Arc::clone(updated)))
+                })
+                .collect()
+        };
+        // All `InternsKey<'_>` values and immutable borrows of `table` have ended here, so
+        // replacing `Arc<Interns>` allocations below cannot cause pointer-key ABA reuse.
+        if !universe_updates.is_empty() {
+            let mut next = universe_updates.into_iter().peekable();
+            for (idx, item) in table.values_mut().enumerate() {
+                if next.peek().is_some_and(|&(target, _)| target == idx) {
+                    let (_, updated) = next.next().expect("peeked universe update exists");
+                    item.jir.use_shared_interns(updated);
+                }
             }
         }
     }
@@ -202,82 +217,86 @@ fn run_one_round<S>(
     };
 
     let mut modified = BTreeSet::new();
-    let mut pending_interns: BTreeMap<InternsKey, Interns> = BTreeMap::new();
-    let mut updated_callers_by_universe: BTreeMap<InternsKey, Vec<JsName>> = BTreeMap::new();
+    let to_update: Vec<(JsName, Arc<Interns>)> = {
+        let mut pending_interns: BTreeMap<InternsKey<'_>, Interns> = BTreeMap::new();
+        let mut updated_callers_by_universe: BTreeMap<InternsKey<'_>, Vec<JsName>> =
+            BTreeMap::new();
 
-    for caller_name in caller_names {
-        let Some(Ok(caller_vfunc)) = funcs.get(&caller_name) else {
-            continue;
-        };
-        let caller_func = caller_vfunc.as_func();
-        let Some(base_interns) = lookup_interns(&caller_name, table, part_interns) else {
-            continue;
-        };
-        let caller_uk = InternsKey::of(base_interns);
-        let caller_interns_ref = pending_interns.get(&caller_uk).unwrap_or(base_interns);
+        for caller_name in caller_names {
+            let Some(Ok(caller_vfunc)) = funcs.get(&caller_name) else {
+                continue;
+            };
+            let caller_func = caller_vfunc.as_func();
+            let Some(base_interns) = lookup_interns(&caller_name, table, part_interns) else {
+                continue;
+            };
+            let caller_uk = InternsKey::of(base_interns);
+            let caller_interns_ref = pending_interns.get(&caller_uk).unwrap_or(base_interns);
 
-        if !caller_references_any_candidate(caller_func, caller_interns_ref, &candidates) {
-            continue;
+            if !caller_references_any_candidate(caller_func, caller_interns_ref, &candidates) {
+                continue;
+            }
+
+            let mut working_interns = Cow::Borrowed(caller_interns_ref);
+            let mut interns_dirty = false;
+            let mut rewritten = caller_func.clone();
+
+            if rewrite_caller(
+                &caller_name,
+                &mut rewritten,
+                &mut working_interns,
+                &mut interns_dirty,
+                table,
+                part_interns,
+                funcs,
+                &candidates,
+            )
+            .is_some()
+            {
+                if let Ok((verified, ())) = caller_vfunc.clone().try_pass(
+                    &working_interns.types,
+                    crate::opt::observed_carriers,
+                    |raw| {
+                        *raw = rewritten;
+                        PassResult::Changed(())
+                    },
+                    |_| (),
+                ) {
+                    if interns_dirty {
+                        if let Cow::Owned(updated) = working_interns {
+                            pending_interns.insert(caller_uk, updated);
+                            updated_callers_by_universe
+                                .entry(caller_uk)
+                                .or_default()
+                                .push(caller_name.clone());
+                        }
+                    }
+                    funcs.insert(caller_name.clone(), Ok(verified));
+                    modified.insert(caller_name);
+                }
+            }
         }
 
-        let mut working_interns = Cow::Borrowed(caller_interns_ref);
-        let mut interns_dirty = false;
-        let mut rewritten = caller_func.clone();
-
-        if rewrite_caller(
-            &caller_name,
-            &mut rewritten,
-            &mut working_interns,
-            &mut interns_dirty,
-            table,
-            part_interns,
-            funcs,
-            &candidates,
-        )
-        .is_some()
-        {
-            if let Ok((verified, ())) = caller_vfunc.clone().try_pass(
-                &working_interns.types,
-                crate::opt::observed_carriers,
-                |raw| {
-                    *raw = rewritten;
-                    PassResult::Changed(())
-                },
-                |_| (),
-            ) {
-                if interns_dirty {
-                    if let Cow::Owned(updated) = working_interns {
-                        pending_interns.insert(caller_uk, updated);
-                        updated_callers_by_universe
-                            .entry(caller_uk)
-                            .or_default()
-                            .push(caller_name.clone());
+        // 3. Collect updated shared `Interns` universes while `table` and `part_interns` remain
+        //    immutably borrowed, dropping all `InternsKey<'_>` values before mutating `part_interns`.
+        let mut to_update: Vec<(JsName, Arc<Interns>)> = Vec::new();
+        if !updated_callers_by_universe.is_empty() {
+            let shared: BTreeMap<InternsKey<'_>, Arc<Interns>> = updated_callers_by_universe
+                .keys()
+                .filter_map(|uk| Some((*uk, Arc::new(pending_interns.remove(uk)?))))
+                .collect();
+            for name in funcs.keys() {
+                if let Some(uk) = lookup_interns(name, table, part_interns).map(InternsKey::of) {
+                    if let Some(arc) = shared.get(&uk) {
+                        to_update.push((name.clone(), Arc::clone(arc)));
                     }
                 }
-                funcs.insert(caller_name.clone(), Ok(verified));
-                modified.insert(caller_name);
             }
         }
-    }
-
-    // 3. Propagate any modified shared `Interns` universes to all items in `part_interns` that
-    //    shared that universe so sibling items stay synchronized.
-    if !updated_callers_by_universe.is_empty() {
-        let shared: BTreeMap<InternsKey, Arc<Interns>> = updated_callers_by_universe
-            .keys()
-            .filter_map(|uk| Some((*uk, Arc::new(pending_interns.remove(uk)?))))
-            .collect();
-        let mut to_update: Vec<(JsName, Arc<Interns>)> = Vec::new();
-        for name in funcs.keys() {
-            if let Some(uk) = lookup_interns(name, table, part_interns).map(InternsKey::of) {
-                if let Some(arc) = shared.get(&uk) {
-                    to_update.push((name.clone(), Arc::clone(arc)));
-                }
-            }
-        }
-        for (name, arc) in to_update {
-            part_interns.insert(name, arc);
-        }
+        to_update
+    };
+    for (name, arc) in to_update {
+        part_interns.insert(name, arc);
     }
 
     modified

@@ -6,6 +6,11 @@ use std::io;
 /// Crate-wide result alias for `cargo-mires`.
 pub type Result<T> = std::result::Result<T, MiresError>;
 
+/// Machine-readable error code emitted in `error[MIRES_NO_TOOLCHAIN]: ...` when no Mires
+/// compiler toolchain checkout or installed bundle is available (consumed by `mires-build`
+/// optional mode so detection does not rely solely on prose phrasing).
+pub const CODE_NO_TOOLCHAIN: &str = "MIRES_NO_TOOLCHAIN";
+
 /// Structured error categories returned across `cargo-mires`.
 #[derive(Debug)]
 pub enum MiresError {
@@ -18,6 +23,8 @@ pub enum MiresError {
     CommandFailed { program: String, detail: String },
     /// Invalid configuration (`[package.metadata.mires]`, wrapper env JSON, target/package lookup).
     Config(String),
+    /// No Mires compiler toolchain checkout or installed bundle was found.
+    NoToolchain(String),
     /// Toolchain discovery, download, verification, packaging, or sysroot setup failure.
     Toolchain(String),
     /// Compilation, linking, artifact publishing, or test execution failure.
@@ -28,11 +35,30 @@ pub enum MiresError {
     Patch(String),
 }
 
+impl MiresError {
+    /// Optional stable machine-readable error code rendered as `error[<CODE>]: ...` on stderr.
+    #[must_use]
+    pub const fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::NoToolchain(_) => Some(CODE_NO_TOOLCHAIN),
+            Self::Cli(_)
+            | Self::Io { .. }
+            | Self::CommandFailed { .. }
+            | Self::Config(_)
+            | Self::Toolchain(_)
+            | Self::Build(_)
+            | Self::Archive(_)
+            | Self::Patch(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for MiresError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cli(msg)
             | Self::Config(msg)
+            | Self::NoToolchain(msg)
             | Self::Toolchain(msg)
             | Self::Build(msg)
             | Self::Archive(msg)
@@ -86,10 +112,13 @@ mod tests {
             MiresError::Config("bad metadata".to_owned()).to_string(),
             "bad metadata"
         );
-        assert_eq!(
-            MiresError::Toolchain("missing bundle".to_owned()).to_string(),
-            "missing bundle"
-        );
+        let no_tc = MiresError::NoToolchain("no Mires toolchain found".to_owned());
+        assert_eq!(no_tc.to_string(), "no Mires toolchain found");
+        assert_eq!(no_tc.code(), Some(CODE_NO_TOOLCHAIN));
+
+        let tc = MiresError::Toolchain("missing bundle".to_owned());
+        assert_eq!(tc.to_string(), "missing bundle");
+        assert_eq!(tc.code(), None);
         assert_eq!(
             MiresError::Build("compile error".to_owned()).to_string(),
             "compile error"

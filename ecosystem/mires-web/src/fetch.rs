@@ -36,6 +36,7 @@ pub struct Response(HostHandle, AffineResponse);
 
 js_bindings! {
     /// An opaque browser `Headers` handle.
+    #[js(ts = "Headers")]
     pub type Headers;
 
     impl Headers {
@@ -107,7 +108,35 @@ js_bindings! {
     fn uint8_array_from_buffer(buffer: JsValue) -> JsUint8Array;
 }
 
-/// HTTP request method accepted by [`RequestInit::method`] and [`RequestInit::method_with_body`].
+const fn is_forbidden_body_method_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let len = end - start;
+    if len == 0 {
+        return true;
+    }
+    if len == 3 {
+        bytes[start].eq_ignore_ascii_case(&b'G')
+            && bytes[start + 1].eq_ignore_ascii_case(&b'E')
+            && bytes[start + 2].eq_ignore_ascii_case(&b'T')
+    } else if len == 4 {
+        bytes[start].eq_ignore_ascii_case(&b'H')
+            && bytes[start + 1].eq_ignore_ascii_case(&b'E')
+            && bytes[start + 2].eq_ignore_ascii_case(&b'A')
+            && bytes[start + 3].eq_ignore_ascii_case(&b'D')
+    } else {
+        false
+    }
+}
+
+/// HTTP request method accepted by [`RequestInit::method`] and [`RequestInit::try_method_with_body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -133,6 +162,171 @@ impl Method {
             Self::Head => "HEAD",
             Self::Options => "OPTIONS",
             Self::Custom(raw) => raw,
+        }
+    }
+
+    /// Returns `true` if the Fetch API permits attaching a request body with this method
+    /// (every non-empty HTTP method other than `GET` and `HEAD`, matched ASCII
+    /// case-insensitively).
+    #[must_use]
+    pub const fn allows_body(self) -> bool {
+        match self {
+            Self::Get | Self::Head => false,
+            Self::Post | Self::Put | Self::Patch | Self::Delete | Self::Options => true,
+            Self::Custom(raw) => !is_forbidden_body_method_str(raw),
+        }
+    }
+}
+
+/// Error returned when attempting to construct a body-capable [`RequestInit<WithBody>`] with an
+/// HTTP method that forbids request bodies (`GET`, `HEAD`, or an empty method token).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidBodyMethod {
+    method: &'static str,
+}
+
+impl InvalidBodyMethod {
+    /// Returns the rejected HTTP method token.
+    #[must_use]
+    pub const fn method(self) -> &'static str {
+        self.method
+    }
+}
+
+impl core::fmt::Display for InvalidBodyMethod {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.method.trim().is_empty() {
+            f.write_str("HTTP request method cannot be empty when attaching a request body")
+        } else {
+            write!(
+                f,
+                "HTTP method `{}` cannot carry a request body",
+                self.method
+            )
+        }
+    }
+}
+
+impl core::error::Error for InvalidBodyMethod {}
+
+impl From<InvalidBodyMethod> for JsError {
+    fn from(err: InvalidBodyMethod) -> Self {
+        JsError::new(err.to_string())
+    }
+}
+
+/// A validated custom HTTP method token guaranteed to be non-empty and neither `GET` nor `HEAD`
+/// (ASCII case-insensitively).
+///
+/// Construct via [`CustomBodyMethod::new`] or [`BodyMethod::try_custom`]. Because the inner token
+/// is private, invalid tokens such as `"GET"` or `"head"` cannot be forged:
+///
+/// ```compile_fail
+/// use mires_web::CustomBodyMethod;
+///
+/// let _forged = CustomBodyMethod("GET");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomBodyMethod(&'static str);
+
+impl CustomBodyMethod {
+    /// Validates `method` as a custom HTTP method permitted to carry a request body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidBodyMethod`] if `method` is empty/whitespace or matches `GET` or `HEAD`
+    /// ASCII case-insensitively.
+    pub const fn new(method: &'static str) -> Result<Self, InvalidBodyMethod> {
+        if is_forbidden_body_method_str(method) {
+            Err(InvalidBodyMethod { method })
+        } else {
+            Ok(Self(method))
+        }
+    }
+
+    /// Returns the validated HTTP method token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// HTTP request method permitted to carry a request body by [`RequestInit::method_with_body`].
+///
+/// Unlike [`Method`], `BodyMethod` has no `Get` or `Head` variants, and custom tokens must be
+/// validated through [`CustomBodyMethod::new`] or [`BodyMethod::try_custom`], closing the Fetch
+/// invariant that `GET`/`HEAD` requests cannot attach a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyMethod {
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    Custom(CustomBodyMethod),
+}
+
+impl BodyMethod {
+    /// Validates `method` as a custom HTTP method permitted to carry a request body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidBodyMethod`] if `method` is empty/whitespace or matches `GET` or `HEAD`
+    /// ASCII case-insensitively.
+    pub const fn try_custom(method: &'static str) -> Result<Self, InvalidBodyMethod> {
+        match CustomBodyMethod::new(method) {
+            Ok(validated) => Ok(Self::Custom(validated)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the HTTP method token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Options => "OPTIONS",
+            Self::Custom(raw) => raw.as_str(),
+        }
+    }
+
+    /// Converts this body-capable method into a general [`Method`].
+    #[must_use]
+    pub const fn into_method(self) -> Method {
+        match self {
+            Self::Post => Method::Post,
+            Self::Put => Method::Put,
+            Self::Patch => Method::Patch,
+            Self::Delete => Method::Delete,
+            Self::Options => Method::Options,
+            Self::Custom(raw) => Method::Custom(raw.as_str()),
+        }
+    }
+}
+
+impl From<BodyMethod> for Method {
+    fn from(method: BodyMethod) -> Self {
+        method.into_method()
+    }
+}
+
+impl TryFrom<Method> for BodyMethod {
+    type Error = InvalidBodyMethod;
+
+    fn try_from(method: Method) -> Result<Self, Self::Error> {
+        match method {
+            Method::Get | Method::Head => Err(InvalidBodyMethod {
+                method: method.as_str(),
+            }),
+            Method::Post => Ok(Self::Post),
+            Method::Put => Ok(Self::Put),
+            Method::Patch => Ok(Self::Patch),
+            Method::Delete => Ok(Self::Delete),
+            Method::Options => Ok(Self::Options),
+            Method::Custom(raw) => Self::try_custom(raw),
         }
     }
 }
@@ -328,21 +522,33 @@ impl RequestInit<NoBody> {
 
     /// Sets the HTTP request method for a bodyless request.
     ///
-    /// To attach a request body, call [`method_with_body`](Self::method_with_body) or start with
+    /// To attach a request body, call [`method_with_body`](Self::method_with_body),
+    /// [`try_method_with_body`](Self::try_method_with_body), or start with
     /// [`RequestInit::post`], [`RequestInit::put`], [`RequestInit::patch`],
-    /// [`RequestInit::delete`], [`RequestInit::options`], or [`RequestInit::custom`].
+    /// [`RequestInit::delete`], [`RequestInit::options`], [`RequestInit::custom`], or
+    /// [`RequestInit::try_custom`].
     #[must_use]
     pub fn method(mut self, method: Method) -> Self {
         self.method = Some(method);
         self
     }
 
-    /// Transitions this builder into [`WithBody`] using `method`, preserving all headers, signal,
-    /// credentials, mode, and cache settings already configured.
+    /// Transitions this builder into [`WithBody`] using a body-capable [`BodyMethod`], preserving
+    /// all headers, signal, credentials, mode, and cache settings already configured.
+    ///
+    /// Passing a general [`Method`] (such as `Method::Get` or `Method::Head`) is rejected at
+    /// compile time; use [`try_method_with_body`](Self::try_method_with_body) when converting a
+    /// dynamic [`Method`]:
+    ///
+    /// ```compile_fail
+    /// use mires_web::{Method, RequestInit};
+    ///
+    /// let _bad = RequestInit::get().method_with_body(Method::Get).body_str("invalid");
+    /// ```
     #[must_use]
-    pub fn method_with_body(self, method: Method) -> RequestInit<WithBody> {
+    pub fn method_with_body(self, method: BodyMethod) -> RequestInit<WithBody> {
         RequestInit {
-            method: Some(method),
+            method: Some(method.into_method()),
             headers: self.headers,
             body: None,
             credentials: self.credentials,
@@ -351,6 +557,21 @@ impl RequestInit<NoBody> {
             signal: self.signal,
             _body_state: PhantomData,
         }
+    }
+
+    /// Checked transition into [`WithBody`] from a dynamic [`Method`], preserving all headers,
+    /// signal, credentials, mode, and cache settings already configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidBodyMethod`] if `method` is `GET`, `HEAD` (including case-insensitive
+    /// `Method::Custom("get")` / `Method::Custom("head")`), or an empty custom method.
+    pub fn try_method_with_body(
+        self,
+        method: Method,
+    ) -> Result<RequestInit<WithBody>, InvalidBodyMethod> {
+        let body_method = BodyMethod::try_from(method)?;
+        Ok(self.method_with_body(body_method))
     }
 }
 
@@ -385,10 +606,30 @@ impl RequestInit<WithBody> {
         Self::with_method(Some(Method::Options))
     }
 
-    /// Creates a custom-method request builder that accepts a request body.
+    /// Creates a custom-method request builder that accepts a request body from a validated
+    /// [`CustomBodyMethod`].
+    ///
+    /// Raw string tokens cannot bypass `GET`/`HEAD` validation:
+    ///
+    /// ```compile_fail
+    /// use mires_web::RequestInit;
+    ///
+    /// let _bad = RequestInit::custom("GET").body_str("invalid");
+    /// ```
     #[must_use]
-    pub fn custom(method: &'static str) -> Self {
-        Self::with_method(Some(Method::Custom(method)))
+    pub fn custom(method: CustomBodyMethod) -> Self {
+        Self::with_method(Some(Method::Custom(method.as_str())))
+    }
+
+    /// Creates a custom-method request builder that accepts a request body after validating that
+    /// `method` is neither empty nor `GET`/`HEAD` (ASCII case-insensitively).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidBodyMethod`] if `method` is empty/whitespace or matches `GET` or `HEAD`
+    /// ASCII case-insensitively.
+    pub fn try_custom(method: &'static str) -> Result<Self, InvalidBodyMethod> {
+        Ok(Self::custom(CustomBodyMethod::new(method)?))
     }
 
     /// Sets a UTF-8 string request body.
@@ -878,4 +1119,90 @@ fn http_status_error(status: u16, body: &str) -> JsError {
         out.push_str(body);
     }
     JsError::new(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_method_rejects_get_head_and_empty_case_insensitively() {
+        for forbidden in [
+            Method::Get,
+            Method::Head,
+            Method::Custom("GET"),
+            Method::Custom("get"),
+            Method::Custom("GeT"),
+            Method::Custom(" get "),
+            Method::Custom("HEAD"),
+            Method::Custom("head"),
+            Method::Custom("HeAd"),
+            Method::Custom(" HEAD\t"),
+            Method::Custom(""),
+            Method::Custom("   "),
+        ] {
+            assert!(
+                !forbidden.allows_body(),
+                "method `{}` must not allow body",
+                forbidden.as_str()
+            );
+            assert!(
+                BodyMethod::try_from(forbidden).is_err(),
+                "TryFrom<Method> must reject `{}`",
+                forbidden.as_str()
+            );
+            assert!(
+                RequestInit::get().try_method_with_body(forbidden).is_err(),
+                "try_method_with_body must reject `{}`",
+                forbidden.as_str()
+            );
+        }
+
+        for forbidden_raw in ["GET", "get", "Get", "HEAD", "head", "Head", "", "  "] {
+            let err = CustomBodyMethod::new(forbidden_raw).unwrap_err();
+            assert_eq!(err.method(), forbidden_raw);
+            assert!(BodyMethod::try_custom(forbidden_raw).is_err());
+            assert!(RequestInit::try_custom(forbidden_raw).is_err());
+        }
+    }
+
+    #[test]
+    fn body_method_accepts_valid_methods_and_preserves_builder_state() {
+        for allowed in [
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Options,
+            Method::Custom("PURGE"),
+            Method::Custom("PROPFIND"),
+            Method::Custom("GETTER"),
+            Method::Custom("HEADER"),
+        ] {
+            assert!(allowed.allows_body());
+            let bm = BodyMethod::try_from(allowed).expect("valid body method");
+            assert_eq!(Method::from(bm), allowed);
+            assert_eq!(bm.as_str(), allowed.as_str());
+        }
+
+        let init = RequestInit::get()
+            .header("x-req", "1")
+            .try_method_with_body(Method::Custom("REPORT"))
+            .expect("REPORT may carry a body")
+            .body_str("query");
+        assert_eq!(init.method, Some(Method::Custom("REPORT")));
+        assert_eq!(
+            init.headers_list(),
+            &[(String::from("x-req"), String::from("1"))]
+        );
+
+        let custom = RequestInit::try_custom("SEARCH")
+            .expect("SEARCH may carry a body")
+            .body_str("term");
+        assert_eq!(custom.method, Some(Method::Custom("SEARCH")));
+
+        let custom_method = CustomBodyMethod::new("PROPFIND").unwrap();
+        let via_custom = RequestInit::custom(custom_method).body_str("<xml/>");
+        assert_eq!(via_custom.method, Some(Method::Custom("PROPFIND")));
+    }
 }

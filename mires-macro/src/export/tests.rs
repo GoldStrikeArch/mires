@@ -2049,3 +2049,256 @@ fn async_fn_promotes_borrowed_slices_and_refs_and_supports_unchecked() {
         "{impl_unchecked}"
     );
 }
+
+#[test]
+fn js_export_propagates_cfg_to_wrappers_schemas_asserts_and_class_methods() {
+    for item in [
+        r#"#[cfg(feature = "a")] pub fn f() -> u32 { 1 }"#,
+        r#"#[cfg(feature = "a")] pub async fn af() -> u32 { 1 }"#,
+        r#"#[cfg(feature = "a")] pub struct S { #[js(default)] pub x: u32 }"#,
+        r#"#[cfg(feature = "a")] #[js(tag = "kind")] pub enum E { A { #[js(default)] x: u32 } }"#,
+        r#"#[cfg(feature = "a")] impl S { pub fn new() -> Self { S { x: 0 } } }"#,
+    ] {
+        let expanded = expand_str("", item).unwrap();
+        let file = syn::parse_file(&expanded).expect("valid Rust");
+        assert!(file.items.len() >= 2, "{expanded}");
+        for emitted in &file.items[1..] {
+            let rendered = quote::quote!(#emitted).to_string();
+            assert!(
+                rendered.starts_with(r#"# [cfg (feature = "a")]"#),
+                "sibling item missing cfg gate: {rendered}"
+            );
+        }
+    }
+
+    let method_cfg = expand_str(
+        "",
+        r#"
+        impl S {
+            #[cfg(feature = "b")]
+            pub fn only_b(&self) -> u32 { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    syn::parse_file(&method_cfg).expect("method cfg parses as valid Rust");
+    assert!(
+        method_cfg.contains(r#"# [cfg (feature = "b")] const _ : () ="#),
+        "{method_cfg}"
+    );
+}
+
+#[test]
+fn impl_export_allows_mutually_exclusive_cfg_methods_and_disambiguates_cfg_ctors() {
+    let expanded = expand_str(
+        "",
+        r#"
+        impl Counter {
+            pub fn new(v: u32) -> Self { Self(v) }
+
+            #[cfg(feature = "v2")]
+            pub fn value(&self) -> u32 { self.0 * 2 }
+
+            #[cfg(not(feature = "v2"))]
+            pub fn value(&self) -> u32 { self.0 }
+        }
+        "#,
+    )
+    .expect("mutually-exclusive cfg methods must be accepted");
+    syn::parse_file(&expanded).expect("valid Rust");
+    assert!(
+        expanded.contains(r#"# [cfg (feature = "v2")] const _ : () ="#),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains(r#"# [cfg (not (feature = "v2"))] const _ : () ="#),
+        "{expanded}"
+    );
+    // Unconditional `new` still owns the canonical unsuffixed `__drop`.
+    assert!(
+        expanded.contains(r#"unsafe (export_name = "__mires_cls$Counter$__drop")"#),
+        "{expanded}"
+    );
+
+    // True duplicates (same cfg or unconditional + gated) must still be rejected.
+    let same_cfg_err = expand_str(
+        "",
+        r#"
+        impl Counter {
+            #[cfg(all(feature = "a", feature = "b"))]
+            pub fn value(&self) -> u32 { 1 }
+
+            #[core::cfg(feature = "b")]
+            #[cfg(feature = "a")]
+            pub fn value(&self) -> u32 { 2 }
+        }
+        "#,
+    )
+    .unwrap_err();
+    assert!(
+        same_cfg_err.contains("duplicate exported JS method `value`"),
+        "{same_cfg_err}"
+    );
+
+    let uncond_err = expand_str(
+        "",
+        r#"
+        impl Counter {
+            pub fn value(&self) -> u32 { 1 }
+
+            #[cfg(feature = "v2")]
+            pub fn value(&self) -> u32 { 2 }
+        }
+        "#,
+    )
+    .unwrap_err();
+    assert!(
+        uncond_err.contains("duplicate exported JS method `value`"),
+        "{uncond_err}"
+    );
+
+    // Two impl blocks with mutually-exclusive `#[cfg]` constructors must emit distinct suffixed
+    // drop symbols rather than colliding on canonical `__drop`.
+    let ctor_a = expand_str(
+        "",
+        r#"
+        impl DualCtor {
+            #[cfg(feature = "v2")]
+            pub fn new() -> Self { Self }
+        }
+        "#,
+    )
+    .unwrap();
+    let ctor_b = expand_str(
+        "",
+        r#"
+        impl DualCtor {
+            #[cfg(not(feature = "v2"))]
+            pub fn new() -> Self { Self }
+        }
+        "#,
+    )
+    .unwrap();
+    let canonical_drop = r#"unsafe (export_name = "__mires_cls$DualCtor$__drop")"#;
+    assert!(!ctor_a.contains(canonical_drop), "{ctor_a}");
+    assert!(!ctor_b.contains(canonical_drop), "{ctor_b}");
+    let prefix = r#"unsafe (export_name = "__mires_cls$DualCtor$__drop$"#;
+    let sym_a = ctor_a
+        .split(prefix)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let sym_b = ctor_b
+        .split(prefix)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_ne!(
+        sym_a, sym_b,
+        "mutually-exclusive cfg ctor drop symbols must differ"
+    );
+}
+
+#[test]
+fn export_struct_and_enum_propagate_field_and_variant_level_cfg() {
+    let st = expand_str(
+        r#"rename_all = "camelCase""#,
+        r#"
+        pub struct CfgDefaultStruct {
+            pub x: u32,
+            #[cfg(feature = "extra")]
+            #[js(default)]
+            pub missing: MissingType,
+        }
+        "#,
+    )
+    .unwrap();
+    let _file = syn::parse_file(&st).expect("struct expansion parses as valid Rust");
+    assert!(
+        st.contains(r#"# [cfg (feature = "extra")] _mires_assert_default :: < MissingType > ()"#),
+        "Default assertion must be gated by field cfg: {st}"
+    );
+    assert!(
+        st.contains("__MIRES_ITEMS"),
+        "schema const must filter cfg-gated fields at compile time: {st}"
+    );
+
+    let en = expand_str(
+        r#"tag = "kind""#,
+        r#"
+        pub enum CfgDefaultEnum {
+            #[cfg(feature = "v_extra")]
+            Extra {
+                #[cfg(feature = "f_extra")]
+                #[js(default)]
+                missing: MissingType,
+            },
+            Keep(u32),
+        }
+        "#,
+    )
+    .unwrap();
+    let _file = syn::parse_file(&en).expect("enum expansion parses as valid Rust");
+    assert!(
+        en.contains(
+            r#"# [cfg (feature = "v_extra")] # [cfg (feature = "f_extra")] _mires_assert_default :: < MissingType > ()"#
+        ),
+        "enum Default assertion must combine variant and field cfgs: {en}"
+    );
+}
+
+#[test]
+fn impl_rename_all_none_and_optional_new_classify_cleanly() {
+    let opt_out = expand_str(
+        r#"rename_all = "none""#,
+        r#"
+        impl Counter {
+            pub fn new() -> Self { Self }
+            pub fn get_count(&self) -> i32 { 0 }
+            #[js_export(getter)]
+            pub fn max_value(&self) -> i32 { 10 }
+            #[js_export(setter)]
+            pub fn set_max_value(&mut self, _v: i32) {}
+            pub fn from_seed() -> Self { Self }
+            pub fn api_version() -> u32 { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    for sym in [
+        "__mires_cls$Counter$__drop",
+        "__mires_cls$Counter$new",
+        "__mires_cls$Counter$get_count",
+        "__mires_cls$Counter$__get$max_value",
+        "__mires_cls$Counter$__set$max_value",
+        "__mires_cls$Counter$__static_ctor$from_seed",
+        "__mires_cls$Counter$__static$api_version",
+    ] {
+        let needle = format!(r#"unsafe (export_name = "{sym}")"#);
+        assert!(opt_out.contains(&needle), "missing {needle}:\n{opt_out}");
+    }
+
+    // `pub fn new() -> Option<Self>` cannot be a primary JS constructor, so it classifies as
+    // `StaticOptCtor("new")` and uses a disambiguated drop symbol.
+    let opt_new = expand_str(
+        "",
+        "impl Maybe { pub fn new(ok: bool) -> Option<Self> { ok.then_some(Self) } }",
+    )
+    .unwrap();
+    assert!(
+        opt_new.contains(r#"unsafe (export_name = "__mires_cls$Maybe$__static_opt_ctor$new")"#),
+        "{opt_new}"
+    );
+    assert!(
+        !opt_new.contains(r#"unsafe (export_name = "__mires_cls$Maybe$__drop")"#),
+        "{opt_new}"
+    );
+    assert!(
+        opt_new.contains(r#"unsafe (export_name = "__mires_cls$Maybe$__drop$"#),
+        "{opt_new}"
+    );
+}

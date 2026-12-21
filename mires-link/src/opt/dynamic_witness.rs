@@ -29,16 +29,6 @@ use crate::jir::types::{
 };
 use crate::jir::OriginId;
 
-fn parse_env_flag(value: &std::ffi::OsStr) -> bool {
-    let s = value.to_string_lossy();
-    let trimmed = s.trim();
-    !(trimmed.is_empty()
-        || trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("no"))
-}
-
 #[cfg(test)]
 std::thread_local! {
     static TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -84,9 +74,7 @@ pub fn enabled() -> bool {
         return override_val;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("MIRES_DYNAMIC_WITNESS").is_some_and(|v| parse_env_flag(&v))
-    })
+    *ENABLED.get_or_init(|| crate::env::knob_enabled(crate::env::EnvKnob::DynamicWitness))
 }
 
 /// Which optimizer/planner/lowering pass emitted a dynamic shadow witness check.

@@ -33,6 +33,7 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{Func, OpKind};
 use crate::opts::Opts;
+use crate::ptr_key::{InternsKey as BrandedInternsKey, TypeTableKey as BrandedTypeTableKey};
 
 /// Identity key for a borrowed [`TypeTable`] allocation during a single immutable pass.
 ///
@@ -45,7 +46,7 @@ impl TypeTableKey {
     /// Returns the identity key for `table`.
     #[inline]
     pub(crate) fn of(table: &TypeTable) -> Self {
-        Self(std::ptr::from_ref(table) as usize)
+        Self(BrandedTypeTableKey::new(table).as_usize())
     }
 }
 
@@ -60,7 +61,7 @@ impl InternsKey {
     /// Returns the identity key for `interns`.
     #[inline]
     pub(crate) fn of(interns: &Interns) -> Self {
-        Self(std::ptr::from_ref(interns) as usize)
+        Self(BrandedInternsKey::new(interns).as_usize())
     }
 
     /// Raw address value for bridging tables not yet migrated to [`InternsKey`].
@@ -684,9 +685,9 @@ pub(crate) fn build_global_type_map_from_interns<'a>(
     interns: impl IntoIterator<Item = &'a Interns>,
 ) -> BTreeMap<TypeId, TypeDescriptor> {
     let mut out = BTreeMap::new();
-    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    let mut seen_interns: BTreeSet<BrandedInternsKey<'a>> = BTreeSet::new();
     for interns in interns {
-        if !seen_interns.insert(InternsKey::of(interns)) {
+        if !seen_interns.insert(BrandedInternsKey::new(interns)) {
             continue;
         }
         for desc in interns.types.iter() {

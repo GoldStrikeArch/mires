@@ -269,8 +269,7 @@ pub(crate) trait BaselineLowerer {
 }
 
 fn cache_disabled_by_env() -> bool {
-    std::env::var_os("MIRES_CACHE_DISABLE")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    crate::env::read_bool_knob(crate::env::EnvKnob::CacheDisable) == Some(true)
 }
 
 /// Reads the configured cache directory from `MIRES_CACHE_DIR` unless `MIRES_CACHE_DISABLE=1` is
@@ -279,7 +278,7 @@ pub(crate) fn env_cache_dir() -> Option<PathBuf> {
     if cache_disabled_by_env() {
         return None;
     }
-    std::env::var_os("MIRES_CACHE_DIR")
+    crate::env::read_knob_os(crate::env::EnvKnob::CacheDir)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
@@ -288,13 +287,10 @@ fn disk_cache_bypassed(opts: &Opts) -> bool {
     if opts.needs_lane_telemetry() {
         return true;
     }
-    std::env::var_os("MIRES_JIR_ABI_FAULT").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("MIRES_OPT_DEBUG_FUNC").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|v| v == "1")
-        || std::env::var_os("MIRES_SUMMARY_REPORT").is_some_and(|v| v == "1")
-        || std::env::var_os("MIRES_REACT_REPORT").is_some_and(|v| !v.is_empty() && v != "0")
+    crate::env::disk_cache_bypassed_by_env()
         || crate::opt::witness::strict_zero_failures()
         || crate::opt::witness::env_witness_fault().is_some()
+        || crate::opt::dynamic_witness::enabled()
 }
 
 fn configured_cache_dir(opts: &Opts) -> Option<PathBuf> {
@@ -611,12 +607,17 @@ fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
     }
 }
 
-/// Deterministic digest of every [`Opts`] and [`PassConfig`] setting that can
-/// affect partitioned lowering, optimization, AST rewriting, local shortening, source maps, or JS
-/// printing.
+/// Deterministic digest of every [`Opts`], [`PassConfig`], and [`crate::env::LinkEnv`] codegen
+/// knob setting that can affect partitioned lowering, optimization, AST rewriting, local
+/// shortening, source maps, or JS printing.
 pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
+    opts_hash_with_env(opts, &crate::env::LinkEnv::capture())
+}
+
+/// Deterministic [`opts_hash`] parameterized by an explicit [`crate::env::LinkEnv`] snapshot.
+pub(crate) fn opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v7\0");
+    hasher.write(b"mires.partition.opts.v8\0");
     let link_tuple = (
         opts.comments,
         opts.source_map,
@@ -633,6 +634,7 @@ pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
         .expect("postcard serialization of lowering opts is infallible");
     hash_bytes(&mut hasher, &link_bytes);
     PassConfig::from_opts(opts).hash_env_into(&mut hasher);
+    env.hash_codegen_into(&mut hasher);
     hasher.finish()
 }
 
@@ -1860,8 +1862,7 @@ fn scan_stage1_thin_summaries(
     core_and_alloc_ids: BTreeSet<u64>,
     log_debug: bool,
 ) -> Stage1ThinScan {
-    let str_prov_debug = log_debug
-        && std::env::var_os("MIRES_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+    let str_prov_debug = log_debug && crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug);
     let mut str_prov_debug_shown = 0usize;
     let mut all_valid_thin = true;
     let mut all_have_abi = true;
@@ -2707,6 +2708,24 @@ impl<'a> Stage1Planned<'a> {
     }
 }
 
+fn accept_cached_partition(
+    cached: CachedPartition,
+    offered_items: &[JsName],
+) -> Option<CachedPartition> {
+    if cached.declined_any
+        || cached.witnesses_failed > 0
+        || cached.items.len() != offered_items.len()
+    {
+        return None;
+    }
+    let names_match = cached
+        .items
+        .iter()
+        .zip(offered_items)
+        .all(|(c, expected)| &c.name == expected);
+    names_match.then_some(cached)
+}
+
 fn lookup_cached_partitions(
     cache: &PartitionCache,
     partitions: &[PartitionRecord],
@@ -2717,15 +2736,7 @@ fn lookup_cached_partitions(
                 return None;
             }
             let cached = cache.read_partition(record.slice.full_key)?;
-            if cached.declined_any || cached.items.len() != record.offered_items.len() {
-                return None;
-            }
-            let names_match = cached
-                .items
-                .iter()
-                .zip(&record.offered_items)
-                .all(|(c, expected)| &c.name == expected);
-            names_match.then_some(cached)
+            accept_cached_partition(cached, &record.offered_items)
         })
     })
 }
@@ -3500,6 +3511,27 @@ mod tests {
         assert_ne!(key_v1, key_es2018);
         assert_ne!(key_v1, key_es2020);
         assert_ne!(key_es2018, key_es2020);
+
+        // 2b. Every `EnvKnob::in_cache_key()` codegen switch invalidates `opts_hash_with_env`,
+        // while cache-policy / diagnostic switches leave it unchanged.
+        let base_env_hash = opts_hash_with_env(&opts_es2020, &crate::env::LinkEnv::default());
+        for &knob in crate::env::EnvKnob::ALL {
+            let mut map = BTreeMap::new();
+            map.insert(knob, "1".to_owned());
+            let env = crate::env::LinkEnv::from_map(map);
+            let h = opts_hash_with_env(&opts_es2020, &env);
+            if knob.in_cache_key() {
+                assert_ne!(
+                    h, base_env_hash,
+                    "cache-keyed knob {knob} must invalidate partition opts_hash"
+                );
+            } else {
+                assert_eq!(
+                    h, base_env_hash,
+                    "non-cache-keyed knob {knob} must not invalidate partition opts_hash"
+                );
+            }
+        }
 
         // 3. `fat_str` / `track_panic_unwind` / `ecma_target` change invalidates `full_key`.
         let plan_prim = GlobalPlan::Baseline(BaselinePlan {
@@ -4791,6 +4823,63 @@ mod tests {
             key_with_dep(static_v1),
             key_with_dep(static_v2),
             "static external dep must fail closed on semantic hash edits"
+        );
+    }
+
+    #[test]
+    fn accept_cached_partition_rejects_witness_failures_declines_and_mismatches() {
+        let item_a = JsName::new("app$m$f1".to_owned());
+        let item_b = JsName::new("app$m$f2".to_owned());
+        let make_cached =
+            |witnesses_failed: u32, declined_any: bool, name: JsName| CachedPartition {
+                schema: cache::PARTITION_CACHE_SCHEMA,
+                key: Hash128::of(b"part-key"),
+                items: vec![CachedItem {
+                    name,
+                    js: "function f(){}".to_owned(),
+                    refs: Vec::new(),
+                    map: ItemMap::default(),
+                    dts: None,
+                    zombies: Vec::new(),
+                    bigints: Vec::new(),
+                    refs_changed: false,
+                    needs_box_sym_non_enum: false,
+                }],
+                uses_js_panic_error: false,
+                has_non_std_str_prov_sink: false,
+                direct_str_prov_demand: false,
+                hoisted_consts: Vec::new(),
+                declined_any,
+                witnesses_recorded: 1,
+                witnesses_failed,
+                spills_used: 0,
+                uses_sentinel_err: false,
+            };
+
+        let expected = vec![item_a.clone()];
+        assert!(
+            accept_cached_partition(make_cached(0, false, item_a.clone()), &expected).is_some(),
+            "clean cached partition with matching offered items must be accepted"
+        );
+        assert!(
+            accept_cached_partition(make_cached(1, false, item_a.clone()), &expected).is_none(),
+            "cached partition with witnesses_failed > 0 must be rejected"
+        );
+        assert!(
+            accept_cached_partition(make_cached(0, true, item_a.clone()), &expected).is_none(),
+            "cached partition with declined_any must be rejected"
+        );
+        assert!(
+            accept_cached_partition(make_cached(0, false, item_b.clone()), &expected).is_none(),
+            "cached partition with mismatched item names must be rejected"
+        );
+        assert!(
+            accept_cached_partition(
+                make_cached(0, false, item_a),
+                &[item_b, JsName::new("x".to_owned())]
+            )
+            .is_none(),
+            "cached partition with mismatched item count must be rejected"
         );
     }
 }

@@ -56,7 +56,7 @@ fn pea_preserves_fixture_semantics() {
 fn run_corpus() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
     let mut counts = Counts::default();
-    let core = std::env::var("MIRES_SSA_FIXTURES").is_ok_and(|value| value == "core");
+    let core = crate::env::read_test_var("MIRES_SSA_FIXTURES").is_some_and(|value| value == "core");
     let mut paths = Vec::new();
     walk(&root, &mut paths, core);
     let mut seen: BTreeMap<u128, ()> = BTreeMap::new();
@@ -899,7 +899,7 @@ mod cell_demotion_tests {
                 &mut witnesses,
             );
             func.verify(table).expect("post dce verify");
-            crate::opt::witness::check_all(&witnesses, &func, table).expect("witnesses check");
+            crate::opt::witness::check_closed(&witnesses, table).expect("witnesses check");
             let _ = super::super::unbox_cells(&mut func, table);
             func.verify(table).expect("post unbox verify");
             assert!(

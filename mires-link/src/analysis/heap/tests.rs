@@ -6389,6 +6389,317 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
 }
 
 #[test]
+fn has_int_to_ptr_flags_int_ptr_to_ptr_casts_while_excluding_u8_alloc_and_unit_erasure() {
+    use mires_jir_ssa::repr::FuncBuilder;
+    use mires_object::jir::types::{SigAbi, SigDescriptor};
+
+    let mut interns = Interns::new();
+    let unit_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let usize_ty = TypeId(3);
+    let i32_ty = TypeId(4);
+    let fn_sig = interns.intern_sig(SigDescriptor {
+        inputs: vec![],
+        output: i32_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: true,
+    });
+    let fn_ptr_ty = TypeId(5);
+    let raw_i32_ty = TypeId(6);
+    let raw_u8_ty = TypeId(7);
+    let raw_unit_ty = TypeId(8);
+    let raw_usize_ty = TypeId(9);
+    let raw_fn_ptr_ty = TypeId(10);
+    let raw_raw_i32_ty = TypeId(11);
+    let slice_usize_ty = TypeId(12);
+    let slice_fn_ptr_ty = TypeId(13);
+    let raw_slice_usize_ty = TypeId(14);
+    let raw_slice_fn_ptr_ty = TypeId(15);
+
+    let mk_int = |id: TypeId, width: IntWidth, signed: bool| {
+        let size = match width {
+            IntWidth::W8 => 1,
+            IntWidth::W16 => 2,
+            IntWidth::W32 => 4,
+            IntWidth::W64 => 8,
+            IntWidth::W128 => 16,
+        };
+        make_desc(id.0, TypeKind::Integer { signed, width }, size, false)
+    };
+    let mk_raw_ptr = |id: TypeId, pointee: TypeId, mutable: bool| {
+        let mut d = make_desc(id.0, TypeKind::RawPointer { pointee, mutable }, 4, false);
+        d.js.pointer_form = Some(PointerForm::Slot);
+        d
+    };
+    let mk_unsized = |id: TypeId, kind: TypeKind| {
+        let mut d = make_desc(id.0, kind, 0, true);
+        d.layout = LayoutFacts::unknown(false);
+        d
+    };
+
+    interns.intern_type(make_desc(unit_ty.0, TypeKind::Tuple(vec![]), 0, false));
+    interns.intern_type(mk_int(u8_ty, IntWidth::W8, false));
+    interns.intern_type(mk_int(usize_ty, IntWidth::W32, false));
+    interns.intern_type(mk_int(i32_ty, IntWidth::W32, true));
+    interns.intern_type(make_desc(
+        fn_ptr_ty.0,
+        TypeKind::FnPtr { sig: fn_sig },
+        4,
+        false,
+    ));
+    interns.intern_type(mk_raw_ptr(raw_i32_ty, i32_ty, false));
+    interns.intern_type(mk_raw_ptr(raw_u8_ty, u8_ty, true));
+    interns.intern_type(mk_raw_ptr(raw_unit_ty, unit_ty, false));
+    interns.intern_type(mk_raw_ptr(raw_usize_ty, usize_ty, false));
+    interns.intern_type(mk_raw_ptr(raw_fn_ptr_ty, fn_ptr_ty, false));
+    interns.intern_type(mk_raw_ptr(raw_raw_i32_ty, raw_i32_ty, false));
+    interns.intern_type(mk_unsized(slice_usize_ty, TypeKind::Slice(usize_ty)));
+    interns.intern_type(mk_unsized(slice_fn_ptr_ty, TypeKind::Slice(fn_ptr_ty)));
+    let mut d_rs_u = mk_raw_ptr(raw_slice_usize_ty, slice_usize_ty, false);
+    d_rs_u.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.intern_type(d_rs_u);
+    let mut d_rs_f = mk_raw_ptr(raw_slice_fn_ptr_ty, slice_fn_ptr_ty, false);
+    d_rs_f.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.intern_type(d_rs_f);
+
+    let check = |from: TypeId, to: TypeId| -> bool {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 77,
+                },
+                instantiation: 1,
+            },
+            Signature {
+                arguments: vec![from],
+                result: to,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p = b.param(from, OriginId(0));
+        let out = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p,
+                from,
+                to,
+            },
+            to,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        super::scan_func_for_int_to_ptr(&b.finish(), &interns.types, &interns)
+    };
+
+    // Must set `has_int_to_ptr = true`: forging pointers/fn-ptrs from multi-byte integers.
+    assert!(check(raw_usize_ty, raw_fn_ptr_ty));
+    assert!(check(raw_usize_ty, raw_raw_i32_ty));
+    assert!(check(raw_slice_usize_ty, raw_slice_fn_ptr_ty));
+
+    // Must keep `has_int_to_ptr = false`: raw byte allocations, ZST un-erasure, and ptr -> int reads.
+    assert!(!check(raw_u8_ty, raw_raw_i32_ty));
+    assert!(!check(raw_u8_ty, raw_fn_ptr_ty));
+    assert!(!check(raw_unit_ty, raw_raw_i32_ty));
+    assert!(!check(raw_raw_i32_ty, raw_usize_ty));
+    assert!(!check(raw_fn_ptr_ty, raw_usize_ty));
+}
+
+#[test]
+fn has_int_to_ptr_checks_composite_and_union_pointer_offsets_precisely() {
+    use mires_jir_ssa::repr::FuncBuilder;
+    use mires_object::jir::types::{FieldDescriptor, FieldKey, SigAbi, SigDescriptor};
+
+    let mut interns = Interns::new();
+    let i32_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let fn_sig = interns.intern_sig(SigDescriptor {
+        inputs: vec![],
+        output: i32_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: true,
+    });
+    let fn_ptr_ty = TypeId(3);
+    let raw_i32_ty = TypeId(4);
+    let tup_int_ptr = TypeId(5);
+    let tup_fn_ptr = TypeId(6);
+    let tup_ptr_int = TypeId(7);
+    let fn_union_ty = TypeId(8);
+    let raw_tup_int_ptr = TypeId(9);
+    let raw_tup_fn_ptr = TypeId(10);
+    let raw_tup_ptr_int = TypeId(11);
+    let raw_fn_union = TypeId(12);
+    let raw_fn_ptr = TypeId(13);
+    let raw_raw_i32 = TypeId(14);
+    let tup_ptr_fn = TypeId(15);
+    let raw_tup_ptr_fn = TypeId(16);
+
+    let mk_raw = |id: TypeId, pointee: TypeId| {
+        let mut d = make_desc(
+            id.0,
+            TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        d.js.pointer_form = Some(PointerForm::Slot);
+        d
+    };
+    let mk_tup = |id: TypeId, a: TypeId, b: TypeId| {
+        let mut d = make_desc(id.0, TypeKind::Tuple(vec![a, b]), 8, true);
+        d.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: a,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: b,
+                offset: 4,
+            },
+        ];
+        d
+    };
+
+    interns.intern_type(make_desc(
+        i32_ty.0,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.intern_type(make_desc(
+        usize_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.intern_type(make_desc(
+        fn_ptr_ty.0,
+        TypeKind::FnPtr { sig: fn_sig },
+        4,
+        false,
+    ));
+    interns.intern_type(mk_raw(raw_i32_ty, i32_ty));
+    interns.intern_type(mk_tup(tup_int_ptr, usize_ty, raw_i32_ty));
+    interns.intern_type(mk_tup(tup_fn_ptr, fn_ptr_ty, raw_i32_ty));
+    interns.intern_type(mk_tup(tup_ptr_int, raw_i32_ty, usize_ty));
+    let k_addr = interns.intern_str("addr");
+    let k_fn = interns.intern_str("f");
+    let k_union_name = interns.intern_str("FnUnion");
+    interns.intern_type(make_desc(
+        fn_union_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 99,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Union {
+                name: k_union_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(k_addr),
+                        ty: usize_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(k_fn),
+                        ty: fn_ptr_ty,
+                        offset: 0,
+                    },
+                ],
+            },
+        },
+        4,
+        true,
+    ));
+    interns.intern_type(mk_raw(raw_tup_int_ptr, tup_int_ptr));
+    interns.intern_type(mk_raw(raw_tup_fn_ptr, tup_fn_ptr));
+    interns.intern_type(mk_raw(raw_tup_ptr_int, tup_ptr_int));
+    interns.intern_type(mk_raw(raw_fn_union, fn_union_ty));
+    interns.intern_type(mk_raw(raw_fn_ptr, fn_ptr_ty));
+    interns.intern_type(mk_raw(raw_raw_i32, raw_i32_ty));
+    interns.intern_type(mk_tup(tup_ptr_fn, raw_i32_ty, fn_ptr_ty));
+    interns.intern_type(mk_raw(raw_tup_ptr_fn, tup_ptr_fn));
+
+    let check_cast = |kind: CastKind, from: TypeId, to: TypeId| -> bool {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 78,
+                },
+                instantiation: 1,
+            },
+            Signature {
+                arguments: vec![from],
+                result: to,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p = b.param(from, OriginId(0));
+        let out = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind,
+                v: p,
+                from,
+                to,
+            },
+            to,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        super::scan_func_for_int_to_ptr(&b.finish(), &interns.types, &interns)
+    };
+
+    // Composite / union casts placing non-pointer bytes into a pointer slot MUST flag `has_int_to_ptr`.
+    assert!(check_cast(
+        CastKind::PtrToPtr,
+        raw_tup_int_ptr,
+        raw_tup_fn_ptr
+    ));
+    assert!(check_cast(CastKind::PtrToPtr, raw_fn_union, raw_fn_ptr));
+    assert!(check_cast(CastKind::Transmute, tup_int_ptr, tup_fn_ptr));
+
+    // Upcasting a narrower prefix pointer into a larger composite that adds a pointer/fn field
+    // at an offset beyond the source size (`*const *const i32 -> *const (*const i32, fn())`)
+    // MUST flag `has_int_to_ptr`, while adding a non-pointer field stays clean.
+    assert!(check_cast(CastKind::PtrToPtr, raw_raw_i32, raw_tup_ptr_fn));
+    assert!(!check_cast(
+        CastKind::PtrToPtr,
+        raw_raw_i32,
+        raw_tup_ptr_int
+    ));
+
+    // Pointer-preserving prefix / same-offset pointer casts MUST stay clean (preserve Tier-A).
+    assert!(!check_cast(
+        CastKind::PtrToPtr,
+        raw_tup_ptr_int,
+        raw_raw_i32
+    ));
+    assert!(!check_cast(
+        CastKind::PtrToPtr,
+        raw_tup_fn_ptr,
+        raw_tup_ptr_int
+    ));
+    assert!(!check_cast(CastKind::Transmute, tup_fn_ptr, tup_ptr_int));
+}
+
+#[test]
 fn windowed_chunk_slice_params_accepts_pointer_preserving_transmute_and_rejects_bad_transmute() {
     let mut interns = Interns::new();
     let u8_ty = TypeId(1);
@@ -11590,12 +11901,16 @@ fn evicted_fn_preserves_rc_alloc_slice_and_vec_item_tys() {
                 terminator: mires_object::jir::semantic::Terminator::Unreachable,
                 cleanup: false,
             });
+            let parameters = arguments.len() as u16;
             let fn_body = Body::Function(FnBody {
                 item: item_id,
                 signature: Signature {
                     arguments,
                     result,
-                    abi: AbiSignature::default(),
+                    abi: AbiSignature {
+                        parameters,
+                        ..AbiSignature::default()
+                    },
                 },
                 locals,
                 blocks,

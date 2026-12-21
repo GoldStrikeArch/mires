@@ -1415,7 +1415,9 @@ pub(crate) mod check {
     /// there — turns that vacuous pass into a failure.
     pub fn require_fixtures(loaded: usize, what: &str) {
         assert!(
-            loaded > 0 || !std::env::var("MIRES_SSA_FIXTURES_REQUIRED").is_ok_and(|v| v == "1"),
+            loaded > 0
+                || !crate::env::read_test_var("MIRES_SSA_FIXTURES_REQUIRED")
+                    .is_some_and(|v| v == "1"),
             "{what}: MIRES_SSA_FIXTURES_REQUIRED=1 but the corpus loaded no bodies",
         );
     }
@@ -1883,11 +1885,19 @@ pub(crate) mod check {
                 .filter(|(_, local)| local.role == LocalRole::Argument)
                 .position(|(id, _)| id == spread.local);
             if let Some(position) = position {
-                if let Some(Value::Aggregate { fields, .. }) = args_r.get(position).cloned() {
-                    args_r.remove(position);
-                    for (offset, field) in fields.into_iter().enumerate() {
-                        args_r.insert(position + offset, field);
+                match args_r.get(position).cloned() {
+                    Some(Value::Aggregate { fields, .. }) => {
+                        args_r.remove(position);
+                        for (offset, field) in fields.into_iter().enumerate() {
+                            args_r.insert(position + offset, field);
+                        }
                     }
+                    Some(Value::Unit) if spread.arity == 0 => {
+                        // A zero-element spread tuple `()` (e.g. `FnOnce::call_once(self, ())`)
+                        // materializes as `Value::Unit` and unpacks into zero parameters.
+                        args_r.remove(position);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2056,7 +2066,7 @@ mod fixtures {
                         .collect::<Vec<_>>()
                         .join(" ");
                     *counts.declined.entry(key).or_insert(0) += 1;
-                    if std::env::var("MIRES_SSA_VERBOSE").is_ok() {
+                    if crate::env::read_test_var("MIRES_SSA_VERBOSE").is_some() {
                         eprintln!("declined {label} {name}: {detail}");
                         if detail.contains("takes the address") {
                             for block in body.function_blocks() {
@@ -2142,7 +2152,7 @@ mod fixtures {
 
     fn run_fixtures() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
-        let core = std::env::var("MIRES_SSA_FIXTURES").is_ok_and(|v| v == "core");
+        let core = crate::env::read_test_var("MIRES_SSA_FIXTURES").is_some_and(|v| v == "core");
         let mut paths = Vec::new();
         walk(&root, &mut paths, core);
         let mut counts = Counts::default();

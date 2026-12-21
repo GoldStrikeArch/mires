@@ -948,30 +948,31 @@ fn is_box_sym_safe_boundary_ty_at(
 /// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
 /// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
 pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'_>) -> BoxSymMode {
-    select_box_sym_mode_with_prescan(opts, total_units, unit, None)
+    select_box_sym_mode_with_prescan(opts, total_units, unit, super::BoxSymPrescan::NotScanned)
 }
 
 /// ThinLTO-aware counterpart to [`select_box_sym_mode`].
 ///
-/// When `pre_scanned_body_non_enum` is `Some(true)`, fails closed to [`BoxSymMode::NonEnumerable`].
-/// When `Some(false)`, skips per-item JIR body scanning (already aggregated across cache-hit and
-/// cache-miss partitions) while still checking non-shim `Import` items and verifying every
-/// exported, root, or `test_main` entry point's boundary signature via
-/// [`is_box_sym_safe_boundary_ty`] (failing closed if any entry lacks `fn_signature` or `interns`).
+/// When `prescan` is [`super::BoxSymPrescan::NeedsNonEnumerable`], fails closed to
+/// [`BoxSymMode::NonEnumerable`]. When [`super::BoxSymPrescan::BodiesSafe`], skips per-item JIR
+/// body scanning (already aggregated across cache-hit and cache-miss partitions) while still
+/// checking non-shim `Import` items and verifying every exported, root, or `test_main` entry
+/// point's boundary signature via [`is_box_sym_safe_boundary_ty`] (failing closed if any entry
+/// lacks `fn_signature` or `interns`).
 pub(super) fn select_box_sym_mode_with_prescan(
     opts: &Opts,
     total_units: usize,
     unit: &Unit<'_>,
-    pre_scanned_body_non_enum: Option<bool>,
+    prescan: super::BoxSymPrescan,
 ) -> BoxSymMode {
     if !opts.is_optimized()
         || total_units != 1
         || !unit.exports.is_empty()
-        || pre_scanned_body_non_enum == Some(true)
+        || prescan == super::BoxSymPrescan::NeedsNonEnumerable
     {
         return BoxSymMode::NonEnumerable;
     }
-    let skip_body_scan = pre_scanned_body_non_enum == Some(false);
+    let skip_body_scan = prescan == super::BoxSymPrescan::BodiesSafe;
     let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
     let mut saw_verified_entry = false;
     for &item in &unit.items {
@@ -1411,7 +1412,6 @@ fn unit_may_use_signed_byte_views(
         || direct.contains("pod_byte_view")
         || direct.contains("pod_unbyte_view")
         || direct.contains("pod_byte_array_view")
-        || direct.contains("pod_byte_elem_view")
     {
         return true;
     }
@@ -4192,15 +4192,30 @@ assert.strictEqual(bare('ok'), 'ok');
             test_main: None,
         };
         assert_eq!(
-            select_box_sym_mode_with_prescan(&opt_inline, 1, &scalar_unit, Some(false)),
+            select_box_sym_mode_with_prescan(
+                &opt_inline,
+                1,
+                &scalar_unit,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
             BoxSymMode::FastDirect
         );
         assert_eq!(
-            select_box_sym_mode_with_prescan(&opt_inline, 1, &scalar_unit, Some(true)),
+            select_box_sym_mode_with_prescan(
+                &opt_inline,
+                1,
+                &scalar_unit,
+                crate::link::BoxSymPrescan::NeedsNonEnumerable,
+            ),
             BoxSymMode::NonEnumerable
         );
         assert_eq!(
-            select_box_sym_mode_with_prescan(&unopt_inline, 1, &scalar_unit, Some(false)),
+            select_box_sym_mode_with_prescan(
+                &unopt_inline,
+                1,
+                &scalar_unit,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
             BoxSymMode::NonEnumerable
         );
 
@@ -4212,7 +4227,12 @@ assert.strictEqual(bare('ok'), 'ok');
             test_main: None,
         };
         assert_eq!(
-            select_box_sym_mode_with_prescan(&opt_inline, 1, &plain_unit, Some(false)),
+            select_box_sym_mode_with_prescan(
+                &opt_inline,
+                1,
+                &plain_unit,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
             BoxSymMode::NonEnumerable
         );
 
@@ -4224,7 +4244,12 @@ assert.strictEqual(bare('ok'), 'ok');
             test_main: None,
         };
         assert_eq!(
-            select_box_sym_mode_with_prescan(&opt_inline, 1, &agg_unit, Some(false)),
+            select_box_sym_mode_with_prescan(
+                &opt_inline,
+                1,
+                &agg_unit,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
             BoxSymMode::NonEnumerable
         );
 
@@ -4236,7 +4261,12 @@ assert.strictEqual(bare('ok'), 'ok');
             test_main: None,
         };
         assert_eq!(
-            select_box_sym_mode_with_prescan(&opt_inline, 1, &import_unit, Some(false)),
+            select_box_sym_mode_with_prescan(
+                &opt_inline,
+                1,
+                &import_unit,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
             BoxSymMode::NonEnumerable
         );
     }

@@ -172,13 +172,6 @@ impl Body {
                 for local in &func.locals {
                     types.require(local.ty, "local")?;
                 }
-                if let Some(spread) = func.signature.abi.spread {
-                    if (spread.local.0 as usize) >= func.locals.len() {
-                        return Err(VerifyError::new(
-                            "late-IR spread argument names a missing local",
-                        ));
-                    }
-                }
                 if func.locals.first().map(|local| local.role) != Some(LocalRole::Return) {
                     return Err(VerifyError::new(
                         "late-IR function local 0 is not the return place",
@@ -202,6 +195,54 @@ impl Body {
                     return Err(VerifyError::new(
                         "late-IR signature does not match the return local",
                     ));
+                }
+                if let Some(spread) = func.signature.abi.spread {
+                    let Some(spread_local) = func.locals.get(spread.local) else {
+                        return Err(VerifyError::new(
+                            "late-IR spread argument names a missing local",
+                        ));
+                    };
+                    if spread_local.role != LocalRole::Argument {
+                        return Err(VerifyError::new(
+                            "late-IR spread argument must name an argument local",
+                        ));
+                    }
+                    let descriptor = types.require(spread_local.ty, "spread argument")?;
+                    let TypeKind::Tuple(elements) = &descriptor.kind else {
+                        return Err(VerifyError::new(
+                            "late-IR spread argument local is not a tuple",
+                        ));
+                    };
+                    if elements.len() != usize::from(spread.arity) {
+                        return Err(VerifyError::new(format!(
+                            "late-IR spread argument arity {} does not match tuple arity {}",
+                            spread.arity,
+                            elements.len()
+                        )));
+                    }
+                }
+                let expected_parameters = func
+                    .signature
+                    .arguments
+                    .len()
+                    .checked_sub(usize::from(func.signature.abi.spread.is_some()))
+                    .and_then(|count| {
+                        count.checked_add(
+                            func.signature
+                                .abi
+                                .spread
+                                .map_or(0, |spread| usize::from(spread.arity)),
+                        )
+                    })
+                    .and_then(|count| {
+                        count.checked_add(usize::from(func.signature.abi.caller_location))
+                    })
+                    .and_then(|count| u16::try_from(count).ok());
+                if expected_parameters != Some(func.signature.abi.parameters) {
+                    return Err(VerifyError::new(format!(
+                        "late-IR ABI parameter count {} does not match signature",
+                        func.signature.abi.parameters
+                    )));
                 }
                 let context = Context {
                     types,
@@ -750,5 +791,179 @@ mod tests {
             .verify(&interns.types, &interns)
             .expect_err("missing source fact must fail verification");
         assert!(err.message.contains("missing source fact"), "{err}");
+    }
+
+    fn intern_tuple(interns: &mut Interns, id: TypeId, elements: Vec<TypeId>) -> TypeId {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(elements),
+            layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        id
+    }
+
+    #[test]
+    fn rejects_mismatched_abi_parameter_count() {
+        let (interns, bool_ty) = bool_table();
+        let mut body = assert_body(bool_ty, CallerLocation::None);
+        body.as_fn_mut().unwrap().signature.abi.parameters = 37;
+        let err = body
+            .verify(&interns.types, &interns)
+            .expect_err("1-arg function declaring abi.parameters = 37 must fail verification");
+        assert!(err.message.contains("ABI parameter count 37"), "{err}");
+
+        // `caller_location` accounts for one extra trailing JS parameter.
+        let mut tracked = assert_body(bool_ty, CallerLocation::Forward);
+        tracked.as_fn_mut().unwrap().signature.abi.caller_location = true;
+        let err = tracked
+            .verify(&interns.types, &interns)
+            .expect_err("caller_location without extra ABI parameter must fail verification");
+        assert!(err.message.contains("ABI parameter count 1"), "{err}");
+
+        tracked.as_fn_mut().unwrap().signature.abi.parameters = 2;
+        tracked
+            .verify(&interns.types, &interns)
+            .expect("1-arg function with caller_location and 2 ABI parameters verifies");
+    }
+
+    #[test]
+    fn validates_spread_argument_local_role_tuple_type_and_abi_parameters() {
+        use crate::index_vec::IndexVec;
+        use crate::jir::semantic::SpreadArgument;
+
+        let (mut interns, bool_ty) = bool_table();
+        let unit_ty = intern_tuple(&mut interns, TypeId(2), Vec::new());
+        let pair_ty = intern_tuple(&mut interns, TypeId(3), vec![bool_ty, bool_ty]);
+
+        // Spread naming LocalId(0) (the return local) must be rejected.
+        let mut return_spread = assert_body(bool_ty, CallerLocation::None);
+        return_spread.as_fn_mut().unwrap().signature.abi.spread = Some(SpreadArgument {
+            local: LocalId(0),
+            arity: 1,
+        });
+        let err = return_spread
+            .verify(&interns.types, &interns)
+            .expect_err("spread naming LocalId(0) return local must fail verification");
+        assert!(err.message.contains("must name an argument local"), "{err}");
+
+        // Spread naming a Temporary local must be rejected.
+        let mut temp_spread = assert_body(bool_ty, CallerLocation::None);
+        temp_spread.as_fn_mut().unwrap().locals.push(Local {
+            role: LocalRole::Temporary,
+            ty: pair_ty,
+        });
+        temp_spread.as_fn_mut().unwrap().signature.abi.spread = Some(SpreadArgument {
+            local: LocalId(2),
+            arity: 2,
+        });
+        temp_spread.as_fn_mut().unwrap().signature.abi.parameters = 2;
+        let err = temp_spread
+            .verify(&interns.types, &interns)
+            .expect_err("spread naming a Temporary local must fail verification");
+        assert!(err.message.contains("must name an argument local"), "{err}");
+
+        // Spread naming a missing local must be rejected.
+        let mut missing_spread = assert_body(bool_ty, CallerLocation::None);
+        missing_spread.as_fn_mut().unwrap().signature.abi.spread = Some(SpreadArgument {
+            local: LocalId(99),
+            arity: 1,
+        });
+        let err = missing_spread
+            .verify(&interns.types, &interns)
+            .expect_err("spread naming a missing local must fail verification");
+        assert!(err.message.contains("missing local"), "{err}");
+
+        // Spread naming a non-tuple argument local must be rejected.
+        let mut non_tuple_spread = assert_body(bool_ty, CallerLocation::None);
+        non_tuple_spread.as_fn_mut().unwrap().signature.abi.spread = Some(SpreadArgument {
+            local: LocalId(1),
+            arity: 1,
+        });
+        let err = non_tuple_spread
+            .verify(&interns.types, &interns)
+            .expect_err("spread naming a non-tuple local must fail verification");
+        assert!(err.message.contains("not a tuple"), "{err}");
+
+        let make_spread_fn =
+            |tuple_ty: TypeId, arity: u16, caller_location: bool, parameters: u16| {
+                Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 2,
+                        },
+                        instantiation: 0,
+                    },
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![bool_ty, tuple_ty],
+                        result: bool_ty,
+                        abi: AbiSignature {
+                            parameters,
+                            spread: Some(SpreadArgument {
+                                local: LocalId(2),
+                                arity,
+                            }),
+                            caller_location,
+                            ..AbiSignature::default()
+                        },
+                    },
+                    locals: IndexVec::from(vec![
+                        Local {
+                            role: LocalRole::Return,
+                            ty: bool_ty,
+                        },
+                        Local {
+                            role: LocalRole::Argument,
+                            ty: bool_ty,
+                        },
+                        Local {
+                            role: LocalRole::Argument,
+                            ty: tuple_ty,
+                        },
+                    ]),
+                    blocks: IndexVec::from(vec![BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    }]),
+                })
+            };
+
+        // 0-arity spread `()` with 1 normal argument -> 1 JS parameter.
+        make_spread_fn(unit_ty, 0, false, 1)
+            .verify(&interns.types, &interns)
+            .expect("0-arity spread tuple verifies");
+
+        // 2-arity spread `(bool, bool)` + 1 normal argument + caller_location -> 4 JS parameters.
+        make_spread_fn(pair_ty, 2, true, 4)
+            .verify(&interns.types, &interns)
+            .expect("2-arity spread tuple with caller_location verifies");
+
+        // Mismatched spread arity vs tuple length must be rejected.
+        let err = make_spread_fn(pair_ty, 1, false, 2)
+            .verify(&interns.types, &interns)
+            .expect_err("spread arity mismatching tuple length must fail verification");
+        assert!(err.message.contains("does not match tuple arity"), "{err}");
+
+        // Mismatched ABI parameter count with valid spread must be rejected.
+        let err = make_spread_fn(pair_ty, 2, true, 3)
+            .verify(&interns.types, &interns)
+            .expect_err("ABI parameter count mismatch with spread + caller_location must fail");
+        assert!(err.message.contains("ABI parameter count 3"), "{err}");
     }
 }

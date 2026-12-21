@@ -30,7 +30,11 @@ fn fold_signed_lt_step_overflow(func: &mut Func, table: &TypeTable) -> bool {
     super::checked_arith::fold_signed_lt_step_overflow(func, table, &mut CfgCache::new())
 }
 
-fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> bool {
+fn thread_one_merge(
+    func: &mut Func,
+    table: &TypeTable,
+    witnesses: &mut Vec<ClosedWitness>,
+) -> bool {
     super::jump_thread::thread_one_merge(
         func,
         table,
@@ -235,7 +239,7 @@ fn unsigned_checked_add_pair_is_split_before_lowering() {
             ..
         }
     )));
-    super::super::witness::check_all(&witnesses, &func, &types).expect("split witness checks");
+    super::super::witness::check_closed(&witnesses, &types).expect("split witness checks");
 }
 
 /// A `switch` on a constant takes one edge, and the arms it did not take go away with the
@@ -1140,24 +1144,24 @@ fn folds_record_checkable_witnesses() {
     assert!(
         witnesses
             .iter()
-            .any(|w| matches!(w, super::super::witness::Witness::ConstFold { .. })),
+            .any(|w| matches!(w, super::super::witness::ClosedWitness::ConstFold { .. })),
         "the comparison fold is witnessed"
     );
     assert!(
         witnesses
             .iter()
-            .any(|w| matches!(w, super::super::witness::Witness::BranchFold { .. })),
+            .any(|w| matches!(w, super::super::witness::ClosedWitness::BranchFold { .. })),
         "the switch fold is witnessed"
     );
-    super::super::witness::check_all(&witnesses, &func, &table).expect("witnesses check");
+    super::super::witness::check_closed(&witnesses, &table).expect("witnesses check");
 
     // Corrupt the fold's recorded result: the independent evaluator disagrees.
     for witness in &mut witnesses {
-        if let super::super::witness::Witness::ConstFold { result, .. } = witness {
+        if let super::super::witness::ClosedWitness::ConstFold { result, .. } = witness {
             *result = !*result;
         }
     }
-    assert!(super::super::witness::check_all(&witnesses, &func, &table).is_err());
+    assert!(super::super::witness::check_closed(&witnesses, &table).is_err());
 }
 
 /// A parameter that genuinely merges two values stays, and so does its edge argument. The
@@ -5566,8 +5570,7 @@ fn fold_const_ref_derefs_folds_promoted_const_raw_ptr_offset_volatile_load_and_r
             &mut witnesses,
         ));
         func.verify(&interns.types).expect("folded IR verifies");
-        super::super::witness::check_all(&witnesses, &func, &interns.types)
-            .expect("witnesses check");
+        super::super::witness::check_closed(&witnesses, &interns.types).expect("witnesses check");
 
         // All volatile_load / read_via_copy / offset / forget / Guard ops are gone, and the XOR
         // folded all the way to a single u64 scalar constant!

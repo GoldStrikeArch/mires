@@ -9,8 +9,9 @@ use mires_config::SafeRelPath;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EcmaTarget, MessageFormat,
-    OutputFormat, PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
+    normalize_reexport_crate, BuildCliOptions, BuildOverrides, CargoSelection, CfgSpec,
+    CheckCliOptions, ChunkSpec, DiscoverChunks, EcmaTarget, MessageFormat, OutputFormat, PanicFmt,
+    PanicMode, Profile, ProfileSelection, RuntimeDelivery, RuntimeMode, SharedCompileOptions,
     TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
@@ -45,13 +46,6 @@ pub struct PackageInfo {
     pub edition: String,
     pub manifest_path: PathBuf,
     pub manifest_dir: PathBuf,
-}
-
-/// Explicit chunk request resolved from CLI flags or `[package.metadata.mires]`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChunkRequest {
-    pub name: String,
-    pub entry: String,
 }
 
 /// Scalar value accepted in `[package.metadata.mires.npm.publish-config]`.
@@ -128,16 +122,164 @@ impl Default for ResolvedNpmConfig {
     }
 }
 
+/// Release optimization tier selected when [`BuildMode::Release`] is active.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseProfile {
+    /// ThinLTO incremental release profile (`release-fast`).
+    Fast,
+    /// Speed-oriented release profile (`release-speed`, default for `--release`).
+    Speed,
+    /// Size-oriented release profile (`release-size`).
+    Size,
+}
+
+impl ReleaseProfile {
+    #[must_use]
+    pub const fn as_profile(self) -> Profile {
+        match self {
+            Self::Fast => Profile::ReleaseFast,
+            Self::Speed => Profile::ReleaseSpeed,
+            Self::Size => Profile::ReleaseSize,
+        }
+    }
+}
+
+/// Resolved compilation mode unifying profile, Cargo release flag, dev-ESM partitioning,
+/// and release debug-name preservation into valid-by-construction states.
+///
+/// `dev_esm` is only representable in [`BuildMode::Dev`], and `debug_names` (`js-minify=locals`)
+/// is only representable in [`BuildMode::Release`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildMode {
+    Dev {
+        /// Whether Cargo itself runs with `--release` (e.g. `--release --profile dev`).
+        cargo_release: bool,
+        /// Emit incremental per-partition ES modules (`<stem>.parts/`).
+        dev_esm: bool,
+    },
+    Release {
+        profile: ReleaseProfile,
+        /// Keep readable top-level item names (`js-minify=locals`, from `--debug-names`).
+        debug_names: bool,
+    },
+}
+
+impl BuildMode {
+    #[must_use]
+    pub const fn resolve(
+        profile: Profile,
+        cargo_release: bool,
+        dev_esm: bool,
+        debug_names: bool,
+    ) -> Self {
+        match profile {
+            Profile::Dev => Self::Dev {
+                cargo_release,
+                dev_esm,
+            },
+            Profile::ReleaseFast => Self::Release {
+                profile: ReleaseProfile::Fast,
+                debug_names,
+            },
+            Profile::ReleaseSpeed => Self::Release {
+                profile: ReleaseProfile::Speed,
+                debug_names,
+            },
+            Profile::ReleaseSize => Self::Release {
+                profile: ReleaseProfile::Size,
+                debug_names,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn profile(self) -> Profile {
+        match self {
+            Self::Dev { .. } => Profile::Dev,
+            Self::Release { profile, .. } => profile.as_profile(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_release(self) -> bool {
+        matches!(self, Self::Release { .. })
+    }
+
+    #[must_use]
+    pub const fn cargo_release(self) -> bool {
+        match self {
+            Self::Dev { cargo_release, .. } => cargo_release,
+            Self::Release { .. } => true,
+        }
+    }
+
+    #[must_use]
+    pub const fn debug_names(self) -> bool {
+        match self {
+            Self::Dev { .. } => false,
+            Self::Release { debug_names, .. } => debug_names,
+        }
+    }
+}
+
+/// Resolved code-splitting plan.
+///
+/// When no explicit chunks are requested and automatic discovery is [`DiscoverChunks::Off`],
+/// chunking is [`ChunkPlan::Disabled`] so stray `shared_chunk` names are never carried or emitted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChunkPlan {
+    Disabled,
+    Enabled {
+        chunks: Vec<ChunkSpec>,
+        discover: DiscoverChunks,
+        shared_chunk: Option<String>,
+    },
+}
+
+impl ChunkPlan {
+    #[must_use]
+    pub fn resolve(
+        chunks: Vec<ChunkSpec>,
+        discover: DiscoverChunks,
+        shared_chunk: Option<String>,
+    ) -> Self {
+        if chunks.is_empty() && discover == DiscoverChunks::Off {
+            Self::Disabled
+        } else {
+            Self::Enabled {
+                chunks,
+                discover,
+                shared_chunk,
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn discover(&self) -> DiscoverChunks {
+        match self {
+            Self::Disabled => DiscoverChunks::Off,
+            Self::Enabled { discover, .. } => *discover,
+        }
+    }
+}
+
+/// Merged configuration for `cargo mires check` after applying `CLI > [package.metadata.mires] > defaults`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedCheckConfig {
+    pub profile: Profile,
+    pub cargo_release: bool,
+    pub panic: PanicMode,
+    pub panic_fmt: PanicFmt,
+    pub cfgs: Vec<CfgSpec>,
+}
+
 /// Fully merged build configuration after applying `CLI > [package.metadata.mires] > defaults`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResolvedConfig {
-    pub profile: Profile,
+pub struct ResolvedBuildConfig {
+    pub mode: BuildMode,
     pub ecma_target: EcmaTarget,
-    pub cargo_release: bool,
-    pub debug_names: bool,
     pub format: OutputFormat,
-    pub dev_esm: bool,
-    pub runtime: ResolvedRuntime,
+    pub runtime: RuntimeDelivery,
     pub dts: bool,
     pub source_map: bool,
     pub boundary_checks: bool,
@@ -146,22 +288,42 @@ pub struct ResolvedConfig {
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
     pub out_dir: PathBuf,
-    pub chunks: Vec<ChunkRequest>,
-    pub shared_chunk: Option<String>,
-    pub discover_chunks: DiscoverChunks,
+    pub chunks: ChunkPlan,
     pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
     pub message_format: MessageFormat,
 }
 
-/// Complete workspace + package + merged configuration context for a command.
+impl ResolvedBuildConfig {
+    #[must_use]
+    pub const fn profile(&self) -> Profile {
+        self.mode.profile()
+    }
+
+    #[must_use]
+    pub const fn cargo_release(&self) -> bool {
+        self.mode.cargo_release()
+    }
+}
+
+/// Workspace + package + resolved check configuration context for `cargo mires check`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckContext {
+    pub workspace_root: PathBuf,
+    pub target_directory: PathBuf,
+    pub package: PackageInfo,
+    pub target: SelectedTarget,
+    pub config: ResolvedCheckConfig,
+}
+
+/// Complete workspace + package + merged build configuration context for a command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageContext {
     pub workspace_root: PathBuf,
     pub target_directory: PathBuf,
     pub package: PackageInfo,
     pub target: SelectedTarget,
-    pub config: ResolvedConfig,
+    pub config: ResolvedBuildConfig,
     /// Transitive local dependency files captured when metadata was loaded with full graph
     /// (`--message-format=json`), avoiding a duplicate `cargo metadata` invocation.
     pub dep_files: Vec<PathBuf>,
@@ -184,7 +346,7 @@ pub struct MiresMetadata {
     pub shim_module: Option<String>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
-    pub chunks: Vec<ChunkRequest>,
+    pub chunks: Vec<ChunkSpec>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<DiscoverChunks>,
     pub cfgs: Vec<CfgSpec>,
@@ -314,28 +476,23 @@ struct CargoTarget {
     crate_types: Vec<String>,
 }
 
-/// Run `cargo metadata --format-version=1` and resolve package + settings.
-///
-/// When `--message-format=json` is active, fetches the full dependency graph in a single
-/// invocation so `PackageContext::dep_files` is populated without a duplicate `cargo metadata` run.
-pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
-    let need_dep_graph = opts.message_format == Some(MessageFormat::Json);
+fn run_cargo_metadata(cargo: &CargoSelection, need_dep_graph: bool) -> Result<Vec<u8>> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version=1"]);
     if !need_dep_graph {
         cmd.arg("--no-deps");
     } else {
-        if opts.no_default_features {
+        if cargo.no_default_features {
             cmd.arg("--no-default-features");
         }
-        if opts.all_features {
+        if cargo.all_features {
             cmd.arg("--all-features");
         }
-        for feat in &opts.features {
+        for feat in &cargo.features {
             cmd.arg("--features").arg(feat);
         }
     }
-    if let Some(manifest_path) = &opts.manifest_path {
+    if let Some(manifest_path) = &cargo.manifest_path {
         cmd.arg("--manifest-path").arg(manifest_path);
     }
     let output = cmd
@@ -352,9 +509,25 @@ pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
             },
         ));
     }
+    Ok(output.stdout)
+}
 
+/// Run `cargo metadata --format-version=1 --no-deps` and resolve package + check settings.
+pub fn load_check_context(opts: &CheckCliOptions) -> Result<CheckContext> {
+    let stdout = run_cargo_metadata(&opts.cargo, false)?;
     let cwd = std::env::current_dir().ok();
-    parse_metadata_json(&output.stdout, opts, cwd.as_deref(), need_dep_graph)
+    parse_check_metadata_json(&stdout, opts, cwd.as_deref())
+}
+
+/// Run `cargo metadata --format-version=1` and resolve package + build settings.
+///
+/// When `--message-format=json` is active, fetches the full dependency graph in a single
+/// invocation so `PackageContext::dep_files` is populated without a duplicate `cargo metadata` run.
+pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
+    let need_dep_graph = opts.emit.message_format == Some(MessageFormat::Json);
+    let stdout = run_cargo_metadata(&opts.cargo, need_dep_graph)?;
+    let cwd = std::env::current_dir().ok();
+    parse_metadata_json(&stdout, opts, cwd.as_deref(), need_dep_graph)
 }
 
 /// Load `[package.metadata.mires.bindgen]` entries and the package's `manifest_dir` for
@@ -479,24 +652,31 @@ pub fn try_load_sysroot_metadata(
     MiresMetadata::parse_validated(&pkg.metadata).map(Some)
 }
 
-fn parse_metadata_json(
+struct SelectedPackageMeta {
+    workspace_root: PathBuf,
+    target_directory: PathBuf,
+    package: PackageInfo,
+    target: SelectedTarget,
+    mires_meta: MiresMetadata,
+}
+
+fn parse_selected_package(
     bytes: &[u8],
-    opts: &BuildCliOptions,
+    cargo: &CargoSelection,
     cwd: Option<&Path>,
-    collect_deps: bool,
-) -> Result<PackageContext> {
+) -> Result<SelectedPackageMeta> {
     let meta: CargoMetadata = serde_json::from_slice(bytes).map_err(|err| {
         MiresError::Config(format!("failed to parse `cargo metadata` JSON: {err}"))
     })?;
 
     let pkg = select_package(
         &meta,
-        opts.package.as_deref(),
-        opts.manifest_path.as_deref(),
+        cargo.package.as_deref(),
+        cargo.manifest_path.as_deref(),
         cwd,
     )?;
 
-    let target = select_target(pkg, &opts.target_selection)?;
+    let target = select_target(pkg, &cargo.target_selection)?;
     let mires_meta = parse_mires_metadata(&pkg.metadata)?;
 
     let manifest_dir = pkg
@@ -505,12 +685,10 @@ fn parse_metadata_json(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let effective_target_dir = opts
+    let effective_target_dir = cargo
         .target_dir
         .clone()
         .unwrap_or_else(|| meta.target_directory.clone());
-
-    let config = merge_config(opts, &mires_meta, &manifest_dir, &effective_target_dir)?;
 
     let package = PackageInfo {
         id: pkg.id.clone(),
@@ -527,14 +705,54 @@ fn parse_metadata_json(
         manifest_dir,
     };
 
+    Ok(SelectedPackageMeta {
+        workspace_root: meta.workspace_root,
+        target_directory: effective_target_dir,
+        package,
+        target,
+        mires_meta,
+    })
+}
+
+fn parse_check_metadata_json(
+    bytes: &[u8],
+    opts: &CheckCliOptions,
+    cwd: Option<&Path>,
+) -> Result<CheckContext> {
+    let selected = parse_selected_package(bytes, &opts.cargo, cwd)?;
+    let config = merge_check_config(&opts.compile, &selected.mires_meta);
+    Ok(CheckContext {
+        workspace_root: selected.workspace_root,
+        target_directory: selected.target_directory,
+        package: selected.package,
+        target: selected.target,
+        config,
+    })
+}
+
+fn parse_metadata_json(
+    bytes: &[u8],
+    opts: &BuildCliOptions,
+    cwd: Option<&Path>,
+    collect_deps: bool,
+) -> Result<PackageContext> {
+    let selected = parse_selected_package(bytes, &opts.cargo, cwd)?;
+    let config = merge_build_config(
+        &opts.compile,
+        &opts.emit,
+        &selected.mires_meta,
+        &selected.package.manifest_dir,
+        &selected.target_directory,
+    )?;
+
     let dep_files = if collect_deps {
-        collect_dep_files_from_metadata_json(bytes, &package.id)
+        collect_dep_files_from_metadata_json(bytes, &selected.package.id)
             .ok()
             .filter(|files| !files.is_empty())
             .unwrap_or_else(|| {
                 let mut fallback = BTreeSet::new();
-                collect_local_package_paths(&package.manifest_path, &[], &mut fallback);
-                collect_workspace_root_files(&meta.workspace_root, &mut fallback);
+                collect_local_package_paths(&selected.package.manifest_path, &[], &mut fallback);
+                collect_workspace_root_files(&selected.workspace_root, &mut fallback);
                 fallback.into_iter().collect()
             })
     } else {
@@ -542,10 +760,10 @@ fn parse_metadata_json(
     };
 
     Ok(PackageContext {
-        workspace_root: meta.workspace_root,
-        target_directory: effective_target_dir,
-        package,
-        target,
+        workspace_root: selected.workspace_root,
+        target_directory: selected.target_directory,
+        package: selected.package,
+        target: selected.target,
         config,
         dep_files,
     })
@@ -839,54 +1057,91 @@ pub fn parse_mires_metadata(metadata: &serde_json::Value) -> Result<MiresMetadat
     MiresMetadata::parse_validated(metadata)
 }
 
-/// Merge CLI options, `[package.metadata.mires]`, and defaults with strict precedence:
-/// CLI > metadata > defaults.
-pub fn merge_config(
-    cli: &BuildCliOptions,
+/// Merge shared compile/check CLI options, `[package.metadata.mires]`, and defaults with strict
+/// precedence: CLI > metadata > defaults.
+#[must_use]
+pub fn merge_check_config(
+    compile: &SharedCompileOptions,
     meta: &MiresMetadata,
-    manifest_dir: &Path,
-    target_dir: &Path,
-) -> Result<ResolvedConfig> {
-    let chunks = collect_chunks(cli, meta);
-    let cfgs = collect_cfgs(cli, meta);
-    let reexport = collect_reexports(cli, meta);
-    let has_chunking = !chunks.is_empty();
-
-    let format = cli.format.or(meta.format).unwrap_or(OutputFormat::Esm);
-    let dev_esm = cli.dev_esm.or(meta.dev_esm).unwrap_or(false);
-    let runtime_mode = cli.runtime.or(meta.runtime).unwrap_or(if has_chunking {
-        RuntimeMode::External
-    } else {
-        RuntimeMode::Inline
-    });
-    let runtime = ResolvedRuntime::resolve(
-        runtime_mode,
-        format,
-        cli.shim_module.clone().or_else(|| meta.shim_module.clone()),
-    );
-    let dts = cli.dts.or(meta.dts).unwrap_or(true);
-    let npm = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
-    let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
-    let boundary_checks = cli.boundary_checks.or(meta.boundary_checks).unwrap_or(true);
-    let use_client = cli.use_client.or(meta.use_client).unwrap_or(false);
-    let panic = cli.panic.or(meta.panic).unwrap_or(PanicMode::Abort);
-    let discover_chunks = cli
-        .discover_chunks
-        .or(meta.discover_chunks)
-        .unwrap_or(DiscoverChunks::Auto);
-
+) -> ResolvedCheckConfig {
     let (profile, cargo_release) =
-        ProfileSelection::resolve_with_metadata(cli.profile, meta.profile);
-    let ecma_target = cli
-        .ecma_target
-        .or(meta.ecma_target)
-        .unwrap_or_else(|| EcmaTarget::default_for_profile(profile));
-    let panic_fmt = cli
+        ProfileSelection::resolve_with_metadata(compile.profile, meta.profile);
+    let panic = compile.panic.or(meta.panic).unwrap_or(PanicMode::Abort);
+    let panic_fmt = compile
         .panic_fmt
         .or(meta.panic_fmt)
         .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
+    let cfgs = merge_cfgs(&meta.cfgs, &compile.cfgs);
 
-    let out_dir = if let Some(dir) = &cli.out_dir {
+    ResolvedCheckConfig {
+        profile,
+        cargo_release,
+        panic,
+        panic_fmt,
+        cfgs,
+    }
+}
+
+/// Merge layered CLI options (`SharedCompileOptions` + `BuildOverrides`),
+/// `[package.metadata.mires]`, and defaults with strict precedence: CLI > metadata > defaults.
+pub fn merge_build_config(
+    compile: &SharedCompileOptions,
+    emit: &BuildOverrides,
+    meta: &MiresMetadata,
+    manifest_dir: &Path,
+    target_dir: &Path,
+) -> Result<ResolvedBuildConfig> {
+    let check = merge_check_config(compile, meta);
+    let raw_chunks = collect_chunks(emit, meta);
+    let reexport = collect_reexports(emit, meta);
+    let has_explicit_chunks = !raw_chunks.is_empty();
+
+    let format = emit.format.or(meta.format).unwrap_or(OutputFormat::Esm);
+    let dev_esm = emit.dev_esm.or(meta.dev_esm).unwrap_or(false);
+    let mode = BuildMode::resolve(
+        check.profile,
+        check.cargo_release,
+        dev_esm,
+        emit.debug_names,
+    );
+    let runtime_mode = emit
+        .runtime
+        .or(meta.runtime)
+        .unwrap_or(if has_explicit_chunks {
+            RuntimeMode::External
+        } else {
+            RuntimeMode::Inline
+        });
+    let runtime = RuntimeDelivery::resolve_esm(
+        runtime_mode,
+        emit.shim_module
+            .clone()
+            .or_else(|| meta.shim_module.clone()),
+    );
+    let dts = emit.dts.or(meta.dts).unwrap_or(true);
+    let npm = resolve_npm_config(emit.npm, meta.npm.as_ref())?;
+    let source_map = emit.source_map.or(meta.source_map).unwrap_or(true);
+    let boundary_checks = emit
+        .boundary_checks
+        .or(meta.boundary_checks)
+        .unwrap_or(true);
+    let use_client = emit.use_client.or(meta.use_client).unwrap_or(false);
+    let discover_chunks = emit
+        .discover_chunks
+        .or(meta.discover_chunks)
+        .unwrap_or(DiscoverChunks::Auto);
+    let shared_chunk = emit
+        .shared_chunk
+        .clone()
+        .or_else(|| meta.shared_chunk.clone());
+    let chunks = ChunkPlan::resolve(raw_chunks, discover_chunks, shared_chunk);
+
+    let ecma_target = emit
+        .ecma_target
+        .or(meta.ecma_target)
+        .unwrap_or_else(|| EcmaTarget::default_for_profile(mode.profile()));
+
+    let out_dir = if let Some(dir) = &emit.out_dir {
         dir.clone()
     } else if let Some(dir) = &meta.out_dir {
         let path = PathBuf::from(dir);
@@ -899,34 +1154,35 @@ pub fn merge_config(
         target_dir.join("mires")
     };
 
-    let shared_chunk = cli
-        .shared_chunk
-        .clone()
-        .or_else(|| meta.shared_chunk.clone());
-
-    Ok(ResolvedConfig {
-        profile,
+    Ok(ResolvedBuildConfig {
+        mode,
         ecma_target,
-        cargo_release,
-        debug_names: cli.debug_names,
         format,
-        dev_esm,
         runtime,
         dts,
         source_map,
         boundary_checks,
         use_client,
         npm,
-        panic,
-        panic_fmt,
+        panic: check.panic,
+        panic_fmt: check.panic_fmt,
         out_dir,
         chunks,
-        shared_chunk,
-        discover_chunks,
-        cfgs,
+        cfgs: check.cfgs,
         reexport,
-        message_format: cli.message_format.unwrap_or(MessageFormat::Human),
+        message_format: emit.message_format.unwrap_or(MessageFormat::Human),
     })
+}
+
+/// Merge full [`BuildCliOptions`], `[package.metadata.mires]`, and defaults.
+#[cfg(test)]
+pub fn merge_config(
+    cli: &BuildCliOptions,
+    meta: &MiresMetadata,
+    manifest_dir: &Path,
+    target_dir: &Path,
+) -> Result<ResolvedBuildConfig> {
+    merge_build_config(&cli.compile, &cli.emit, meta, manifest_dir, target_dir)
 }
 
 fn resolve_npm_config(
@@ -966,7 +1222,7 @@ fn resolve_npm_config(
     Ok(enabled.then_some(config))
 }
 
-fn parse_metadata_chunks(meta_chunks: Option<&ChunksMetadata>) -> Result<Vec<ChunkRequest>> {
+fn parse_metadata_chunks(meta_chunks: Option<&ChunksMetadata>) -> Result<Vec<ChunkSpec>> {
     let mut chunks = Vec::new();
     if let Some(spec) = meta_chunks {
         match spec {
@@ -980,7 +1236,7 @@ fn parse_metadata_chunks(meta_chunks: Option<&ChunksMetadata>) -> Result<Vec<Chu
                     }
                     upsert_chunk(
                         &mut chunks,
-                        ChunkRequest {
+                        ChunkSpec {
                             name: name.clone(),
                             entry: entry.clone(),
                         },
@@ -1002,7 +1258,7 @@ fn parse_metadata_chunks(meta_chunks: Option<&ChunksMetadata>) -> Result<Vec<Chu
                     }
                     upsert_chunk(
                         &mut chunks,
-                        ChunkRequest {
+                        ChunkSpec {
                             name: name.to_owned(),
                             entry: entry.to_owned(),
                         },
@@ -1014,21 +1270,15 @@ fn parse_metadata_chunks(meta_chunks: Option<&ChunksMetadata>) -> Result<Vec<Chu
     Ok(chunks)
 }
 
-fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<ChunkRequest> {
+fn collect_chunks(emit: &BuildOverrides, meta: &MiresMetadata) -> Vec<ChunkSpec> {
     let mut chunks = meta.chunks.clone();
-    for item in &cli.chunks {
-        upsert_chunk(
-            &mut chunks,
-            ChunkRequest {
-                name: item.name.clone(),
-                entry: item.entry.clone(),
-            },
-        );
+    for item in &emit.chunks {
+        upsert_chunk(&mut chunks, item.clone());
     }
     chunks
 }
 
-fn upsert_chunk(chunks: &mut Vec<ChunkRequest>, req: ChunkRequest) {
+fn upsert_chunk(chunks: &mut Vec<ChunkSpec>, req: ChunkSpec) {
     if let Some(existing) = chunks.iter_mut().find(|c| c.name == req.name) {
         *existing = req;
     } else {
@@ -1036,15 +1286,14 @@ fn upsert_chunk(chunks: &mut Vec<ChunkRequest>, req: ChunkRequest) {
     }
 }
 
-fn collect_cfgs(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<CfgSpec> {
+pub(crate) fn merge_cfgs(meta_cfgs: &[CfgSpec], cli_cfgs: &[CfgSpec]) -> Vec<CfgSpec> {
     let mut out = Vec::new();
-    for spec in &meta.cfgs {
+    for spec in meta_cfgs {
         if !out.contains(spec) {
             out.push(spec.clone());
         }
     }
-    let cli_override_keys: BTreeSet<&str> = cli
-        .cfgs
+    let cli_override_keys: BTreeSet<&str> = cli_cfgs
         .iter()
         .filter_map(|spec| match spec {
             CfgSpec::KeyValue { key, .. } => Some(key.as_str()),
@@ -1057,7 +1306,7 @@ fn collect_cfgs(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<CfgSpec> {
             CfgSpec::Flag(_) => true,
         });
     }
-    for spec in &cli.cfgs {
+    for spec in cli_cfgs {
         if !out.contains(spec) {
             out.push(spec.clone());
         }
@@ -1065,14 +1314,14 @@ fn collect_cfgs(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<CfgSpec> {
     out
 }
 
-fn collect_reexports(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<String> {
+fn collect_reexports(emit: &BuildOverrides, meta: &MiresMetadata) -> Vec<String> {
     let mut out = Vec::new();
     for name in &meta.reexport {
         if !out.contains(name) {
             out.push(name.clone());
         }
     }
-    for name in &cli.reexport {
+    for name in &emit.reexport {
         if !out.contains(name) {
             out.push(name.clone());
         }
@@ -1118,17 +1367,17 @@ struct CargoDepNode {
 /// Collect manifests, source directories, and `.rs` files for the target crate and every
 /// transitive local path/workspace dependency so downstream build scripts (`mires-build`)
 /// emit complete `cargo:rerun-if-changed` directives.
-pub fn collect_dep_files(ctx: &PackageContext, opts: &BuildCliOptions) -> Vec<PathBuf> {
+pub fn collect_dep_files(ctx: &PackageContext, cargo: &CargoSelection) -> Vec<PathBuf> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version=1"]);
     cmd.arg("--manifest-path").arg(&ctx.package.manifest_path);
-    if opts.no_default_features {
+    if cargo.no_default_features {
         cmd.arg("--no-default-features");
     }
-    if opts.all_features {
+    if cargo.all_features {
         cmd.arg("--all-features");
     }
-    for feat in &opts.features {
+    for feat in &cargo.features {
         cmd.arg("--features").arg(feat);
     }
 
@@ -1284,7 +1533,7 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::ChunkArg;
+    use crate::cli::parse_chunk_spec;
 
     #[test]
     fn defaults_match_specification() {
@@ -1298,12 +1547,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(cfg.profile, Profile::Dev);
+        assert_eq!(
+            cfg.mode,
+            BuildMode::Dev {
+                cargo_release: false,
+                dev_esm: false,
+            }
+        );
+        assert_eq!(cfg.profile(), Profile::Dev);
         assert_eq!(cfg.ecma_target, EcmaTarget::Latest);
-        assert!(!cfg.cargo_release);
-        assert!(!cfg.debug_names);
+        assert!(!cfg.cargo_release());
+        assert!(!cfg.mode.debug_names());
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
+        assert_eq!(cfg.runtime, RuntimeDelivery::Inline);
         assert!(cfg.dts);
         assert!(cfg.source_map);
         assert!(cfg.boundary_checks);
@@ -1311,6 +1567,14 @@ mod tests {
         assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/target/mires"));
+        assert_eq!(
+            cfg.chunks,
+            ChunkPlan::Enabled {
+                chunks: Vec::new(),
+                discover: DiscoverChunks::Auto,
+                shared_chunk: None,
+            }
+        );
         assert!(cfg.reexport.is_empty());
     }
 
@@ -1339,7 +1603,8 @@ mod tests {
             bindgen: BTreeMap::new(),
         };
 
-        // Metadata beats defaults
+        // Metadata beats defaults; dev_esm is inactive in Release mode and ChunkPlan is Disabled
+        // when chunks are empty and discover-chunks is Off.
         let cli_empty = BuildCliOptions::default();
         let cfg = merge_config(
             &cli_empty,
@@ -1349,50 +1614,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert!(cfg.dev_esm);
+        assert_eq!(
+            cfg.mode,
+            BuildMode::Release {
+                profile: ReleaseProfile::Size,
+                debug_names: false,
+            }
+        );
         assert_eq!(
             cfg.runtime,
-            ResolvedRuntime::External {
+            RuntimeDelivery::External {
                 shim_module: "./runtime/rt.mjs".to_owned()
             }
         );
         assert!(cfg.dts);
         assert!(!cfg.source_map);
-        assert_eq!(cfg.profile, Profile::ReleaseSize);
+        assert_eq!(cfg.profile(), Profile::ReleaseSize);
         assert_eq!(cfg.ecma_target, EcmaTarget::Es2020);
-        assert!(cfg.cargo_release);
+        assert!(cfg.cargo_release());
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/my-pkg/dist"));
         assert_eq!(cfg.npm, Some(ResolvedNpmConfig::default()));
         assert_eq!(cfg.panic, PanicMode::Unwind);
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
-        assert_eq!(cfg.discover_chunks, DiscoverChunks::Off);
+        assert_eq!(cfg.chunks, ChunkPlan::Disabled);
+        assert_eq!(cfg.chunks.discover(), DiscoverChunks::Off);
         assert_eq!(
             cfg.reexport,
             vec!["shared_models".to_owned(), "ui_kit".to_owned()]
         );
 
-        // CLI beats metadata (and merges + deduplicates reexports)
+        // CLI beats metadata (and merges + deduplicates reexports); dev_esm from metadata becomes
+        // active when CLI switches to Dev, while debug_names is ignored in Dev.
         let cli_override = BuildCliOptions {
-            format: Some(OutputFormat::Esm),
-            runtime: Some(RuntimeMode::None),
-            dts: Some(false),
-            source_map: Some(true),
-            profile: Some(ProfileSelection::Explicit {
-                profile: Profile::Dev,
-                cargo_release: false,
-            }),
-            ecma_target: Some(EcmaTarget::Es2018),
-            debug_names: true,
-            out_dir: Some(PathBuf::from("override-out")),
-            npm: Some(false),
-            panic: Some(PanicMode::Abort),
-            panic_fmt: Some(PanicFmt::Minimal),
-            discover_chunks: Some(DiscoverChunks::On),
-            shim_module: Some("host-dom".to_owned()),
-            shared_chunk: Some("common".to_owned()),
-            message_format: Some(MessageFormat::Json),
-            cfgs: vec![CfgSpec::parse("web_client").unwrap()],
-            reexport: vec!["shared_models".to_owned(), "extra_api".to_owned()],
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Explicit {
+                    profile: Profile::Dev,
+                    cargo_release: false,
+                }),
+                panic: Some(PanicMode::Abort),
+                panic_fmt: Some(PanicFmt::Minimal),
+                cfgs: vec![CfgSpec::parse("web_client").unwrap()],
+                ..Default::default()
+            },
+            emit: BuildOverrides {
+                format: Some(OutputFormat::Esm),
+                runtime: Some(RuntimeMode::None),
+                dts: Some(false),
+                source_map: Some(true),
+                ecma_target: Some(EcmaTarget::Es2018),
+                debug_names: true,
+                out_dir: Some(PathBuf::from("override-out")),
+                npm: Some(false),
+                discover_chunks: Some(DiscoverChunks::On),
+                shim_module: Some("host-dom".to_owned()),
+                shared_chunk: Some("common".to_owned()),
+                message_format: Some(MessageFormat::Json),
+                reexport: vec!["shared_models".to_owned(), "extra_api".to_owned()],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg2 = merge_config(
@@ -1403,19 +1682,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg2.format, OutputFormat::Esm);
-        assert_eq!(cfg2.runtime, ResolvedRuntime::None);
+        assert_eq!(cfg2.runtime, RuntimeDelivery::None);
         assert!(!cfg2.dts);
         assert!(cfg2.source_map);
-        assert_eq!(cfg2.profile, Profile::Dev);
+        assert_eq!(
+            cfg2.mode,
+            BuildMode::Dev {
+                cargo_release: false,
+                dev_esm: true,
+            }
+        );
+        assert_eq!(cfg2.profile(), Profile::Dev);
         assert_eq!(cfg2.ecma_target, EcmaTarget::Es2018);
-        assert!(!cfg2.cargo_release);
-        assert!(cfg2.debug_names);
+        assert!(!cfg2.cargo_release());
+        assert!(!cfg2.mode.debug_names());
         assert_eq!(cfg2.out_dir, PathBuf::from("override-out"));
         assert_eq!(cfg2.npm, None);
         assert_eq!(cfg2.panic, PanicMode::Abort);
         assert_eq!(cfg2.panic_fmt, PanicFmt::Minimal);
-        assert_eq!(cfg2.discover_chunks, DiscoverChunks::On);
-        assert_eq!(cfg2.shared_chunk.as_deref(), Some("common"));
+        assert_eq!(
+            cfg2.chunks,
+            ChunkPlan::Enabled {
+                chunks: Vec::new(),
+                discover: DiscoverChunks::On,
+                shared_chunk: Some("common".to_owned()),
+            }
+        );
         assert_eq!(cfg2.message_format, MessageFormat::Json);
         assert_eq!(cfg2.cfgs, vec![CfgSpec::parse("web_client").unwrap()]);
         assert_eq!(
@@ -1427,10 +1719,36 @@ mod tests {
             ]
         );
 
+        // CLI `--debug-names` is preserved in Release mode.
+        let cli_rel_debug = BuildCliOptions {
+            emit: BuildOverrides {
+                debug_names: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg_rel_debug = merge_config(
+            &cli_rel_debug,
+            &meta,
+            Path::new("/ws/my-pkg"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_rel_debug.mode,
+            BuildMode::Release {
+                profile: ReleaseProfile::Size,
+                debug_names: true,
+            }
+        );
+
         // CLI `--shim-module` applies when runtime is External.
         let cli_ext = BuildCliOptions {
-            runtime: Some(RuntimeMode::External),
-            shim_module: Some("host-dom".to_owned()),
+            emit: BuildOverrides {
+                runtime: Some(RuntimeMode::External),
+                shim_module: Some("host-dom".to_owned()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg_ext = merge_config(
@@ -1442,7 +1760,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg_ext.runtime,
-            ResolvedRuntime::External {
+            RuntimeDelivery::External {
                 shim_module: "host-dom".to_owned()
             }
         );
@@ -1452,7 +1770,10 @@ mod tests {
     fn release_flag_and_script_dts_and_chunking_defaults() {
         // --release upgrades default dev to release-speed
         let cli_release = BuildCliOptions {
-            profile: Some(ProfileSelection::Release),
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Release),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg = merge_config(
@@ -1462,9 +1783,9 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg.profile(), Profile::ReleaseSpeed);
         assert_eq!(cfg.ecma_target, EcmaTarget::Es2020);
-        assert!(cfg.cargo_release);
+        assert!(cfg.cargo_release());
         assert_eq!(cfg.panic_fmt, PanicFmt::Minimal);
 
         // --release respects release-size from metadata
@@ -1479,7 +1800,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg_size.profile, Profile::ReleaseSize);
+        assert_eq!(cfg_size.profile(), Profile::ReleaseSize);
         assert_eq!(cfg_size.ecma_target, EcmaTarget::Es2018);
 
         // chunking defaults runtime to external
@@ -1498,31 +1819,38 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg_chunks.runtime,
-            ResolvedRuntime::External {
+            RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned()
             }
         );
         assert_eq!(
             cfg_chunks.chunks,
-            vec![
-                ChunkRequest {
-                    name: "counter".to_owned(),
-                    entry: "mount_counter".to_owned(),
-                },
-                ChunkRequest {
-                    name: "search".to_owned(),
-                    entry: "search_init".to_owned(),
-                },
-            ]
+            ChunkPlan::Enabled {
+                chunks: vec![
+                    ChunkSpec {
+                        name: "counter".to_owned(),
+                        entry: "mount_counter".to_owned(),
+                    },
+                    ChunkSpec {
+                        name: "search".to_owned(),
+                        entry: "search_init".to_owned(),
+                    },
+                ],
+                discover: DiscoverChunks::Auto,
+                shared_chunk: None,
+            }
         );
 
         // CLI --chunk overrides matching metadata chunk names
         let cli_chunks = BuildCliOptions {
-            chunks: vec![
-                ChunkArg::parse_chunk("app:boot").unwrap(),
-                ChunkArg::parse_chunk("counter:custom_counter").unwrap(),
-                ChunkArg::parse_chunk("modal:open_modal").unwrap(),
-            ],
+            emit: BuildOverrides {
+                chunks: vec![
+                    parse_chunk_spec("app:boot").unwrap(),
+                    parse_chunk_spec("counter:custom_counter").unwrap(),
+                    parse_chunk_spec("modal:open_modal").unwrap(),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg_cli_chunks = merge_config(
@@ -1534,24 +1862,87 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg_cli_chunks.chunks,
-            vec![
-                ChunkRequest {
-                    name: "counter".to_owned(),
-                    entry: "custom_counter".to_owned(),
+            ChunkPlan::Enabled {
+                chunks: vec![
+                    ChunkSpec {
+                        name: "counter".to_owned(),
+                        entry: "custom_counter".to_owned(),
+                    },
+                    ChunkSpec {
+                        name: "search".to_owned(),
+                        entry: "search_init".to_owned(),
+                    },
+                    ChunkSpec {
+                        name: "app".to_owned(),
+                        entry: "boot".to_owned(),
+                    },
+                    ChunkSpec {
+                        name: "modal".to_owned(),
+                        entry: "open_modal".to_owned(),
+                    },
+                ],
+                discover: DiscoverChunks::Auto,
+                shared_chunk: None,
+            }
+        );
+
+        // Disabled chunk plan drops stray shared_chunk.
+        let disabled_chunks = merge_config(
+            &BuildCliOptions {
+                emit: BuildOverrides {
+                    discover_chunks: Some(DiscoverChunks::Off),
+                    shared_chunk: Some("common".to_owned()),
+                    ..Default::default()
                 },
-                ChunkRequest {
-                    name: "search".to_owned(),
-                    entry: "search_init".to_owned(),
-                },
-                ChunkRequest {
-                    name: "app".to_owned(),
-                    entry: "boot".to_owned(),
-                },
-                ChunkRequest {
-                    name: "modal".to_owned(),
-                    entry: "open_modal".to_owned(),
-                },
-            ]
+                ..Default::default()
+            },
+            &MiresMetadata::default(),
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(disabled_chunks.chunks, ChunkPlan::Disabled);
+    }
+
+    #[test]
+    fn merge_check_config_resolves_only_check_relevant_settings() {
+        let meta = MiresMetadata {
+            profile: Some(Profile::ReleaseSize),
+            panic: Some(PanicMode::Unwind),
+            panic_fmt: Some(PanicFmt::Full),
+            cfgs: vec![CfgSpec::parse("mode=\"ssr\"").unwrap()],
+            ..Default::default()
+        };
+        let check_default = merge_check_config(&SharedCompileOptions::default(), &meta);
+        assert_eq!(check_default.profile, Profile::ReleaseSize);
+        assert!(check_default.cargo_release);
+        assert_eq!(check_default.panic, PanicMode::Unwind);
+        assert_eq!(check_default.panic_fmt, PanicFmt::Full);
+        assert_eq!(
+            check_default.cfgs,
+            vec![CfgSpec::parse("mode=\"ssr\"").unwrap()]
+        );
+
+        let check_override = merge_check_config(
+            &SharedCompileOptions {
+                profile: Some(ProfileSelection::Explicit {
+                    profile: Profile::Dev,
+                    cargo_release: false,
+                }),
+                panic: Some(PanicMode::Abort),
+                panic_fmt: Some(PanicFmt::Minimal),
+                cfgs: vec![CfgSpec::parse("mode=\"csr\"").unwrap()],
+                ..Default::default()
+            },
+            &meta,
+        );
+        assert_eq!(check_override.profile, Profile::Dev);
+        assert!(!check_override.cargo_release);
+        assert_eq!(check_override.panic, PanicMode::Abort);
+        assert_eq!(check_override.panic_fmt, PanicFmt::Minimal);
+        assert_eq!(
+            check_override.cfgs,
+            vec![CfgSpec::parse("mode=\"csr\"").unwrap()]
         );
     }
 
@@ -1611,7 +2002,7 @@ mod tests {
         );
         assert_eq!(
             ctx.config.runtime,
-            ResolvedRuntime::External {
+            RuntimeDelivery::External {
                 shim_module: "./rt.mjs".to_owned()
             }
         );
@@ -1657,7 +2048,10 @@ mod tests {
 
         let cfg_cli_enable = merge_config(
             &BuildCliOptions {
-                npm: Some(true),
+                emit: BuildOverrides {
+                    npm: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &meta_false,
@@ -1721,7 +2115,10 @@ mod tests {
         // CLI `--no-npm` disables npm emission cleanly (`None`).
         let cfg_disabled = merge_config(
             &BuildCliOptions {
-                npm: Some(false),
+                emit: BuildOverrides {
+                    npm: Some(false),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &meta,
@@ -1767,7 +2164,10 @@ mod tests {
 
         let cfg_reenabled = merge_config(
             &BuildCliOptions {
-                npm: Some(true),
+                emit: BuildOverrides {
+                    npm: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &disabled_table,
@@ -1829,7 +2229,10 @@ mod tests {
 
         // Release profile defaults to Minimal, metadata overrides to Full, CLI overrides metadata.
         let cli_release = BuildCliOptions {
-            profile: Some(ProfileSelection::Release),
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Release),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg_meta = merge_config(
@@ -1839,12 +2242,15 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg_meta.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg_meta.profile(), Profile::ReleaseSpeed);
         assert_eq!(cfg_meta.panic_fmt, PanicFmt::Full);
 
         let cli_override = BuildCliOptions {
-            profile: Some(ProfileSelection::Release),
-            panic_fmt: Some(PanicFmt::Minimal),
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Release),
+                panic_fmt: Some(PanicFmt::Minimal),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg_cli = merge_config(
@@ -1879,10 +2285,13 @@ mod tests {
             (Profile::ReleaseSize, EcmaTarget::Es2018),
         ] {
             let cli = BuildCliOptions {
-                profile: Some(ProfileSelection::Explicit {
-                    profile,
-                    cargo_release: profile.is_release(),
-                }),
+                compile: SharedCompileOptions {
+                    profile: Some(ProfileSelection::Explicit {
+                        profile,
+                        cargo_release: profile.is_release(),
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let cfg = merge_config(
@@ -1897,7 +2306,10 @@ mod tests {
 
         // Metadata overrides profile default (`release-speed` default Es2020 -> Es2018).
         let cli_release = BuildCliOptions {
-            profile: Some(ProfileSelection::Release),
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Release),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg_meta = merge_config(
@@ -1907,13 +2319,19 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg_meta.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg_meta.profile(), Profile::ReleaseSpeed);
         assert_eq!(cfg_meta.ecma_target, EcmaTarget::Es2018);
 
         // CLI overrides metadata (`meta=2018`, `cli=latest` -> `Latest`).
         let cli_override = BuildCliOptions {
-            profile: Some(ProfileSelection::Release),
-            ecma_target: Some(EcmaTarget::Latest),
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Release),
+                ..Default::default()
+            },
+            emit: BuildOverrides {
+                ecma_target: Some(EcmaTarget::Latest),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg_cli = merge_config(
@@ -2031,11 +2449,14 @@ mod tests {
         );
 
         let cli = BuildCliOptions {
-            cfgs: vec![
-                CfgSpec::parse("mode=\"csr\"").unwrap(),
-                CfgSpec::parse("extra_flag").unwrap(),
-                CfgSpec::parse("web_client").unwrap(),
-            ],
+            compile: SharedCompileOptions {
+                cfgs: vec![
+                    CfgSpec::parse("mode=\"csr\"").unwrap(),
+                    CfgSpec::parse("extra_flag").unwrap(),
+                    CfgSpec::parse("web_client").unwrap(),
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let resolved =
@@ -2047,6 +2468,34 @@ mod tests {
                 CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap(),
                 CfgSpec::parse("mode=\"csr\"").unwrap(),
                 CfgSpec::parse("extra_flag").unwrap(),
+            ]
+        );
+
+        // Repeated CLI values for the same key are both preserved while overriding metadata.
+        let cli_repeated = BuildCliOptions {
+            compile: SharedCompileOptions {
+                cfgs: vec![
+                    CfgSpec::parse("mode=\"a\"").unwrap(),
+                    CfgSpec::parse("mode=\"b\"").unwrap(),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved_repeated = merge_config(
+            &cli_repeated,
+            &meta,
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_repeated.cfgs,
+            vec![
+                CfgSpec::parse("web_client").unwrap(),
+                CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap(),
+                CfgSpec::parse("mode=\"a\"").unwrap(),
+                CfgSpec::parse("mode=\"b\"").unwrap(),
             ]
         );
 
@@ -2109,10 +2558,19 @@ panic = "bogus"
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(from_meta.dev_esm);
+        assert_eq!(
+            from_meta.mode,
+            BuildMode::Dev {
+                cargo_release: false,
+                dev_esm: true,
+            }
+        );
 
         let cli_disable = BuildCliOptions {
-            dev_esm: Some(false),
+            emit: BuildOverrides {
+                dev_esm: Some(false),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let disabled = merge_config(
@@ -2122,10 +2580,19 @@ panic = "bogus"
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(!disabled.dev_esm);
+        assert_eq!(
+            disabled.mode,
+            BuildMode::Dev {
+                cargo_release: false,
+                dev_esm: false,
+            }
+        );
 
         let cli_enable = BuildCliOptions {
-            dev_esm: Some(true),
+            emit: BuildOverrides {
+                dev_esm: Some(true),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let enabled = merge_config(
@@ -2135,14 +2602,26 @@ panic = "bogus"
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(enabled.dev_esm);
+        assert_eq!(
+            enabled.mode,
+            BuildMode::Dev {
+                cargo_release: false,
+                dev_esm: true,
+            }
+        );
     }
 
     #[test]
     fn boundary_checks_defaults_true_in_release_and_npm_keeps_source_map_default_true() {
         let cli_rel_npm = BuildCliOptions {
-            profile: Some(ProfileSelection::Release),
-            npm: Some(true),
+            compile: SharedCompileOptions {
+                profile: Some(ProfileSelection::Release),
+                ..Default::default()
+            },
+            emit: BuildOverrides {
+                npm: Some(true),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cfg = merge_config(

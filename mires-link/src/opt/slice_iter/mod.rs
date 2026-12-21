@@ -41,8 +41,8 @@ pub struct SliceIteratorLoop {
 }
 
 impl SliceIteratorLoop {
-    pub(crate) fn to_witness(&self) -> super::witness::Witness {
-        super::witness::Witness::SliceCursorLoop {
+    pub(crate) fn to_witness(&self) -> super::witness::AnchoredWitness {
+        super::witness::AnchoredWitness::SliceCursorLoop {
             preheader: self.preheader,
             header: self.header,
             direct: self.direct,

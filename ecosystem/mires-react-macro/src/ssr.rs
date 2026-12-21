@@ -10,6 +10,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Block, Expr, Ident, ItemFn, Stmt, Type};
 
+use crate::props_common::strip_raw_ident;
 use crate::rsx::{
     self, AttrValue, ComponentAttr, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxElse,
     RsxFor, RsxIf, RsxMatch, RsxNode, TextSegment,
@@ -810,7 +811,7 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
                 let ident = &prop.ident;
                 match &prop.value {
                     AttrValue::Lit(lit) => {
-                        let raw = rsx::strip_raw_ident(ident);
+                        let raw = strip_raw_ident(ident);
                         let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
                         quote_spanned! { lit.span() => .#lit_setter(#lit) }
                     }

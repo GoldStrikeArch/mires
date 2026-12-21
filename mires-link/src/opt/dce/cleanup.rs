@@ -3,6 +3,7 @@
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
+use crate::analysis::intrinsic::{BitOpKind, FloatOpKind, IntrinsicId, UncheckedArithOp};
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
     Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
@@ -59,7 +60,13 @@ fn is_thin_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
     }
 }
 
-fn is_immut_str_or_u8_slice_ref(table: &TypeTable, ty: TypeId) -> Option<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImmutByteStrRef {
+    Str,
+    U8Slice,
+}
+
+fn immut_str_or_u8_slice_ref(table: &TypeTable, ty: TypeId) -> Option<ImmutByteStrRef> {
     let Some(TypeKind::Reference {
         pointee,
         mutable: false,
@@ -68,8 +75,10 @@ fn is_immut_str_or_u8_slice_ref(table: &TypeTable, ty: TypeId) -> Option<bool> {
         return None;
     };
     match table.get(table.peeled(*pointee)).map(|d| &d.kind) {
-        Some(TypeKind::Str) => Some(true),
-        Some(TypeKind::Slice(elem)) if table.int_info(*elem) == Some((false, 8)) => Some(false),
+        Some(TypeKind::Str) => Some(ImmutByteStrRef::Str),
+        Some(TypeKind::Slice(elem)) if table.int_info(*elem) == Some((false, 8)) => {
+            Some(ImmutByteStrRef::U8Slice)
+        }
         _ => None,
     }
 }
@@ -85,11 +94,11 @@ fn is_deletable_pure_transmute(table: &TypeTable, from_ty: TypeId, to_ty: TypeId
     if from_p == to_p {
         return true;
     }
-    if let (Some(a_is_str), Some(b_is_str)) = (
-        is_immut_str_or_u8_slice_ref(table, from_ty),
-        is_immut_str_or_u8_slice_ref(table, to_ty),
+    if let (Some(a), Some(b)) = (
+        immut_str_or_u8_slice_ref(table, from_ty),
+        immut_str_or_u8_slice_ref(table, to_ty),
     ) {
-        if a_is_str != b_is_str {
+        if a != b {
             return true;
         }
     }
@@ -125,7 +134,7 @@ fn is_deletable_pure_intrinsic(
     args: &[ValueId],
     result: ValueId,
 ) -> bool {
-    let Some(iname) = interns.str(name) else {
+    let Some(id) = IntrinsicId::try_from_interns(interns, name) else {
         return false;
     };
     let Some(res_ty) = func.values.get(result).map(|d| d.ty) else {
@@ -148,8 +157,8 @@ fn is_deletable_pure_intrinsic(
             Some(TypeKind::Float(_))
         )
     };
-    match iname {
-        "aggregate_raw_ptr" => {
+    match id {
+        IntrinsicId::AggregateRawPtr => {
             args.len() == 2
                 && table.pointee(res_ty).is_some_and(|pointee| {
                     matches!(
@@ -158,7 +167,7 @@ fn is_deletable_pure_intrinsic(
                     )
                 })
         }
-        "ptr_metadata" => {
+        IntrinsicId::PtrMetadata => {
             args.len() == 1
                 && arg_ty(0)
                     .and_then(|ty| table.pointee(ty))
@@ -170,53 +179,48 @@ fn is_deletable_pure_intrinsic(
                             || table.unsized_tail(pointee).is_some()
                     })
         }
-        "offset" | "arith_offset" | "ptr_mask" => {
+        IntrinsicId::Offset | IntrinsicId::ArithOffset | IntrinsicId::PtrMask => {
             args.len() == 2 && arg_ty(0).and_then(|ty| table.pointee(ty)).is_some()
         }
-        "transmute" | "transmute_unchecked" => {
+        IntrinsicId::Transmute | IntrinsicId::TransmuteUnchecked => {
             args.len() == 1
                 && arg_ty(0)
                     .is_some_and(|from_ty| is_deletable_pure_transmute(table, from_ty, res_ty))
         }
-        "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" | "bswap" | "bitreverse" => {
+        IntrinsicId::BitOp(BitOpKind::Unary) => {
             args.len() == 1
                 && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
                 && table.int_info(res_ty).is_some()
         }
-        "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add" | "unchecked_sub"
-        | "unchecked_mul" | "unchecked_shl" | "unchecked_shr" | "saturating_add"
-        | "saturating_sub" | "integer_min" | "integer_max" | "rotate_left" | "rotate_right" => {
+        IntrinsicId::WrappingArith(_)
+        | IntrinsicId::UncheckedArith(
+            UncheckedArithOp::Add
+            | UncheckedArithOp::Sub
+            | UncheckedArithOp::Mul
+            | UncheckedArithOp::Shl
+            | UncheckedArithOp::Shr,
+        )
+        | IntrinsicId::SaturatingArith(_)
+        | IntrinsicId::BitOp(BitOpKind::MinMax | BitOpKind::Rotate) => {
             args.len() == 2
                 && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
                 && table.int_info(res_ty).is_some()
         }
-        "disjoint_bitor" => {
+        IntrinsicId::BitOp(BitOpKind::DisjointBitOr) => {
             args.len() == 2
                 && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some() || is_bool(ty))
         }
-        "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+        IntrinsicId::OverflowingArith(_) => {
             args.len() == 2 && arg_ty(0).is_some_and(|ty| table.int_info(ty).is_some())
         }
-        "likely" | "unlikely" => args.len() == 1,
-        "fabsf32"
-        | "fabsf64"
-        | "sqrtf32"
-        | "sqrtf64"
-        | "floorf32"
-        | "floorf64"
-        | "ceilf32"
-        | "ceilf64"
-        | "truncf32"
-        | "truncf64"
-        | "roundf32"
-        | "roundf64"
-        | "round_ties_even_f32"
-        | "round_ties_even_f64" => {
+        IntrinsicId::Likely | IntrinsicId::Unlikely => args.len() == 1,
+        IntrinsicId::FloatOp(FloatOpKind::TotalUnary) => {
             args.len() == 1 && arg_ty(0).is_some_and(is_float) && is_float(res_ty)
         }
-        "copysignf32" | "copysignf64" | "minimumf32" | "minimumf64" | "maximumf32"
-        | "maximumf64" => args.len() == 2 && arg_ty(0).is_some_and(is_float) && is_float(res_ty),
-        "fmaf32" | "fmaf64" | "fmuladdf32" | "fmuladdf64" => {
+        IntrinsicId::FloatOp(FloatOpKind::TotalBinary) => {
+            args.len() == 2 && arg_ty(0).is_some_and(is_float) && is_float(res_ty)
+        }
+        IntrinsicId::FloatOp(FloatOpKind::TotalTernary) => {
             args.len() == 3 && arg_ty(0).is_some_and(is_float) && is_float(res_ty)
         }
         _ => false,

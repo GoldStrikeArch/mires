@@ -19,8 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jsast::artifact::{
-    ReactArtifactReport, ReactComponentReport, ReactComponentRole, ReactPluginUsage, ReactRenderer,
-    ReactRendererReason, REACT_REPORT_SCHEMA,
+    ReactArtifactReport, ReactComponentReport, ReactComponentRole, ReactPlugin, ReactPluginUsage,
+    ReactRenderer, ReactRendererReason, REACT_REPORT_SCHEMA,
 };
 use mires_marker_abi::block::Block;
 use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, MemberRoot, ReturnKind, Slot};
@@ -42,8 +42,7 @@ use crate::jir::repr::{
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::analysis::{match_react_element_objlit, ProgramReactFacts};
 use super::callbacks::{
@@ -114,48 +113,14 @@ struct IslandPluginSite {
     is_invoke: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct IslandPluginNeeds {
-    ctx: bool,
-    portal: bool,
-    extra_hooks: bool,
-    child: bool,
-    svg: bool,
-    style: bool,
-    bool_attr: bool,
-    tpl: bool,
+const fn all_runtime_plugins() -> ReactPluginUsage {
+    ReactPluginUsage::all().without(ReactPlugin::Templates)
 }
 
-impl IslandPluginNeeds {
-    const fn all() -> Self {
-        Self {
-            ctx: true,
-            portal: true,
-            extra_hooks: true,
-            child: true,
-            svg: true,
-            style: true,
-            bool_attr: true,
-            tpl: false,
-        }
-    }
-
-    const fn merge(&mut self, other: Self) {
-        self.ctx |= other.ctx;
-        self.portal |= other.portal;
-        self.extra_hooks |= other.extra_hooks;
-        self.child |= other.child;
-        self.svg |= other.svg;
-        self.style |= other.style;
-        self.bool_attr |= other.bool_attr;
-        self.tpl |= other.tpl;
-    }
-
-    const fn fail_closed_dynamic_props(&mut self) {
-        self.extra_hooks = true;
-        self.style = true;
-        self.bool_attr = true;
-    }
+const fn fail_closed_dynamic_props(needs: &mut ReactPluginUsage) {
+    needs.set(ReactPlugin::ExtraHooks);
+    needs.set(ReactPlugin::Style);
+    needs.set(ReactPlugin::BoolAttr);
 }
 
 struct IslandRuntime {
@@ -241,7 +206,7 @@ struct IslandFacts {
 
 struct LocalFuncScan {
     base: IslandFacts,
-    local_plugins: IslandPluginNeeds,
+    local_plugins: ReactPluginUsage,
     local_host_el_count: u32,
     elements: Vec<ElementSite>,
     direct_callees: Vec<JsName>,
@@ -546,7 +511,7 @@ pub(super) fn run_with_report(
 
     // 4. Slice unneeded optional Direct-DOM runtime plugins (and inject template specs) in
     //    `dom_island_plugins`.
-    let mut final_plugins = IslandPluginNeeds::default();
+    let mut final_plugins = ReactPluginUsage::default();
     if let Some(ref plugins_site) = runtime.plugins_site {
         if let Some(mut needs) = compute_island_plugin_needs(
             funcs,
@@ -559,7 +524,7 @@ pub(super) fn run_with_report(
             &dom_child_indices,
             &runtime.runtime_fns,
         ) {
-            needs.tpl = !tpl_specs.is_empty();
+            needs.templates = !tpl_specs.is_empty();
             final_plugins = needs;
             if slice_dom_island_plugins(table, funcs, plugins_site, needs, &tpl_specs) {
                 touched.insert(plugins_site.fn_name.clone());
@@ -2019,7 +1984,7 @@ fn scan_local_func(
     let doms = Dominators::of(func);
 
     let mut base = IslandFacts::default();
-    let mut local_plugins = IslandPluginNeeds::default();
+    let mut local_plugins = ReactPluginUsage::default();
     let mut elements = Vec::new();
     let mut direct_callees = Vec::new();
     let mut box_or_memo_closures = Vec::new();
@@ -2321,7 +2286,7 @@ fn scan_local_func(
                             }
                         } else {
                             // Unbounded indirect call: fail closed on optional runtime plugins.
-                            local_plugins = IslandPluginNeeds::all();
+                            local_plugins = all_runtime_plugins();
                         }
                     }
                     _ => {}
@@ -2363,7 +2328,7 @@ fn inspect_element_plugins(
     tag_or_comp: ValueId,
     props_opt: Option<ValueId>,
     ref_val: Option<ValueId>,
-    needs: &mut IslandPluginNeeds,
+    needs: &mut ReactPluginUsage,
 ) {
     match kind {
         ElementTypeKind::HostTag => {
@@ -2417,7 +2382,7 @@ fn inspect_element_plugins(
             }
         }
         ElementTypeKind::ErrorOrSuspense => {
-            *needs = IslandPluginNeeds::all();
+            *needs = all_runtime_plugins();
         }
         ElementTypeKind::Fragment | ElementTypeKind::InternalComp(_) => {}
     }
@@ -2675,7 +2640,7 @@ fn is_module_import_component(
     false
 }
 
-fn record_host_prop_key(key: &str, needs: &mut IslandPluginNeeds) {
+fn record_host_prop_key(key: &str, needs: &mut ReactPluginUsage) {
     if key == "ref" {
         needs.extra_hooks = true;
     } else if key == "style" {
@@ -2763,7 +2728,7 @@ fn inspect_host_element_props(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     element_ctors: &BTreeMap<JsName, ElementCtorSummary>,
     props_opt: Option<ValueId>,
-    needs: &mut IslandPluginNeeds,
+    needs: &mut ReactPluginUsage,
 ) {
     let Some(props_root) = props_opt else {
         return;
@@ -2777,7 +2742,7 @@ fn inspect_host_element_props(
             continue;
         }
         if seen.len() > 16 {
-            needs.fail_closed_dynamic_props();
+            fail_closed_dynamic_props(needs);
             return;
         }
         let Some((bi, oi)) = du.defs[p] else {
@@ -2787,18 +2752,18 @@ fn inspect_host_element_props(
                     continue;
                 }
             }
-            needs.fail_closed_dynamic_props();
+            fail_closed_dynamic_props(needs);
             return;
         };
         let Some(op) = func.blocks[bi].op(oi) else {
-            needs.fail_closed_dynamic_props();
+            fail_closed_dynamic_props(needs);
             return;
         };
         match call_host_intrinsic(op, interns) {
             Some(HostIntrinsic::Null | HostIntrinsic::Undefined) => continue,
             Some(HostIntrinsic::SlotGet) => {
                 let OpKind::Call { args, .. } = &op.kind else {
-                    needs.fail_closed_dynamic_props();
+                    fail_closed_dynamic_props(needs);
                     return;
                 };
                 if args.len() == 2 && is_memo_cache_arr_val(func, interns, &du.defs, args[0]) {
@@ -2828,21 +2793,21 @@ fn inspect_host_element_props(
                         }
                     }
                 }
-                needs.fail_closed_dynamic_props();
+                fail_closed_dynamic_props(needs);
                 return;
             }
             Some(HostIntrinsic::ObjLit) => {
                 let OpKind::Call { args, .. } = &op.kind else {
-                    needs.fail_closed_dynamic_props();
+                    fail_closed_dynamic_props(needs);
                     return;
                 };
                 if args.len() % 2 != 0 {
-                    needs.fail_closed_dynamic_props();
+                    fail_closed_dynamic_props(needs);
                     return;
                 }
                 for pair in args.as_chunks::<2>().0 {
                     let Some(key) = static_str_peeled(func, interns, &du.defs, pair[0]) else {
-                        needs.fail_closed_dynamic_props();
+                        fail_closed_dynamic_props(needs);
                         return;
                     };
                     record_host_prop_key(&key, needs);
@@ -2857,7 +2822,7 @@ fn inspect_host_element_props(
                     p,
                     needs,
                 ) {
-                    needs.fail_closed_dynamic_props();
+                    fail_closed_dynamic_props(needs);
                     return;
                 }
             }
@@ -2878,7 +2843,7 @@ fn inspect_host_element_props(
                         continue;
                     }
                 }
-                needs.fail_closed_dynamic_props();
+                fail_closed_dynamic_props(needs);
                 return;
             }
         }
@@ -2897,7 +2862,7 @@ fn audit_host_props_objlit_uses(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     element_ctors: &BTreeMap<JsName, ElementCtorSummary>,
     obj_val: ValueId,
-    needs: &mut IslandPluginNeeds,
+    needs: &mut ReactPluginUsage,
 ) -> bool {
     let mut stack = vec![obj_val];
     let mut seen = BTreeSet::from([obj_val]);
@@ -4516,7 +4481,7 @@ fn build_island_report(
     final_direct_island_fns: &BTreeSet<JsName>,
     templates_by_fn: &BTreeMap<JsName, u32>,
     templates_synthesized: u32,
-    final_plugins: IslandPluginNeeds,
+    final_plugins: ReactPluginUsage,
     pass_stats: &super::ReactMemoPassStats,
 ) -> ReactArtifactReport {
     let reg_bodies: BTreeSet<&JsName> = reg_sites.iter().map(|s| &s.comp_body).collect();
@@ -4636,16 +4601,7 @@ fn build_island_report(
         callbacks_stabilized: total_callbacks,
         zero_copy_slots: pass_stats.zero_copy_slots,
         scalar_states_unboxed: pass_stats.scalar_states_unboxed,
-        plugins: ReactPluginUsage {
-            ctx: final_plugins.ctx,
-            portal: final_plugins.portal,
-            extra_hooks: final_plugins.extra_hooks,
-            child: final_plugins.child,
-            svg: final_plugins.svg,
-            style: final_plugins.style,
-            bool_attr: final_plugins.bool_attr,
-            templates: final_plugins.tpl,
-        },
+        plugins: final_plugins,
         components,
     }
 }
@@ -5816,29 +5772,29 @@ fn stage_hook_rewrite_in_func(
         }
     }
 
-    let outcome = try_rewrite_func(
-        func,
-        &next_interns.types,
-        |candidate| {
-            apply_hook_rewrites(
-                candidate,
-                &ids,
-                runtime.rt_item,
-                s_rt_name,
-                guard_ids,
-                &method_bytes,
-            );
-            Some(())
-        },
-        |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-    );
+    let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+        apply_hook_rewrites(
+            candidate,
+            &ids,
+            runtime.rt_item,
+            s_rt_name,
+            guard_ids,
+            &method_bytes,
+        );
+        Some((
+            (),
+            Evidence::StructuralOnly(
+                "React island hook dispatch rewrite; structural SSA transformation",
+            ),
+        ))
+    });
 
     match outcome {
         TxOutcome::Committed { func: updated, .. } => {
             StagedHookRewrite::Staged(Box::new((updated, next_interns)))
         }
         TxOutcome::Unchanged => StagedHookRewrite::Unchanged,
-        TxOutcome::RolledBack(_) => StagedHookRewrite::RolledBack,
+        TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => StagedHookRewrite::RolledBack,
     }
 }
 
@@ -6202,49 +6158,46 @@ fn tag_dom_children(
         let Some(Ok(func_mut)) = funcs.get_mut(&caller) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &next_interns.types,
-            |candidate| {
-                let mut changed = false;
-                for site in &sites {
-                    let Some(reg_val) = site.result_val else {
+        let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+            let mut changed = false;
+            for site in &sites {
+                let Some(reg_val) = site.result_val else {
+                    continue;
+                };
+                if site.is_invoke {
+                    let RTerm::Invoke {
+                        op: inv, normal, ..
+                    } = &candidate.blocks[site.block].term
+                    else {
                         continue;
                     };
-                    if site.is_invoke {
-                        let RTerm::Invoke {
-                            op: inv, normal, ..
-                        } = &candidate.blocks[site.block].term
-                        else {
-                            continue;
-                        };
-                        let origin = inv.origin;
-                        let norm_bb = normal.block;
-                        let ops = build_dom_tag_ops(
-                            candidate, reg_val, &ids, s_propset, s_dom_prop, origin,
-                        );
-                        candidate.blocks[norm_bb].plain_ops.splice(0..0, ops);
-                        changed = true;
-                    } else {
-                        let Some(op) = candidate.blocks[site.block].plain_ops.get(site.op_idx)
-                        else {
-                            continue;
-                        };
-                        let origin = op.origin;
-                        let ops = build_dom_tag_ops(
-                            candidate, reg_val, &ids, s_propset, s_dom_prop, origin,
-                        );
-                        let insert_at = site.op_idx + 1;
-                        candidate.blocks[site.block]
-                            .plain_ops
-                            .splice(insert_at..insert_at, ops);
-                        changed = true;
-                    }
+                    let origin = inv.origin;
+                    let norm_bb = normal.block;
+                    let ops =
+                        build_dom_tag_ops(candidate, reg_val, &ids, s_propset, s_dom_prop, origin);
+                    candidate.blocks[norm_bb].plain_ops.splice(0..0, ops);
+                    changed = true;
+                } else {
+                    let Some(op) = candidate.blocks[site.block].plain_ops.get(site.op_idx) else {
+                        continue;
+                    };
+                    let origin = op.origin;
+                    let ops =
+                        build_dom_tag_ops(candidate, reg_val, &ids, s_propset, s_dom_prop, origin);
+                    let insert_at = site.op_idx + 1;
+                    candidate.blocks[site.block]
+                        .plain_ops
+                        .splice(insert_at..insert_at, ops);
+                    changed = true;
                 }
-                changed.then_some(())
-            },
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+            }
+            changed.then_some((
+                (),
+                Evidence::StructuralOnly(
+                    "React island DOM marker tag insertion; structural SSA transformation",
+                ),
+            ))
+        });
 
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(&caller) {
@@ -6379,76 +6332,75 @@ fn rewrite_dispatch_sites(
         let Some(Ok(func_mut)) = funcs.get_mut(&caller) else {
             continue;
         };
-        let outcome = try_rewrite_func(
-            func_mut,
-            &next_interns.types,
-            |candidate| {
-                let mut changed = false;
-                for (site, rw) in &planned {
-                    let apply_to_call = |op: &mut Op| -> bool {
-                        let OpKind::Call { callee, args, .. } = &mut op.kind else {
-                            return false;
-                        };
-                        if args.len() != 3 {
-                            return false;
-                        }
-                        let raw_props = args[0];
-                        let body_fn = args[1];
-                        match *rw {
-                            DispatchRewrite::IslandRunner { item, link_name } => {
-                                *callee = RCallee::Direct { item, link_name };
-                                *args = vec![raw_props, body_fn];
-                            }
-                            DispatchRewrite::DirectProps { item, link_name } => {
-                                *callee = RCallee::Direct { item, link_name };
-                                *args = vec![raw_props];
-                            }
-                            DispatchRewrite::DirectEmpty { item, link_name } => {
-                                *callee = RCallee::Direct { item, link_name };
-                                args.clear();
-                            }
-                        }
-                        true
+        let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+            let mut changed = false;
+            for (site, rw) in &planned {
+                let apply_to_call = |op: &mut Op| -> bool {
+                    let OpKind::Call { callee, args, .. } = &mut op.kind else {
+                        return false;
                     };
-
-                    if site.is_invoke {
-                        let old_term = std::mem::replace(
-                            &mut candidate.blocks[site.block].term,
-                            RTerm::Unreachable,
-                        );
-                        if let RTerm::Invoke {
-                            op: inv,
-                            normal,
-                            unwind,
-                        } = old_term
-                        {
-                            let mut op = inv.into_op();
-                            if apply_to_call(&mut op) {
-                                changed = true;
-                            }
-                            candidate.blocks[site.block].term = RTerm::Invoke {
-                                op: Box::new(
-                                    InvokeOp::try_from_op(op)
-                                        .expect("invariant: rewritten dispatch call is throwing"),
-                                ),
-                                normal,
-                                unwind,
-                            };
-                        } else {
-                            candidate.blocks[site.block].term = old_term;
+                    if args.len() != 3 {
+                        return false;
+                    }
+                    let raw_props = args[0];
+                    let body_fn = args[1];
+                    match *rw {
+                        DispatchRewrite::IslandRunner { item, link_name } => {
+                            *callee = RCallee::Direct { item, link_name };
+                            *args = vec![raw_props, body_fn];
                         }
-                    } else if let Some(op) =
-                        candidate.blocks[site.block].plain_ops.get_mut(site.op_idx)
-                    {
-                        if apply_to_call(op) {
-                            changed = true;
+                        DispatchRewrite::DirectProps { item, link_name } => {
+                            *callee = RCallee::Direct { item, link_name };
+                            *args = vec![raw_props];
+                        }
+                        DispatchRewrite::DirectEmpty { item, link_name } => {
+                            *callee = RCallee::Direct { item, link_name };
+                            args.clear();
                         }
                     }
+                    true
+                };
+
+                if site.is_invoke {
+                    let old_term = std::mem::replace(
+                        &mut candidate.blocks[site.block].term,
+                        RTerm::Unreachable,
+                    );
+                    if let RTerm::Invoke {
+                        op: inv,
+                        normal,
+                        unwind,
+                    } = old_term
+                    {
+                        let mut op = inv.into_op();
+                        if apply_to_call(&mut op) {
+                            changed = true;
+                        }
+                        candidate.blocks[site.block].term = RTerm::Invoke {
+                            op: Box::new(
+                                InvokeOp::try_from_op(op)
+                                    .expect("invariant: rewritten dispatch call is throwing"),
+                            ),
+                            normal,
+                            unwind,
+                        };
+                    } else {
+                        candidate.blocks[site.block].term = old_term;
+                    }
+                } else if let Some(op) = candidate.blocks[site.block].plain_ops.get_mut(site.op_idx)
+                {
+                    if apply_to_call(op) {
+                        changed = true;
+                    }
                 }
-                changed.then_some(())
-            },
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+            }
+            changed.then_some((
+                (),
+                Evidence::StructuralOnly(
+                    "React island callee specialization rewrite; structural SSA transformation",
+                ),
+            ))
+        });
 
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(&caller) {
@@ -8159,164 +8111,164 @@ fn rewrite_templates_in_func(
             .then_with(|| b.root_op_idx.cmp(&a.root_op_idx))
     });
 
-    let outcome = try_rewrite_func(
-        func_mut,
-        &next_interns.types,
-        |candidate| {
-            // Collect absorbed result ValueIds BEFORE any op-index shifting.
-            let mut absorbed_vals: BTreeSet<ValueId> = BTreeSet::new();
-            for (m, _) in &matches_with_ids {
-                for &(abi, aoi) in &m.absorbed_ops {
-                    if let Some(res) = candidate.blocks[abi].op(aoi).and_then(|op| op.result) {
-                        absorbed_vals.insert(res);
-                    }
+    let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+        // Collect absorbed result ValueIds BEFORE any op-index shifting.
+        let mut absorbed_vals: BTreeSet<ValueId> = BTreeSet::new();
+        for (m, _) in &matches_with_ids {
+            for &(abi, aoi) in &m.absorbed_ops {
+                if let Some(res) = candidate.blocks[abi].op(aoi).and_then(|op| op.result) {
+                    absorbed_vals.insert(res);
                 }
             }
+        }
 
-            // Reuse an existing entry-block `dom_island_rt()` at index 0 if present, otherwise
-            // prepend one and shift entry-block indices by +1.
-            let existing_rt = candidate.blocks[RBlockId(0)]
+        // Reuse an existing entry-block `dom_island_rt()` at index 0 if present, otherwise
+        // prepend one and shift entry-block indices by +1.
+        let existing_rt = candidate.blocks[RBlockId(0)]
+            .plain_ops
+            .first()
+            .and_then(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } if args.is_empty()
+                    && next_interns.str(*link_name) == Some(runtime.rt_name.as_str()) =>
+                {
+                    op.result
+                }
+                _ => None,
+            });
+
+        let (rt_val, entry_shift) = if let Some(rv) = existing_rt {
+            (rv, 0usize)
+        } else {
+            let entry_origin = candidate.blocks[RBlockId(0)]
                 .plain_ops
                 .first()
-                .and_then(|op| match &op.kind {
-                    OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
-                        args,
-                        semantic: CallSemantic::Ordinary,
-                        ..
-                    } if args.is_empty()
-                        && next_interns.str(*link_name) == Some(runtime.rt_name.as_str()) =>
-                    {
-                        op.result
-                    }
-                    _ => None,
-                });
-
-            let (rt_val, entry_shift) = if let Some(rv) = existing_rt {
-                (rv, 0usize)
-            } else {
-                let entry_origin = candidate.blocks[RBlockId(0)]
-                    .plain_ops
-                    .first()
-                    .map(|op| op.origin)
-                    .or_else(|| {
-                        candidate.blocks[RBlockId(0)]
-                            .invoke_op()
-                            .map(|op| op.origin)
-                    })
-                    .unwrap_or(OriginId(0));
-                let rv = candidate.push_value(ids.base.js_val_ty, Carrier::Baseline, entry_origin);
-                candidate.blocks[RBlockId(0)].plain_ops.insert(
-                    0,
-                    Op {
-                        result: Some(rv),
-                        origin: entry_origin,
-                        kind: OpKind::Call {
-                            callee: RCallee::Direct {
-                                item: runtime.rt_item,
-                                link_name: s_rt_name,
-                            },
-                            args: Vec::new(),
-                            track_caller: CallerLocation::None,
-                            semantic: CallSemantic::Ordinary,
-                        },
-                    },
-                );
-                (rv, 1usize)
-            };
-
-            let mut dead_work: Vec<ValueId> = absorbed_vals.iter().copied().collect();
-
-            for (m, tpl_id) in &matches_with_ids {
-                let bi = m.root_block;
-                let shift = if bi == RBlockId(0) { entry_shift } else { 0 };
-                let oi = m.root_op_idx + shift;
-                let (origin, orig_res) = {
-                    let orig_op = candidate.blocks[bi].op(oi)?;
-                    orig_op.kind.for_each_use(|u| dead_work.push(u));
-                    (orig_op.origin, orig_op.result)
-                };
-
-                let mut setup_ops = Vec::with_capacity(3);
-                let id_v = candidate.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-                setup_ops.push(Op {
-                    result: Some(id_v),
-                    origin,
-                    kind: OpKind::Const(ConstTree::Scalar {
-                        bits: u128::from(*tpl_id),
-                        bytes: 4,
-                    }),
-                });
-                let key_v = if let Some(kv) = m.key_val {
-                    kv
-                } else {
-                    let nv = candidate.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
-                    setup_ops.push(host_marker_op(
-                        Some(nv),
-                        origin,
-                        s_null,
-                        ids.base.s_memo_synth,
-                        Vec::new(),
-                        221,
-                    ));
-                    nv
-                };
-                let slots_v = candidate.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
-                setup_ops.push(host_marker_op(
-                    Some(slots_v),
-                    origin,
-                    ids.s_arrlit,
-                    ids.base.s_memo_synth,
-                    m.slot_vals.clone(),
-                    222,
-                ));
-
-                let call_op = Op {
-                    result: orig_res,
-                    origin,
+                .map(|op| op.origin)
+                .or_else(|| {
+                    candidate.blocks[RBlockId(0)]
+                        .invoke_op()
+                        .map(|op| op.origin)
+                })
+                .unwrap_or(OriginId(0));
+            let rv = candidate.push_value(ids.base.js_val_ty, Carrier::Baseline, entry_origin);
+            candidate.blocks[RBlockId(0)].plain_ops.insert(
+                0,
+                Op {
+                    result: Some(rv),
+                    origin: entry_origin,
                     kind: OpKind::Call {
                         callee: RCallee::Direct {
-                            item: ItemId {
-                                definition: synthetic_def(220),
-                                instantiation: 0,
-                            },
-                            link_name: ids.base.s_memo_synth,
+                            item: runtime.rt_item,
+                            link_name: s_rt_name,
                         },
-                        args: vec![rt_val, id_v, key_v, slots_v],
+                        args: Vec::new(),
                         track_caller: CallerLocation::None,
-                        semantic: CallSemantic::Host(HostPayload::Extern(method_bytes)),
+                        semantic: CallSemantic::Ordinary,
                     },
+                },
+            );
+            (rv, 1usize)
+        };
+
+        let mut dead_work: Vec<ValueId> = absorbed_vals.iter().copied().collect();
+
+        for (m, tpl_id) in &matches_with_ids {
+            let bi = m.root_block;
+            let shift = if bi == RBlockId(0) { entry_shift } else { 0 };
+            let oi = m.root_op_idx + shift;
+            let (origin, orig_res) = {
+                let orig_op = candidate.blocks[bi].op(oi)?;
+                orig_op.kind.for_each_use(|u| dead_work.push(u));
+                (orig_op.origin, orig_op.result)
+            };
+
+            let mut setup_ops = Vec::with_capacity(3);
+            let id_v = candidate.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+            setup_ops.push(Op {
+                result: Some(id_v),
+                origin,
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(*tpl_id),
+                    bytes: 4,
+                }),
+            });
+            let key_v = if let Some(kv) = m.key_val {
+                kv
+            } else {
+                let nv = candidate.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+                setup_ops.push(host_marker_op(
+                    Some(nv),
+                    origin,
+                    s_null,
+                    ids.base.s_memo_synth,
+                    Vec::new(),
+                    221,
+                ));
+                nv
+            };
+            let slots_v = candidate.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+            setup_ops.push(host_marker_op(
+                Some(slots_v),
+                origin,
+                ids.s_arrlit,
+                ids.base.s_memo_synth,
+                m.slot_vals.clone(),
+                222,
+            ));
+
+            let call_op = Op {
+                result: orig_res,
+                origin,
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: synthetic_def(220),
+                            instantiation: 0,
+                        },
+                        link_name: ids.base.s_memo_synth,
+                    },
+                    args: vec![rt_val, id_v, key_v, slots_v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(method_bytes)),
+                },
+            };
+
+            let inserted_len = setup_ops.len();
+            if m.root_is_invoke {
+                candidate.blocks[bi].plain_ops.extend(setup_ops);
+                let old_term =
+                    std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable);
+                let RTerm::Invoke { normal, unwind, .. } = old_term else {
+                    candidate.blocks[bi].term = old_term;
+                    return None;
                 };
-
-                let inserted_len = setup_ops.len();
-                if m.root_is_invoke {
-                    candidate.blocks[bi].plain_ops.extend(setup_ops);
-                    let old_term =
-                        std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable);
-                    let RTerm::Invoke { normal, unwind, .. } = old_term else {
-                        candidate.blocks[bi].term = old_term;
-                        return None;
-                    };
-                    candidate.blocks[bi].term = RTerm::Invoke {
-                        op: Box::new(
-                            InvokeOp::try_from_op(call_op)
-                                .expect("invariant: template method call op is throwing"),
-                        ),
-                        normal,
-                        unwind,
-                    };
-                } else {
-                    candidate.blocks[bi].plain_ops.splice(oi..oi, setup_ops);
-                    candidate.blocks[bi].plain_ops[oi + inserted_len] = call_op;
-                }
+                candidate.blocks[bi].term = RTerm::Invoke {
+                    op: Box::new(
+                        InvokeOp::try_from_op(call_op)
+                            .expect("invariant: template method call op is throwing"),
+                    ),
+                    normal,
+                    unwind,
+                };
+            } else {
+                candidate.blocks[bi].plain_ops.splice(oi..oi, setup_ops);
+                candidate.blocks[bi].plain_ops[oi + inserted_len] = call_op;
             }
+        }
 
-            sweep_dead_template_ops(candidate, &next_interns, dead_work, &absorbed_vals);
-            crate::opt::dce::cleanup::compact_values(candidate);
-            Some(())
-        },
-        |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-    );
+        sweep_dead_template_ops(candidate, &next_interns, dead_work, &absorbed_vals);
+        crate::opt::dce::cleanup::compact_values(candidate);
+        Some((
+            (),
+            Evidence::StructuralOnly(
+                "React island static template lowering; structural SSA transformation",
+            ),
+        ))
+    });
 
     if let TxOutcome::Committed { func: updated, .. } = outcome {
         if let Some(item) = table.get_mut(fn_name) {
@@ -8634,8 +8586,8 @@ fn compute_island_plugin_needs(
     reg_sites: &[RegisteredComponentSite],
     dom_child_indices: &BTreeSet<usize>,
     runtime_fns: &BTreeSet<JsName>,
-) -> Option<IslandPluginNeeds> {
-    let mut needs = IslandPluginNeeds::default();
+) -> Option<ReactPluginUsage> {
+    let mut needs = ReactPluginUsage::default();
     let mut seen = BTreeSet::new();
     let mut work = Vec::new();
     let mut has_active_island = false;
@@ -8674,7 +8626,7 @@ fn compute_island_plugin_needs(
     let mut reached_dom_child = false;
     while let Some(cur) = work.pop() {
         if matches!(funcs.get(&cur), Some(Err(_))) {
-            return Some(IslandPluginNeeds::all());
+            return Some(all_runtime_plugins());
         }
         if let Some(f) = island_facts.get(&cur) {
             if f.reads_context || f.provides_context {
@@ -8684,7 +8636,7 @@ fn compute_island_plugin_needs(
         let Some(scan) = local_scans.get(&cur) else {
             continue;
         };
-        needs.merge(scan.local_plugins);
+        needs.merge_from(scan.local_plugins);
         for c in scan
             .direct_callees
             .iter()
@@ -8717,7 +8669,7 @@ fn slice_dom_island_plugins(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     plugin_site: &IslandPluginSite,
-    needs: IslandPluginNeeds,
+    needs: ReactPluginUsage,
     tpl_specs: &[CanonicalTemplateSpec],
 ) -> bool {
     let desired_pruned: Vec<usize> = [
@@ -8728,7 +8680,7 @@ fn slice_dom_island_plugins(
         (PLUGIN_SLOT_SVG, !needs.svg),
         (PLUGIN_SLOT_STYLE, !needs.style),
         (PLUGIN_SLOT_BOOL_ATTR, !needs.bool_attr),
-        (PLUGIN_SLOT_TPL_PLUGIN, !needs.tpl),
+        (PLUGIN_SLOT_TPL_PLUGIN, !needs.templates),
     ]
     .into_iter()
     .filter_map(|(slot, prune)| prune.then_some(slot))
@@ -8772,153 +8724,153 @@ fn slice_dom_island_plugins(
     };
 
     let mut removed_callees: BTreeSet<JsName> = BTreeSet::new();
-    let outcome = try_rewrite_func(
-        func_mut,
-        &next_interns.types,
-        |candidate| {
-            let du = build_defs_and_uses(candidate);
-            let (origin, slots_to_rewrite, slot10_info) = {
-                let arr_op = candidate.blocks[plugin_site.block].op(plugin_site.op_idx)?;
-                if call_host_intrinsic(arr_op, &next_interns) != Some(HostIntrinsic::ArrLit) {
-                    return None;
-                }
-                let OpKind::Call { args, .. } = &arr_op.kind else {
-                    return None;
-                };
-                if args.len() != PLUGIN_ARRAY_LEN {
-                    return None;
-                }
-                let mut slots = Vec::new();
-                for &slot in &desired_pruned {
-                    let arg = args[slot];
-                    let already_null = du.defs[peel_value(candidate, &next_interns, &du.defs, arg)]
-                        .and_then(|(bi, oi)| candidate.blocks[bi].op(oi))
-                        .is_some_and(|op| {
-                            call_host_intrinsic(op, &next_interns) == Some(HostIntrinsic::Null)
-                        });
-                    if !already_null {
-                        slots.push((
-                            slot,
-                            arg,
-                            candidate.values[arg].ty,
-                            candidate.values[arg].carrier,
-                        ));
-                    }
-                }
-                let s10 = (!tpl_specs.is_empty()).then(|| {
-                    let a10 = args[PLUGIN_SLOT_TPL_SPECS];
-                    (a10, candidate.values[a10].ty, candidate.values[a10].carrier)
-                });
-                (arr_op.origin, slots, s10)
-            };
-
-            if slots_to_rewrite.is_empty() && slot10_info.is_none() {
+    let outcome = try_rewrite_func(func_mut, &next_interns.types, |candidate| {
+        let du = build_defs_and_uses(candidate);
+        let (origin, slots_to_rewrite, slot10_info) = {
+            let arr_op = candidate.blocks[plugin_site.block].op(plugin_site.op_idx)?;
+            if call_host_intrinsic(arr_op, &next_interns) != Some(HostIntrinsic::ArrLit) {
                 return None;
             }
-
-            // Allocate one `HostIntrinsic::Null` value per unique `(ty, carrier)` among pruned
-            // slots and insert them directly before the `ArrLit`.
-            let mut null_by_ty: BTreeMap<(TypeId, Carrier), ValueId> = BTreeMap::new();
-            let mut inserted_ops = Vec::new();
-            for &(_, _, ty, carrier) in &slots_to_rewrite {
-                null_by_ty.entry((ty, carrier)).or_insert_with(|| {
-                    let nv = candidate.push_value(ty, carrier, origin);
-                    let salt = 210 + inserted_ops.len() as u64;
-                    inserted_ops.push(host_marker_op(
-                        Some(nv),
-                        origin,
-                        s_null,
-                        ids.base.s_memo_synth,
-                        Vec::new(),
-                        salt,
-                    ));
-                    nv
-                });
-            }
-
-            let new_slot10 = slot10_info.map(|(old_a10, ty10, carrier10)| {
-                let specs_v = emit_tpl_specs_array_ops(
-                    candidate,
-                    &ids,
-                    s_null,
-                    &str_ids,
-                    tpl_specs,
-                    ty10,
-                    carrier10,
-                    origin,
-                    &mut inserted_ops,
-                );
-                (old_a10, specs_v)
-            });
-
-            let inserted_len = inserted_ops.len();
-            let insert_at = if plugin_site.is_invoke {
-                candidate.blocks[plugin_site.block].plain_ops.len()
-            } else {
-                plugin_site.op_idx
+            let OpKind::Call { args, .. } = &arr_op.kind else {
+                return None;
             };
-            candidate.blocks[plugin_site.block]
-                .plain_ops
-                .splice(insert_at..insert_at, inserted_ops);
-
-            let mut old_args = Vec::with_capacity(slots_to_rewrite.len() + 1);
-            if plugin_site.is_invoke {
-                let old_term = std::mem::replace(
-                    &mut candidate.blocks[plugin_site.block].term,
-                    RTerm::Unreachable,
-                );
-                let RTerm::Invoke {
-                    op: inv,
-                    normal,
-                    unwind,
-                } = old_term
-                else {
-                    candidate.blocks[plugin_site.block].term = old_term;
-                    return None;
-                };
-                let mut op = inv.into_op();
-                let OpKind::Call { args, .. } = &mut op.kind else {
-                    return None;
-                };
-                for &(slot, old_arg, ty, carrier) in &slots_to_rewrite {
-                    args[slot] = null_by_ty[&(ty, carrier)];
-                    old_args.push(old_arg);
-                }
-                if let Some((old_a10, specs_v)) = new_slot10 {
-                    args[PLUGIN_SLOT_TPL_SPECS] = specs_v;
-                    old_args.push(old_a10);
-                }
-                candidate.blocks[plugin_site.block].term = RTerm::Invoke {
-                    op: Box::new(
-                        InvokeOp::try_from_op(op)
-                            .expect("invariant: rewritten plugins ArrLit is throwing"),
-                    ),
-                    normal,
-                    unwind,
-                };
-            } else {
-                let arr_op = &mut candidate.blocks[plugin_site.block].plain_ops
-                    [plugin_site.op_idx + inserted_len];
-                let OpKind::Call { args, .. } = &mut arr_op.kind else {
-                    return None;
-                };
-                for &(slot, old_arg, ty, carrier) in &slots_to_rewrite {
-                    args[slot] = null_by_ty[&(ty, carrier)];
-                    old_args.push(old_arg);
-                }
-                if let Some((old_a10, specs_v)) = new_slot10 {
-                    args[PLUGIN_SLOT_TPL_SPECS] = specs_v;
-                    old_args.push(old_a10);
+            if args.len() != PLUGIN_ARRAY_LEN {
+                return None;
+            }
+            let mut slots = Vec::new();
+            for &slot in &desired_pruned {
+                let arg = args[slot];
+                let already_null = du.defs[peel_value(candidate, &next_interns, &du.defs, arg)]
+                    .and_then(|(bi, oi)| candidate.blocks[bi].op(oi))
+                    .is_some_and(|op| {
+                        call_host_intrinsic(op, &next_interns) == Some(HostIntrinsic::Null)
+                    });
+                if !already_null {
+                    slots.push((
+                        slot,
+                        arg,
+                        candidate.values[arg].ty,
+                        candidate.values[arg].carrier,
+                    ));
                 }
             }
+            let s10 = (!tpl_specs.is_empty()).then(|| {
+                let a10 = args[PLUGIN_SLOT_TPL_SPECS];
+                (a10, candidate.values[a10].ty, candidate.values[a10].carrier)
+            });
+            (arr_op.origin, slots, s10)
+        };
 
-            sweep_dead_plugin_factory_ops(candidate, &next_interns, old_args, &mut removed_callees);
+        if slots_to_rewrite.is_empty() && slot10_info.is_none() {
+            return None;
+        }
 
-            crate::opt::dce::cleanup::compact_values(candidate);
-            Some(())
-        },
-        |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-    );
+        // Allocate one `HostIntrinsic::Null` value per unique `(ty, carrier)` among pruned
+        // slots and insert them directly before the `ArrLit`.
+        let mut null_by_ty: BTreeMap<(TypeId, Carrier), ValueId> = BTreeMap::new();
+        let mut inserted_ops = Vec::new();
+        for &(_, _, ty, carrier) in &slots_to_rewrite {
+            null_by_ty.entry((ty, carrier)).or_insert_with(|| {
+                let nv = candidate.push_value(ty, carrier, origin);
+                let salt = 210 + inserted_ops.len() as u64;
+                inserted_ops.push(host_marker_op(
+                    Some(nv),
+                    origin,
+                    s_null,
+                    ids.base.s_memo_synth,
+                    Vec::new(),
+                    salt,
+                ));
+                nv
+            });
+        }
+
+        let new_slot10 = slot10_info.map(|(old_a10, ty10, carrier10)| {
+            let specs_v = emit_tpl_specs_array_ops(
+                candidate,
+                &ids,
+                s_null,
+                &str_ids,
+                tpl_specs,
+                ty10,
+                carrier10,
+                origin,
+                &mut inserted_ops,
+            );
+            (old_a10, specs_v)
+        });
+
+        let inserted_len = inserted_ops.len();
+        let insert_at = if plugin_site.is_invoke {
+            candidate.blocks[plugin_site.block].plain_ops.len()
+        } else {
+            plugin_site.op_idx
+        };
+        candidate.blocks[plugin_site.block]
+            .plain_ops
+            .splice(insert_at..insert_at, inserted_ops);
+
+        let mut old_args = Vec::with_capacity(slots_to_rewrite.len() + 1);
+        if plugin_site.is_invoke {
+            let old_term = std::mem::replace(
+                &mut candidate.blocks[plugin_site.block].term,
+                RTerm::Unreachable,
+            );
+            let RTerm::Invoke {
+                op: inv,
+                normal,
+                unwind,
+            } = old_term
+            else {
+                candidate.blocks[plugin_site.block].term = old_term;
+                return None;
+            };
+            let mut op = inv.into_op();
+            let OpKind::Call { args, .. } = &mut op.kind else {
+                return None;
+            };
+            for &(slot, old_arg, ty, carrier) in &slots_to_rewrite {
+                args[slot] = null_by_ty[&(ty, carrier)];
+                old_args.push(old_arg);
+            }
+            if let Some((old_a10, specs_v)) = new_slot10 {
+                args[PLUGIN_SLOT_TPL_SPECS] = specs_v;
+                old_args.push(old_a10);
+            }
+            candidate.blocks[plugin_site.block].term = RTerm::Invoke {
+                op: Box::new(
+                    InvokeOp::try_from_op(op)
+                        .expect("invariant: rewritten plugins ArrLit is throwing"),
+                ),
+                normal,
+                unwind,
+            };
+        } else {
+            let arr_op = &mut candidate.blocks[plugin_site.block].plain_ops
+                [plugin_site.op_idx + inserted_len];
+            let OpKind::Call { args, .. } = &mut arr_op.kind else {
+                return None;
+            };
+            for &(slot, old_arg, ty, carrier) in &slots_to_rewrite {
+                args[slot] = null_by_ty[&(ty, carrier)];
+                old_args.push(old_arg);
+            }
+            if let Some((old_a10, specs_v)) = new_slot10 {
+                args[PLUGIN_SLOT_TPL_SPECS] = specs_v;
+                old_args.push(old_a10);
+            }
+        }
+
+        sweep_dead_plugin_factory_ops(candidate, &next_interns, old_args, &mut removed_callees);
+
+        crate::opt::dce::cleanup::compact_values(candidate);
+        Some((
+            (),
+            Evidence::StructuralOnly(
+                "React island plugin factory specialization; structural SSA transformation",
+            ),
+        ))
+    });
 
     let TxOutcome::Committed { func: updated, .. } = outcome else {
         return false;

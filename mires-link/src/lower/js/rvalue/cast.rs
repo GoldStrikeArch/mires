@@ -12,9 +12,10 @@ use mires_object::jir::types::{
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::call::Lowered;
+use super::super::i64_pair::{BigIntExpr, FreshPair};
 use super::super::value::{self, mask, mask_ty};
 use super::super::{decline, shim_call, JsCx, Res};
-use super::binary::float_round;
+use super::binary::{float_round, U32Norm};
 
 impl<'a> JsCx<'a> {
     /// `v as to` (`rvalue.rs::codegen_cast`).
@@ -25,21 +26,20 @@ impl<'a> JsCx<'a> {
         to_ty: TypeId,
         value: Expr,
     ) -> Res<Expr> {
-        self.cast_with_flags(kind, from_ty, to_ty, value, false, false)
+        self.cast_with_norm(kind, from_ty, to_ty, value, U32Norm::Unsigned)
     }
 
-    pub fn cast_with_flags(
+    pub fn cast_with_norm(
         &mut self,
         kind: CastKind,
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
-        int32_only: bool,
-        smi_i31: bool,
+        norm: U32Norm,
     ) -> Res<Expr> {
         let table = self.table;
         match kind {
-            CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, int32_only, smi_i31),
+            CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, norm),
             CastKind::FloatToInt => self.float_to_int(to_ty, value),
             CastKind::IntToFloat => {
                 if table.int_repr(from_ty) == IntRepr::BigInt
@@ -128,7 +128,7 @@ impl<'a> JsCx<'a> {
                     return Ok(converted);
                 }
                 if let Some(splat) =
-                    self.try_fold_byte_splat_expr(from_ty, to_ty, &value, int32_only)
+                    self.try_fold_byte_splat_expr(from_ty, to_ty, &value, norm.uses_i32_wrap())
                 {
                     return Ok(splat);
                 }
@@ -339,9 +339,25 @@ impl<'a> JsCx<'a> {
         let Some(from_kind) = reinterp_scalar_kind(table, from) else {
             return Err(value);
         };
-        // Same-width reinterpretation only needs byte-view conversion when the JS value
-        // representations diverge (float <-> integer bits, e.g. `&[f32]` <-> `&[u32]`).
-        if from_size == to_size && from_kind.starts_with('f') == to_kind.starts_with('f') {
+        // Same-width reinterpretation only needs byte-view conversion when pure numeric
+        // scalar representations diverge across float <-> integer bits (`&[f32]` <-> `&[u32]`,
+        // `&[f64]` <-> `&[u64]`). Thin pointers, references, `fn` pointers, and same-domain
+        // signedness casts fall through to `cast_pointer` (`pod_view` / `byte_sign`).
+        let is_ptr_or_fn = |ty: TypeId| {
+            matches!(
+                value::kind(table, ty),
+                Some(
+                    TypeKind::RawPointer { .. }
+                        | TypeKind::Reference { .. }
+                        | TypeKind::FnPtr { .. }
+                )
+            )
+        };
+        if from_size == to_size
+            && (from_kind.starts_with('f') == to_kind.starts_with('f')
+                || is_ptr_or_fn(from)
+                || is_ptr_or_fn(to))
+        {
             return Err(value);
         }
         let mut ptr_expr = value;
@@ -798,10 +814,10 @@ impl<'a> JsCx<'a> {
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
-        int32_only: bool,
-        smi_i31: bool,
+        norm: U32Norm,
     ) -> Res<Expr> {
         let table = self.table;
+        let int32_wrap = norm.uses_i32_wrap();
         if value::is_char(table, to_ty) {
             return Ok(value);
         }
@@ -826,25 +842,21 @@ impl<'a> JsCx<'a> {
                 if let Some((from_signed, from_bits)) = table.int_info(from_ty) {
                     // Narrower unsigned types (`u8`, `u16`) and all signed `<= 32`-bit types are
                     // already V8 Smi / Int32 values, so lossless casts need no mask. Keep `>>> 0`
-                    // on non-`int32_only` 32-bit unsigned-to-unsigned casts (`u32 as usize`) so
+                    // on non-`int32_wrap` 32-bit unsigned-to-unsigned casts (`u32 as usize`) so
                     // V8 TurboFan narrows `Double`-represented `u32` object fields (e.g. fields
                     // storing `u32::MAX`) back to `Word32` before array indexing; `simplify_u32_wrap`
                     // still drops it when the operand already produces a `Uint32`.
                     let lossless = (!from_signed
                         && !signed
-                        && (from_bits < bits || (from_bits == 32 && int32_only)))
+                        && (from_bits < bits || (from_bits == 32 && int32_wrap)))
                         || (from_signed && signed && from_bits <= bits)
                         || (!from_signed && signed && from_bits < bits)
-                        || ((int32_only || smi_i31)
-                            && from_signed
-                            && !signed
-                            && from_bits <= 32
-                            && bits == 32);
+                        || (int32_wrap && from_signed && !signed && from_bits <= 32 && bits == 32);
                     if lossless {
                         return Ok(value);
                     }
                 }
-                if (int32_only || smi_i31) && !signed && bits == 32 {
+                if int32_wrap && !signed && bits == 32 {
                     value::simplify_i32_wrap(value)
                 } else {
                     mask_ty(table, to_ty, value)
@@ -872,7 +884,7 @@ impl<'a> JsCx<'a> {
                 jsast::bigint_mask(signed, bits, value)
             }
             (IntRepr::BigInt, IntRepr::Number) => {
-                let mask_signed = signed || ((int32_only || smi_i31) && bits == 32);
+                let mask_signed = signed || (int32_wrap && bits == 32);
                 jsast::to_number(jsast::bigint_mask(mask_signed, bits, value))
             }
         })
@@ -951,18 +963,19 @@ impl<'a> JsCx<'a> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
-    ) -> Res<(Expr, Expr)> {
+    ) -> Res<FreshPair> {
         let table = self.table;
         let to_signed = super::super::i64_pair::i64_signedness(table, to_ty).unwrap_or(false);
         match kind {
             CastKind::IntToInt => {
                 if self.is_i64_pair_value(operand) {
-                    return self.pair_of(operand);
+                    return Ok(FreshPair::settled(self.pair_of(operand)?));
                 }
                 if self.is_i64_ty(from_ty) {
                     let src = self.expr_of(operand)?;
-                    let src = super::super::i64_pair::materialize(self, stmts, src);
-                    return Ok(super::super::i64_pair::unpack_bigint_exprs(src));
+                    return Ok(FreshPair::settled(
+                        BigIntExpr::from_bigint(src).materialize_and_unpack(self, stmts),
+                    ));
                 }
                 let is_bool = value::is_bool(table, from_ty);
                 let (from_signed, from_bits) = table.int_info(from_ty).unwrap_or((false, 32));
@@ -975,14 +988,15 @@ impl<'a> JsCx<'a> {
                 } else {
                     self.expr_of(operand)?
                 };
-                Ok(super::super::i64_pair::cast_to_i64_pair(
-                    self,
-                    stmts,
-                    from_signed,
-                    from_bits,
-                    is_bool,
-                    from_bits == 128,
-                    src,
+                Ok(FreshPair::settled(
+                    super::super::i64_pair::cast_to_i64_pair(
+                        self,
+                        stmts,
+                        from_signed,
+                        is_bool,
+                        from_bits == 128,
+                        src,
+                    ),
                 ))
             }
             CastKind::FloatToInt => {
@@ -994,29 +1008,32 @@ impl<'a> JsCx<'a> {
             CastKind::Transmute => {
                 if self.is_bigint_native(operand) {
                     let src = self.expr_of(operand)?;
-                    let src = super::super::i64_pair::materialize(self, stmts, src);
-                    return Ok(super::super::i64_pair::unpack_bigint_exprs(src));
+                    return Ok(FreshPair::settled(
+                        BigIntExpr::from_bigint(src).materialize_and_unpack(self, stmts),
+                    ));
                 }
                 if let Some(pair) =
                     self.try_fold_byte_splat_to_i64_pair(stmts, from_ty, to_ty, operand)?
                 {
-                    return Ok(pair);
+                    return Ok(FreshPair::settled(pair));
                 }
                 self.transmute_to_i64_pair(stmts, from_ty, to_ty, operand)
             }
             CastKind::PointerExposeProvenance => {
                 let operand_expr = self.expr_of(operand)?;
                 let expr = self.cast(kind, from_ty, to_ty, operand_expr)?;
-                let expr = super::super::i64_pair::materialize(self, stmts, expr);
-                Ok(super::super::i64_pair::unpack_bigint_exprs(expr))
+                Ok(FreshPair::settled(
+                    BigIntExpr::from_bigint(expr).materialize_and_unpack(self, stmts),
+                ))
             }
             CastKind::Subtype => {
                 if self.is_i64_pair_value(operand) {
-                    self.pair_of(operand)
+                    Ok(FreshPair::settled(self.pair_of(operand)?))
                 } else {
                     let src = self.expr_of(operand)?;
-                    let src = super::super::i64_pair::materialize(self, stmts, src);
-                    Ok(super::super::i64_pair::unpack_bigint_exprs(src))
+                    Ok(FreshPair::settled(
+                        BigIntExpr::from_bigint(src).materialize_and_unpack(self, stmts),
+                    ))
                 }
             }
             _ => Err(decline(
@@ -1041,44 +1058,45 @@ impl<'a> JsCx<'a> {
         let from_signed = super::super::i64_pair::i64_signedness(table, from_ty).unwrap_or(false);
         match kind {
             CastKind::IntToInt => {
-                let (lo, hi) = self.pair_of(operand)?;
+                let pair = self.pair_of(operand)?;
                 if value::is_char(table, to_ty) {
-                    return Ok(lo);
+                    return Ok(pair.lo.into_expr());
                 }
                 let Some((signed, bits)) = table.int_info(to_ty) else {
                     return Err(decline(OpClass::Cast, "IntToInt into a non-integer"));
                 };
                 if table.int_repr(to_ty) == IntRepr::Number {
+                    let lo = pair.lo.into_expr();
                     if !signed && bits == 32 && self.uses_i32_wrap(result) {
                         Ok(lo)
                     } else {
                         Ok(mask(IntRepr::Number, signed, bits, lo))
                     }
                 } else if bits == 64 {
-                    Ok(super::super::i64_pair::pack_bigint(signed, lo, hi))
+                    Ok(pair.into_bigint(signed).into_expr())
                 } else if !from_signed || signed {
-                    Ok(super::super::i64_pair::pack_bigint(from_signed, lo, hi))
+                    Ok(pair.into_bigint(from_signed).into_expr())
                 } else {
                     Ok(jsast::bigint_mask(
                         signed,
                         bits,
-                        super::super::i64_pair::pack_bigint(from_signed, lo, hi),
+                        pair.into_bigint(from_signed).into_expr(),
                     ))
                 }
             }
             CastKind::IntToFloat => {
-                let (lo, hi) = self.pair_of(operand)?;
+                let pair = self.pair_of(operand)?;
                 let float_bits = value::float_bits(table, to_ty).unwrap_or(64);
                 Ok(super::super::i64_pair::i64_pair_to_float(
                     from_signed,
                     float_bits,
-                    (lo, hi),
+                    pair,
                 ))
             }
             CastKind::Transmute => {
                 if let Some(to_signed) = super::super::i64_pair::i64_signedness(table, to_ty) {
-                    let (lo, hi) = self.pair_of(operand)?;
-                    return Ok(super::super::i64_pair::pack_bigint(to_signed, lo, hi));
+                    let pair = self.pair_of(operand)?;
+                    return Ok(pair.into_bigint(to_signed).into_expr());
                 }
                 self.transmute_from_i64_pair(stmts, from_ty, to_ty, operand)
             }
@@ -1150,7 +1168,7 @@ fn pack_bigint_array_expr_to_interleaved(src: Expr, len: usize) -> Expr {
     let o_id = jsast::id("$o");
     let i_id = jsast::id("$i");
     let e_id = jsast::id("$e");
-    let (lo_expr, hi_expr) = super::super::i64_pair::unpack_bigint_exprs(e_id);
+    let (lo_expr, hi_expr) = BigIntExpr::from_bigint(e_id).unpack_to_pair().into_pair();
     let off = jsast::binary(JsBinOp::Shl, i_id.clone(), jsast::num(1.0));
     let body = vec![
         jsast::let_(
@@ -1207,6 +1225,7 @@ mod bool_to_int_tests {
     use mires_object::opts::Opts;
 
     use super::super::super::JsCx;
+    use super::U32Norm;
     use crate::lower::plan::Plan;
 
     fn int_desc(id: TypeId, signed: bool, width: IntWidth, bytes: u64) -> TypeDescriptor {
@@ -1292,32 +1311,38 @@ mod bool_to_int_tests {
             None,
         );
 
-        for (target, int32_only) in [(t_u8, false), (t_i32, true), (t_u32, false), (t_u32, true)] {
+        for (target, norm) in [
+            (t_u8, U32Norm::Unsigned),
+            (t_i32, U32Norm::Int32Only),
+            (t_u32, U32Norm::Unsigned),
+            (t_u32, U32Norm::Int32Only),
+            (t_u32, U32Norm::SmiI31),
+        ] {
             let ident_cast = cx
-                .int_to_int(t_bool, target, jsast::id("flag"), int32_only, false)
+                .int_to_int(t_bool, target, jsast::id("flag"), norm)
                 .expect("bool -> number cast");
             assert_eq!(jsast::expr_to_string(&ident_cast), "flag | 0");
 
             let cmp = jsast::binary(BinOp::Lt, jsast::id("a"), jsast::id("b"));
             let cmp_cast = cx
-                .int_to_int(t_bool, target, cmp, int32_only, false)
+                .int_to_int(t_bool, target, cmp, norm)
                 .expect("cmp bool -> number cast");
             assert_eq!(jsast::expr_to_string(&cmp_cast), "a < b | 0");
 
             let true_cast = cx
-                .int_to_int(t_bool, target, Expr::Bool(true), int32_only, false)
+                .int_to_int(t_bool, target, Expr::Bool(true), norm)
                 .expect("true -> number cast");
             assert_eq!(jsast::expr_to_string(&true_cast), "1");
 
             let false_cast = cx
-                .int_to_int(t_bool, target, Expr::Bool(false), int32_only, false)
+                .int_to_int(t_bool, target, Expr::Bool(false), norm)
                 .expect("false -> number cast");
             assert_eq!(jsast::expr_to_string(&false_cast), "0");
         }
 
         // BigInt targets stay ES2018-safe ternary (`cond ? 1n : 0n`).
         let big_cast = cx
-            .int_to_int(t_bool, t_u64, jsast::id("flag"), false, false)
+            .int_to_int(t_bool, t_u64, jsast::id("flag"), U32Norm::Unsigned)
             .expect("bool -> u64 cast");
         assert_eq!(jsast::expr_to_string(&big_cast), "flag ? 1n : 0n");
     }

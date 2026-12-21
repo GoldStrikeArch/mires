@@ -20,9 +20,10 @@ use super::iv::{width_max, Iv};
 use super::metadata::is_slice_pointer;
 use super::signed::SignedAnalysis;
 use super::{
-    is_bool_ty, peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, MinIntrinsicFact,
-    MinParamFact, NeFact, OpSite, RangeInputs, RangeMode, Rel, Site,
+    is_bool_ty, peeled_desc, AffineDef, Analysis, Bound, Fact, MinIntrinsicFact, MinParamFact,
+    NeFact, OpSite, RangeInputs, RangeMode, Rel, Site,
 };
+use crate::fast_hash::LookupMap;
 
 fn inspect_val_ty(table: &TypeTable, ty: TypeId, need_vec_check: bool) -> (Option<u32>, bool) {
     let Some(raw) = table.get(ty) else {
@@ -249,7 +250,7 @@ impl Analysis {
                 }
                 inc
             });
-        let mut classes: FastMap<SimpleGvnKey, ValueId> = FastMap::default();
+        let mut classes: LookupMap<SimpleGvnKey, ValueId> = LookupMap::new();
         for rpo_idx in 0..self.doms.rpo.len() {
             let block = self.doms.rpo[rpo_idx];
             if block.0 != 0 {

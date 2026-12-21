@@ -43,6 +43,111 @@ pub(crate) use mires_object::dts::Dts;
 /// cycles immediately via `DtsState::resolved_names` before checking this ceiling.
 const MAX_DEPTH: u32 = 32;
 
+/// Top-level rendering surface for `.d.ts` synthesis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DtsRenderMode {
+    /// Raw internal Rust-to-JS value model (never applies `#[js_export]` wire schemas or
+    /// boundary marshaling).
+    Raw,
+    /// Marshaled `#[js_export]` boundary surface (`string` for `String`, `T[]` for `Vec<T>`/`&[T]`,
+    /// optional `Option<T>` parameters/fields, unwrapped `Result<T, E>` with `@throws`, native
+    /// host types, export schemas, and JSDoc comments).
+    JsExport,
+}
+
+impl DtsRenderMode {
+    fn is_js_export(self) -> bool {
+        matches!(self, Self::JsExport)
+    }
+
+    fn with_schema<'a>(self, schema: Option<&'a ExportSchemaWire>) -> AdtRenderMode<'a> {
+        match self {
+            Self::Raw => AdtRenderMode::Raw,
+            Self::JsExport => AdtRenderMode::JsExport { schema },
+        }
+    }
+}
+
+/// Position within a function signature being synthesized.
+///
+/// Governs whether `#[js_export(default)]` non-`Option` struct fields are emitted as optional
+/// (`field?: T`): callers may omit defaulted input fields, whereas serialized outputs always
+/// populate them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DtsDirection {
+    Input,
+    Output,
+}
+
+impl DtsDirection {
+    fn default_field_is_optional(self) -> bool {
+        matches!(self, Self::Input)
+    }
+}
+
+/// Lifecycle state of one named TypeScript type declaration in [`DtsState::types`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DeclSlot {
+    /// Placeholder reserved while walking a recursive nominal struct or enum's fields so cycles
+    /// terminate without inserting a sentinel `"unknown"` body directly.
+    Pending { exported: bool },
+    /// Finalized TypeScript declaration ready to emit in [`Dts::types`].
+    Defined(DtsTypeDecl),
+}
+
+impl DeclSlot {
+    fn into_decl(self) -> DtsTypeDecl {
+        match self {
+            Self::Defined(decl) => decl,
+            Self::Pending { exported } => DtsTypeDecl {
+                exported,
+                body: "unknown".to_owned(),
+            },
+        }
+    }
+}
+
+/// Result of resolving or claiming a nominal TypeScript alias name in [`DtsState`].
+#[derive(Debug, Eq, PartialEq)]
+enum NameClaim {
+    /// This Rust type was already resolved earlier in the signature; reuse its TypeScript name.
+    Existing(String),
+    /// Freshly claimed TypeScript name whose declaration body should now be populated.
+    Fresh(String),
+}
+
+/// Class-export role of an exported function signature, replacing correlated skip flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignatureRole {
+    /// Ordinary function or static method.
+    Plain,
+    /// Instance method, getter, or setter whose param 0 is the hidden `__mires_ptr: HostBox<Self>`.
+    ClassInstanceMember,
+    /// Constructor or static constructor whose return value is the synthesized class instance.
+    ClassConstructor,
+}
+
+impl SignatureRole {
+    fn from_class_op(op: Option<ClassExportOp>) -> Self {
+        match op {
+            Some(
+                ClassExportOp::Method(_)
+                | ClassExportOp::ConsumingMethod(_)
+                | ClassExportOp::Getter(_)
+                | ClassExportOp::Setter(_),
+            ) => Self::ClassInstanceMember,
+            Some(
+                ClassExportOp::Ctor
+                | ClassExportOp::StaticCtor(_)
+                | ClassExportOp::StaticOptCtor(_)
+                | ClassExportOp::AsyncStaticCtor(_)
+                | ClassExportOp::AsyncStaticOptCtor(_),
+            ) => Self::ClassConstructor,
+            Some(ClassExportOp::Drop | ClassExportOp::StaticMethod(_)) | None => Self::Plain,
+        }
+    }
+}
+
 /// TypeScript spelling discovered from a `#[js_opaque]` associated constant (`__MIRES_TS_TYPE`).
 enum OpaqueTs {
     /// Non-empty explicit TS type spelling (e.g. `"JSX.Element"`), emitted inline.
@@ -51,44 +156,96 @@ enum OpaqueTs {
     Branded(String),
 }
 
+/// A rendered TypeScript object member or union arm together with its cleaned `///` doc lines.
+struct DocumentedText {
+    docs: Vec<String>,
+    text: String,
+}
+
+/// Declaration key, generic alias body, and instantiated call-site reference for a generic
+/// structural `#[js_interface]` type (e.g. `ListProps<T>`, `{ items: T[] }`, `ListProps<Item>`).
+#[derive(Debug, Eq, PartialEq)]
+struct GenericInterfaceDecl {
+    decl_key: String,
+    body: String,
+    call_ref: String,
+}
+
 /// Per-signature `.d.ts` synthesis state: tracks named type bodies and resolves clean short names
 /// with automatic full-path disambiguation on intra-signature collisions.
 struct DtsState<'tcx> {
     tcx: TyCtxt<'tcx>,
-    types: BTreeMap<String, DtsTypeDecl>,
+    mode: DtsRenderMode,
+    direction: DtsDirection,
+    types: BTreeMap<String, DeclSlot>,
     type_imports: BTreeSet<String>,
     name_owners: BTreeMap<String, Ty<'tcx>>,
     resolved_names: FxHashMap<Ty<'tcx>, String>,
-    /// True while walking function parameters; false while walking return / `@throws` types so
-    /// return-only structs do not unnecessarily mark `#[js_export(default)]` fields optional.
-    in_input: bool,
 }
 
 impl<'tcx> DtsState<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>) -> Self {
+    fn new(tcx: TyCtxt<'tcx>, mode: DtsRenderMode) -> Self {
         Self {
             tcx,
+            mode,
+            direction: DtsDirection::Input,
             types: BTreeMap::new(),
             type_imports: BTreeSet::new(),
             name_owners: BTreeMap::new(),
             resolved_names: FxHashMap::default(),
-            in_input: true,
         }
     }
 
-    /// Resolves a TypeScript alias name for `ty`, returning `(name, already_registered)`.
-    fn resolve_nominal_name(&mut self, ty: Ty<'tcx>, is_js_export: bool) -> (String, bool) {
+    /// Resolves a TypeScript alias name for `ty`, returning [`NameClaim::Existing`] if already
+    /// registered or [`NameClaim::Fresh`] after claiming a unique alias name.
+    fn claim_nominal_name(&mut self, ty: Ty<'tcx>) -> NameClaim {
         if let Some(existing) = self.resolved_names.get(&ty) {
-            return (existing.clone(), true);
+            return NameClaim::Existing(existing.clone());
         }
-        let preferred = if is_js_export {
-            ts_short_name(self.tcx, ty)
-        } else {
-            ts_name(self.tcx, ty)
+        let preferred = match self.mode {
+            DtsRenderMode::JsExport => ts_short_name(self.tcx, ty),
+            DtsRenderMode::Raw => ts_name(self.tcx, ty),
         };
         let chosen = self.claim_name(ty, preferred);
         self.resolved_names.insert(ty, chosen.clone());
-        (chosen, false)
+        NameClaim::Fresh(chosen)
+    }
+
+    /// Reserves a [`DeclSlot::Pending`] entry before walking a recursive nominal type's fields.
+    fn reserve_pending_decl(&mut self, name: &str) {
+        self.types.insert(
+            name.to_owned(),
+            DeclSlot::Pending {
+                exported: self.mode.is_js_export(),
+            },
+        );
+    }
+
+    /// Finalizes a named TypeScript declaration slot in [`Self::types`].
+    fn define_decl(&mut self, name: &str, body: String) {
+        self.types.insert(
+            name.to_owned(),
+            DeclSlot::Defined(DtsTypeDecl {
+                exported: self.mode.is_js_export(),
+                body,
+            }),
+        );
+    }
+
+    /// Consumes the synthesis state and lowers finalized [`DeclSlot`]s into wire [`DtsTypeDecl`]s.
+    fn into_parts(self) -> (BTreeMap<String, DtsTypeDecl>, BTreeSet<String>) {
+        let types = self
+            .types
+            .into_iter()
+            .map(|(name, slot)| {
+                debug_assert!(
+                    matches!(slot, DeclSlot::Defined(_)),
+                    "unfinalized DTS declaration slot `{name}`"
+                );
+                (name, slot.into_decl())
+            })
+            .collect();
+        (types, self.type_imports)
     }
 
     fn claim_name(&mut self, ty: Ty<'tcx>, preferred: String) -> String {
@@ -115,11 +272,12 @@ impl<'tcx> DtsState<'tcx> {
 
 /// The signature of `instance`, whose emitted parameters are `params`.
 ///
-/// When `is_js_export` is `true` (`#[js_export]` / `link_section = "mires.export.v1"`), the
+/// Under [`DtsRenderMode::JsExport`] (`#[js_export]` / `link_section = "mires.export.v1"`), the
 /// generated TypeScript describes the marshaled JavaScript boundary surface (`string` for
 /// `String`, `T[]` for `Vec<T>`/`&[T]`, `T | undefined` / `field?: T` for `Option<T>`, unwrapped
 /// `T` with `@throws` for top-level `Result<T, E>`, and native types for `JsValue`/`JsString`/
-/// `JsArray`). When `false`, the signature reflects the raw internal value model unchanged.
+/// `JsArray`). Under [`DtsRenderMode::Raw`], the signature reflects the raw internal value model
+/// unchanged.
 ///
 /// Returns `None` when the emitted parameter list and the Rust signature disagree in length, which
 /// is every shape that takes a hidden argument: a `#[track_caller]` callee takes a `Location`, and
@@ -129,7 +287,7 @@ pub(crate) fn signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
     params: &[String],
-    is_js_export: bool,
+    mode: DtsRenderMode,
 ) -> Option<Dts> {
     let sig = tcx.normalize_erasing_late_bound_regions(
         crate::value::typing_env(),
@@ -139,73 +297,87 @@ pub(crate) fn signature<'tcx>(
         return None;
     }
 
-    let class_op = is_js_export
+    let class_op = mode
+        .is_js_export()
         .then(|| parse_class_export(tcx.symbol_name(instance).name).map(|(_, op)| op))
         .flatten();
     if matches!(class_op, Some(ClassExportOp::Drop)) {
-        // Carry class-level `///` docs (from `#[js_export] impl Foo` or fallback `struct Foo`)
-        // on the class drop marker so `mires-jsast::dts::module_dts` renders them on
-        // `export declare class Foo` without emitting any duplicate type alias.
-        let mut docs = extract_doc(tcx, instance);
-        if docs.is_empty() {
-            if let Some(&first_input) = sig.inputs().first() {
-                if let ty::Adt(_, args) = first_input.kind() {
-                    if let Some(self_ty) = args.types().next() {
-                        if let ty::Adt(self_def, _) = self_ty.kind() {
-                            docs = extract_def_docs(tcx, self_def.did());
-                        }
+        return class_drop_dts(tcx, instance, sig);
+    }
+
+    let role = SignatureRole::from_class_op(class_op);
+    let mut state = DtsState::new(tcx, mode);
+    let named = render_params(&mut state, params, sig.inputs(), role);
+    let rust = format!("{sig}");
+    state.direction = DtsDirection::Output;
+    let (ret, throws) = render_return(&mut state, sig.output(), role);
+    let (types, type_imports) = state.into_parts();
+
+    Some(Dts {
+        params: named,
+        ret,
+        types,
+        type_imports,
+        rust,
+        throws,
+        docs: extract_doc(tcx, instance),
+    })
+}
+
+/// Carries class-level `///` docs (from `#[js_export] impl Foo` or fallback `struct Foo`) on the
+/// class drop marker so `mires-jsast::dts::module_dts` renders them on `export declare class Foo`
+/// without emitting any duplicate type alias.
+fn class_drop_dts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<Dts> {
+    let mut docs = extract_doc(tcx, instance);
+    if docs.is_empty() {
+        if let Some(&first_input) = sig.inputs().first() {
+            if let ty::Adt(_, args) = first_input.kind() {
+                if let Some(self_ty) = args.types().next() {
+                    if let ty::Adt(self_def, _) = self_ty.kind() {
+                        docs = extract_def_docs(tcx, self_def.did());
                     }
                 }
             }
         }
-        if docs.is_empty() {
-            return None;
-        }
-        return Some(Dts {
-            params: Vec::new(),
-            ret: "void".to_owned(),
-            types: BTreeMap::new(),
-            type_imports: BTreeSet::new(),
-            rust: String::new(),
-            throws: None,
-            docs,
-        });
     }
-    let skip_self_ptr_param = matches!(
-        class_op,
-        Some(
-            ClassExportOp::Method(_)
-                | ClassExportOp::ConsumingMethod(_)
-                | ClassExportOp::Getter(_)
-                | ClassExportOp::Setter(_)
-        )
-    );
-    let skip_ctor_ret = matches!(
-        class_op,
-        Some(
-            ClassExportOp::Ctor
-                | ClassExportOp::StaticCtor(_)
-                | ClassExportOp::StaticOptCtor(_)
-                | ClassExportOp::AsyncStaticCtor(_)
-                | ClassExportOp::AsyncStaticOptCtor(_)
-        )
-    );
+    if docs.is_empty() {
+        return None;
+    }
+    Some(Dts {
+        params: Vec::new(),
+        ret: "void".to_owned(),
+        types: BTreeMap::new(),
+        type_imports: BTreeSet::new(),
+        rust: String::new(),
+        throws: None,
+        docs,
+    })
+}
 
-    let mut state = DtsState::new(tcx);
-    let optional_tail_start = if is_js_export {
-        sig.inputs()
+fn render_params<'tcx>(
+    state: &mut DtsState<'tcx>,
+    params: &[String],
+    inputs: &[Ty<'tcx>],
+    role: SignatureRole,
+) -> Vec<DtsParam> {
+    let tcx = state.tcx;
+    let optional_tail_start = match state.mode {
+        DtsRenderMode::JsExport => inputs
             .iter()
             .rposition(|ty| option_inner_ty(tcx, *ty).is_none())
-            .map_or(0, |idx| idx + 1)
-    } else {
-        sig.inputs().len()
+            .map_or(0, |idx| idx + 1),
+        DtsRenderMode::Raw => inputs.len(),
     };
-    let named = params
+    params
         .iter()
-        .zip(sig.inputs())
+        .zip(inputs)
         .enumerate()
         .map(|(idx, (name, ty))| {
-            if idx == 0 && skip_self_ptr_param {
+            if idx == 0 && role == SignatureRole::ClassInstanceMember {
                 // Instance class helpers receive `__mires_ptr: HostBox<Self>` as param 0, which
                 // `mires_jsast::dts::module_dts` strips when synthesizing `declare class`. Avoid
                 // walking `HostBox<Self>` here so internal `Self` / `HostBox<T>` type aliases do
@@ -216,78 +388,68 @@ pub(crate) fn signature<'tcx>(
                     optional: false,
                 };
             }
-            if is_js_export && idx >= optional_tail_start {
+            if state.mode.is_js_export() && idx >= optional_tail_start {
                 if let Some(inner) = option_inner_ty(tcx, *ty) {
                     return DtsParam {
                         name: name.clone(),
-                        ty: ts_type(&mut state, inner, 0, true),
+                        ty: ts_type(state, inner, 0),
                         optional: true,
                     };
                 }
             }
             DtsParam {
                 name: name.clone(),
-                ty: ts_type(&mut state, *ty, 0, is_js_export),
+                ty: ts_type(state, *ty, 0),
                 optional: false,
             }
         })
-        .collect();
-    let rust = format!("{sig}");
-    state.in_input = false;
-    let mut throws = None;
-    let ret = if skip_ctor_ret {
+        .collect()
+}
+
+fn ts_return_or_void<'tcx>(state: &mut DtsState<'tcx>, ty: Ty<'tcx>, depth: u32) -> String {
+    if ty.is_unit() {
+        "void".to_owned()
+    } else {
+        ts_type(state, ty, depth)
+    }
+}
+
+fn render_return<'tcx>(
+    state: &mut DtsState<'tcx>,
+    output: Ty<'tcx>,
+    role: SignatureRole,
+) -> (String, Option<String>) {
+    let tcx = state.tcx;
+    if role == SignatureRole::ClassConstructor {
         // Class constructors and static constructors return `HostBox<Self>` (or
         // `Result<HostBox<Self>, E>`); `module_dts` synthesizes the class return type directly,
         // so only extract `@throws` error metadata without emitting a duplicate `export type Self`.
-        let inner_out = typed_promise_inner(tcx, sig.output()).unwrap_or(sig.output());
-        if let Some((_, err_ty)) = result_type_args(tcx, inner_out) {
-            throws = Some(dts_throws_type(&mut state, err_ty));
-        }
-        "void".to_owned()
-    } else if is_js_export {
-        if let Some(inner_ty) = typed_promise_inner(tcx, sig.output()) {
-            if let Some((ok_ty, err_ty)) = result_type_args(tcx, inner_ty) {
-                let ok_ts = if ok_ty.is_unit() {
-                    "void".to_owned()
+        let inner_out = typed_promise_inner(tcx, output).unwrap_or(output);
+        let throws =
+            result_type_args(tcx, inner_out).map(|(_, err_ty)| dts_throws_type(state, err_ty));
+        return ("void".to_owned(), throws);
+    }
+    match state.mode {
+        DtsRenderMode::JsExport => {
+            if let Some(inner_ty) = typed_promise_inner(tcx, output) {
+                if let Some((ok_ty, err_ty)) = result_type_args(tcx, inner_ty) {
+                    let ok_ts = ts_return_or_void(state, ok_ty, 0);
+                    let throws = Some(dts_throws_type(state, err_ty));
+                    (format!("Promise<{ok_ts}>"), throws)
                 } else {
-                    ts_type(&mut state, ok_ty, 0, true)
-                };
-                throws = Some(dts_throws_type(&mut state, err_ty));
-                format!("Promise<{ok_ts}>")
-            } else if inner_ty.is_unit() {
-                "Promise<void>".to_owned()
+                    let inner_ts = ts_return_or_void(state, inner_ty, 0);
+                    (format!("Promise<{inner_ts}>"), None)
+                }
+            } else if let Some((ok_ty, err_ty)) = result_type_args(tcx, output) {
+                let ok_ts = ts_return_or_void(state, ok_ty, 0);
+                let throws = Some(dts_throws_type(state, err_ty));
+                (ok_ts, throws)
             } else {
-                format!("Promise<{}>", ts_type(&mut state, inner_ty, 0, true))
+                (ts_return_or_void(state, output, 0), None)
             }
-        } else if let Some((ok_ty, err_ty)) = result_type_args(tcx, sig.output()) {
-            let ok_ts = if ok_ty.is_unit() {
-                "void".to_owned()
-            } else {
-                ts_type(&mut state, ok_ty, 0, true)
-            };
-            throws = Some(dts_throws_type(&mut state, err_ty));
-            ok_ts
-        } else if sig.output().is_unit() {
-            "void".to_owned()
-        } else {
-            ts_type(&mut state, sig.output(), 0, true)
         }
-    } else {
-        match sig.output().is_unit() {
-            true => "void".to_owned(),
-            false => ts_type(&mut state, sig.output(), 0, false),
-        }
-    };
-
-    Some(Dts {
-        params: named,
-        ret,
-        types: state.types,
-        type_imports: state.type_imports,
-        rust,
-        throws,
-        docs: extract_doc(tcx, instance),
-    })
+        DtsRenderMode::Raw => (ts_return_or_void(state, output, 0), None),
+    }
 }
 
 /// Formats the runtime JavaScript error type thrown by `emit_out::build_throw_error_expr` for an
@@ -296,10 +458,11 @@ pub(crate) fn signature<'tcx>(
 /// String errors (`String`, `&str`, `JsString`), `mires::JsError`, `Error` handles, and `JsValue`
 /// emit `Error`; structured Rust error values emit `Error & { cause: E }`.
 fn dts_throws_type<'tcx>(state: &mut DtsState<'tcx>, err_ty: Ty<'tcx>) -> String {
+    debug_assert_eq!(state.mode, DtsRenderMode::JsExport);
     if is_mires_js_error(state.tcx, err_ty) {
         return "Error".to_owned();
     }
-    let err_ts = ts_type(state, err_ty, 0, true);
+    let err_ts = ts_type(state, err_ty, 0);
     if matches!(err_ts.as_str(), "string" | "Error" | "unknown") {
         "Error".to_owned()
     } else {
@@ -600,12 +763,12 @@ fn ts_map_type<'tcx>(
     };
     let val_ts = type_args
         .next()
-        .map(|val_ty| ts_type(state, val_ty, depth + 1, true))
+        .map(|val_ty| ts_type(state, val_ty, depth + 1))
         .unwrap_or_else(|| "unknown".to_owned());
     if is_string_key_ty(state.tcx, key_ty) {
         format!("Record<string, {val_ts}>")
     } else {
-        let key_ts = ts_type(state, key_ty, depth + 1, true);
+        let key_ts = ts_type(state, key_ty, depth + 1);
         format!("Map<{key_ts}, {val_ts}>")
     }
 }
@@ -619,19 +782,19 @@ fn ts_set_type<'tcx>(
     let elem_ts = args
         .types()
         .next()
-        .map(|elem_ty| ts_type(state, elem_ty, depth + 1, true))
+        .map(|elem_ty| ts_type(state, elem_ty, depth + 1))
         .unwrap_or_else(|| "unknown".to_owned());
     format!("Set<{elem_ts}>")
 }
 
 /// Registers the reusable generic `HostBox<T>` brand alias once per `.d.ts` signature.
-fn register_host_box_type(types: &mut BTreeMap<String, DtsTypeDecl>) {
-    types
-        .entry("HostBox<T>".to_owned())
-        .or_insert_with(|| DtsTypeDecl {
+fn register_host_box_type(types: &mut BTreeMap<String, DeclSlot>) {
+    types.entry("HostBox<T>".to_owned()).or_insert_with(|| {
+        DeclSlot::Defined(DtsTypeDecl {
             exported: true,
             body: "{ readonly __miresHostBox: T }".to_owned(),
-        });
+        })
+    });
 }
 
 fn ts_host_box_type<'tcx>(
@@ -643,7 +806,7 @@ fn ts_host_box_type<'tcx>(
     let inner = args
         .types()
         .next()
-        .map(|inner| ts_type(state, inner, depth + 1, true))
+        .map(|inner| ts_type(state, inner, depth + 1))
         .unwrap_or_else(|| "unknown".to_owned());
     format!("HostBox<{inner}>")
 }
@@ -657,16 +820,15 @@ fn ts_fn_type<'tcx>(state: &mut DtsState<'tcx>, args: ty::GenericArgs<'tcx>, dep
             ty::Tuple(elems) => elems
                 .iter()
                 .enumerate()
-                .map(|(i, elem)| format!("arg{i}: {}", ts_type(state, elem, depth + 1, true)))
+                .map(|(i, elem)| format!("arg{i}: {}", ts_type(state, elem, depth + 1)))
                 .collect::<Vec<_>>()
                 .join(", "),
-            _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1, true)),
+            _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1)),
         },
         None => String::new(),
     };
     let ret_ts = match type_args.next() {
-        Some(ret_ty) if ret_ty.is_unit() => "void".to_owned(),
-        Some(ret_ty) => ts_type(state, ret_ty, depth + 1, true),
+        Some(ret_ty) => ts_return_or_void(state, ret_ty, depth + 1),
         None => "void".to_owned(),
     };
     format!("({params_ts}) => {ret_ts}")
@@ -687,6 +849,7 @@ fn boundary_adt_ts<'tcx>(
     args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) -> Option<String> {
+    debug_assert_eq!(state.mode, DtsRenderMode::JsExport);
     let tcx = state.tcx;
     match kind {
         BoundaryKind::None | BoundaryKind::Opaque => None,
@@ -702,7 +865,7 @@ fn boundary_adt_ts<'tcx>(
             let elem = args
                 .types()
                 .next()
-                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .map(|inner| ts_type(state, inner, depth + 1))
                 .unwrap_or_else(|| "unknown".to_owned());
             Some(ts_array_type(elem))
         }
@@ -714,7 +877,7 @@ fn boundary_adt_ts<'tcx>(
                 if matches!(inner.kind(), ty::Uint(ty::UintTy::U8)) {
                     return Some("Uint8Array".to_owned());
                 }
-                let elem = ts_type(state, inner, depth + 1, true);
+                let elem = ts_type(state, inner, depth + 1);
                 return Some(ts_array_type(elem));
             }
             Some(ts_array_type("unknown".to_owned()))
@@ -729,27 +892,19 @@ fn boundary_adt_ts<'tcx>(
             if !inner.is_sized(tcx, crate::value::typing_env()) {
                 return Some("unknown".to_owned());
             }
-            Some(ts_type(state, inner, depth + 1, true))
+            Some(ts_type(state, inner, depth + 1))
         }
         BoundaryKind::Promise => Some("Promise<unknown>".to_owned()),
         BoundaryKind::TypedPromise => {
             let Some(inner_ty) = args.types().next() else {
                 return Some("Promise<unknown>".to_owned());
             };
-            if let Some((ok_ty, _)) = result_type_args(tcx, inner_ty) {
-                let ok_ts = if ok_ty.is_unit() {
-                    "void".to_owned()
-                } else {
-                    ts_type(state, ok_ty, depth + 1, true)
-                };
-                return Some(format!("Promise<{ok_ts}>"));
-            }
-            if inner_ty.is_unit() {
-                return Some("Promise<void>".to_owned());
-            }
+            let resolved_ty = result_type_args(tcx, inner_ty)
+                .map(|(ok_ty, _)| ok_ty)
+                .unwrap_or(inner_ty);
             Some(format!(
                 "Promise<{}>",
-                ts_type(state, inner_ty, depth + 1, true)
+                ts_return_or_void(state, resolved_ty, depth + 1)
             ))
         }
         BoundaryKind::JsFn | BoundaryKind::JsCallback => Some(ts_fn_type(state, args, depth)),
@@ -767,7 +922,7 @@ fn boundary_adt_ts<'tcx>(
             let inner = args
                 .types()
                 .next()
-                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .map(|inner| ts_type(state, inner, depth + 1))
                 .unwrap_or_else(|| "unknown".to_owned());
             Some(if inner.contains(" => ") || inner.contains(" & ") {
                 format!("({inner}) | undefined")
@@ -779,11 +934,11 @@ fn boundary_adt_ts<'tcx>(
             let mut type_args = args.types();
             let ok_ts = type_args
                 .next()
-                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .map(|inner| ts_type(state, inner, depth + 1))
                 .unwrap_or_else(|| "unknown".to_owned());
             let err_ts = type_args
                 .next()
-                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .map(|inner| ts_type(state, inner, depth + 1))
                 .unwrap_or_else(|| "unknown".to_owned());
             Some(format!(
                 "{{ {TAG}: \"Ok\"; _0: {ok_ts} }} | {{ {TAG}: \"Err\"; _0: {err_ts} }}"
@@ -793,12 +948,7 @@ fn boundary_adt_ts<'tcx>(
 }
 
 /// The TypeScript for `ty`, registering any named types it needs in `state`.
-fn ts_type<'tcx>(
-    state: &mut DtsState<'tcx>,
-    ty: Ty<'tcx>,
-    depth: u32,
-    is_js_export: bool,
-) -> String {
+fn ts_type<'tcx>(state: &mut DtsState<'tcx>, ty: Ty<'tcx>, depth: u32) -> String {
     if let Some(existing) = state.resolved_names.get(&ty) {
         return existing.clone();
     }
@@ -806,17 +956,15 @@ fn ts_type<'tcx>(
         return "unknown".to_owned();
     }
     let tcx = state.tcx;
+    let is_js_export = state.mode.is_js_export();
     match ty.kind() {
         ty::Bool => "boolean".to_owned(),
         // Across `#[js_export]` boundaries `char` marshals as a single-character JS string;
         // raw internal Rust-JS values carry the numeric Unicode scalar code point.
-        ty::Char => {
-            if is_js_export {
-                "string".to_owned()
-            } else {
-                "number".to_owned()
-            }
-        }
+        ty::Char => match state.mode {
+            DtsRenderMode::JsExport => "string".to_owned(),
+            DtsRenderMode::Raw => "number".to_owned(),
+        },
         // Wider than 53 bits, so these are `BigInt`s and not numbers. Getting this wrong is the
         // one primitive mistake that survives testing: a small `u64` reads fine as a number.
         ty::Int(ty::IntTy::I64 | ty::IntTy::I128)
@@ -830,7 +978,7 @@ fn ts_type<'tcx>(
                     if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) {
                         return "Uint8Array".to_owned();
                     }
-                    let elem_ts = ts_type(state, elem, depth + 1, true);
+                    let elem_ts = ts_type(state, elem, depth + 1);
                     return ts_array_type(elem_ts);
                 }
             }
@@ -841,19 +989,19 @@ fn ts_type<'tcx>(
                 // a pointer into a buffer, which has no useful TypeScript type: it is the model's
                 // own bookkeeping.
                 true => "unknown".to_owned(),
-                false => ts_type(state, pointee, depth + 1, is_js_export),
+                false => ts_type(state, pointee, depth + 1),
             }
         }
         ty::Tuple(fields) if fields.is_empty() => "undefined".to_owned(),
         ty::Tuple(fields) => {
             let members: Vec<String> = fields
                 .iter()
-                .map(|field| ts_type(state, field, depth + 1, is_js_export))
+                .map(|field| ts_type(state, field, depth + 1))
                 .collect();
             format!("[{}]", members.join(", "))
         }
         ty::Array(elem, len) => {
-            let elem_ts = ts_type(state, elem, depth + 1, is_js_export);
+            let elem_ts = ts_type(state, elem, depth + 1);
             match len.try_to_target_usize(tcx) {
                 Some(n) if n <= 16 => {
                     let members = vec![elem_ts; n as usize];
@@ -862,13 +1010,10 @@ fn ts_type<'tcx>(
                 _ => ts_array_type(elem_ts),
             }
         }
-        ty::RawPtr(..) => {
-            if is_js_export {
-                "never".to_owned()
-            } else {
-                "unknown".to_owned()
-            }
-        }
+        ty::RawPtr(..) => match state.mode {
+            DtsRenderMode::JsExport => "never".to_owned(),
+            DtsRenderMode::Raw => "unknown".to_owned(),
+        },
         ty::Adt(def, args) => {
             let boundary_kind = classify_boundary(tcx, def.did());
             if is_js_export {
@@ -877,8 +1022,7 @@ fn ts_type<'tcx>(
                 }
             }
             if boundary_kind == BoundaryKind::Opaque {
-                if let Some(ts) = render_opaque_ts(state, ty, def.did(), args, depth, is_js_export)
-                {
+                if let Some(ts) = render_opaque_ts(state, ty, def.did(), args, depth) {
                     return ts;
                 }
             }
@@ -889,8 +1033,8 @@ fn ts_type<'tcx>(
                 return "never".to_owned();
             }
             match def.is_enum() {
-                true => ts_enum(state, ty, def, args, depth, is_js_export),
-                false => ts_struct(state, ty, def, args, depth, is_js_export),
+                true => ts_enum(state, ty, def, args, depth),
+                false => ts_struct(state, ty, def, args, depth),
             }
         }
         _ => "unknown".to_owned(),
@@ -922,6 +1066,7 @@ fn register_interface_ts_deps<'tcx>(
     args: ty::GenericArgs<'tcx>,
     depth: u32,
 ) {
+    debug_assert_eq!(state.mode, DtsRenderMode::JsExport);
     let tcx = state.tcx;
     for &impl_id in tcx.inherent_impls(def_id) {
         for item in tcx.associated_items(impl_id).in_definition_order() {
@@ -931,15 +1076,17 @@ fn register_interface_ts_deps<'tcx>(
                     .is_some_and(|name| name.as_str() == "__mires_ts_deps")
             {
                 let sig = tcx.fn_sig(item.def_id).instantiate(tcx, args).skip_binder();
-                if let Some(&param_ty) = sig.inputs().first() {
+                for &param_ty in sig.inputs() {
                     let norm = tcx.normalize_erasing_regions(
                         crate::value::typing_env(),
                         ty::Unnormalized::new_wip(param_ty),
                     );
                     if let ty::Tuple(elems) = norm.kind() {
                         for elem in elems.iter() {
-                            let _ = ts_type(state, elem, depth + 1, true);
+                            let _ = ts_type(state, elem, depth + 1);
                         }
+                    } else {
+                        let _ = ts_type(state, norm, depth + 1);
                     }
                 }
                 return;
@@ -948,18 +1095,23 @@ fn register_interface_ts_deps<'tcx>(
     }
 }
 
-/// Builds `(decl_key, body, call_ref)` for a generic structural `#[js_interface]` alias such as
-/// `ListProps<T>` instantiated at `rendered_args` (e.g. `["Item"]`).
+/// Builds declaration key, generic alias body, and instantiated call-site reference for a generic
+/// structural `#[js_interface]` alias such as `ListProps<T>` instantiated at `rendered_args`
+/// (e.g. `["Item"]`).
 fn generic_interface_decl(
     base: &str,
     template: &str,
     param_names: &[String],
     rendered_args: &[String],
-) -> (String, String, String) {
+) -> GenericInterfaceDecl {
     let body = substitute_opaque_ts_with(template, param_names, |idx| param_names[idx].clone());
     let decl_key = format!("{base}<{}>", param_names.join(", "));
     let call_ref = format!("{base}<{}>", rendered_args.join(", "));
-    (decl_key, body, call_ref)
+    GenericInterfaceDecl {
+        decl_key,
+        body,
+        call_ref,
+    }
 }
 
 /// Renders a `#[js_opaque]` ADT's TypeScript representation, hoisting structural `#[js_interface]`
@@ -972,7 +1124,6 @@ fn render_opaque_ts<'tcx>(
     def_id: DefId,
     args: ty::GenericArgs<'tcx>,
     depth: u32,
-    is_js_export: bool,
 ) -> Option<String> {
     let opaque = opaque_handle(state.tcx, def_id)?;
     if let Some(ts_import) = crate::naming::eval_str_const(
@@ -984,110 +1135,116 @@ fn render_opaque_ts<'tcx>(
             state.type_imports.insert(ts_import);
         }
     }
-    let type_args: Vec<Ty<'tcx>> = args.types().collect();
     match opaque {
-        OpaqueTs::Explicit(template) => {
-            if type_args.is_empty() {
-                // Structural object types (such as those synthesized by `#[js_interface]` or
-                // `#[js_interface(extends = ...)]`) are emitted as named exported TypeScript
-                // aliases on `#[js_export]` boundaries so TS consumers can
-                // `import type { CounterProps }` cleanly instead of repeating inline object shapes
-                // at every call site.
-                if is_js_export && is_structural_interface_template(&template) {
-                    let (name, already_registered) = state.resolve_nominal_name(ty, true);
-                    if !already_registered {
-                        state.types.insert(
-                            name.clone(),
-                            DtsTypeDecl {
-                                exported: true,
-                                body: template,
-                            },
-                        );
-                        register_interface_ts_deps(state, def_id, args, depth);
-                    }
-                    return Some(name);
-                }
-                if is_js_export {
-                    register_interface_ts_deps(state, def_id, args, depth);
-                }
-                return Some(template);
-            }
-            let param_names = opaque_type_param_names(state.tcx, def_id, args);
-            if is_js_export
-                && is_structural_interface_template(&template)
-                && param_names.len() == type_args.len()
-                && param_names.iter().all(|name| !name.is_empty())
-            {
-                if let Some(existing) = state.resolved_names.get(&ty).cloned() {
-                    return Some(existing);
-                }
-                let raw_base = pascal_ident(state.tcx.item_name(def_id).as_str());
-                let base = if raw_base.is_empty()
-                    || raw_base.chars().next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    format!("T{raw_base}")
-                } else {
-                    raw_base
-                };
-                // Visit every concrete type argument so referenced types (such as `Item` in
-                // `ListProps<Item>`) are registered in `state.types`.
-                let rendered_args: Vec<String> = type_args
-                    .iter()
-                    .map(|arg_ty| ts_type(state, *arg_ty, depth + 1, true))
-                    .collect();
-                let (decl_key, body, call_ref) =
-                    generic_interface_decl(&base, &template, &param_names, &rendered_args);
-                state.types.entry(decl_key).or_insert_with(|| DtsTypeDecl {
-                    exported: true,
-                    body,
-                });
-                state.resolved_names.insert(ty, call_ref.clone());
-                register_interface_ts_deps(state, def_id, args, depth);
-                return Some(call_ref);
-            }
-            if is_js_export {
-                register_interface_ts_deps(state, def_id, args, depth);
-            }
-            let mut rendered: Vec<Option<String>> = vec![None; type_args.len()];
-            let result = substitute_opaque_ts_with(&template, &param_names, |idx| {
-                if let Some(existing) = &rendered[idx] {
-                    return existing.clone();
-                }
-                let ts = ts_type(state, type_args[idx], depth + 1, is_js_export);
-                rendered[idx] = Some(ts.clone());
-                ts
-            });
-            Some(result)
-        }
+        OpaqueTs::Explicit(template) => Some(render_explicit_opaque_ts(
+            state, ty, def_id, args, depth, template,
+        )),
         OpaqueTs::Branded(preferred) => {
-            let name = if type_args.is_empty() {
-                let existing_same_def = state.name_owners.get(&preferred).is_some_and(
-                    |owner| matches!(owner.kind(), ty::Adt(d, _) if d.did() == def_id),
-                );
-                let chosen = if existing_same_def {
-                    preferred
-                } else {
-                    state.claim_name(ty, preferred)
-                };
-                state.resolved_names.insert(ty, chosen.clone());
-                chosen
-            } else {
-                let (chosen, already_registered) = state.resolve_nominal_name(ty, is_js_export);
-                if already_registered {
-                    return Some(chosen);
-                }
-                chosen
-            };
-            state.types.insert(
-                name.clone(),
-                DtsTypeDecl {
-                    exported: is_js_export,
-                    body: format!("{{ readonly __{name}: unique symbol }}"),
-                },
-            );
-            Some(name)
+            Some(render_branded_opaque_ts(state, ty, def_id, args, preferred))
         }
     }
+}
+
+fn render_explicit_opaque_ts<'tcx>(
+    state: &mut DtsState<'tcx>,
+    ty: Ty<'tcx>,
+    def_id: DefId,
+    args: ty::GenericArgs<'tcx>,
+    depth: u32,
+    template: String,
+) -> String {
+    let type_args: Vec<Ty<'tcx>> = args.types().collect();
+    let is_js_export = state.mode.is_js_export();
+    if type_args.is_empty() {
+        // Structural object types (such as those synthesized by `#[js_interface]` or
+        // `#[js_interface(extends = ...)]`) are emitted as named exported TypeScript aliases on
+        // `#[js_export]` boundaries so TS consumers can `import type { CounterProps }` cleanly
+        // instead of repeating inline object shapes at every call site.
+        if is_js_export && is_structural_interface_template(&template) {
+            return match state.claim_nominal_name(ty) {
+                NameClaim::Existing(name) => name,
+                NameClaim::Fresh(name) => {
+                    state.define_decl(&name, template);
+                    register_interface_ts_deps(state, def_id, args, depth);
+                    name
+                }
+            };
+        }
+        if is_js_export {
+            register_interface_ts_deps(state, def_id, args, depth);
+        }
+        return template;
+    }
+
+    let param_names = opaque_type_param_names(state.tcx, def_id, args);
+    if is_js_export
+        && is_structural_interface_template(&template)
+        && param_names.len() == type_args.len()
+        && param_names.iter().all(|name| !name.is_empty())
+    {
+        if let Some(existing) = state.resolved_names.get(&ty).cloned() {
+            return existing;
+        }
+        let base = sanitize_ts_type_ident(pascal_ident(state.tcx.item_name(def_id).as_str()));
+        // Visit every concrete type argument so referenced types (such as `Item` in
+        // `ListProps<Item>`) are registered in `state.types`.
+        let rendered_args: Vec<String> = type_args
+            .iter()
+            .map(|arg_ty| ts_type(state, *arg_ty, depth + 1))
+            .collect();
+        let decl = generic_interface_decl(&base, &template, &param_names, &rendered_args);
+        state.types.entry(decl.decl_key).or_insert_with(|| {
+            DeclSlot::Defined(DtsTypeDecl {
+                exported: true,
+                body: decl.body,
+            })
+        });
+        state.resolved_names.insert(ty, decl.call_ref.clone());
+        register_interface_ts_deps(state, def_id, args, depth);
+        return decl.call_ref;
+    }
+
+    if is_js_export {
+        register_interface_ts_deps(state, def_id, args, depth);
+    }
+    let mut rendered: Vec<Option<String>> = vec![None; type_args.len()];
+    substitute_opaque_ts_with(&template, &param_names, |idx| {
+        if let Some(existing) = &rendered[idx] {
+            return existing.clone();
+        }
+        let ts = ts_type(state, type_args[idx], depth + 1);
+        rendered[idx] = Some(ts.clone());
+        ts
+    })
+}
+
+fn render_branded_opaque_ts<'tcx>(
+    state: &mut DtsState<'tcx>,
+    ty: Ty<'tcx>,
+    def_id: DefId,
+    args: ty::GenericArgs<'tcx>,
+    preferred: String,
+) -> String {
+    let name = if args.types().next().is_none() {
+        let existing_same_def = state
+            .name_owners
+            .get(&preferred)
+            .is_some_and(|owner| matches!(owner.kind(), ty::Adt(d, _) if d.did() == def_id));
+        let chosen = if existing_same_def {
+            preferred
+        } else {
+            state.claim_name(ty, preferred)
+        };
+        state.resolved_names.insert(ty, chosen.clone());
+        chosen
+    } else {
+        match state.claim_nominal_name(ty) {
+            NameClaim::Existing(chosen) => return chosen,
+            NameClaim::Fresh(chosen) => chosen,
+        }
+    };
+    state.define_decl(&name, format!("{{ readonly __{name}: unique symbol }}"));
+    name
 }
 
 /// Collects the Rust generic type parameter names on `def_id`, aligned 1-to-1 with `args.types()`.
@@ -1278,21 +1435,17 @@ fn opaque_handle(tcx: TyCtxt<'_>, def_id: DefId) -> Option<OpaqueTs> {
     let text =
         crate::naming::eval_str_const(tcx, def_id, mires_marker_abi::export::OPAQUE_TS_CONST_NAME)?;
     if text.is_empty() {
-        let raw = pascal_ident(tcx.item_name(def_id).as_str());
-        let name = if raw.is_empty() || raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            format!("T{raw}")
-        } else {
-            raw
-        };
+        let name = sanitize_ts_type_ident(pascal_ident(tcx.item_name(def_id).as_str()));
         Some(OpaqueTs::Branded(name))
     } else {
         Some(OpaqueTs::Explicit(text))
     }
 }
 
-/// Rendering mode for struct/enum fields, variant names, and discriminant tags in `.d.ts`.
+/// Per-ADT rendering mode pairing [`DtsRenderMode`] with an optional unified export schema
+/// (present only under [`AdtRenderMode::JsExport`], never under [`AdtRenderMode::Raw`]).
 #[derive(Clone, Copy)]
-enum DtsRenderMode<'a> {
+enum AdtRenderMode<'a> {
     /// Raw internal Rust-to-JS value model (never applies `#[js_export]` wire schemas).
     Raw,
     /// Marshaled `#[js_export]` boundary surface with its optional unified export schema.
@@ -1301,14 +1454,43 @@ enum DtsRenderMode<'a> {
     },
 }
 
+/// Whether a variant belongs to a struct or an enum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdtFlavor {
+    Struct,
+    Enum,
+}
+
+impl AdtFlavor {
+    fn is_enum(self) -> bool {
+        matches!(self, Self::Enum)
+    }
+}
+
+/// Whether a Rust field's type is `Option<T>` (making the JS property optional on export).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FieldNullability {
+    Required,
+    Option,
+}
+
+/// Exported struct/variant field descriptor handed to [`schema_field_member`].
+struct ExportFieldSpec<'a> {
+    variant: Option<&'a str>,
+    rust_field: &'a str,
+    default_key: &'a str,
+    nullability: FieldNullability,
+    ty_ts: &'a str,
+}
+
 /// Context shared when rendering the fields of a struct or enum variant into TypeScript object
 /// members.
 struct VariantFieldsCtx<'a, 'tcx> {
     def_id: DefId,
-    is_enum: bool,
+    flavor: AdtFlavor,
     args: ty::GenericArgs<'tcx>,
     depth: u32,
-    mode: DtsRenderMode<'a>,
+    mode: AdtRenderMode<'a>,
 }
 
 /// Renders all visible fields of `variant` for `.d.ts`, honoring unified `ExportSchemaWire`
@@ -1318,15 +1500,15 @@ fn render_variant_fields<'tcx>(
     state: &mut DtsState<'tcx>,
     ctx: &VariantFieldsCtx<'_, 'tcx>,
     variant: &ty::VariantDef,
-) -> Vec<(Vec<String>, String)> {
+) -> Vec<DocumentedText> {
     let tcx = state.tcx;
-    let variant_opt = ctx.is_enum.then(|| variant.name.as_str());
-    let default_is_optional = state.in_input;
+    let variant_opt = ctx.flavor.is_enum().then(|| variant.name.as_str());
+    let direction = state.direction;
     let mut members = Vec::with_capacity(variant.fields.len());
     for (field_idx, field) in variant.fields.iter_enumerated() {
         let rust_field = field.name.as_str();
         match ctx.mode {
-            DtsRenderMode::JsExport { schema } => {
+            AdtRenderMode::JsExport { schema } => {
                 let flags = schema.map_or(ExportFieldFlags::NONE, |schema| {
                     schema.field_flags(variant_opt, rust_field)
                 });
@@ -1336,38 +1518,49 @@ fn render_variant_fields<'tcx>(
                 let rust_field_ty = tcx
                     .normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
                 let default_key = crate::naming::Namer::field_name(variant, field_idx);
-                let (is_option, ty_ts) = if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
-                    (true, ts_type(state, inner, ctx.depth + 1, true))
+                let (nullability, ty_ts) = if let Some(inner) = option_inner_ty(tcx, rust_field_ty)
+                {
+                    (
+                        FieldNullability::Option,
+                        ts_type(state, inner, ctx.depth + 1),
+                    )
                 } else {
-                    (false, ts_type(state, rust_field_ty, ctx.depth + 1, true))
+                    (
+                        FieldNullability::Required,
+                        ts_type(state, rust_field_ty, ctx.depth + 1),
+                    )
                 };
-                if let Some(member) = schema_field_member_with_position(
-                    schema,
-                    variant_opt,
+                let spec = ExportFieldSpec {
+                    variant: variant_opt,
                     rust_field,
-                    &default_key,
-                    is_option,
-                    &ty_ts,
-                    default_is_optional,
-                ) {
-                    let docs = extract_def_docs(tcx, field.did);
-                    members.push((docs, member));
+                    default_key: &default_key,
+                    nullability,
+                    ty_ts: &ty_ts,
+                };
+                if let Some(member) = schema_field_member(schema, &spec, direction) {
+                    members.push(DocumentedText {
+                        docs: extract_def_docs(tcx, field.did),
+                        text: member,
+                    });
                 }
             }
-            DtsRenderMode::Raw => {
+            AdtRenderMode::Raw => {
                 let rust_field_ty = tcx
                     .normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
                 let field_name = crate::naming::raw_internal_field_rename(
                     tcx,
                     ctx.def_id,
-                    ctx.is_enum,
+                    ctx.flavor.is_enum(),
                     variant,
                     field_idx,
                 )
                 .map(|renamed| format_ts_prop_key(&renamed))
                 .unwrap_or_else(|| rust_field.to_owned());
-                let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1, false);
-                members.push((Vec::new(), format!("{field_name}: {field_ty}")));
+                let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1);
+                members.push(DocumentedText {
+                    docs: Vec::new(),
+                    text: format!("{field_name}: {field_ty}"),
+                });
             }
         }
     }
@@ -1375,50 +1568,68 @@ fn render_variant_fields<'tcx>(
 }
 
 /// Formats one exported struct/variant field member according to `schema` (`skip`, `default`,
-/// `skip_if_none`, wire renames, and quoted non-identifier property keys).
-#[cfg(test)]
+/// `skip_if_none`, wire renames, and quoted non-identifier property keys) and `direction`.
 fn schema_field_member(
     schema: Option<&ExportSchemaWire>,
-    variant: Option<&str>,
-    rust_field: &str,
-    default_key: &str,
-    is_option: bool,
-    ty_ts: &str,
-) -> Option<String> {
-    schema_field_member_with_position(
-        schema,
-        variant,
-        rust_field,
-        default_key,
-        is_option,
-        ty_ts,
-        true,
-    )
-}
-
-fn schema_field_member_with_position(
-    schema: Option<&ExportSchemaWire>,
-    variant: Option<&str>,
-    rust_field: &str,
-    default_key: &str,
-    is_option: bool,
-    ty_ts: &str,
-    default_is_optional: bool,
+    field: &ExportFieldSpec<'_>,
+    direction: DtsDirection,
 ) -> Option<String> {
     let flags = schema.map_or(ExportFieldFlags::NONE, |s| {
-        s.field_flags(variant, rust_field)
+        s.field_flags(field.variant, field.rust_field)
     });
     if flags.is_skip() {
         return None;
     }
     let key = schema
-        .and_then(|s| s.field_js_name(variant, rust_field))
-        .unwrap_or(default_key);
+        .and_then(|s| s.field_js_name(field.variant, field.rust_field))
+        .unwrap_or(field.default_key);
     let formatted_key = format_ts_prop_key(key);
-    if is_option || (default_is_optional && flags.is_default()) {
-        Some(format!("{formatted_key}?: {ty_ts}"))
+    let optional = field.nullability == FieldNullability::Option
+        || (direction.default_field_is_optional() && flags.is_default());
+    if optional {
+        Some(format!("{formatted_key}?: {}", field.ty_ts))
     } else {
-        Some(format!("{formatted_key}: {ty_ts}"))
+        Some(format!("{formatted_key}: {}", field.ty_ts))
+    }
+}
+
+fn attach_def_docs(tcx: TyCtxt<'_>, def_id: DefId, mode: DtsRenderMode, body: String) -> String {
+    if !mode.is_js_export() {
+        return body;
+    }
+    let docs = extract_def_docs(tcx, def_id);
+    match format_jsdoc_block(&docs, "") {
+        Some(jsdoc) => format!("{jsdoc}\n{body}"),
+        None => body,
+    }
+}
+
+fn render_tuple_struct_body<'tcx>(
+    state: &mut DtsState<'tcx>,
+    variant: &ty::VariantDef,
+    args: ty::GenericArgs<'tcx>,
+    depth: u32,
+    schema: Option<&ExportSchemaWire>,
+) -> String {
+    let tcx = state.tcx;
+    let mut elem_types = Vec::with_capacity(variant.fields.len());
+    for field in &variant.fields {
+        let rust_field = field.name.as_str();
+        let flags = schema.map_or(ExportFieldFlags::NONE, |s| s.field_flags(None, rust_field));
+        if flags.is_skip() {
+            continue;
+        }
+        let rust_field_ty =
+            tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
+        elem_types.push(ts_type(state, rust_field_ty, depth + 1));
+    }
+    if variant.fields.len() == 1 {
+        elem_types
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "undefined".to_owned())
+    } else {
+        format!("[{}]", elem_types.join(", "))
     }
 }
 
@@ -1429,94 +1640,48 @@ fn ts_struct<'tcx>(
     def: ty::AdtDef<'tcx>,
     args: ty::GenericArgs<'tcx>,
     depth: u32,
-    is_js_export: bool,
 ) -> String {
     let tcx = state.tcx;
     let variant = def.non_enum_variant();
     // A `repr(transparent)` struct IS its single non-ZST field in the value model.
     if def.repr().transparent() {
         if let Some(field_ty) = crate::value::transparent_field(tcx, ty) {
-            return ts_type(state, field_ty, depth + 1, is_js_export);
+            return ts_type(state, field_ty, depth + 1);
         }
     }
-    let (name, already_registered) = state.resolve_nominal_name(ty, is_js_export);
-    if already_registered {
-        return name;
-    }
+    let name = match state.claim_nominal_name(ty) {
+        NameClaim::Existing(name) => return name,
+        NameClaim::Fresh(name) => name,
+    };
     // Registered before the fields are walked, so a struct that mentions itself terminates.
-    state.types.insert(
-        name.clone(),
-        DtsTypeDecl {
-            exported: is_js_export,
-            body: "unknown".to_owned(),
-        },
-    );
-    let schema = is_js_export
+    state.reserve_pending_decl(&name);
+    let schema = state
+        .mode
+        .is_js_export()
         .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
-    let is_tuple_struct = is_js_export
+    let is_tuple_struct = state.mode.is_js_export()
         && !variant.fields.is_empty()
         && variant
             .fields
             .iter()
             .enumerate()
             .all(|(i, f)| f.name.as_str() == i.to_string());
-    let body = if is_tuple_struct {
-        let mut elem_types = Vec::with_capacity(variant.fields.len());
-        for field in &variant.fields {
-            let rust_field = field.name.as_str();
-            let flags = schema
-                .as_ref()
-                .map_or(ExportFieldFlags::NONE, |s| s.field_flags(None, rust_field));
-            if flags.is_skip() {
-                continue;
-            }
-            let rust_field_ty =
-                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
-            elem_types.push(ts_type(state, rust_field_ty, depth + 1, true));
-        }
-        if variant.fields.len() == 1 {
-            elem_types
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "undefined".to_owned())
-        } else {
-            format!("[{}]", elem_types.join(", "))
-        }
+    let raw_body = if is_tuple_struct {
+        render_tuple_struct_body(state, variant, args, depth, schema.as_ref())
     } else {
-        let mode = if is_js_export {
-            DtsRenderMode::JsExport {
-                schema: schema.as_ref(),
-            }
-        } else {
-            DtsRenderMode::Raw
-        };
         let ctx = VariantFieldsCtx {
             def_id: def.did(),
-            is_enum: false,
+            flavor: AdtFlavor::Struct,
             args,
             depth,
-            mode,
+            mode: state.mode.with_schema(schema.as_ref()),
         };
         let members = render_variant_fields(state, &ctx, variant);
         object_with_docs(&members)
     };
-    let body = if is_js_export {
-        let struct_docs = extract_def_docs(tcx, def.did());
-        match format_jsdoc_block(&struct_docs, "") {
-            Some(jsdoc) => format!("{jsdoc}\n{body}"),
-            None => body,
-        }
-    } else {
-        body
-    };
-    state.types.insert(
-        name.clone(),
-        DtsTypeDecl {
-            exported: is_js_export,
-            body,
-        },
-    );
+    let body = attach_def_docs(tcx, def.did(), state.mode, raw_body);
+    state.define_decl(&name, body);
     name
 }
 
@@ -1560,22 +1725,22 @@ fn format_ts_prop_key(name: &str) -> String {
 
 /// An object type, written `{}` when empty, single-line `{ a: T; b: U }` when undocumented, or
 /// multi-line with JSDoc comments when any field carries `///` documentation.
-fn object_with_docs(members: &[(Vec<String>, String)]) -> String {
+fn object_with_docs(members: &[DocumentedText]) -> String {
     if members.is_empty() {
         return "{}".to_owned();
     }
-    let has_docs = members.iter().any(|(docs, _)| !docs.is_empty());
+    let has_docs = members.iter().any(|m| !m.docs.is_empty());
     if !has_docs {
-        let joined: Vec<&str> = members.iter().map(|(_, m)| m.as_str()).collect();
+        let joined: Vec<&str> = members.iter().map(|m| m.text.as_str()).collect();
         return format!("{{ {} }}", joined.join("; "));
     }
     let mut out = String::from("{\n");
-    for (docs, member) in members {
-        if let Some(jsdoc) = format_jsdoc_block(docs, "  ") {
+    for member in members {
+        if let Some(jsdoc) = format_jsdoc_block(&member.docs, "  ") {
             out.push_str(&jsdoc);
             out.push('\n');
         }
-        let _ = writeln!(out, "  {member};");
+        let _ = writeln!(out, "  {};", member.text);
     }
     out.push('}');
     out
@@ -1583,13 +1748,52 @@ fn object_with_docs(members: &[(Vec<String>, String)]) -> String {
 
 /// Resolves the TypeScript discriminant literal name for an enum variant, honoring
 /// `ExportSchemaWire::variant_js_name` on `#[js_export]` boundaries.
-fn resolve_enum_variant_name<'a>(mode: DtsRenderMode<'a>, rust_variant: &'a str) -> &'a str {
+fn resolve_enum_variant_name<'a>(mode: AdtRenderMode<'a>, rust_variant: &'a str) -> &'a str {
     match mode {
-        DtsRenderMode::JsExport { schema: Some(s) } => {
+        AdtRenderMode::JsExport { schema: Some(s) } => {
             s.variant_js_name(rust_variant).unwrap_or(rust_variant)
         }
-        DtsRenderMode::JsExport { schema: None } | DtsRenderMode::Raw => rust_variant,
+        AdtRenderMode::JsExport { schema: None } | AdtRenderMode::Raw => rust_variant,
     }
+}
+
+fn ts_number_enum<'tcx>(
+    state: &mut DtsState<'tcx>,
+    ty: Ty<'tcx>,
+    def: ty::AdtDef<'tcx>,
+    width: mires_object::jir::types::IntWidth,
+    signed: bool,
+) -> String {
+    if !state.mode.is_js_export() {
+        return if width.bits() >= 64 {
+            "bigint".to_owned()
+        } else {
+            "number".to_owned()
+        };
+    }
+    let name = match state.claim_nominal_name(ty) {
+        NameClaim::Existing(name) => return name,
+        NameClaim::Fresh(name) => name,
+    };
+    let tcx = state.tcx;
+    let arms: Vec<DocumentedText> = def
+        .variants()
+        .iter_enumerated()
+        .map(|(v_idx, variant)| {
+            let lit = match ty.discriminant_for_variant(tcx, v_idx) {
+                Some(discr) => format_int_discriminant(discr.val, width, signed),
+                None => v_idx.as_usize().to_string(),
+            };
+            DocumentedText {
+                docs: extract_def_docs(tcx, variant.def_id),
+                text: lit,
+            }
+        })
+        .collect();
+    let raw_body = format_union_arms(&arms);
+    let body = attach_def_docs(tcx, def.did(), state.mode, raw_body);
+    state.define_decl(&name, body);
+    name
 }
 
 /// An enum, as whatever its runtime representation is.
@@ -1599,7 +1803,6 @@ fn ts_enum<'tcx>(
     def: ty::AdtDef<'tcx>,
     args: ty::GenericArgs<'tcx>,
     depth: u32,
-    is_js_export: bool,
 ) -> String {
     let tcx = state.tcx;
     let Some(repr) = jir_enum_repr(tcx, ty) else {
@@ -1613,84 +1816,38 @@ fn ts_enum<'tcx>(
         // emit a named numeric literal union (`0 | 1 | 2` or `0n | 1n` for 64-bit) so TypeScript
         // callers get exact discriminant narrowing.
         WireEnumRepr::Number { width, signed } => {
-            if !is_js_export {
-                return if width.bits() >= 64 {
-                    "bigint".to_owned()
-                } else {
-                    "number".to_owned()
-                };
-            }
-            let (name, already_registered) = state.resolve_nominal_name(ty, true);
-            if already_registered {
-                return name;
-            }
-            let arms: Vec<(Vec<String>, String)> = def
-                .variants()
-                .iter_enumerated()
-                .map(|(v_idx, variant)| {
-                    let lit = match ty.discriminant_for_variant(tcx, v_idx) {
-                        Some(discr) => format_int_discriminant(discr.val, width, signed),
-                        None => v_idx.as_usize().to_string(),
-                    };
-                    let docs = extract_def_docs(tcx, variant.def_id);
-                    (docs, lit)
-                })
-                .collect();
-            let raw_body = format_union_arms(&arms);
-            let enum_docs = extract_def_docs(tcx, def.did());
-            let body = match format_jsdoc_block(&enum_docs, "") {
-                Some(jsdoc) => format!("{jsdoc}\n{raw_body}"),
-                None => raw_body,
-            };
-            state.types.insert(
-                name.clone(),
-                DtsTypeDecl {
-                    exported: true,
-                    body,
-                },
-            );
-            return name;
+            return ts_number_enum(state, ty, def, width, signed);
         }
         // A coroutine's states have no names to spell, so its tag is an index.
         WireEnumRepr::State => return format!("{{ {TAG}: number }}"),
         WireEnumRepr::Tag { fieldless } => fieldless,
     };
 
-    let (name, already_registered) = state.resolve_nominal_name(ty, is_js_export);
-    if already_registered {
-        return name;
-    }
-    state.types.insert(
-        name.clone(),
-        DtsTypeDecl {
-            exported: is_js_export,
-            body: "unknown".to_owned(),
-        },
-    );
+    let name = match state.claim_nominal_name(ty) {
+        NameClaim::Existing(name) => return name,
+        NameClaim::Fresh(name) => name,
+    };
+    state.reserve_pending_decl(&name);
 
-    let schema = is_js_export
+    let schema = state
+        .mode
+        .is_js_export()
         .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
-    let mode = if is_js_export {
-        DtsRenderMode::JsExport {
-            schema: schema.as_ref(),
-        }
-    } else {
-        DtsRenderMode::Raw
-    };
+    let mode = state.mode.with_schema(schema.as_ref());
     let ctx = VariantFieldsCtx {
         def_id: def.did(),
-        is_enum: true,
+        flavor: AdtFlavor::Enum,
         args,
         depth,
         mode,
     };
-    let arms: Vec<(Vec<String>, String)> = def
+    let arms: Vec<DocumentedText> = def
         .variants()
         .iter()
         .map(|variant| {
             let variant_js = resolve_enum_variant_name(mode, variant.name.as_str());
-            let v_docs = if is_js_export {
+            let v_docs = if state.mode.is_js_export() {
                 extract_def_docs(tcx, variant.def_id)
             } else {
                 Vec::new()
@@ -1699,51 +1856,46 @@ fn ts_enum<'tcx>(
             // for its empty variants, because such a value has to have an identity to write
             // through.
             if fieldless {
-                return (v_docs, quote_ts_string(variant_js));
+                return DocumentedText {
+                    docs: v_docs,
+                    text: quote_ts_string(variant_js),
+                };
             }
-            let mut members = vec![(Vec::new(), format_enum_tag_member(mode, variant_js))];
+            let mut members = vec![DocumentedText {
+                docs: Vec::new(),
+                text: format_enum_tag_member(mode, variant_js),
+            }];
             members.extend(render_variant_fields(state, &ctx, variant));
-            (v_docs, object_with_docs(&members))
+            DocumentedText {
+                docs: v_docs,
+                text: object_with_docs(&members),
+            }
         })
         .collect();
     let raw_body = format_union_arms(&arms);
-    let body = if is_js_export {
-        let enum_docs = extract_def_docs(tcx, def.did());
-        match format_jsdoc_block(&enum_docs, "") {
-            Some(jsdoc) => format!("{jsdoc}\n{raw_body}"),
-            None => raw_body,
-        }
-    } else {
-        raw_body
-    };
-    state.types.insert(
-        name.clone(),
-        DtsTypeDecl {
-            exported: is_js_export,
-            body,
-        },
-    );
+    let body = attach_def_docs(tcx, def.did(), state.mode, raw_body);
+    state.define_decl(&name, body);
     name
 }
 
 /// Formats union arms single-line (`"A" | "B"`) when no arm carries JSDoc or multi-line blocks,
 /// and multi-line with JSDoc comments above each documented variant arm otherwise.
-fn format_union_arms(arms: &[(Vec<String>, String)]) -> String {
+fn format_union_arms(arms: &[DocumentedText]) -> String {
     let has_docs_or_multiline = arms
         .iter()
-        .any(|(docs, arm)| !docs.is_empty() || arm.contains('\n'));
+        .any(|arm| !arm.docs.is_empty() || arm.text.contains('\n'));
     if !has_docs_or_multiline {
-        let joined: Vec<&str> = arms.iter().map(|(_, arm)| arm.as_str()).collect();
+        let joined: Vec<&str> = arms.iter().map(|arm| arm.text.as_str()).collect();
         return joined.join(" | ");
     }
     let mut out = String::new();
-    for (docs, arm) in arms {
+    for arm in arms {
         out.push('\n');
-        if let Some(jsdoc) = format_jsdoc_block(docs, "  ") {
+        if let Some(jsdoc) = format_jsdoc_block(&arm.docs, "  ") {
             out.push_str(&jsdoc);
             out.push('\n');
         }
-        let indented = arm.replace('\n', "\n  ");
+        let indented = arm.text.replace('\n', "\n  ");
         let _ = write!(out, "  | {indented}");
     }
     out
@@ -1753,19 +1905,28 @@ fn format_union_arms(arms: &[(Vec<String>, String)]) -> String {
 ///
 /// On `#[js_export]` boundaries, a custom `#[js_export(tag = "..")]` / `#[js(tag = "..")]` key
 /// overrides `"TAG"`; raw exports always keep `"TAG"`.
-fn format_enum_tag_member(mode: DtsRenderMode<'_>, variant_name: &str) -> String {
+fn format_enum_tag_member(mode: AdtRenderMode<'_>, variant_name: &str) -> String {
     let tag_prop = match mode {
-        DtsRenderMode::JsExport { schema: Some(s) } => s
+        AdtRenderMode::JsExport { schema: Some(s) } => s
             .tag()
             .filter(|tag| !tag.is_empty() && *tag != TAG)
             .unwrap_or(TAG),
-        DtsRenderMode::JsExport { schema: None } | DtsRenderMode::Raw => TAG,
+        AdtRenderMode::JsExport { schema: None } | AdtRenderMode::Raw => TAG,
     };
     format!(
         "{}: {}",
         format_ts_prop_key(tag_prop),
         quote_ts_string(variant_name)
     )
+}
+
+/// Ensures a TypeScript type identifier is non-empty and does not start with an ASCII digit.
+fn sanitize_ts_type_ident(raw: String) -> String {
+    if raw.is_empty() || raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("T{raw}")
+    } else {
+        raw
+    }
 }
 
 /// Converts an arbitrary Rust identifier or path string into a PascalCase TypeScript fragment.
@@ -1790,11 +1951,7 @@ fn pascal_ident(raw: &str) -> String {
 /// Clean short TypeScript name for a `#[js_export]` type: the item's own ident plus PascalCase
 /// generic type arguments (e.g. `shared::TaskItem` -> `TaskItem`, `Page<User>` -> `PageUser`).
 fn ts_short_name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
-    let out = ts_short_fragment(tcx, ty, 0);
-    match out.chars().next().is_some_and(|c| c.is_ascii_digit()) || out.is_empty() {
-        true => format!("T{out}"),
-        false => out,
-    }
+    sanitize_ts_type_ident(ts_short_fragment(tcx, ty, 0))
 }
 
 fn ts_short_fragment<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: u32) -> String {
@@ -1833,11 +1990,7 @@ fn ts_short_fragment<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: u32) -> Strin
 /// take replaced. Used for raw exports and as the collision fallback for short names.
 fn ts_name<'tcx>(_tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
     let printed = rustc_middle::ty::print::with_no_trimmed_paths!(format!("{ty}"));
-    let out = pascal_ident(&printed);
-    match out.chars().next().is_some_and(|c| c.is_ascii_digit()) || out.is_empty() {
-        true => format!("T{out}"),
-        false => out,
-    }
+    sanitize_ts_type_ident(pascal_ident(&printed))
 }
 
 #[cfg(test)]
@@ -1983,48 +2136,43 @@ mod tests {
 
         assert_eq!(
             format_enum_tag_member(
-                DtsRenderMode::JsExport {
-                    schema: Some(&kind_schema),
-                },
+                DtsRenderMode::JsExport.with_schema(Some(&kind_schema)),
                 "Submitted",
             ),
             "kind: \"Submitted\""
         );
         assert_eq!(
             format_enum_tag_member(
-                DtsRenderMode::JsExport {
-                    schema: Some(&type_schema),
-                },
+                DtsRenderMode::JsExport.with_schema(Some(&type_schema)),
                 "Cancelled",
             ),
             "type: \"Cancelled\""
         );
         // Default / absent / empty / "TAG" fall back to `"TAG"`.
         assert_eq!(
-            format_enum_tag_member(DtsRenderMode::JsExport { schema: None }, "Submitted"),
+            format_enum_tag_member(DtsRenderMode::JsExport.with_schema(None), "Submitted"),
             "TAG: \"Submitted\""
         );
         assert_eq!(
             format_enum_tag_member(
-                DtsRenderMode::JsExport {
-                    schema: Some(&empty_schema),
-                },
+                DtsRenderMode::JsExport.with_schema(Some(&empty_schema)),
                 "Submitted",
             ),
             "TAG: \"Submitted\""
         );
         assert_eq!(
             format_enum_tag_member(
-                DtsRenderMode::JsExport {
-                    schema: Some(&default_schema),
-                },
+                DtsRenderMode::JsExport.with_schema(Some(&default_schema)),
                 "Submitted",
             ),
             "TAG: \"Submitted\""
         );
-        // Raw exports always keep `"TAG"`, and cannot carry a schema at all.
+        // Raw exports always keep `"TAG"`, and ignore any passed schema.
         assert_eq!(
-            format_enum_tag_member(DtsRenderMode::Raw, "Submitted"),
+            format_enum_tag_member(
+                DtsRenderMode::Raw.with_schema(Some(&kind_schema)),
+                "Submitted"
+            ),
             "TAG: \"Submitted\""
         );
     }
@@ -2046,10 +2194,10 @@ mod tests {
         assert_eq!(types.len(), 1);
         assert_eq!(
             types.get("HostBox<T>"),
-            Some(&DtsTypeDecl {
+            Some(&DeclSlot::Defined(DtsTypeDecl {
                 exported: true,
                 body: "{ readonly __miresHostBox: T }".to_owned(),
-            })
+            }))
         );
 
         let cb = format_disposable_callback_ts("(arg0: number, arg1: string) => boolean");
@@ -2108,55 +2256,46 @@ mod tests {
             Vec::new(),
         );
 
-        // Skipped field is omitted.
-        assert_eq!(
+        let input_field = |rust_field, nullability, ty_ts| {
             schema_field_member(
                 Some(&struct_schema),
-                None,
-                "internal",
-                "internal",
-                false,
-                "number"
-            ),
+                &ExportFieldSpec {
+                    variant: None,
+                    rust_field,
+                    default_key: rust_field,
+                    nullability,
+                    ty_ts,
+                },
+                DtsDirection::Input,
+            )
+        };
+
+        // Skipped field is omitted.
+        assert_eq!(
+            input_field("internal", FieldNullability::Required, "number"),
             None
         );
         // Non-ident key is JSON-quoted.
         assert_eq!(
-            schema_field_member(
-                Some(&struct_schema),
-                None,
-                "view_width",
-                "view_width",
-                false,
-                "number"
-            ),
+            input_field("view_width", FieldNullability::Required, "number"),
             Some("\"view-width\": number".to_owned())
         );
-        // `default` marks non-Option field optional with quoted key.
+        // `default` marks non-Option field optional with quoted key in input position.
         assert_eq!(
-            schema_field_member(
-                Some(&struct_schema),
-                None,
-                "kebab_key",
-                "kebab_key",
-                false,
-                "string"
-            ),
+            input_field("kebab_key", FieldNullability::Required, "string"),
             Some("\"kebab-key\"?: string".to_owned())
         );
         // `Option<T>` (including with `skip_if_none`) renders optional.
         assert_eq!(
-            schema_field_member(Some(&struct_schema), None, "label", "label", true, "string"),
+            input_field("label", FieldNullability::Option, "string"),
             Some("label?: string".to_owned())
         );
         // Enum variant rename and custom non-identifier tag key.
-        let export_mode = DtsRenderMode::JsExport {
-            schema: Some(&enum_schema),
-        };
+        let export_mode = DtsRenderMode::JsExport.with_schema(Some(&enum_schema));
         let variant_js = resolve_enum_variant_name(export_mode, "ResizeView");
         assert_eq!(variant_js, "resize-view");
         assert_eq!(
-            resolve_enum_variant_name(DtsRenderMode::Raw, "ResizeView"),
+            resolve_enum_variant_name(AdtRenderMode::Raw, "ResizeView"),
             "ResizeView"
         );
         assert_eq!(
@@ -2177,35 +2316,35 @@ mod tests {
         assert!(!is_structural_interface_template("{0}"));
         assert!(!is_structural_interface_template("HTMLElement"));
 
-        let (key, body, call_ref) = generic_interface_decl(
+        let decl = generic_interface_decl(
             "ListProps",
             "{ items: T[]; onSelect: (arg0: T) => void }",
             &["T".to_owned()],
             &["Item".to_owned()],
         );
-        assert_eq!(key, "ListProps<T>");
-        assert_eq!(body, "{ items: T[]; onSelect: (arg0: T) => void }");
-        assert_eq!(call_ref, "ListProps<Item>");
+        assert_eq!(decl.decl_key, "ListProps<T>");
+        assert_eq!(decl.body, "{ items: T[]; onSelect: (arg0: T) => void }");
+        assert_eq!(decl.call_ref, "ListProps<Item>");
 
-        let (key, body, call_ref) = generic_interface_decl(
+        let decl = generic_interface_decl(
             "ChildProps",
             "BaseProps & { items: {0}[]; key: K }",
             &["T".to_owned(), "K".to_owned()],
             &["number".to_owned(), "string".to_owned()],
         );
-        assert_eq!(key, "ChildProps<T, K>");
-        assert_eq!(body, "BaseProps & { items: T[]; key: K }");
-        assert_eq!(call_ref, "ChildProps<number, string>");
+        assert_eq!(decl.decl_key, "ChildProps<T, K>");
+        assert_eq!(decl.body, "BaseProps & { items: T[]; key: K }");
+        assert_eq!(decl.call_ref, "ChildProps<number, string>");
 
         // Verify `register_host_box_type` registers the generic `HostBox<T>` alias identically.
         let mut types = BTreeMap::new();
         register_host_box_type(&mut types);
         assert_eq!(
             types.get("HostBox<T>"),
-            Some(&DtsTypeDecl {
+            Some(&DeclSlot::Defined(DtsTypeDecl {
                 exported: true,
                 body: "{ readonly __miresHostBox: T }".to_owned(),
-            })
+            }))
         );
     }
 
@@ -2253,29 +2392,49 @@ mod tests {
                     skip_if_none: false,
                 },
             }]);
+        let field = ExportFieldSpec {
+            variant: None,
+            rust_field: "retries",
+            default_key: "retries",
+            nullability: FieldNullability::Required,
+            ty_ts: "number",
+        };
         assert_eq!(
-            schema_field_member_with_position(
-                Some(&struct_schema),
-                None,
-                "retries",
-                "retries",
-                false,
-                "number",
-                true,
-            ),
+            schema_field_member(Some(&struct_schema), &field, DtsDirection::Input),
             Some("retries?: number".to_owned())
         );
         assert_eq!(
-            schema_field_member_with_position(
-                Some(&struct_schema),
-                None,
-                "retries",
-                "retries",
-                false,
-                "number",
-                false,
-            ),
+            schema_field_member(Some(&struct_schema), &field, DtsDirection::Output),
             Some("retries: number".to_owned())
+        );
+    }
+
+    #[test]
+    fn decl_slot_direction_and_signature_role_invariants() {
+        assert!(DtsDirection::Input.default_field_is_optional());
+        assert!(!DtsDirection::Output.default_field_is_optional());
+
+        assert_eq!(
+            DeclSlot::Pending { exported: true }.into_decl(),
+            DtsTypeDecl {
+                exported: true,
+                body: "unknown".to_owned(),
+            }
+        );
+        let defined = DtsTypeDecl {
+            exported: false,
+            body: "{ x: number }".to_owned(),
+        };
+        assert_eq!(DeclSlot::Defined(defined.clone()).into_decl(), defined);
+
+        assert_eq!(SignatureRole::from_class_op(None), SignatureRole::Plain);
+        assert_eq!(
+            SignatureRole::from_class_op(Some(ClassExportOp::Ctor)),
+            SignatureRole::ClassConstructor
+        );
+        assert_eq!(
+            SignatureRole::from_class_op(Some(ClassExportOp::Method("tick"))),
+            SignatureRole::ClassInstanceMember
         );
     }
 }

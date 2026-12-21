@@ -297,7 +297,7 @@ fn repeat_and_aggregate_emit_typed_arrays_for_maybe_uninit_and_splats() {
 
     // `bool as u8` emits branchless `cond | 0` (Int32 `0`/`1`, `cset` in V8 TurboFan).
     let bool_cast = cx
-        .int_to_int(t_bool, t_u8, jsast::id("flag"), false, false)
+        .int_to_int(t_bool, t_u8, jsast::id("flag"), U32Norm::Unsigned)
         .unwrap();
     assert_eq!(jsast::expr_to_string(&bool_cast), "flag | 0");
 

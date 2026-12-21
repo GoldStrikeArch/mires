@@ -12,6 +12,7 @@ use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, VerifiedFunc};
 use crate::jir::types::TypeId;
+use crate::ptr_key::InternsKey;
 
 use super::super::cfg::Cfg;
 use super::cost::{CostModel, CostPolicy};
@@ -21,7 +22,7 @@ use super::eligibility::{
 use super::remap::{
     DenseScratch, InternsDelta, InternsPool, InternsView, MetaRef, Metadata,
     PreparedCalleeTemplate, SameUnivGraph, SameUnivGraphCache, ScratchBackend, TypeTableLen,
-    UniverseKey, WorkMeta,
+    WorkMeta,
 };
 use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
 use super::sites::SiteCollector;
@@ -92,6 +93,10 @@ impl<'a, 'm> SiteLookup<'a, 'm> {
 
     pub(super) fn orig_universe(&self, name: &JsName) -> Option<&'m Interns> {
         self.metadata.get(name).map(|meta| meta.universe)
+    }
+
+    pub(super) fn universe_key(&self, name: &JsName) -> Option<InternsKey<'m>> {
+        self.orig_universe(name).map(InternsKey::of)
     }
 
     pub(super) fn delta(&self, name: &JsName) -> Option<&'a InternsDelta> {
@@ -271,10 +276,10 @@ pub(super) struct InlinedBatch<'m> {
 /// parallel DAG/wave workers.
 #[derive(Clone, Copy)]
 pub(super) enum InternsResolver<'a> {
-    Pool(&'a InternsPool),
+    Pool(&'a InternsPool<'a>),
     Direct {
         caller: &'a Interns,
-        universe_overrides: &'a BTreeMap<UniverseKey, &'a Interns>,
+        universe_overrides: &'a BTreeMap<InternsKey<'a>, &'a Interns>,
     },
 }
 
@@ -311,13 +316,17 @@ impl<'a> InternsResolver<'a> {
     }
 }
 
-pub(super) enum ImportBackend<'a, 'w, 'p> {
-    Pool(&'p mut InternsPool),
-    Scratch(ScratchBackend<'a, 'w, 'p>),
+pub(super) enum ImportBackend<'a, 'w, 'p, 'm> {
+    Pool(&'p mut InternsPool<'m>),
+    Scratch(ScratchBackend<'a, 'w, 'p, 'm>),
 }
 
-impl ImportBackend<'_, '_, '_> {
-    pub(super) fn resolver(&self) -> InternsResolver<'_> {
+impl<'a, 'w, 'p, 'm> ImportBackend<'a, 'w, 'p, 'm> {
+    pub(super) fn resolver<'s>(&'s self) -> InternsResolver<'s>
+    where
+        'm: 's,
+        'w: 's,
+    {
         match self {
             Self::Pool(pool) => InternsResolver::Pool(pool),
             Self::Scratch(scratch) => InternsResolver::Direct {
@@ -327,7 +336,10 @@ impl ImportBackend<'_, '_, '_> {
         }
     }
 
-    pub(super) fn caller_interns<'b>(&'b self, meta: &'b WorkMeta<'_>) -> &'b Interns {
+    pub(super) fn caller_interns<'b>(&'b self, meta: &'b WorkMeta<'_>) -> &'b Interns
+    where
+        'm: 'b,
+    {
         match self {
             Self::Pool(pool) => pool.interns_of_work(meta),
             Self::Scratch(scratch) => scratch.caller_interns(),
@@ -338,7 +350,11 @@ impl ImportBackend<'_, '_, '_> {
         &'b self,
         provider: MetaRef<'b>,
         delta: Option<&'b InternsDelta>,
-    ) -> InternsView<'b> {
+    ) -> InternsView<'b>
+    where
+        'm: 'b,
+        'w: 'b,
+    {
         let base = match self {
             Self::Pool(pool) => pool.interns_of_ref(provider),
             Self::Scratch(scratch) => provider.resolve_interns(scratch.universe_overrides),
@@ -352,8 +368,9 @@ impl ImportBackend<'_, '_, '_> {
 
     pub(super) fn import_in_place(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         mut provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         provider_delta: Option<&InternsDelta>,
         body: &Func,
         call: OriginId,
@@ -382,18 +399,19 @@ impl ImportBackend<'_, '_, '_> {
                     provider_delta.is_none(),
                     "sequential pool backend never reads overlay deltas"
                 );
-                pool.import_into_in_place(caller, provider, body, call)
+                pool.import_into_in_place(caller, provider, provider_uk, body, call)
             }
             Self::Scratch(scratch) => {
-                scratch.import_in_place(caller, provider, provider_delta, body, call)
+                scratch.import_in_place(caller, provider, provider_uk, provider_delta, body, call)
             }
         }
     }
 
     pub(super) fn import_template(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         provider_delta: Option<&InternsDelta>,
         body: &Func,
     ) -> Result<PreparedCalleeTemplate, InlineDecline> {
@@ -403,10 +421,10 @@ impl ImportBackend<'_, '_, '_> {
                     provider_delta.is_none(),
                     "sequential pool backend never reads overlay deltas"
                 );
-                pool.import_template(caller, provider, body)
+                pool.import_template(caller, provider, provider_uk, body)
             }
             Self::Scratch(scratch) => {
-                scratch.import_template(caller, provider, provider_delta, body)
+                scratch.import_template(caller, provider, provider_uk, provider_delta, body)
             }
         }
     }
@@ -479,11 +497,11 @@ struct SeqCommitSummary {
 }
 
 /// Block-count threshold separating critical-path heavy SCCs (scheduled globally heaviest-first)
-/// from normal SCCs (scheduled by caller `UniverseKey` locality to maximize `UniverseScratchPool`
+/// from normal SCCs (scheduled by caller `InternsKey` locality to maximize `UniverseScratchPool`
 /// and per-worker verified-type cache hits).
 const HEAVY_SCC_BLOCKS: usize = 64;
 
-struct InlineDag {
+struct InlineDag<'m> {
     nodes: Vec<JsName>,
     hard_edges: Vec<Vec<usize>>,
     sccs: Vec<Vec<usize>>,
@@ -493,24 +511,24 @@ struct InlineDag {
     /// Exact count of distinct external dependent SCCs that read `completed_nodes[node_i]`.
     node_ext_consumers: Vec<usize>,
     scc_priority: Vec<(usize, usize, std::cmp::Reverse<usize>)>,
-    /// Primary caller `UniverseKey` of each SCC for universe-locality worker scheduling.
-    scc_universe: Vec<Option<UniverseKey>>,
+    /// Primary caller [`InternsKey`] of each SCC for universe-locality worker scheduling.
+    scc_universe: Vec<Option<InternsKey<'m>>>,
 }
 
 /// Ready-item scheduler combining global heaviest-first dispatch for critical-path heavy items
-/// with per-`UniverseKey` buckets for normal items so workers process consecutive callers from the
+/// with per-[`InternsKey`] buckets for normal items so workers process consecutive callers from the
 /// same CGU universe without thrashing `UniverseScratchPool`'s LRU.
 #[derive(Default)]
-struct UniverseReadyQueue {
+struct UniverseReadyQueue<'m> {
     heavy: BinaryHeap<(usize, usize, std::cmp::Reverse<usize>)>,
-    by_universe: BTreeMap<Option<UniverseKey>, Vec<usize>>,
+    by_universe: BTreeMap<Option<InternsKey<'m>>, Vec<usize>>,
 }
 
-impl UniverseReadyQueue {
+impl<'m> UniverseReadyQueue<'m> {
     fn push(
         &mut self,
         priority: (usize, usize, std::cmp::Reverse<usize>),
-        universe: Option<UniverseKey>,
+        universe: Option<InternsKey<'m>>,
         item: usize,
     ) {
         if priority.0 >= HEAVY_SCC_BLOCKS {
@@ -521,7 +539,7 @@ impl UniverseReadyQueue {
         }
     }
 
-    fn pop(&mut self, preferred_universe: Option<UniverseKey>) -> Option<usize> {
+    fn pop(&mut self, preferred_universe: Option<InternsKey<'m>>) -> Option<usize> {
         if let Some((_, _, std::cmp::Reverse(item))) = self.heavy.pop() {
             return Some(item);
         }
@@ -552,7 +570,7 @@ impl UniverseReadyQueue {
 }
 
 struct DagQueueState<'m> {
-    ready: UniverseReadyQueue,
+    ready: UniverseReadyQueue<'m>,
     remaining_deps: Vec<usize>,
     remaining_consumers: Vec<usize>,
     completed_nodes: Vec<Option<CompletedSnapshot<'m>>>,
@@ -560,32 +578,32 @@ struct DagQueueState<'m> {
     unfinished_sccs: usize,
 }
 
-type CrossVerifiedMap = BTreeMap<(UniverseKey, TypeTableLen), HashSet<TypeId>>;
-type SourceGraphSlot = (UniverseKey, TypeTableLen, Arc<SameUnivGraph>);
+type CrossVerifiedMap<'m> = BTreeMap<(InternsKey<'m>, TypeTableLen), HashSet<TypeId>>;
+type SourceGraphSlot<'m> = (InternsKey<'m>, TypeTableLen, Arc<SameUnivGraph>);
 
-struct CallerCacheHandles<'a> {
-    base_cross_verified: Option<&'a mut CrossVerifiedMap>,
+struct CallerCacheHandles<'a, 'm> {
+    base_cross_verified: Option<&'a mut CrossVerifiedMap<'m>>,
     caller_base_graph: Option<Arc<SameUnivGraph>>,
-    last_source_graph: Option<SourceGraphSlot>,
+    last_source_graph: Option<SourceGraphSlot<'m>>,
     dce_workspace: &'a mut crate::opt::dce::DceWorkspace,
 }
 
 /// Per-worker reusable caches persisted across callers inside one immutable DAG or wave execution.
 #[derive(Default)]
-struct WorkerCaches {
-    base_cross_verified_key: Option<(UniverseKey, TypeTableLen)>,
-    base_cross_verified: CrossVerifiedMap,
-    last_caller_graph: Option<(UniverseKey, TypeTableLen, usize, Arc<SameUnivGraph>)>,
-    last_source_graph: Option<SourceGraphSlot>,
+struct WorkerCaches<'m> {
+    base_cross_verified_key: Option<(InternsKey<'m>, TypeTableLen)>,
+    base_cross_verified: CrossVerifiedMap<'m>,
+    last_caller_graph: Option<(InternsKey<'m>, TypeTableLen, usize, Arc<SameUnivGraph>)>,
+    last_source_graph: Option<SourceGraphSlot<'m>>,
     dce_workspace: crate::opt::dce::DceWorkspace,
 }
 
-impl WorkerCaches {
+impl<'m> WorkerCaches<'m> {
     fn prepare_for_caller(
         &mut self,
-        caller_base_key: Option<UniverseKey>,
+        caller_base_key: Option<InternsKey<'m>>,
         caller_base: &Interns,
-    ) -> CallerCacheHandles<'_> {
+    ) -> CallerCacheHandles<'_, 'm> {
         let base_types_len = TypeTableLen::of(caller_base);
         let base_sigs_len = caller_base.sigs.len();
         let caller_base_graph = caller_base_key.and_then(|uk| {
@@ -615,10 +633,10 @@ impl WorkerCaches {
 
     fn finish_caller(
         &mut self,
-        caller_base_key: Option<UniverseKey>,
+        caller_base_key: Option<InternsKey<'m>>,
         caller_base: &Interns,
         caller_graph: Option<Arc<SameUnivGraph>>,
-        source_graph: Option<SourceGraphSlot>,
+        source_graph: Option<SourceGraphSlot<'m>>,
     ) {
         if let (Some(uk), Some(g)) = (caller_base_key, caller_graph) {
             self.last_caller_graph =
@@ -630,9 +648,9 @@ impl WorkerCaches {
     }
 }
 
-struct WaveCaches<'a> {
-    scratch_pool: &'a UniverseScratchPool,
-    graph_cache: &'a SameUnivGraphCache,
+struct WaveCaches<'a, 'm> {
+    scratch_pool: &'a UniverseScratchPool<'m>,
+    graph_cache: &'a SameUnivGraphCache<'m>,
     dense_scratches: &'a [Mutex<DenseScratch>],
 }
 
@@ -641,20 +659,21 @@ struct DagSharedCx<'a, 'w, 'm> {
     policy: CostPolicy,
     budget: u64,
     base_growth: i64,
+    debug_func_filter: Option<Arc<str>>,
     sizes: &'a BTreeMap<JsName, u64>,
     recursive: &'a HashSet<JsName>,
     base_mutual_callees: &'a BTreeSet<JsName>,
     initial_eligible: Option<&'a BTreeSet<JsName>>,
     funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     metadata: &'a BTreeMap<JsName, Metadata<'m>>,
-    universe_overrides: &'a BTreeMap<UniverseKey, &'w Interns>,
-    dag: &'a InlineDag,
-    scratch_pool: &'a UniverseScratchPool,
-    graph_cache: &'a SameUnivGraphCache,
+    universe_overrides: &'a BTreeMap<InternsKey<'m>, &'w Interns>,
+    dag: &'a InlineDag<'m>,
+    scratch_pool: &'a UniverseScratchPool<'m>,
+    graph_cache: &'a SameUnivGraphCache<'m>,
 }
 
 /// Shared execution context across callers for one inliner pass.
-pub(super) struct InlineCx<'a> {
+pub(super) struct InlineCx<'a, 'm> {
     pub(super) config: InlineConfig<'a>,
     pub(super) sizes: BTreeMap<JsName, u64>,
     pub(super) cost: CostModel,
@@ -663,10 +682,10 @@ pub(super) struct InlineCx<'a> {
     pub(super) recursive: HashSet<JsName>,
     /// Mutually-recursive sole-caller helpers already spliced into their sole caller (now dead).
     pub(super) inlined_mutual_callees: BTreeSet<JsName>,
-    pub(super) pool: InternsPool,
+    pub(super) pool: InternsPool<'m>,
     pub(super) share_interns: bool,
-    pub(super) committed_universes: BTreeSet<UniverseKey>,
-    pub(super) pool_updated_callers: Vec<(JsName, UniverseKey)>,
+    pub(super) committed_universes: BTreeSet<InternsKey<'m>>,
+    pub(super) pool_updated_callers: Vec<(JsName, InternsKey<'m>)>,
     /// Optional round-2 caller filter: when `Some`, only callers in this set are evaluated, and
     /// committing a modified caller dynamically inserts its direct callers from `callers_of`.
     pub(super) active_eligible: Option<BTreeSet<JsName>>,
@@ -680,7 +699,7 @@ pub(super) struct InlineCx<'a> {
     pub(super) dce_workspace: crate::opt::dce::DceWorkspace,
 }
 
-impl<'a> InlineCx<'a> {
+impl<'a, 'm> InlineCx<'a, 'm> {
     pub(super) fn new(
         config: InlineConfig<'a>,
         share_interns: bool,
@@ -978,8 +997,8 @@ impl<'a> InlineCx<'a> {
     fn build_inline_dag(
         &mut self,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-        metadata: &BTreeMap<JsName, Metadata<'_>>,
-    ) -> InlineDag {
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
+    ) -> InlineDag<'m> {
         let nodes: Vec<JsName> = self
             .config
             .graph
@@ -1023,16 +1042,16 @@ impl<'a> InlineCx<'a> {
         let mut node_ext_consumers = vec![0usize; nodes.len()];
         let mut scc_priority: Vec<(usize, usize, std::cmp::Reverse<usize>)> =
             Vec::with_capacity(sccs.len());
-        let mut scc_universe: Vec<Option<UniverseKey>> = Vec::with_capacity(sccs.len());
+        let mut scc_universe: Vec<Option<InternsKey<'m>>> = Vec::with_capacity(sccs.len());
         for (scc_idx, members) in sccs.iter().enumerate() {
             let mut deps: Vec<usize> = Vec::new();
             let mut seen_ext_callees: BTreeSet<usize> = BTreeSet::new();
             let mut total_blocks = 0usize;
             let mut total_hard_edges = 0usize;
-            let mut primary_univ: Option<UniverseKey> = None;
+            let mut primary_univ: Option<InternsKey<'m>> = None;
             for &node_i in members {
                 if primary_univ.is_none() {
-                    primary_univ = metadata.get(&nodes[node_i]).map(UniverseKey::of_meta);
+                    primary_univ = metadata.get(&nodes[node_i]).map(InternsPool::universe_key);
                 }
                 if let Some(Ok(func)) = funcs.get(&nodes[node_i]) {
                     total_blocks += func.blocks.len();
@@ -1070,7 +1089,7 @@ impl<'a> InlineCx<'a> {
         }
     }
 
-    pub(super) fn run_caller_fixup<'m>(
+    pub(super) fn run_caller_fixup(
         &mut self,
         caller: &JsName,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -1098,7 +1117,7 @@ impl<'a> InlineCx<'a> {
         self.run_prepared_caller_sequential(caller, &sites, funcs, metadata);
     }
 
-    pub(super) fn run<'m>(
+    pub(super) fn run(
         self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
@@ -1106,7 +1125,7 @@ impl<'a> InlineCx<'a> {
         self.run_with_workers(funcs, metadata, crate::par::num_threads())
     }
 
-    pub(super) fn run_with_workers<'m>(
+    pub(super) fn run_with_workers(
         mut self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
@@ -1148,11 +1167,11 @@ impl<'a> InlineCx<'a> {
             for uk in self.committed_universes {
                 if let Some(mut interns) = self.pool.finalize_universe(uk) {
                     interns.types.compact_base();
-                    shared_interns.insert(uk.as_raw(), Arc::new(interns));
+                    shared_interns.insert(uk.as_usize(), Arc::new(interns));
                 }
             }
         } else if !self.committed_universes.is_empty() {
-            let mut finalized: BTreeMap<UniverseKey, Interns> = BTreeMap::new();
+            let mut finalized: BTreeMap<InternsKey<'m>, Interns> = BTreeMap::new();
             for uk in self.committed_universes {
                 if let Some(mut interns) = self.pool.finalize_universe(uk) {
                     interns.types.compact_base();
@@ -1175,9 +1194,9 @@ impl<'a> InlineCx<'a> {
     /// conflicts across thousands of SCCs) and the barrier-free dynamic ready-queue DAG under
     /// generous speed-first budgets. Both modes are bit-for-bit identical across `workers`
     /// (`1` vs `N`).
-    fn run_inline_dag<'m>(
+    fn run_inline_dag(
         &mut self,
-        dag: &InlineDag,
+        dag: &InlineDag<'m>,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
         workers: usize,
@@ -1200,9 +1219,9 @@ impl<'a> InlineCx<'a> {
     /// Because every hard dependency of an SCC lives in a strictly earlier level, intra-wave
     /// dependencies and `completed_nodes` snapshots do not exist and `self.cost.growth` stays
     /// fresh across waves.
-    fn run_inline_dag_waves<'m>(
+    fn run_inline_dag_waves(
         &mut self,
-        dag: &InlineDag,
+        dag: &InlineDag<'m>,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
         workers: usize,
@@ -1296,7 +1315,7 @@ impl<'a> InlineCx<'a> {
         }
     }
 
-    fn evict_stale_wave_graphs(&self, graph_cache: &SameUnivGraphCache) {
+    fn evict_stale_wave_graphs(&self, graph_cache: &SameUnivGraphCache<'m>) {
         for &uk in &self.committed_universes {
             if let Some(interns) = self.pool.universe_interns(uk) {
                 graph_cache.evict_if_stale(uk, TypeTableLen::of(interns), interns.sigs.len());
@@ -1304,16 +1323,16 @@ impl<'a> InlineCx<'a> {
         }
     }
 
-    fn execute_wave_chunk<'m>(
+    fn execute_wave_chunk(
         &self,
         chunk: &[usize],
-        dag: &InlineDag,
+        dag: &InlineDag<'m>,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &BTreeMap<JsName, Metadata<'m>>,
         workers: usize,
-        caches: &WaveCaches<'_>,
+        caches: &WaveCaches<'_, 'm>,
     ) -> Vec<Option<SccOutcome<'m>>> {
-        let universe_overrides: BTreeMap<UniverseKey, &Interns> = self
+        let universe_overrides: BTreeMap<InternsKey<'m>, &Interns> = self
             .committed_universes
             .iter()
             .filter_map(|&uk| self.pool.universe_interns(uk).map(|interns| (uk, interns)))
@@ -1324,6 +1343,7 @@ impl<'a> InlineCx<'a> {
             policy: self.cost.policy,
             budget: self.cost.budget,
             base_growth: self.cost.growth,
+            debug_func_filter: self.cost.debug_func_filter.clone(),
             sizes: &self.sizes,
             recursive: &self.recursive,
             base_mutual_callees: &self.inlined_mutual_callees,
@@ -1357,7 +1377,7 @@ impl<'a> InlineCx<'a> {
                 .lock()
                 .expect("wave dense scratch lock poisoned");
             let mut worker_caches = WorkerCaches::default();
-            let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
+            let empty_committed: BTreeSet<InternsKey<'m>> = BTreeSet::new();
             for &slot in &exec_order {
                 let (_, outcome) = execute_dag_scc(
                     chunk[slot],
@@ -1382,8 +1402,8 @@ impl<'a> InlineCx<'a> {
                     .lock()
                     .expect("wave dense scratch lock poisoned");
                 let mut worker_caches = WorkerCaches::default();
-                let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
-                let mut preferred_univ: Option<UniverseKey> = None;
+                let empty_committed: BTreeSet<InternsKey<'m>> = BTreeSet::new();
+                let mut preferred_univ: Option<InternsKey<'m>> = None;
                 let mut local = Vec::new();
                 loop {
                     let slot = {
@@ -1441,9 +1461,9 @@ impl<'a> InlineCx<'a> {
     /// (heaviest-first work-stealing across `workers` threads inside one `std::thread::scope`),
     /// then commits all SCC outcomes in exact canonical Tarjan topological order (`0..sccs.len()`),
     /// producing bit-for-bit identical results regardless of `workers` (`1` vs `N`).
-    fn run_inline_dag_full<'m>(
+    fn run_inline_dag_full(
         &mut self,
-        dag: &InlineDag,
+        dag: &InlineDag<'m>,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
         workers: usize,
@@ -1473,12 +1493,13 @@ impl<'a> InlineCx<'a> {
             let worker_count = workers.min(dag.sccs.len()).max(1);
             let scratch_pool = UniverseScratchPool::new(worker_count);
             let graph_cache = SameUnivGraphCache::default();
-            let empty_overrides: BTreeMap<UniverseKey, &Interns> = BTreeMap::new();
+            let empty_overrides: BTreeMap<InternsKey<'m>, &Interns> = BTreeMap::new();
             let shared = DagSharedCx {
                 config: &self.config,
                 policy: self.cost.policy,
                 budget: self.cost.budget,
                 base_growth: self.cost.growth,
+                debug_func_filter: self.cost.debug_func_filter.clone(),
                 sizes: &self.sizes,
                 recursive: &self.recursive,
                 base_mutual_callees: &self.inlined_mutual_callees,
@@ -1560,11 +1581,11 @@ impl<'a> InlineCx<'a> {
     /// Reruns `scc_idx` sequentially after a dependency change or budget conflict, returning
     /// `true` iff any member's committed result diverged from what the speculative worker
     /// published to dependent SCCs (or `false` immediately when `scc_idx` has no dependents).
-    fn rerun_dag_scc_checked<'m>(
+    fn rerun_dag_scc_checked(
         &mut self,
         scc_idx: usize,
         mut outcome: SccOutcome<'m>,
-        dag: &InlineDag,
+        dag: &InlineDag<'m>,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) -> bool {
@@ -1599,11 +1620,11 @@ impl<'a> InlineCx<'a> {
     /// Commits a conflict-free speculative SCC outcome into canonical state, falling back to
     /// sequential execution from the first member whose pool remap declines. Returns `true` iff
     /// a remap fallback occurred.
-    fn commit_speculative_scc<'m>(
+    fn commit_speculative_scc(
         &mut self,
         scc_idx: usize,
         outcome: SccOutcome<'m>,
-        dag: &InlineDag,
+        dag: &InlineDag<'m>,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
         budget_limit: i64,
@@ -1646,7 +1667,7 @@ impl<'a> InlineCx<'a> {
     /// Merges an accepted worker's compact [`InternsDelta`] into canonical `self.pool` in O(|delta|)
     /// time in deterministic commit order. Returns `false` if merging or remapping declines,
     /// signalling the caller to fall back to sequential execution.
-    fn remap_worker_accepted_into_pool<'m>(
+    fn remap_worker_accepted_into_pool(
         &mut self,
         caller: &JsName,
         acc: &mut AcceptedCaller<'m>,
@@ -1672,7 +1693,7 @@ impl<'a> InlineCx<'a> {
         true
     }
 
-    fn run_caller_sequential<'m>(
+    fn run_caller_sequential(
         &mut self,
         caller: &JsName,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -1700,7 +1721,7 @@ impl<'a> InlineCx<'a> {
         self.run_prepared_caller_sequential(caller, &sites, funcs, metadata)
     }
 
-    fn run_prepared_caller_sequential<'m>(
+    fn run_prepared_caller_sequential(
         &mut self,
         caller: &JsName,
         sites: &[Site],
@@ -1725,6 +1746,7 @@ impl<'a> InlineCx<'a> {
                 policy: self.cost.policy,
                 budget: self.cost.budget,
                 growth: self.cost.growth,
+                debug_func_filter: self.cost.debug_func_filter.clone(),
             },
             backend,
             stats: InlineStats::default(),
@@ -1737,7 +1759,7 @@ impl<'a> InlineCx<'a> {
         self.commit_caller_result(caller, res, funcs, metadata)
     }
 
-    fn commit_caller_result<'m>(
+    fn commit_caller_result(
         &mut self,
         caller: &JsName,
         res: CallerWorkResult<'m>,
@@ -1880,8 +1902,8 @@ fn dag_worker_loop<'w, 'm: 'w>(
 ) {
     let mut dense_scratch = DenseScratch::default();
     let mut worker_caches = WorkerCaches::default();
-    let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
-    let mut preferred_univ: Option<UniverseKey> = None;
+    let empty_committed: BTreeSet<InternsKey<'m>> = BTreeSet::new();
+    let mut preferred_univ: Option<InternsKey<'m>> = None;
     loop {
         let (scc_idx, dep_snapshots) = {
             let mut guard = state_lock.lock().expect("inliner DAG queue lock poisoned");
@@ -1950,7 +1972,7 @@ fn dag_worker_loop<'w, 'm: 'w>(
 
 fn take_external_dep_snapshots<'m>(
     scc_idx: usize,
-    dag: &InlineDag,
+    dag: &InlineDag<'m>,
     completed_nodes: &mut [Option<CompletedSnapshot<'m>>],
     remaining_consumers: &mut [usize],
 ) -> Vec<(usize, CompletedSnapshot<'m>)> {
@@ -2010,9 +2032,9 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
     scc_idx: usize,
     dep_snapshots: &[(usize, CompletedSnapshot<'m>)],
     shared: &DagSharedCx<'a, 'w, 'm>,
-    empty_committed: &BTreeSet<UniverseKey>,
+    empty_committed: &BTreeSet<InternsKey<'m>>,
     dense_scratch: &mut DenseScratch,
-    worker_caches: &mut WorkerCaches,
+    worker_caches: &mut WorkerCaches<'m>,
     track_snapshots: bool,
 ) -> (Vec<(usize, CompletedSnapshot<'m>)>, SccOutcome<'m>) {
     let members = &shared.dag.sccs[scc_idx];
@@ -2125,11 +2147,11 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
             (empty, None)
         } else {
             let caller_meta_view = WorkMeta::from_metadata(orig_metadata);
-            let mut checked_out: Option<CheckedOutUniverse<'_>> = None;
+            let mut checked_out: Option<CheckedOutUniverse<'_, 'm>> = None;
             let mut cross_verified = BTreeMap::new();
             let caller_base_key = orig_ref
                 .interns_is_borrowed
-                .then(|| orig_ref.universe_key());
+                .then(|| InternsKey::of(orig_metadata.universe));
             let CallerCacheHandles {
                 base_cross_verified,
                 caller_base_graph,
@@ -2146,6 +2168,7 @@ fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
                     policy: shared.policy,
                     budget: shared.budget,
                     growth: running_growth,
+                    debug_func_filter: shared.debug_func_filter.clone(),
                 },
                 backend: ImportBackend::Scratch(ScratchBackend {
                     scratch_pool: shared.scratch_pool,
@@ -2878,7 +2901,7 @@ mod tests {
             )
             .run_with_workers(&mut funcs, &mut metadata, workers);
 
-            let a_uk = UniverseKey::of_interns(&interns_a).as_raw();
+            let a_uk = InternsKey::of(&interns_a).as_usize();
             if !with_extra_str {
                 // Empty deltas must suppress pool promotion completely!
                 assert!(
@@ -3225,7 +3248,7 @@ mod tests {
             )
             .run_with_workers(&mut funcs, &mut metadata, workers);
 
-            let a_uk = UniverseKey::of_interns(&interns_a).as_raw();
+            let a_uk = InternsKey::of(&interns_a).as_usize();
             let committed_a = shared_interns
                 .get(&a_uk)
                 .expect("crate_a promoted across waves");

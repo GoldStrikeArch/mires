@@ -525,11 +525,22 @@ impl ParsedDtsFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImportFollowPolicy {
+    EntryOnly,
+    FollowImports,
+}
+
 impl ResolvedDtsProgram {
     /// Loads `entry_path`, optionally follows relative imports/re-exports/triple-slash
     /// references, and returns one scope-merged [`ResolvedDtsProgram`] ready for indexing.
     pub fn load_file(entry_path: &Path, follow_imports: bool) -> Result<Self, BindgenError> {
-        let file = load_and_merge_file(entry_path, follow_imports)?;
+        let policy = if follow_imports {
+            ImportFollowPolicy::FollowImports
+        } else {
+            ImportFollowPolicy::EntryOnly
+        };
+        let file = load_and_merge_file(entry_path, policy)?;
         Ok(Self { file })
     }
 
@@ -546,8 +557,11 @@ impl ResolvedDtsProgram {
 
 /// Loads `entry_path`, optionally follows relative imports/re-exports/triple-slash references,
 /// and returns one scope-merged [`DtsFile`] ready for code generation.
-fn load_and_merge_file(entry_path: &Path, follow_imports: bool) -> Result<DtsFile, BindgenError> {
-    if !follow_imports {
+fn load_and_merge_file(
+    entry_path: &Path,
+    policy: ImportFollowPolicy,
+) -> Result<DtsFile, BindgenError> {
+    if policy == ImportFollowPolicy::EntryOnly {
         let mut parsed = read_and_parse_dts(entry_path)?;
         apply_single_file_export_directives(&mut parsed);
         return Ok(parsed);
@@ -668,6 +682,21 @@ enum NextTarget {
     BareSiblingImport(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RelativeLoadKind {
+    ReferenceDirective,
+    ImportOrExport,
+}
+
+impl RelativeLoadKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ReferenceDirective => "/// <reference path>",
+            Self::ImportOrExport => "relative import/export",
+        }
+    }
+}
+
 impl GraphLoader {
     fn load_recursive(
         &mut self,
@@ -681,87 +710,8 @@ impl GraphLoader {
 
         let parsed = read_and_parse_dts(orig_path)?;
         let base_dir = orig_path.parent().unwrap_or_else(|| Path::new("."));
-
-        // Local names re-exported from this file (`export { Foo }`, `export default Foo`, `export = Foo`),
-        // used to follow `import { Foo } from "pkg"; export { Foo };` without pulling in unrelated imports.
-        let mut locally_reexported: BTreeSet<String> = BTreeSet::new();
-        for exp in &parsed.exports {
-            match exp {
-                TsExportDirective::LocalNamed { bindings, .. } => {
-                    for b in bindings {
-                        locally_reexported.insert(b.source_name.clone());
-                    }
-                }
-                TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
-                    locally_reexported.insert(name.clone());
-                }
-                TsExportDirective::StarFrom { .. }
-                | TsExportDirective::NamespaceFrom { .. }
-                | TsExportDirective::NamedFrom { .. }
-                | TsExportDirective::AsNamespace(_) => {}
-            }
-        }
-
-        // Collect all relative and sibling package targets before inserting `parsed` into `self.files`.
-        let mut next_targets: Vec<NextTarget> = Vec::new();
-        for ref_path in &parsed.references {
-            if !Path::new(ref_path).is_absolute() {
-                next_targets.push(NextTarget::Reference(ref_path.clone()));
-            }
-        }
-        for imp in &parsed.imports {
-            match imp {
-                TsImport::SideEffect { specifier } => {
-                    if is_relative_specifier(specifier) {
-                        next_targets.push(NextTarget::Relative(specifier.clone()));
-                    }
-                }
-                TsImport::Clause {
-                    specifier,
-                    bindings,
-                    ..
-                } => {
-                    if is_relative_specifier(specifier) {
-                        next_targets.push(NextTarget::Relative(specifier.clone()));
-                    } else if import_bindings_reexported(bindings, &locally_reexported) {
-                        next_targets.push(NextTarget::BareReexport(specifier.clone()));
-                    } else if bare_depth < MAX_BARE_IMPORT_DEPTH
-                        && !is_skipped_bare_package_specifier(specifier)
-                    {
-                        next_targets.push(NextTarget::BareSiblingImport(specifier.clone()));
-                    }
-                }
-                TsImport::EqualsRequire { alias, specifier } => {
-                    if is_relative_specifier(specifier) {
-                        next_targets.push(NextTarget::Relative(specifier.clone()));
-                    } else if locally_reexported.contains(alias) {
-                        next_targets.push(NextTarget::BareReexport(specifier.clone()));
-                    } else if bare_depth < MAX_BARE_IMPORT_DEPTH
-                        && !is_skipped_bare_package_specifier(specifier)
-                    {
-                        next_targets.push(NextTarget::BareSiblingImport(specifier.clone()));
-                    }
-                }
-            }
-        }
-        for exp in &parsed.exports {
-            let spec = match exp {
-                TsExportDirective::StarFrom { specifier, .. }
-                | TsExportDirective::NamespaceFrom { specifier, .. }
-                | TsExportDirective::NamedFrom { specifier, .. } => Some(specifier),
-                TsExportDirective::LocalNamed { .. }
-                | TsExportDirective::DefaultIdent(_)
-                | TsExportDirective::ExportEquals(_)
-                | TsExportDirective::AsNamespace(_) => None,
-            };
-            if let Some(spec) = spec {
-                if is_relative_specifier(spec) {
-                    next_targets.push(NextTarget::Relative(spec.clone()));
-                } else {
-                    next_targets.push(NextTarget::BareReexport(spec.clone()));
-                }
-            }
-        }
+        let locally_reexported = collect_locally_reexported(&parsed);
+        let next_targets = collect_next_targets(&parsed, &locally_reexported, bare_depth);
 
         self.files.insert(canon_path.to_path_buf(), parsed);
 
@@ -769,12 +719,22 @@ impl GraphLoader {
             match target {
                 NextTarget::Reference(spec) => {
                     self.load_relative_target(
-                        orig_path, canon_path, base_dir, spec, true, bare_depth,
+                        orig_path,
+                        canon_path,
+                        base_dir,
+                        spec,
+                        RelativeLoadKind::ReferenceDirective,
+                        bare_depth,
                     )?;
                 }
                 NextTarget::Relative(spec) => {
                     self.load_relative_target(
-                        orig_path, canon_path, base_dir, spec, false, bare_depth,
+                        orig_path,
+                        canon_path,
+                        base_dir,
+                        spec,
+                        RelativeLoadKind::ImportOrExport,
+                        bare_depth,
                     )?;
                 }
                 NextTarget::BareReexport(spec) => {
@@ -819,7 +779,7 @@ impl GraphLoader {
         canon_path: &Path,
         base_dir: &Path,
         spec: String,
-        is_ref: bool,
+        kind: RelativeLoadKind,
         bare_depth: usize,
     ) -> Result<(), BindgenError> {
         if let Some(target_path) = resolve_relative_dts_in_dir(base_dir, &spec) {
@@ -835,18 +795,104 @@ impl GraphLoader {
             && !spec.ends_with(".css")
             && !spec.ends_with(".wasm")
         {
-            let kind = if is_ref {
-                "/// <reference path>"
-            } else {
-                "relative import/export"
-            };
             self.warnings.push(format!(
-                "could not resolve {kind} `{spec}` from `{}`",
+                "could not resolve {} `{spec}` from `{}`",
+                kind.label(),
                 orig_path.display()
             ));
         }
         Ok(())
     }
+}
+
+/// Local names re-exported from a file (`export { Foo }`, `export default Foo`, `export = Foo`),
+/// used to follow `import { Foo } from "pkg"; export { Foo };` without pulling in unrelated imports.
+fn collect_locally_reexported(parsed: &DtsFile) -> BTreeSet<String> {
+    let mut locally_reexported = BTreeSet::new();
+    for exp in &parsed.exports {
+        match exp {
+            TsExportDirective::LocalNamed { bindings, .. } => {
+                for b in bindings {
+                    locally_reexported.insert(b.source_name.clone());
+                }
+            }
+            TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
+                locally_reexported.insert(name.clone());
+            }
+            TsExportDirective::StarFrom { .. }
+            | TsExportDirective::NamespaceFrom { .. }
+            | TsExportDirective::NamedFrom { .. }
+            | TsExportDirective::AsNamespace(_) => {}
+        }
+    }
+    locally_reexported
+}
+
+fn collect_next_targets(
+    parsed: &DtsFile,
+    locally_reexported: &BTreeSet<String>,
+    bare_depth: usize,
+) -> Vec<NextTarget> {
+    let mut next_targets = Vec::new();
+    for ref_path in &parsed.references {
+        if !Path::new(ref_path).is_absolute() {
+            next_targets.push(NextTarget::Reference(ref_path.clone()));
+        }
+    }
+    for imp in &parsed.imports {
+        match imp {
+            TsImport::SideEffect { specifier } => {
+                if is_relative_specifier(specifier) {
+                    next_targets.push(NextTarget::Relative(specifier.clone()));
+                }
+            }
+            TsImport::Clause {
+                specifier,
+                bindings,
+                ..
+            } => {
+                if is_relative_specifier(specifier) {
+                    next_targets.push(NextTarget::Relative(specifier.clone()));
+                } else if import_bindings_reexported(bindings, locally_reexported) {
+                    next_targets.push(NextTarget::BareReexport(specifier.clone()));
+                } else if bare_depth < MAX_BARE_IMPORT_DEPTH
+                    && !is_skipped_bare_package_specifier(specifier)
+                {
+                    next_targets.push(NextTarget::BareSiblingImport(specifier.clone()));
+                }
+            }
+            TsImport::EqualsRequire { alias, specifier } => {
+                if is_relative_specifier(specifier) {
+                    next_targets.push(NextTarget::Relative(specifier.clone()));
+                } else if locally_reexported.contains(alias) {
+                    next_targets.push(NextTarget::BareReexport(specifier.clone()));
+                } else if bare_depth < MAX_BARE_IMPORT_DEPTH
+                    && !is_skipped_bare_package_specifier(specifier)
+                {
+                    next_targets.push(NextTarget::BareSiblingImport(specifier.clone()));
+                }
+            }
+        }
+    }
+    for exp in &parsed.exports {
+        let spec = match exp {
+            TsExportDirective::StarFrom { specifier, .. }
+            | TsExportDirective::NamespaceFrom { specifier, .. }
+            | TsExportDirective::NamedFrom { specifier, .. } => Some(specifier),
+            TsExportDirective::LocalNamed { .. }
+            | TsExportDirective::DefaultIdent(_)
+            | TsExportDirective::ExportEquals(_)
+            | TsExportDirective::AsNamespace(_) => None,
+        };
+        if let Some(spec) = spec {
+            if is_relative_specifier(spec) {
+                next_targets.push(NextTarget::Relative(spec.clone()));
+            } else {
+                next_targets.push(NextTarget::BareReexport(spec.clone()));
+            }
+        }
+    }
+    next_targets
 }
 
 fn import_bindings_reexported(
@@ -1030,237 +1076,42 @@ impl<'a> GraphMerger<'a> {
             }
         }
 
+        let mut collector = ModuleExportCollector {
+            merger: self,
+            file_canon,
+            file,
+            local_by_name,
+            directly_exported,
+            out,
+            active_stack,
+        };
+
         // 2. Non-declaration export directives.
         for exp in &file.exports {
-            self.apply_export_directive(
-                file_canon,
-                file,
-                exp,
-                &local_by_name,
-                &mut directly_exported,
-                &mut out,
-                active_stack,
-            );
+            collector.apply_export_directive(exp);
         }
 
         // 3. Triple-slash `/// <reference path="..." />` ambient includes.
         for ref_path in &file.references {
-            if let Some(target_canon) = self.resolve_target(file_canon, ref_path) {
-                let ref_items = self.collect_module_exports(&target_canon, active_stack);
+            if let Some(target_canon) = collector.merger.resolve_target(file_canon, ref_path) {
+                let ref_items = collector
+                    .merger
+                    .collect_module_exports(&target_canon, collector.active_stack);
                 for item in ref_items {
-                    let dominated = item.name().is_some_and(|n| directly_exported.contains(n))
+                    let dominated = item
+                        .name()
+                        .is_some_and(|n| collector.directly_exported.contains(n))
                         && !matches!(item, DtsItem::Function(_) | DtsItem::Interface(_));
                     if !dominated {
-                        out.push(item);
+                        collector.out.push(item);
                     }
                 }
             }
         }
 
+        let out = collector.out;
         active_stack.remove(file_canon);
         out
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "export directive resolution needs module graph, local table, and cycle stack"
-    )]
-    fn apply_export_directive(
-        &self,
-        file_canon: &Path,
-        file: &DtsFile,
-        exp: &TsExportDirective,
-        local_by_name: &BTreeMap<String, Vec<DtsItem>>,
-        directly_exported: &mut BTreeSet<String>,
-        out: &mut Vec<DtsItem>,
-        active_stack: &mut BTreeSet<PathBuf>,
-    ) {
-        match exp {
-            TsExportDirective::LocalNamed { bindings, .. } => {
-                for b in bindings {
-                    let resolved = self.resolve_local_or_imported(
-                        file_canon,
-                        file,
-                        &b.source_name,
-                        local_by_name,
-                        active_stack,
-                    );
-                    for mut item in resolved {
-                        if b.alias == "default" {
-                            set_item_default_export(&mut item);
-                            out.push(item);
-                        } else if b.alias != b.source_name {
-                            if let Some(renamed) = clone_item_with_export_alias(&item, &b.alias) {
-                                directly_exported.insert(b.alias.clone());
-                                out.push(renamed);
-                            }
-                        } else if directly_exported.insert(b.source_name.clone()) {
-                            mark_item_exported(&mut item);
-                            out.push(item);
-                        }
-                    }
-                }
-            }
-            TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
-                let resolved = self.resolve_local_or_imported(
-                    file_canon,
-                    file,
-                    name,
-                    local_by_name,
-                    active_stack,
-                );
-                // If already emitted directly into `out`, update it in place; otherwise push it.
-                let mut updated_existing = false;
-                for item in out.iter_mut() {
-                    if item.name() == Some(name.as_str()) {
-                        set_item_default_export(item);
-                        updated_existing = true;
-                    }
-                }
-                if !updated_existing {
-                    for mut item in resolved {
-                        set_item_default_export(&mut item);
-                        directly_exported.insert(name.clone());
-                        out.push(item);
-                    }
-                }
-            }
-            TsExportDirective::StarFrom { specifier, .. } => {
-                if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
-                    let sub_exports = self.collect_module_exports(&target_canon, active_stack);
-                    for item in sub_exports {
-                        if item.is_default_export() {
-                            continue;
-                        }
-                        let dominated = item.name().is_some_and(|n| directly_exported.contains(n))
-                            && !matches!(item, DtsItem::Function(_) | DtsItem::Interface(_));
-                        if !dominated {
-                            if let Some(name) = item.name() {
-                                directly_exported.insert(name.to_owned());
-                            }
-                            out.push(item);
-                        }
-                    }
-                }
-            }
-            TsExportDirective::NamespaceFrom {
-                alias, specifier, ..
-            } => {
-                if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
-                    let sub_exports = self.collect_module_exports(&target_canon, active_stack);
-                    if !sub_exports.is_empty() {
-                        directly_exported.insert(alias.clone());
-                        out.push(DtsItem::Namespace(TsNamespace {
-                            doc: None,
-                            name: alias.clone(),
-                            export: ExportKind::Named { alias: None },
-                            items: sub_exports,
-                        }));
-                    }
-                }
-            }
-            TsExportDirective::NamedFrom {
-                specifier,
-                bindings,
-                ..
-            } => {
-                if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
-                    let sub_exports = self.collect_module_exports(&target_canon, active_stack);
-                    for b in bindings {
-                        for item in &sub_exports {
-                            let matched = if b.source_name == "default" {
-                                item.is_default_export()
-                            } else {
-                                item.name() == Some(b.source_name.as_str())
-                            };
-                            if !matched {
-                                continue;
-                            }
-                            if b.alias == "default" {
-                                let mut cloned = item.clone();
-                                set_item_default_export(&mut cloned);
-                                out.push(cloned);
-                            } else if b.source_name == "default" || b.alias != b.source_name {
-                                if let Some(renamed) = clone_item_with_export_alias(item, &b.alias)
-                                {
-                                    directly_exported.insert(b.alias.clone());
-                                    out.push(renamed);
-                                }
-                            } else {
-                                let mut cloned = item.clone();
-                                mark_item_exported(&mut cloned);
-                                directly_exported.insert(b.alias.clone());
-                                out.push(cloned);
-                            }
-                        }
-                    }
-                }
-            }
-            TsExportDirective::AsNamespace(_) => {}
-        }
-    }
-
-    fn resolve_local_or_imported(
-        &self,
-        file_canon: &Path,
-        file: &DtsFile,
-        local_name: &str,
-        local_by_name: &BTreeMap<String, Vec<DtsItem>>,
-        active_stack: &mut BTreeSet<PathBuf>,
-    ) -> Vec<DtsItem> {
-        if let Some(items) = local_by_name.get(local_name) {
-            return items.clone();
-        }
-        // Check imports in `file` for re-export of an imported binding (`import { A } from "./x"; export { A };`).
-        for imp in &file.imports {
-            match imp {
-                TsImport::Clause {
-                    specifier,
-                    bindings,
-                    ..
-                } => {
-                    let Some(target_canon) = self.resolve_target(file_canon, specifier) else {
-                        continue;
-                    };
-                    if bindings.default_binding() == Some(local_name) {
-                        let sub = self.collect_module_exports(&target_canon, active_stack);
-                        let matched: Vec<DtsItem> =
-                            sub.into_iter().filter(DtsItem::is_default_export).collect();
-                        if !matched.is_empty() {
-                            return matched;
-                        }
-                    }
-                    if bindings.namespace_binding() == Some(local_name) {
-                        let sub = self.collect_module_exports(&target_canon, active_stack);
-                        return vec![DtsItem::Namespace(TsNamespace {
-                            doc: None,
-                            name: local_name.to_owned(),
-                            export: ExportKind::Named { alias: None },
-                            items: sub,
-                        })];
-                    }
-                    for b in bindings.named() {
-                        if b.alias == local_name {
-                            let sub = self.collect_module_exports(&target_canon, active_stack);
-                            let matched: Vec<DtsItem> = sub
-                                .into_iter()
-                                .filter(|it| it.name() == Some(b.source_name.as_str()))
-                                .collect();
-                            if !matched.is_empty() {
-                                return matched;
-                            }
-                        }
-                    }
-                }
-                TsImport::EqualsRequire { alias, specifier } if alias == local_name => {
-                    if let Some(target_canon) = self.resolve_target(file_canon, specifier) {
-                        return self.collect_module_exports(&target_canon, active_stack);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Vec::new()
     }
 
     fn build_supporting_type_pool(&self, entry_canon: &Path) -> BTreeMap<String, Vec<DtsItem>> {
@@ -1399,6 +1250,207 @@ impl<'a> GraphMerger<'a> {
         }
 
         pool
+    }
+}
+
+struct ModuleExportCollector<'a, 'b> {
+    merger: &'a GraphMerger<'a>,
+    file_canon: &'b Path,
+    file: &'a DtsFile,
+    local_by_name: BTreeMap<String, Vec<DtsItem>>,
+    directly_exported: BTreeSet<String>,
+    out: Vec<DtsItem>,
+    active_stack: &'b mut BTreeSet<PathBuf>,
+}
+
+impl<'a, 'b> ModuleExportCollector<'a, 'b> {
+    fn apply_export_directive(&mut self, exp: &TsExportDirective) {
+        match exp {
+            TsExportDirective::LocalNamed { bindings, .. } => {
+                for b in bindings {
+                    let resolved = self.resolve_local_or_imported(&b.source_name);
+                    for mut item in resolved {
+                        if b.alias == "default" {
+                            set_item_default_export(&mut item);
+                            self.out.push(item);
+                        } else if b.alias != b.source_name {
+                            if let Some(renamed) = clone_item_with_export_alias(&item, &b.alias) {
+                                self.directly_exported.insert(b.alias.clone());
+                                self.out.push(renamed);
+                            }
+                        } else if self.directly_exported.insert(b.source_name.clone()) {
+                            mark_item_exported(&mut item);
+                            self.out.push(item);
+                        }
+                    }
+                }
+            }
+            TsExportDirective::DefaultIdent(name) | TsExportDirective::ExportEquals(name) => {
+                let resolved = self.resolve_local_or_imported(name);
+                // If already emitted directly into `out`, update it in place; otherwise push it.
+                let mut updated_existing = false;
+                for item in &mut self.out {
+                    if item.name() == Some(name.as_str()) {
+                        set_item_default_export(item);
+                        updated_existing = true;
+                    }
+                }
+                if !updated_existing {
+                    for mut item in resolved {
+                        set_item_default_export(&mut item);
+                        self.directly_exported.insert(name.clone());
+                        self.out.push(item);
+                    }
+                }
+            }
+            TsExportDirective::StarFrom { specifier, .. } => {
+                if let Some(target_canon) = self.merger.resolve_target(self.file_canon, specifier) {
+                    let sub_exports = self
+                        .merger
+                        .collect_module_exports(&target_canon, self.active_stack);
+                    for item in sub_exports {
+                        if item.is_default_export() {
+                            continue;
+                        }
+                        let dominated = item
+                            .name()
+                            .is_some_and(|n| self.directly_exported.contains(n))
+                            && !matches!(item, DtsItem::Function(_) | DtsItem::Interface(_));
+                        if !dominated {
+                            if let Some(name) = item.name() {
+                                self.directly_exported.insert(name.to_owned());
+                            }
+                            self.out.push(item);
+                        }
+                    }
+                }
+            }
+            TsExportDirective::NamespaceFrom {
+                alias, specifier, ..
+            } => {
+                if let Some(target_canon) = self.merger.resolve_target(self.file_canon, specifier) {
+                    let sub_exports = self
+                        .merger
+                        .collect_module_exports(&target_canon, self.active_stack);
+                    if !sub_exports.is_empty() {
+                        self.directly_exported.insert(alias.clone());
+                        self.out.push(DtsItem::Namespace(TsNamespace {
+                            doc: None,
+                            name: alias.clone(),
+                            export: ExportKind::Named { alias: None },
+                            items: sub_exports,
+                        }));
+                    }
+                }
+            }
+            TsExportDirective::NamedFrom {
+                specifier,
+                bindings,
+                ..
+            } => {
+                if let Some(target_canon) = self.merger.resolve_target(self.file_canon, specifier) {
+                    let sub_exports = self
+                        .merger
+                        .collect_module_exports(&target_canon, self.active_stack);
+                    for b in bindings {
+                        for item in &sub_exports {
+                            let matched = if b.source_name == "default" {
+                                item.is_default_export()
+                            } else {
+                                item.name() == Some(b.source_name.as_str())
+                            };
+                            if !matched {
+                                continue;
+                            }
+                            if b.alias == "default" {
+                                let mut cloned = item.clone();
+                                set_item_default_export(&mut cloned);
+                                self.out.push(cloned);
+                            } else if b.source_name == "default" || b.alias != b.source_name {
+                                if let Some(renamed) = clone_item_with_export_alias(item, &b.alias)
+                                {
+                                    self.directly_exported.insert(b.alias.clone());
+                                    self.out.push(renamed);
+                                }
+                            } else {
+                                let mut cloned = item.clone();
+                                mark_item_exported(&mut cloned);
+                                self.directly_exported.insert(b.alias.clone());
+                                self.out.push(cloned);
+                            }
+                        }
+                    }
+                }
+            }
+            TsExportDirective::AsNamespace(_) => {}
+        }
+    }
+
+    fn resolve_local_or_imported(&mut self, local_name: &str) -> Vec<DtsItem> {
+        if let Some(items) = self.local_by_name.get(local_name) {
+            return items.clone();
+        }
+        // Check imports in `file` for re-export of an imported binding (`import { A } from "./x"; export { A };`).
+        for imp in &self.file.imports {
+            match imp {
+                TsImport::Clause {
+                    specifier,
+                    bindings,
+                    ..
+                } => {
+                    let Some(target_canon) = self.merger.resolve_target(self.file_canon, specifier)
+                    else {
+                        continue;
+                    };
+                    if bindings.default_binding() == Some(local_name) {
+                        let sub = self
+                            .merger
+                            .collect_module_exports(&target_canon, self.active_stack);
+                        let matched: Vec<DtsItem> =
+                            sub.into_iter().filter(DtsItem::is_default_export).collect();
+                        if !matched.is_empty() {
+                            return matched;
+                        }
+                    }
+                    if bindings.namespace_binding() == Some(local_name) {
+                        let sub = self
+                            .merger
+                            .collect_module_exports(&target_canon, self.active_stack);
+                        return vec![DtsItem::Namespace(TsNamespace {
+                            doc: None,
+                            name: local_name.to_owned(),
+                            export: ExportKind::Named { alias: None },
+                            items: sub,
+                        })];
+                    }
+                    for b in bindings.named() {
+                        if b.alias == local_name {
+                            let sub = self
+                                .merger
+                                .collect_module_exports(&target_canon, self.active_stack);
+                            let matched: Vec<DtsItem> = sub
+                                .into_iter()
+                                .filter(|it| it.name() == Some(b.source_name.as_str()))
+                                .collect();
+                            if !matched.is_empty() {
+                                return matched;
+                            }
+                        }
+                    }
+                }
+                TsImport::EqualsRequire { alias, specifier } if alias == local_name => {
+                    if let Some(target_canon) =
+                        self.merger.resolve_target(self.file_canon, specifier)
+                    {
+                        return self
+                            .merger
+                            .collect_module_exports(&target_canon, self.active_stack);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
     }
 }
 

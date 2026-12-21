@@ -9,7 +9,7 @@ use crate::analysis::effects::{Purity, Summaries};
 use crate::analysis::param_use::{self, ParamKind, ParamUse, WriteAccess, WrittenFields};
 use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::refs;
-use crate::analysis::type_escape::TypeTableKey;
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
 use crate::jir::repr::{
@@ -27,6 +27,7 @@ use crate::opt::candidates;
 use crate::opts::Opts;
 use crate::plan::bstr_abi::{self, BstrAugmentCx};
 use crate::plan::names::{synthesized_static_item, NamePool};
+use crate::ptr_key::TypeTableKey;
 use mires_object::ident::push_json_string as push_string;
 
 use super::rewrite::{
@@ -44,7 +45,6 @@ use super::shapes::{
     SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
-use super::{FastMap, FastSet};
 
 /// Canonical terminal reason why an item was left on the baseline calling convention.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1686,7 +1686,7 @@ pub(super) struct CachedTypeTable<'a> {
     pub(super) interns: &'a crate::jir::interns::Interns,
     pub(super) table: &'a TypeTable,
     u32_ty: OnceLock<Option<TypeId>>,
-    ref_pointees: OnceLock<FastSet<TypeId>>,
+    ref_pointees: OnceLock<LookupSet<TypeId>>,
 }
 
 impl<'a> CachedTypeTable<'a> {
@@ -1727,8 +1727,8 @@ pub(super) struct FuncEntry<'a> {
 pub(super) struct PartitionIndex<'a> {
     pub(super) entries: Vec<FuncEntry<'a>>,
     pub(super) tables: Vec<CachedTypeTable<'a>>,
-    pub(super) item_to_entry: FastMap<ItemId, usize>,
-    pub(super) name_to_entry: FastMap<&'a str, usize>,
+    pub(super) item_to_entry: LookupMap<ItemId, usize>,
+    pub(super) name_to_entry: LookupMap<&'a str, usize>,
 }
 
 impl<'a> PartitionIndex<'a> {
@@ -1738,11 +1738,9 @@ impl<'a> PartitionIndex<'a> {
     ) -> Self {
         let mut entries = Vec::with_capacity(funcs.len());
         let mut tables: Vec<CachedTypeTable<'a>> = Vec::new();
-        let mut table_key_to_idx: FastMap<TypeTableKey, usize> = FastMap::default();
-        let mut item_to_entry: FastMap<ItemId, usize> =
-            FastMap::with_capacity_and_hasher(funcs.len(), Default::default());
-        let mut name_to_entry: FastMap<&'a str, usize> =
-            FastMap::with_capacity_and_hasher(funcs.len(), Default::default());
+        let mut table_key_to_idx: LookupMap<TypeTableKey<'a>, usize> = LookupMap::new();
+        let mut item_to_entry: LookupMap<ItemId, usize> = LookupMap::with_capacity(funcs.len());
+        let mut name_to_entry: LookupMap<&'a str, usize> = LookupMap::with_capacity(funcs.len());
 
         for (name, res) in funcs {
             let entry_idx = entries.len();
@@ -1790,10 +1788,10 @@ struct ProgramCallScan {
     non_call_named: BTreeSet<ItemId>,
     /// Caller indices into `PartitionIndex::entries`, automatically sorted and deduplicated in
     /// canonical `JsName` order because `entries` is ordered by `JsName`.
-    callers: FastMap<ItemId, Vec<usize>>,
-    result_used: FastSet<ItemId>,
+    callers: LookupMap<ItemId, Vec<usize>>,
+    result_used: LookupSet<ItemId>,
     pinned_by_tracked_caller: BTreeSet<ItemId>,
-    invoke_call_sites: FastSet<ItemId>,
+    invoke_call_sites: LookupSet<ItemId>,
     ineligible: BTreeSet<ItemId>,
 }
 
@@ -2111,8 +2109,7 @@ fn partition_name_pool(
     partition_owned: &BTreeSet<JsName>,
     fixed_sentinel_err: &JsName,
 ) -> NamePool {
-    let mut reserved: FastSet<&str> =
-        FastSet::with_capacity_and_hasher(partition_owned.len() * 4 + 8, Default::default());
+    let mut reserved: LookupSet<&str> = LookupSet::with_capacity(partition_owned.len() * 4 + 8);
     reserved.insert(fixed_sentinel_err.as_str());
     let mut clone_prefix = String::new();
     for name in partition_owned {
@@ -2145,7 +2142,7 @@ fn partition_name_pool(
     // Every key in `reserved` is distinct and inserted into an empty `NamePool`, so the resulting
     // `BTreeSet<String>` inside `NamePool` is independent of insertion order.
     let mut pool = NamePool::default();
-    for name in reserved {
+    for name in reserved.into_sorted_vec() {
         let _ = pool.alloc_suffixed(name);
     }
     pool
@@ -2155,7 +2152,7 @@ fn named_by_unlowered_in_scope(
     table: &BTreeMap<JsName, LinkItem>,
     index: &PartitionIndex<'_>,
     partition_owned: &BTreeSet<JsName>,
-    by_name: &FastMap<&str, ItemId>,
+    by_name: &LookupMap<&str, ItemId>,
 ) -> Vec<ItemId> {
     let mut named = Vec::new();
     for name in partition_owned {
@@ -2181,7 +2178,7 @@ fn named_by_unlowered_in_scope(
 
 fn record_physical_summaries(
     index: &PartitionIndex<'_>,
-    potential_params: &FastMap<ItemId, Vec<Option<FlatParam>>>,
+    potential_params: &LookupMap<ItemId, Vec<Option<FlatParam>>>,
     allow_sentinel: bool,
     op_policy: InterceptedOpPolicy,
     opaque_types: Option<&BTreeSet<TypeId>>,
@@ -2361,7 +2358,7 @@ fn scan_one_func(
     entry: &FuncEntry<'_>,
     func: &Func,
     types: Option<&TypeTable>,
-    by_name: &FastMap<&str, ItemId>,
+    by_name: &LookupMap<&str, ItemId>,
 ) -> FuncScanResult {
     let mut named = Vec::new();
     let mut dropped = Vec::new();
@@ -2497,8 +2494,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
         .enumerate()
         .filter_map(|(i, e)| Some((i, e.func.ok()?)))
         .collect();
-    let mut by_name: FastMap<&str, ItemId> =
-        FastMap::with_capacity_and_hasher(lowered_entries.len(), Default::default());
+    let mut by_name: LookupMap<&str, ItemId> = LookupMap::with_capacity(lowered_entries.len());
     for &(entry_idx, func) in &lowered_entries {
         by_name.insert(index.entries[entry_idx].name.as_str(), func.item);
     }
@@ -2506,8 +2502,11 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     let mut non_call_named: BTreeSet<ItemId> = BTreeSet::new();
     match scope {
         PlanScope::WholeProgram => {
-            let btree_by_name: BTreeMap<&str, ItemId> =
-                by_name.iter().map(|(&k, &v)| (k, v)).collect();
+            let btree_by_name: BTreeMap<&str, ItemId> = by_name
+                .sorted_entries()
+                .into_iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
             non_call_named.extend(refs::named_by_unlowered(table, funcs, &btree_by_name));
         }
         PlanScope::Partition {
@@ -2551,16 +2550,16 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     // so a `#[track_caller]` caller does not need to pin their ABI (unlocking `I64Pair` / flat
     // ABI for internal callees such as `hashbrown::RawTable::entry` called from `#[track_caller]`
     // framework APIs). Unknown/external callees and `#[track_caller]` callees remain pinned.
-    let non_tracked_callees: FastSet<ItemId> = lowered_entries
+    let non_tracked_callees: LookupSet<ItemId> = lowered_entries
         .iter()
         .filter_map(|&(_, func)| (!func.sig.abi.caller_location).then_some(func.item))
         .collect();
-    let mut callers: FastMap<ItemId, Vec<usize>> =
-        FastMap::with_capacity_and_hasher(lowered_entries.len(), Default::default());
+    let mut callers: LookupMap<ItemId, Vec<usize>> =
+        LookupMap::with_capacity(lowered_entries.len());
     let mut dropped: Vec<ItemId> = Vec::new();
-    let mut result_used: FastSet<ItemId> = FastSet::default();
+    let mut result_used: LookupSet<ItemId> = LookupSet::new();
     let mut pinned_by_tracked_caller: BTreeSet<ItemId> = BTreeSet::new();
-    let mut invoke_call_sites: FastSet<ItemId> = FastSet::default();
+    let mut invoke_call_sites: LookupSet<ItemId> = LookupSet::new();
     let mut unmodeled_refs: Vec<ItemId> = Vec::new();
 
     for ((entry_idx, _), res) in lowered_entries.iter().copied().zip(per_func) {
@@ -2606,7 +2605,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
 fn build_potential_params(
     index: &PartitionIndex<'_>,
     opaque_types: Option<&BTreeSet<TypeId>>,
-) -> FastMap<ItemId, Vec<Option<FlatParam>>> {
+) -> LookupMap<ItemId, Vec<Option<FlatParam>>> {
     let lowered: Vec<(usize, &Func)> = index
         .entries
         .iter()
@@ -2642,7 +2641,7 @@ fn build_potential_params(
         } else {
             lowered.iter().map(build_one).collect()
         };
-    let mut out = FastMap::with_capacity_and_hasher(lowered.len() / 2, Default::default());
+    let mut out = LookupMap::with_capacity(lowered.len() / 2);
     for pair in pairs.into_iter().flatten() {
         out.insert(pair.0, pair.1);
     }
@@ -2686,7 +2685,7 @@ const TERM_SITE: u32 = u32::MAX;
 /// and its alias/use checks run in O(uses of returned value) instead of rescanning the entire caller
 /// body for every callee and every call site.
 struct CallerResultIndex {
-    calls_by_callee: FastMap<ItemId, Vec<(RBlockId, Option<ValueId>)>>,
+    calls_by_callee: LookupMap<ItemId, Vec<(RBlockId, Option<ValueId>)>>,
     use_offsets: Vec<u32>,
     use_sites: Vec<(RBlockId, u32)>,
 }
@@ -2694,8 +2693,8 @@ struct CallerResultIndex {
 impl CallerResultIndex {
     fn build(func: &Func) -> Self {
         let n_vals = func.values.len();
-        let mut calls_by_callee: FastMap<ItemId, Vec<(RBlockId, Option<ValueId>)>> =
-            FastMap::default();
+        let mut calls_by_callee: LookupMap<ItemId, Vec<(RBlockId, Option<ValueId>)>> =
+            LookupMap::new();
         let mut use_offsets = vec![0u32; n_vals + 1];
 
         for (bi, block) in func.blocks.iter_enumerated() {
@@ -2779,7 +2778,7 @@ impl CallerResultIndex {
 struct SmallTableSet {
     inline: [usize; 8],
     len: usize,
-    spilled: Option<FastSet<usize>>,
+    spilled: Option<LookupSet<usize>>,
 }
 
 impl SmallTableSet {
@@ -2813,7 +2812,7 @@ impl SmallTableSet {
             self.len += 1;
             return true;
         }
-        let mut set = FastSet::default();
+        let mut set = LookupSet::new();
         for &v in &self.inline {
             set.insert(v);
         }
@@ -2841,7 +2840,7 @@ struct CandidateBuildCx<'a> {
     op_policy: InterceptedOpPolicy,
     opaque_types: Option<&'a BTreeSet<TypeId>>,
     call_scan: &'a ProgramCallScan,
-    potential_params: &'a FastMap<ItemId, Vec<Option<FlatParam>>>,
+    potential_params: &'a LookupMap<ItemId, Vec<Option<FlatParam>>>,
     effects: &'a Summaries,
 }
 
@@ -3973,9 +3972,9 @@ fn prune_isolated_tagged(candidates: &mut BTreeMap<ItemId, Candidate>, optimized
 fn materialize_flat_candidates(
     index: &PartitionIndex<'_>,
     candidates: BTreeMap<ItemId, Candidate>,
-    flat: &FastMap<ItemId, Vec<bool>>,
-    callers: &FastMap<ItemId, Vec<usize>>,
-    result_used: &FastSet<ItemId>,
+    flat: &LookupMap<ItemId, Vec<bool>>,
+    callers: &LookupMap<ItemId, Vec<usize>>,
+    result_used: &LookupSet<ItemId>,
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
 ) {
@@ -4475,15 +4474,15 @@ fn strip_disagreeing_shapes_initial(
 /// `whole_forwards`, and re-checks caller `store_view_ty` agreement on the narrowed masks.
 fn solve_params_and_written_masks(
     index: &PartitionIndex<'_>,
-    callers: &FastMap<ItemId, Vec<usize>>,
-    invoke_call_sites: &FastSet<ItemId>,
+    callers: &LookupMap<ItemId, Vec<usize>>,
+    invoke_call_sites: &LookupSet<ItemId>,
     effects: &Summaries,
     opaque_types: Option<&BTreeSet<TypeId>>,
     candidates: &mut BTreeMap<ItemId, Candidate>,
-) -> FastMap<ItemId, Vec<bool>> {
+) -> LookupMap<ItemId, Vec<bool>> {
     // Map each `SliceSortCmp` item to the `SliceSort` items that call it so we never flatten a
     // comparator whose `SliceSort` wrapper could not flatten its matching `is_less` parameter.
-    let mut sort_cmp_callers: FastMap<ItemId, Vec<ItemId>> = FastMap::default();
+    let mut sort_cmp_callers: LookupMap<ItemId, Vec<ItemId>> = LookupMap::new();
     for entry in &index.entries {
         if !matches!(
             entry.item.and_then(|it| it.jir.semantic()),
@@ -4629,9 +4628,9 @@ fn solve_params_and_written_masks(
 /// surviving `&mut Struct` (`Aggregate`) parameter.
 fn propagate_mut_ref_written_masks(
     candidates: &mut BTreeMap<ItemId, Candidate>,
-    flat: &FastMap<ItemId, Vec<bool>>,
+    flat: &LookupMap<ItemId, Vec<bool>>,
 ) {
-    let mut masks: FastMap<(ItemId, usize), u16> = FastMap::default();
+    let mut masks: LookupMap<(ItemId, usize), u16> = LookupMap::new();
     let mut active_forwards: Vec<(ItemId, usize)> = Vec::new();
     for (&item, candidate) in candidates.iter() {
         let Some(kept_flags) = flat.get(&item) else {
@@ -5256,7 +5255,7 @@ pub(super) fn field_only_value(
     potential_params: &BTreeMap<ItemId, Vec<Option<FlatParam>>>,
 ) -> Option<ResultUse> {
     let caller_index = CallerResultIndex::build(func);
-    let fast_potential: FastMap<ItemId, Vec<Option<FlatParam>>> = potential_params
+    let fast_potential: LookupMap<ItemId, Vec<Option<FlatParam>>> = potential_params
         .iter()
         .map(|(&k, v)| (k, v.clone()))
         .collect();
@@ -5268,7 +5267,7 @@ fn field_only_value_indexed(
     caller_index: &CallerResultIndex,
     value: ValueId,
     result: &FlatResult,
-    potential_params: &FastMap<ItemId, Vec<Option<FlatParam>>>,
+    potential_params: &LookupMap<ItemId, Vec<Option<FlatParam>>>,
 ) -> Option<ResultUse> {
     let mut aliases = AliasSet::singleton(value);
     let mut queue = Vec::with_capacity(4);
@@ -5634,7 +5633,7 @@ fn slice_only_value_indexed(
     types: &TypeTable,
     value: ValueId,
     result: &FlatResult,
-    potential_params: &FastMap<ItemId, Vec<Option<FlatParam>>>,
+    potential_params: &LookupMap<ItemId, Vec<Option<FlatParam>>>,
 ) -> Option<ResultUse> {
     let mut aliases = AliasSet::singleton(value);
     let mut queue = Vec::with_capacity(4);
@@ -5788,7 +5787,7 @@ pub(super) fn result_forwards_survive(
 
 fn result_forwards_survive_fast(
     forwards: &BTreeSet<(ItemId, usize)>,
-    flat: &FastMap<ItemId, Vec<bool>>,
+    flat: &LookupMap<ItemId, Vec<bool>>,
 ) -> bool {
     forwards.iter().all(|(callee, argument)| {
         flat.get(callee)
@@ -5823,9 +5822,8 @@ pub(super) fn close_over_forwards(
 
 fn close_over_forwards_fast(
     candidates: &BTreeMap<ItemId, Candidate>,
-) -> FastMap<ItemId, Vec<bool>> {
-    let mut flat: FastMap<ItemId, Vec<bool>> =
-        FastMap::with_capacity_and_hasher(candidates.len(), Default::default());
+) -> LookupMap<ItemId, Vec<bool>> {
+    let mut flat: LookupMap<ItemId, Vec<bool>> = LookupMap::with_capacity(candidates.len());
     for (&item, candidate) in candidates {
         flat.insert(item, candidate.shapes.iter().map(Option::is_some).collect());
     }

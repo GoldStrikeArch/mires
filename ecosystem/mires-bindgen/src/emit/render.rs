@@ -7,7 +7,7 @@ use crate::ast::{
     ParamKind, TsConst, TsEnum, TsEnumValue, TsFunction, TsInterface, TsInterfaceMember, TsParam,
     TsPrimitive, TsType, TsTypeAlias, TsTypeParam, TsTypeRef,
 };
-use crate::{BindgenOutput, BindgenStats};
+use crate::{BindgenOutput, BindgenStats, ImportMode};
 
 use super::ident::{
     allocate_unique_const_ident, allocate_unique_field_ident, allocate_unique_free_fn_ident,
@@ -17,13 +17,88 @@ use super::ident::{
     strip_raw_prefix,
 };
 use super::index::{callable_interface_fn_type, IndexedProgram};
-use super::react::{default_type_param_subst, is_react_class_component, DetectedReactComponent};
+use super::react::{
+    default_type_param_subst, is_react_class_component, DetectedReactComponent, PropsSpec,
+};
+use super::render_class::{ImplMemberCtx, IndexSignatureSpec, MemberReceiver};
 use super::rust_type::{MiresBuiltin, RustPrimitive, RustType, TypePos};
 use super::scope::{MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape};
 use super::ts_ops::{
     describe_literal_union, extract_object_interface_parts, string_literal_to_variant_ident,
     substitute_iface_member, substitute_param, substitute_type, substitute_type_ref,
 };
+
+/// Scope, target import mode, JS prefix, and indentation context shared by declaration emitters.
+#[derive(Clone, Copy)]
+pub(super) struct ScopeEmitCtx<'a> {
+    pub(super) scope_id: ScopeId<'a>,
+    pub(super) import_mode: &'a ImportMode,
+    pub(super) js_prefix: Option<&'a str>,
+    pub(super) indent: usize,
+}
+
+/// Whether helper types in a scope are emitted unconditionally or pruned to referenced types.
+enum TypePruning<'a> {
+    EmitAll,
+    RetainReferenced {
+        explicit_include: &'a BTreeSet<&'a str>,
+    },
+}
+
+/// Classification of a TypeScript enum's member value kinds.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EnumFlavor {
+    Empty,
+    AllString,
+    AllNumeric,
+    Mixed,
+}
+
+impl EnumFlavor {
+    fn observe_string(&mut self) {
+        *self = match *self {
+            Self::Empty | Self::AllString => Self::AllString,
+            Self::AllNumeric | Self::Mixed => Self::Mixed,
+        };
+    }
+
+    fn observe_numeric(&mut self) {
+        *self = match *self {
+            Self::Empty | Self::AllNumeric => Self::AllNumeric,
+            Self::AllString | Self::Mixed => Self::Mixed,
+        };
+    }
+
+    fn observe_opaque(&mut self) {
+        *self = Self::Mixed;
+    }
+
+    fn rust_alias_type(self) -> RustType {
+        match self {
+            Self::AllString => RustType::js_string(),
+            Self::AllNumeric => RustType::Primitive(RustPrimitive::F64),
+            Self::Empty | Self::Mixed => RustType::js_value(),
+        }
+    }
+}
+
+struct InterfaceImplSpec<'a> {
+    struct_name: &'a str,
+    generics_decl: &'a str,
+    type_param_list: &'a [String],
+    type_param_set: &'a BTreeSet<String>,
+    fields: &'a [PreparedField],
+    methods: &'a [&'a TsInterfaceMember],
+    indexers: &'a [&'a TsInterfaceMember],
+    scope_id: ScopeId<'a>,
+    indent: usize,
+}
+
+struct FunctionEmitOut<'a> {
+    bindings: &'a mut String,
+    wrappers: &'a mut String,
+    outer_indent: usize,
+}
 
 /// Emission-only mutable accumulator (warnings, `mires::Js*` imports, tuples, referenced types, degradations).
 pub(super) struct EmitSink {
@@ -52,7 +127,7 @@ pub(super) struct EmitContext<'a> {
 
 impl<'a> EmitContext<'a> {
     pub(super) fn generate(&mut self) -> BindgenOutput {
-        let effective_banner_module = self.program.infer_banner_module();
+        let effective_banner_mode = self.program.infer_banner_import_mode();
         let mut body = String::new();
         let mut top_level_fns = BTreeSet::new();
         let mut top_level_types = BTreeSet::new();
@@ -79,7 +154,7 @@ impl<'a> EmitContext<'a> {
 
         let mut code = String::new();
         if self.program.options.emit_header {
-            self.emit_header(&mut code, effective_banner_module.as_deref());
+            self.emit_header(&mut code, &effective_banner_mode);
         }
         if !self.sink.used_tuple_arities.is_empty() {
             let arities: Vec<usize> = self.sink.used_tuple_arities.iter().copied().collect();
@@ -112,7 +187,7 @@ impl<'a> EmitContext<'a> {
         }
     }
 
-    pub(super) fn emit_header(&self, out: &mut String, module: Option<&str>) {
+    pub(super) fn emit_header(&self, out: &mut String, import_mode: &ImportMode) {
         let source = self
             .program
             .options
@@ -124,11 +199,11 @@ impl<'a> EmitContext<'a> {
             "//! Generated `mires` JavaScript bindings from `{source}`."
         );
         let _ = writeln!(out, "//!");
-        match module {
-            Some(spec) => {
+        match import_mode {
+            ImportMode::Module(spec) => {
                 let _ = writeln!(out, "//! Module specifier: `\"{spec}\"`");
             }
-            None => {
+            ImportMode::Global => {
                 let _ = writeln!(out, "//! Target scope: global (browser / host globals)");
             }
         }
@@ -212,7 +287,6 @@ impl<'a> EmitContext<'a> {
     ) {
         let pad = " ".repeat(indent);
         let mut used_type_ns = self.collect_scope_type_ns(scope);
-        let prune_unused_types = !self.program.options.include.is_empty();
         let explicit_include: BTreeSet<&str> = self
             .program
             .options
@@ -220,7 +294,13 @@ impl<'a> EmitContext<'a> {
             .iter()
             .map(String::as_str)
             .collect();
-        let scope_key = scope_id.to_owned_key();
+        let type_pruning = if explicit_include.is_empty() {
+            TypePruning::EmitAll
+        } else {
+            TypePruning::RetainReferenced {
+                explicit_include: &explicit_include,
+            }
+        };
 
         // 1. Emit `js_bindings! { ... }` and `mires_react::extern_components! { ... }` value items
         //    first when `--include` pruning is active so `self.sink.referenced_types` records the
@@ -230,7 +310,12 @@ impl<'a> EmitContext<'a> {
         let mut react_components_body = String::new();
         let mut pending_fn_components: Vec<DetectedReactComponent> = Vec::new();
         let mut emitted_value_type_idents = BTreeSet::new();
-        let inner_indent = indent + 4;
+        let inner_scope_ctx = ScopeEmitCtx {
+            scope_id,
+            import_mode: &scope.import_mode,
+            js_prefix: scope.js_prefix.as_deref(),
+            indent: indent + 4,
+        };
 
         self.warn_unflagged_react_components(scope, scope_id);
 
@@ -247,10 +332,7 @@ impl<'a> EmitContext<'a> {
                                 if self.emit_react_component(
                                     &mut react_components_body,
                                     &comp,
-                                    scope_id,
-                                    scope.module.as_deref(),
-                                    scope.js_prefix.as_deref(),
-                                    inner_indent,
+                                    inner_scope_ctx,
                                     &mut used_type_ns,
                                 ) {
                                     self.stats.components += 1;
@@ -259,15 +341,7 @@ impl<'a> EmitContext<'a> {
                             continue;
                         }
                     }
-                    if self.emit_const(
-                        &mut bindings_body,
-                        c,
-                        scope_id,
-                        scope.module.as_deref(),
-                        scope.js_prefix.as_deref(),
-                        inner_indent,
-                        used_free_fns,
-                    ) {
+                    if self.emit_const(&mut bindings_body, c, inner_scope_ctx, used_free_fns) {
                         self.stats.constants += 1;
                     }
                 }
@@ -278,16 +352,12 @@ impl<'a> EmitContext<'a> {
                             continue;
                         }
                     }
-                    if self.emit_function(
-                        &mut bindings_body,
-                        &mut fn_wrappers_body,
-                        f,
-                        scope_id,
-                        scope.js_prefix.as_deref(),
-                        inner_indent,
-                        indent,
-                        used_free_fns,
-                    ) {
+                    let mut fn_out = FunctionEmitOut {
+                        bindings: &mut bindings_body,
+                        wrappers: &mut fn_wrappers_body,
+                        outer_indent: indent,
+                    };
+                    if self.emit_function(&mut fn_out, f, inner_scope_ctx, used_free_fns) {
                         self.stats.functions += 1;
                     }
                 }
@@ -297,10 +367,7 @@ impl<'a> EmitContext<'a> {
                             if self.emit_react_component(
                                 &mut react_components_body,
                                 &comp,
-                                scope_id,
-                                scope.module.as_deref(),
-                                scope.js_prefix.as_deref(),
-                                inner_indent,
+                                inner_scope_ctx,
                                 &mut used_type_ns,
                             ) {
                                 self.stats.components += 1;
@@ -308,13 +375,7 @@ impl<'a> EmitContext<'a> {
                             continue;
                         }
                     }
-                    self.emit_class(
-                        &mut bindings_body,
-                        cls,
-                        scope_id,
-                        scope.js_prefix.as_deref(),
-                        inner_indent,
-                    );
+                    self.emit_class(&mut bindings_body, cls, inner_scope_ctx);
                     if let Some(sym) = self.program.lookup_symbol(scope_id, &cls.name) {
                         emitted_value_type_idents.insert(sym.rust_name.clone());
                     }
@@ -331,10 +392,7 @@ impl<'a> EmitContext<'a> {
             if self.emit_react_component(
                 &mut react_components_body,
                 &comp,
-                scope_id,
-                scope.module.as_deref(),
-                scope.js_prefix.as_deref(),
-                inner_indent,
+                inner_scope_ctx,
                 &mut used_type_ns,
             ) {
                 self.stats.components += 1;
@@ -356,9 +414,7 @@ impl<'a> EmitContext<'a> {
             scope,
             scope_id,
             indent,
-            prune_unused_types,
-            &explicit_include,
-            &scope_key,
+            &type_pruning,
             &mut used_type_ns,
             &mut emitted_type_idents,
         );
@@ -388,7 +444,7 @@ impl<'a> EmitContext<'a> {
                 out.push('\n');
             }
             let _ = writeln!(out, "{pad}js_bindings! {{");
-            if let Some(spec) = &scope.module {
+            if let ImportMode::Module(spec) = &scope.import_mode {
                 let escaped = escape_rust_str(spec);
                 let _ = writeln!(out, "{pad}    module = \"{escaped}\";\n");
             }
@@ -408,7 +464,7 @@ impl<'a> EmitContext<'a> {
                 out.push('\n');
             }
             let _ = writeln!(out, "{pad}mires_react::extern_components! {{");
-            if let Some(spec) = &scope.module {
+            if let ImportMode::Module(spec) = &scope.import_mode {
                 let escaped = escape_rust_str(spec);
                 let _ = writeln!(out, "{pad}    module = \"{escaped}\";\n");
             }
@@ -420,13 +476,13 @@ impl<'a> EmitContext<'a> {
             if !out.is_empty() && !out.ends_with("\n\n") {
                 out.push('\n');
             }
-            let mut imported: Vec<String> = if prune_unused_types {
-                ns.imported_candidates
+            let mut imported: Vec<String> = match type_pruning {
+                TypePruning::RetainReferenced { .. } => ns
+                    .imported_candidates
                     .into_iter()
                     .filter(|name| emitted_type_idents.contains(name))
-                    .collect()
-            } else {
-                ns.imported_candidates
+                    .collect(),
+                TypePruning::EmitAll => ns.imported_candidates,
             };
             for arity in &ns.sub_tuple_arities {
                 let name = format!("JsTuple{arity}");
@@ -448,21 +504,16 @@ impl<'a> EmitContext<'a> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "type declaration fixpoint emitter shares scope pruning state"
-    )]
     fn emit_scope_type_decls(
         &mut self,
         scope: &MergedScope,
         scope_id: ScopeId<'_>,
         indent: usize,
-        prune_unused_types: bool,
-        explicit_include: &BTreeSet<&str>,
-        scope_key: &Option<String>,
+        pruning: &TypePruning<'_>,
         used_type_ns: &mut BTreeSet<String>,
         emitted_type_idents: &mut BTreeSet<String>,
     ) -> BTreeMap<usize, (String, Option<String>)> {
+        let scope_key = scope_id.to_owned_key();
         let mut rendered_types: BTreeMap<usize, (String, Option<String>)> = BTreeMap::new();
         loop {
             let mut progress = false;
@@ -476,7 +527,7 @@ impl<'a> EmitContext<'a> {
                     ScopedDecl::Enum(e) => e.name.as_str(),
                     _ => continue,
                 };
-                if prune_unused_types {
+                if let TypePruning::RetainReferenced { explicit_include } = pruning {
                     let needed = explicit_include.contains(type_name)
                         || self
                             .sink
@@ -523,7 +574,7 @@ impl<'a> EmitContext<'a> {
                 rendered_types.insert(idx, (piece, extra_impl));
                 progress = true;
             }
-            if !prune_unused_types || !progress {
+            if matches!(pruning, TypePruning::EmitAll) || !progress {
                 break;
             }
         }
@@ -837,38 +888,23 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}}}\n");
         }
 
-        self.emit_interface_impl_block(
-            &struct_name,
-            &generics_decl,
-            &type_param_list,
-            &type_param_set,
-            &fields,
-            &methods,
-            &indexers,
+        self.emit_interface_impl_block(&InterfaceImplSpec {
+            struct_name: &struct_name,
+            generics_decl: &generics_decl,
+            type_param_list: &type_param_list,
+            type_param_set: &type_param_set,
+            fields: &fields,
+            methods: &methods,
+            indexers: &indexers,
             scope_id,
             indent,
-        )
+        })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "interface impl block emission requires resolved type params, fields, and scope"
-    )]
-    pub(super) fn emit_interface_impl_block(
-        &mut self,
-        struct_name: &str,
-        generics_decl: &str,
-        type_param_list: &[String],
-        type_param_set: &BTreeSet<String>,
-        fields: &[PreparedField],
-        methods: &[&TsInterfaceMember],
-        indexers: &[&TsInterfaceMember],
-        scope_id: ScopeId<'_>,
-        indent: usize,
-    ) -> Option<String> {
+    fn emit_interface_impl_block(&mut self, spec: &InterfaceImplSpec<'_>) -> Option<String> {
         // Emit attached `js_bindings! { impl ... }` block if the interface has required methods
         // or index signatures.
-        if methods.is_empty() && indexers.is_empty() {
+        if spec.methods.is_empty() && spec.indexers.is_empty() {
             return None;
         }
         let mut used_impl_methods: BTreeSet<String> =
@@ -876,15 +912,21 @@ impl<'a> EmitContext<'a> {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-        for f in fields {
+        for f in spec.fields {
             let raw = strip_raw_prefix(&f.rust_ident);
             used_impl_methods.insert(f.rust_ident.clone());
             used_impl_methods.insert(format!("set_{raw}"));
         }
 
         let mut impl_methods_buf = String::new();
-        let impl_indent = indent + 4;
-        for m in methods {
+        let impl_indent = spec.indent + 4;
+        let member_owner = ImplMemberCtx {
+            scope_id: spec.scope_id,
+            type_params: spec.type_param_set,
+            self_name: spec.struct_name,
+            indent: impl_indent + 4,
+        };
+        for m in spec.methods {
             if let TsInterfaceMember::Method {
                 doc,
                 name,
@@ -902,17 +944,17 @@ impl<'a> EmitContext<'a> {
                         method_type_params: type_params,
                         params,
                         return_type: return_type.as_ref(),
-                        is_static: false,
-                        owner_type_params: type_param_list,
-                        owner_name: struct_name,
-                        scope_id,
-                        indent: impl_indent + 4,
+                        receiver: MemberReceiver::Instance,
+                        owner_type_params: spec.type_param_list,
+                        owner_name: spec.struct_name,
+                        scope_id: spec.scope_id,
+                        indent: member_owner.indent,
                     },
                     &mut used_impl_methods,
                 );
             }
         }
-        for idx_sig in indexers {
+        for idx_sig in spec.indexers {
             if let TsInterfaceMember::IndexSignature {
                 doc,
                 key_name,
@@ -923,15 +965,14 @@ impl<'a> EmitContext<'a> {
             {
                 self.emit_index_signature(
                     &mut impl_methods_buf,
-                    doc.as_deref(),
-                    key_name,
-                    key_type,
-                    value_type,
-                    *readonly,
-                    scope_id,
-                    type_param_set,
-                    struct_name,
-                    impl_indent + 4,
+                    &IndexSignatureSpec {
+                        doc: doc.as_deref(),
+                        key_name,
+                        key_type,
+                        value_type,
+                        readonly: *readonly,
+                    },
+                    &member_owner,
                     &mut used_impl_methods,
                 );
             }
@@ -945,7 +986,8 @@ impl<'a> EmitContext<'a> {
         let mut block = String::new();
         let _ = writeln!(
             block,
-            "{impl_pad}impl{generics_decl} {struct_name}{generics_decl} {{"
+            "{impl_pad}impl{} {}{} {{",
+            spec.generics_decl, spec.struct_name, spec.generics_decl
         );
         block.push_str(&impl_methods_buf);
         let _ = writeln!(block, "{impl_pad}}}\n");
@@ -991,11 +1033,11 @@ impl<'a> EmitContext<'a> {
         // 3. Named string-literal union enum (`export type ChartType = 'line' | 'bar' | 'pie';`
         //    or `type Mode = (typeof Mode)[keyof typeof Mode];`).
         if alias.type_params.is_empty() {
-            if let Some((literals, _has_nullish)) = self
+            if let Some(su) = self
                 .program
                 .extract_resolved_string_literal_union(&alias.ty, scope_id)
             {
-                self.emit_string_union_enum(out, alias, &rust_name, &literals, scope_id, indent);
+                self.emit_string_union_enum(out, alias, &rust_name, &su.literals, scope_id, indent);
                 return None;
             }
         }
@@ -1215,31 +1257,29 @@ impl<'a> EmitContext<'a> {
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| sanitize_type_ident(&ts_enum.name));
 
-        let mut all_string = !ts_enum.members.is_empty();
-        let mut all_numeric = !ts_enum.members.is_empty();
+        let mut flavor = EnumFlavor::Empty;
         let mut resolved_members: Vec<(Option<&str>, String, EnumConstVal)> = Vec::new();
         let mut next_num: i64 = 0;
 
         for member in &ts_enum.members {
             let val = match &member.value {
                 Some(TsEnumValue::String(s)) => {
-                    all_numeric = false;
+                    flavor.observe_string();
                     EnumConstVal::Str(s.clone())
                 }
                 Some(TsEnumValue::Number(raw)) => {
-                    all_string = false;
+                    flavor.observe_numeric();
                     if let Ok(parsed) = parse_ts_int(raw) {
                         next_num = parsed.saturating_add(1);
                     }
                     EnumConstVal::Num(format_f64_literal(raw))
                 }
                 Some(TsEnumValue::Expr(expr)) => {
-                    all_string = false;
-                    all_numeric = false;
+                    flavor.observe_opaque();
                     EnumConstVal::Opaque(expr.clone())
                 }
                 None => {
-                    all_string = false;
+                    flavor.observe_numeric();
                     let current = next_num;
                     next_num = next_num.saturating_add(1);
                     EnumConstVal::Num(format!("{current}.0"))
@@ -1248,13 +1288,7 @@ impl<'a> EmitContext<'a> {
             resolved_members.push((member.doc.as_deref(), member.name.clone(), val));
         }
 
-        let alias_ty = if all_string {
-            RustType::js_string()
-        } else if all_numeric {
-            RustType::Primitive(RustPrimitive::F64)
-        } else {
-            RustType::js_value()
-        };
+        let alias_ty = flavor.rust_alias_type();
 
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
@@ -1310,47 +1344,40 @@ impl<'a> EmitContext<'a> {
         let _ = writeln!(out, "{pad}}}\n");
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "const emission requires explicit scope, module, and prefix context"
-    )]
     pub(super) fn emit_const(
         &mut self,
         out: &mut String,
         c: &TsConst,
-        scope_id: ScopeId<'_>,
-        module: Option<&str>,
-        js_prefix: Option<&str>,
-        indent: usize,
+        scope: ScopeEmitCtx<'_>,
         used_fns: &mut BTreeSet<String>,
     ) -> bool {
         let js_target = c.export.js_name(&c.name);
-        let js_path = qualify_js_name(js_prefix, js_target);
+        let js_path = qualify_js_name(scope.js_prefix, js_target);
         if !is_js_name(&js_path) {
             self.sink.warnings.push(format!(
                 "skipped constant `{js_path}`: not a valid JS identifier path"
             ));
             return false;
         }
-        let pad = " ".repeat(indent);
+        let pad = " ".repeat(scope.indent);
         let empty_params = BTreeSet::new();
         let ret_ty = self
             .program
             .map_type(
                 &c.ty,
                 TypePos::Return,
-                scope_id,
+                scope.scope_id,
                 &empty_params,
                 None,
                 Some(&mut self.sink),
             )
             .non_unit_or_js_value();
-        let nullable = self.program.is_nullable_return(scope_id, &ret_ty);
-        let ret_rendered = self.program.render_type(scope_id, &ret_ty);
+        let nullable = self.program.is_nullable_return(scope.scope_id, &ret_ty);
+        let ret_rendered = self.program.render_type(scope.scope_id, &ret_ty);
         let rust_fn = allocate_unique_free_fn_ident(&c.name, used_fns);
 
         let mut attr_parts = Vec::new();
-        if module.is_none() {
+        if scope.import_mode.is_global() {
             attr_parts.push("global".to_owned());
         }
         if nullable {
@@ -1358,7 +1385,7 @@ impl<'a> EmitContext<'a> {
         }
         attr_parts.push(format!("get = \"{}\"", escape_rust_str(&js_path)));
 
-        emit_doc_comment(out, c.doc.as_deref(), indent);
+        emit_doc_comment(out, c.doc.as_deref(), scope.indent);
         let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
         let _ = writeln!(out, "{pad}pub fn {rust_fn}() -> {ret_rendered};\n");
 
@@ -1367,14 +1394,14 @@ impl<'a> EmitContext<'a> {
             let param_ty = self.program.map_type(
                 &c.ty,
                 TypePos::Param,
-                scope_id,
+                scope.scope_id,
                 &empty_params,
                 None,
                 Some(&mut self.sink),
             );
-            let param_rendered = self.program.render_type(scope_id, &param_ty);
+            let param_rendered = self.program.render_type(scope.scope_id, &param_ty);
             let mut set_parts = Vec::new();
-            if module.is_none() {
+            if scope.import_mode.is_global() {
                 set_parts.push("global".to_owned());
             }
             set_parts.push(format!("set = \"{}\"", escape_rust_str(&js_path)));
@@ -1384,30 +1411,22 @@ impl<'a> EmitContext<'a> {
         true
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "function emission requires bindings/wrapper buffers, scope, prefix, and indentation"
-    )]
-    pub(super) fn emit_function(
+    fn emit_function(
         &mut self,
-        out: &mut String,
-        wrappers_out: &mut String,
+        out: &mut FunctionEmitOut<'_>,
         f: &TsFunction,
-        scope_id: ScopeId<'_>,
-        js_prefix: Option<&str>,
-        indent: usize,
-        outer_indent: usize,
+        scope: ScopeEmitCtx<'_>,
         used_fns: &mut BTreeSet<String>,
     ) -> bool {
         let js_target = f.export.js_name(&f.name);
-        let js_path = qualify_js_name(js_prefix, js_target);
+        let js_path = qualify_js_name(scope.js_prefix, js_target);
         if !is_js_name(&js_path) {
             self.sink.warnings.push(format!(
                 "skipped function `{js_path}`: not a valid JS identifier path"
             ));
             return false;
         }
-        let pad = " ".repeat(indent);
+        let pad = " ".repeat(scope.indent);
         let (type_param_list, param_renames) = sanitize_type_params_with_renames(&f.type_params);
         let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
         let generics_decl = format_generics(&type_param_list);
@@ -1436,21 +1455,27 @@ impl<'a> EmitContext<'a> {
                 if is_last_rest {
                     return None;
                 }
-                let (enum_path, owner_scope, ts_name, is_nullable) = self
+                let matched = self
                     .program
-                    .lookup_string_union_enum_param(&p.ty, scope_id)?;
-                self.sink.referenced_types.insert((owner_scope, ts_name));
-                Some((enum_path, is_nullable || p.kind.is_optional()))
+                    .lookup_string_union_enum_param(&p.ty, scope.scope_id)?;
+                self.sink
+                    .referenced_types
+                    .insert((matched.owner_scope, matched.ts_name));
+                Some((
+                    matched.rust_path,
+                    matched.is_nullable || p.kind.is_optional(),
+                ))
             })
             .collect();
         let has_enum_param = enum_params.iter().any(Option::is_some);
 
         let (params_str, is_variadic) =
-            self.format_fn_params(&renamed_params, scope_id, &type_param_set, None);
-        let ret_ty = self.map_return_type(renamed_ret.as_ref(), scope_id, &type_param_set, None);
+            self.format_fn_params(&renamed_params, scope.scope_id, &type_param_set, None);
+        let ret_ty =
+            self.map_return_type(renamed_ret.as_ref(), scope.scope_id, &type_param_set, None);
         let nullable = ret_ty
             .as_ref()
-            .is_some_and(|r| self.program.is_nullable_return(scope_id, r));
+            .is_some_and(|r| self.program.is_nullable_return(scope.scope_id, r));
 
         let rust_fn = allocate_unique_free_fn_ident(&f.name, used_fns);
         let mut attr_parts = Vec::new();
@@ -1463,18 +1488,21 @@ impl<'a> EmitContext<'a> {
         attr_parts.push(format!("call = \"{}\"", escape_rust_str(&js_path)));
 
         if !has_enum_param {
-            emit_doc_comment(out, f.doc.as_deref(), indent);
-            let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+            emit_doc_comment(out.bindings, f.doc.as_deref(), scope.indent);
+            let _ = writeln!(out.bindings, "{pad}#[js({})]", attr_parts.join(", "));
             match ret_ty {
                 Some(ret) => {
-                    let ret_rendered = self.program.render_type(scope_id, &ret);
+                    let ret_rendered = self.program.render_type(scope.scope_id, &ret);
                     let _ = writeln!(
-                        out,
+                        out.bindings,
                         "{pad}pub fn {rust_fn}{generics_decl}({params_str}) -> {ret_rendered};\n"
                     );
                 }
                 None => {
-                    let _ = writeln!(out, "{pad}pub fn {rust_fn}{generics_decl}({params_str});\n");
+                    let _ = writeln!(
+                        out.bindings,
+                        "{pad}pub fn {rust_fn}{generics_decl}({params_str});\n"
+                    );
                 }
             }
             return true;
@@ -1483,20 +1511,43 @@ impl<'a> EmitContext<'a> {
         // Emit a private raw `js_bindings!` marker taking `&str` and a public `#[inline]` typed
         // wrapper accepting the generated string-literal union enum directly via `.as_str()`.
         let raw_fn = format!("__mires_raw_{}", strip_raw_prefix(&rust_fn));
-        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+        let _ = writeln!(out.bindings, "{pad}#[js({})]", attr_parts.join(", "));
         let ret_suffix = match &ret_ty {
-            Some(ret) => format!(" -> {}", self.program.render_type(scope_id, ret)),
+            Some(ret) => format!(" -> {}", self.program.render_type(scope.scope_id, ret)),
             None => String::new(),
         };
         let _ = writeln!(
-            out,
+            out.bindings,
             "{pad}fn {raw_fn}{generics_decl}({params_str}){ret_suffix};\n"
         );
 
-        let mut wrapper_params = Vec::with_capacity(renamed_params.len());
-        let mut call_args = Vec::with_capacity(renamed_params.len());
+        self.emit_enum_param_fn_wrapper(
+            out,
+            &EnumParamWrapperSpec {
+                doc: f.doc.as_deref(),
+                rust_fn: &rust_fn,
+                raw_fn: &raw_fn,
+                generics_decl: &generics_decl,
+                has_generics: !type_param_list.is_empty(),
+                ret_suffix: &ret_suffix,
+                renamed_params: &renamed_params,
+                enum_params: &enum_params,
+                type_param_set: &type_param_set,
+                scope_id: scope.scope_id,
+            },
+        );
+        true
+    }
+
+    fn emit_enum_param_fn_wrapper(
+        &mut self,
+        out: &mut FunctionEmitOut<'_>,
+        spec: &EnumParamWrapperSpec<'_>,
+    ) {
+        let mut wrapper_params = Vec::with_capacity(spec.renamed_params.len());
+        let mut call_args = Vec::with_capacity(spec.renamed_params.len());
         let mut used_names = BTreeSet::new();
-        for (idx, param) in renamed_params.iter().enumerate() {
+        for (idx, param) in spec.renamed_params.iter().enumerate() {
             let mut arg_ident = sanitize_param_ident(&param.name, idx);
             let base = strip_raw_prefix(&arg_ident).to_owned();
             let mut n = 2usize;
@@ -1504,9 +1555,9 @@ impl<'a> EmitContext<'a> {
                 arg_ident = format!("{base}_{n}");
                 n += 1;
             }
-            if let Some((enum_path, is_opt)) = &enum_params[idx] {
+            if let Some((enum_path, is_opt)) = &spec.enum_params[idx] {
                 if *is_opt {
-                    let opt_prefix = if self.program.is_ident_shadowed(scope_id, "Option") {
+                    let opt_prefix = if self.program.is_ident_shadowed(spec.scope_id, "Option") {
                         "::core::option::Option"
                     } else {
                         "Option"
@@ -1518,18 +1569,21 @@ impl<'a> EmitContext<'a> {
                     call_args.push(format!("{arg_ident}.as_str()"));
                 }
             } else {
-                let is_last = idx + 1 == renamed_params.len();
+                let is_last = idx + 1 == spec.renamed_params.len();
                 let rust_ty = match param.kind {
-                    ParamKind::Rest if is_last => {
-                        self.map_rest_param_type(&param.ty, scope_id, &type_param_set, None)
-                    }
+                    ParamKind::Rest if is_last => self.map_rest_param_type(
+                        &param.ty,
+                        spec.scope_id,
+                        spec.type_param_set,
+                        None,
+                    ),
                     ParamKind::Optional => self
                         .program
                         .map_type(
                             &param.ty,
                             TypePos::Param,
-                            scope_id,
-                            &type_param_set,
+                            spec.scope_id,
+                            spec.type_param_set,
                             None,
                             None,
                         )
@@ -1537,38 +1591,41 @@ impl<'a> EmitContext<'a> {
                     ParamKind::Required | ParamKind::Rest => self.program.map_type(
                         &param.ty,
                         TypePos::Param,
-                        scope_id,
-                        &type_param_set,
+                        spec.scope_id,
+                        spec.type_param_set,
                         None,
                         None,
                     ),
                 };
-                let ty_rendered = self.program.render_type(scope_id, &rust_ty);
+                let ty_rendered = self.program.render_type(spec.scope_id, &rust_ty);
                 wrapper_params.push(format!("{arg_ident}: {ty_rendered}"));
                 call_args.push(arg_ident);
             }
         }
 
-        let outer_pad = " ".repeat(outer_indent);
-        let turbofish = if type_param_list.is_empty() {
-            String::new()
+        let outer_pad = " ".repeat(out.outer_indent);
+        let turbofish = if spec.has_generics {
+            format!("::{}", spec.generics_decl)
         } else {
-            format!("::{generics_decl}")
+            String::new()
         };
-        emit_doc_comment(wrappers_out, f.doc.as_deref(), outer_indent);
-        let _ = writeln!(wrappers_out, "{outer_pad}#[inline]");
+        emit_doc_comment(out.wrappers, spec.doc, out.outer_indent);
+        let _ = writeln!(out.wrappers, "{outer_pad}#[inline]");
         let _ = writeln!(
-            wrappers_out,
-            "{outer_pad}pub fn {rust_fn}{generics_decl}({}){ret_suffix} {{",
-            wrapper_params.join(", ")
+            out.wrappers,
+            "{outer_pad}pub fn {}{}({}){} {{",
+            spec.rust_fn,
+            spec.generics_decl,
+            wrapper_params.join(", "),
+            spec.ret_suffix
         );
         let _ = writeln!(
-            wrappers_out,
-            "{outer_pad}    {raw_fn}{turbofish}({})",
+            out.wrappers,
+            "{outer_pad}    {}{turbofish}({})",
+            spec.raw_fn,
             call_args.join(", ")
         );
-        let _ = writeln!(wrappers_out, "{outer_pad}}}\n");
-        true
+        let _ = writeln!(out.wrappers, "{outer_pad}}}\n");
     }
 }
 
@@ -1658,13 +1715,26 @@ pub(super) enum EnumConstVal {
     Opaque(String),
 }
 
+struct EnumParamWrapperSpec<'a> {
+    doc: Option<&'a str>,
+    rust_fn: &'a str,
+    raw_fn: &'a str,
+    generics_decl: &'a str,
+    has_generics: bool,
+    ret_suffix: &'a str,
+    renamed_params: &'a [TsParam],
+    enum_params: &'a [Option<(String, bool)>],
+    type_param_set: &'a BTreeSet<String>,
+    scope_id: ScopeId<'a>,
+}
+
 pub(super) struct MethodEmitSpec<'a> {
     pub(super) doc: Option<&'a str>,
     pub(super) js_name: &'a str,
     pub(super) method_type_params: &'a [TsTypeParam],
     pub(super) params: &'a [TsParam],
     pub(super) return_type: Option<&'a TsType>,
-    pub(super) is_static: bool,
+    pub(super) receiver: MemberReceiver,
     pub(super) owner_type_params: &'a [String],
     pub(super) owner_name: &'a str,
     pub(super) scope_id: ScopeId<'a>,
@@ -1675,10 +1745,7 @@ fn push_merged_fn_component(
     pending: &mut Vec<DetectedReactComponent>,
     mut comp: DetectedReactComponent,
 ) {
-    if let Some(existing) = pending
-        .iter_mut()
-        .find(|c| c.js_name == comp.js_name && c.is_default_export == comp.is_default_export)
-    {
+    if let Some(existing) = pending.iter_mut().find(|c| c.export == comp.export) {
         if existing.doc.is_none() && comp.doc.is_some() {
             existing.doc = comp.doc;
         }
@@ -1686,34 +1753,29 @@ fn push_merged_fn_component(
         // (e.g. `Subscribe<TSource>` + `Subscribe<TSource, TSelected>`); otherwise fall back to
         // substituting each overload's params with defaults.
         let shared_prefix = existing
+            .sig
             .type_params
             .iter()
-            .zip(comp.type_params.iter())
+            .zip(comp.sig.type_params.iter())
             .all(|(a, b)| a.name == b.name);
         if shared_prefix {
-            if comp.type_params.len() > existing.type_params.len() {
-                existing.type_params = comp.type_params;
+            if comp.sig.type_params.len() > existing.sig.type_params.len() {
+                existing.sig.type_params = comp.sig.type_params;
             }
         } else {
-            if !existing.type_params.is_empty() {
-                let subst = default_type_param_subst(&existing.type_params);
-                existing.props_ty = existing
-                    .props_ty
-                    .take()
-                    .map(|p| substitute_type(&p, &subst));
-                existing.type_params.clear();
+            if !existing.sig.type_params.is_empty() {
+                let subst = default_type_param_subst(&existing.sig.type_params);
+                let prev = std::mem::replace(&mut existing.sig.props, PropsSpec::None);
+                existing.sig.props = prev.substitute(&subst);
+                existing.sig.type_params.clear();
             }
-            if !comp.type_params.is_empty() {
-                let subst = default_type_param_subst(&comp.type_params);
-                comp.props_ty = comp.props_ty.map(|p| substitute_type(&p, &subst));
+            if !comp.sig.type_params.is_empty() {
+                let subst = default_type_param_subst(&comp.sig.type_params);
+                comp.sig.props = comp.sig.props.substitute(&subst);
             }
         }
-        existing.props_ty = match (existing.props_ty.take(), comp.props_ty) {
-            (Some(a), Some(b)) => Some(TsType::Union(vec![a, b])),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let prev = std::mem::replace(&mut existing.sig.props, PropsSpec::None);
+        existing.sig.props = prev.merge_overload(comp.sig.props);
     } else {
         pending.push(comp);
     }

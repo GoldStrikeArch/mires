@@ -6,9 +6,11 @@ use crate::events::{Event, EventListener, EventTarget};
 
 js_bindings! {
     /// An opaque browser `AbortController` handle.
+    #[js(ts = "AbortController")]
     pub type AbortController;
 
     /// An opaque browser `AbortSignal` handle (`controller.signal`).
+    #[js(ts = "AbortSignal")]
     pub type AbortSignal;
 
     impl AbortController {

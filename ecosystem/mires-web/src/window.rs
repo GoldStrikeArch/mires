@@ -11,9 +11,11 @@ use crate::storage::{local_storage, session_storage, Storage};
 
 js_bindings! {
     /// An opaque browser `Window` handle.
+    #[js(ts = "Window")]
     pub type Window;
 
     /// An opaque browser `Location` handle (`window.location`).
+    #[js(ts = "Location")]
     pub type Location;
 
     /// Returns the browser `window` global object.

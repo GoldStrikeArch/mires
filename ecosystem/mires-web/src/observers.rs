@@ -15,18 +15,21 @@ js_bindings! {
     type RawResizeObserver;
 
     /// An opaque browser `ResizeObserverEntry` handle.
+    #[js(ts = "ResizeObserverEntry")]
     pub type ResizeObserverEntry;
 
     #[js(js_name = "IntersectionObserver")]
     type RawIntersectionObserver;
 
     /// An opaque browser `IntersectionObserverEntry` handle.
+    #[js(ts = "IntersectionObserverEntry")]
     pub type IntersectionObserverEntry;
 
     #[js(js_name = "MutationObserver")]
     type RawMutationObserver;
 
     /// An opaque browser `MutationRecord` handle.
+    #[js(ts = "MutationRecord")]
     pub type MutationRecord;
 
     impl RawResizeObserver {

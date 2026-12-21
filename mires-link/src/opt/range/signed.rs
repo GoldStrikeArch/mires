@@ -10,7 +10,7 @@ use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits, sign_extend};
-use super::super::witness::{CmpOp, IntBytes, ScalarBits, Witness};
+use super::super::witness::{ClosedWitness, CmpOp, IntBytes, ScalarBits};
 use super::intervals::{eval_relational_delta, PairRelations};
 use super::iv::{eval_cmp_ord, eval_interval_cmp, signed_bounds, SIv};
 use super::{is_bool_ty, Analysis, OpSite, Rel, Site};
@@ -1026,7 +1026,7 @@ impl SignedAnalysis {
         r: ValueId,
         ty: TypeId,
         bits: u32,
-    ) -> Option<(bool, Option<Witness>)> {
+    ) -> Option<(bool, Option<ClosedWitness>)> {
         let (active_facts, active_ne) = self.active_facts_at(block, op_index, deleted);
         let l_iv = self.interval_under_in(unsigned, l, block, &active_facts, &active_ne)?;
         let r_iv = self.interval_under_in(unsigned, r, block, &active_facts, &active_ne)?;
@@ -1034,7 +1034,7 @@ impl SignedAnalysis {
             eval_interval_cmp(cmp_op, (l_iv.lo(), l_iv.hi()), (r_iv.lo(), r_iv.hi()))
         {
             let witness = if l_iv.lo() == l_iv.hi() && r_iv.lo() == r_iv.hi() {
-                IntBytes::from_bits(bits).map(|bytes| Witness::ConstFold {
+                IntBytes::from_bits(bits).map(|bytes| ClosedWitness::ConstFold {
                     op: cmp_op,
                     ty,
                     l: ScalarBits {

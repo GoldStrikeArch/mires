@@ -2301,7 +2301,7 @@ mod tests {
             .contains_key(&analysis.canon(unknown_phi)));
 
         // End-to-end range pass eliminates the bounds check and produces valid witnesses.
-        let mut witnesses = Vec::new();
+        let mut witnesses = witness::WitnessBatch::new();
         let stats = super::super::run_with_interns_and_facts(
             &mut func,
             &interns.types,
@@ -2313,14 +2313,9 @@ mod tests {
             stats.asserts_removed, 1,
             "MonotoneArena cursor bounds check must be eliminated"
         );
-        witness::check_all_with_interns(
-            &witnesses,
-            &func,
-            &interns.types,
-            Some(&interns),
-            Some(&facts),
-        )
-        .expect("MonotoneArena cursor witnesses must verify");
+        witnesses
+            .check_with_interns(&func, &interns.types, Some(&interns), Some(&facts))
+            .expect("MonotoneArena cursor witnesses must verify");
     }
 
     #[test]
@@ -2571,7 +2566,7 @@ mod tests {
         let mut func = b.finish();
         func.verify(&interns.types).expect("pre-range verifies");
 
-        let mut witnesses = Vec::new();
+        let mut witnesses = witness::WitnessBatch::new();
         let stats = super::super::run_with_interns_and_facts(
             &mut func,
             &interns.types,

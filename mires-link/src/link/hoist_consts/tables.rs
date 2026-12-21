@@ -34,6 +34,27 @@ impl ConstEnv<'_> {
     }
 }
 
+/// Element-shape classification of a candidate hoisted read-only constant initializer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConstElemKind {
+    /// Initializer is not a pure constant scalar or aggregate literal.
+    NotConst,
+    /// All elements are flat pure scalars (no nested objects/arrays).
+    FlatScalar,
+    /// Elements are pure constant aggregates (nested tuples/arrays/objects up to depth 3).
+    NestedAggregate,
+}
+
+impl ConstElemKind {
+    const fn is_const(self) -> bool {
+        !matches!(self, Self::NotConst)
+    }
+
+    const fn has_nested_aggregates(self) -> bool {
+        matches!(self, Self::NestedAggregate)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ReadOnlyKind {
     ScalarTable { min_len: usize },
@@ -42,16 +63,22 @@ pub(super) enum ReadOnlyKind {
 }
 
 impl ReadOnlyKind {
-    /// Checks whether `rhs` is a valid constant initializer for this kind.
-    /// Returns `Some(nested_elems)` on match (`true` for nested aggregate elements,
-    /// `false` for flat scalar elements).
-    fn match_init(self, rhs: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> Option<bool> {
+    /// Classifies `rhs` as a valid constant initializer for this kind.
+    fn match_init(self, rhs: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> ConstElemKind {
         match self {
             Self::ScalarTable { min_len } => {
-                is_scalar_array_lit(rhs, min_len, allow_bigint).then_some(false)
+                if is_scalar_array_lit(rhs, min_len, allow_bigint) {
+                    ConstElemKind::FlatScalar
+                } else {
+                    ConstElemKind::NotConst
+                }
             }
             Self::NestedArray => {
-                is_nested_const_array_lit(rhs, 8, allow_bigint, const_env).then_some(true)
+                if is_nested_const_array_lit(rhs, 8, allow_bigint, const_env) {
+                    ConstElemKind::NestedAggregate
+                } else {
+                    ConstElemKind::NotConst
+                }
             }
             Self::ConstSlice => is_pure_const_slice_lit(rhs, allow_bigint, const_env),
         }
@@ -144,38 +171,38 @@ fn is_pure_const_slice_lit(
     expr: &Expr,
     allow_bigint: bool,
     const_env: &ConstEnv<'_>,
-) -> Option<bool> {
+) -> ConstElemKind {
     let Expr::Object(entries) = expr else {
-        return None;
+        return ConstElemKind::NotConst;
     };
     if entries.len() != 3 {
-        return None;
+        return ConstElemKind::NotConst;
     }
     let ((k0, buf), (k1, off), (k2, len)) = (&entries[0], &entries[1], &entries[2]);
     if k0 != mires_jsast::ptr::BUF || k1 != mires_jsast::ptr::OFF || k2 != mires_jsast::ptr::LEN {
-        return None;
+        return ConstElemKind::NotConst;
     }
     if !matches!(off, Expr::Num(_)) || !matches!(len, Expr::Num(_)) {
-        return None;
+        return ConstElemKind::NotConst;
     }
     let Expr::Array(elems) = buf else {
-        return None;
+        return ConstElemKind::NotConst;
     };
     if elems.len() < 4 {
-        return None;
+        return ConstElemKind::NotConst;
     }
     if elems.iter().all(|elem| {
         elem.as_value()
             .is_some_and(|e| is_pure_scalar_lit(e, allow_bigint))
     }) {
-        Some(false)
+        ConstElemKind::FlatScalar
     } else if elems.iter().all(|elem| {
         elem.as_value()
             .is_some_and(|e| is_pure_const_aggregate(e, allow_bigint, const_env))
     }) {
-        Some(true)
+        ConstElemKind::NestedAggregate
     } else {
-        None
+        ConstElemKind::NotConst
     }
 }
 
@@ -743,7 +770,7 @@ struct LocalInitScan<'a> {
     kind: ReadOnlyKind,
     allow_bigint: bool,
     const_env: &'a ConstEnv<'a>,
-    state: Option<LocalBindingState<(Expr, bool)>>,
+    state: Option<LocalBindingState<(Expr, ConstElemKind)>>,
 }
 
 impl LocalInitScan<'_> {
@@ -758,12 +785,13 @@ impl LocalInitScan<'_> {
     }
 
     fn check_init_rhs(&mut self, rhs: &Expr) {
-        let Some(nested) = self.kind.match_init(rhs, self.allow_bigint, self.const_env) else {
+        let elem_kind = self.kind.match_init(rhs, self.allow_bigint, self.const_env);
+        if !elem_kind.is_const() {
             self.disqualify();
             return;
-        };
+        }
         match &mut self.state {
-            Some(state) => state.bind_consistent((rhs.clone(), nested)),
+            Some(state) => state.bind_consistent((rhs.clone(), elem_kind)),
             None => self.disqualify(),
         }
     }
@@ -854,7 +882,7 @@ fn collect_read_only_aliases(
     body: &[Stmt],
     local: &str,
     kind: ReadOnlyKind,
-    nested_elems: bool,
+    elem_kind: ConstElemKind,
     classifier: &mut PathClassifier<'_>,
 ) -> (BTreeSet<String>, ContainerAliases) {
     if matches!(kind, ReadOnlyKind::ScalarTable { .. }) {
@@ -866,7 +894,7 @@ fn collect_read_only_aliases(
         local: &'a str,
         slice_aliases: &'a mut BTreeSet<String>,
         container_aliases: &'a mut ContainerAliases,
-        nested_elems: bool,
+        elem_kind: ConstElemKind,
         classifier: &'a mut PathClassifier<'c>,
         changed: bool,
     }
@@ -881,7 +909,7 @@ fn collect_read_only_aliases(
                 self.changed |= self.slice_aliases.insert(dst.to_owned());
                 return;
             }
-            if !self.nested_elems || self.slice_aliases.contains(dst) {
+            if !self.elem_kind.has_nested_aggregates() || self.slice_aliases.contains(dst) {
                 return;
             }
             let Some(chain) = extract_proj_chain(
@@ -973,7 +1001,7 @@ fn collect_read_only_aliases(
             local,
             slice_aliases: &mut slice_aliases,
             container_aliases: &mut container_aliases,
-            nested_elems,
+            elem_kind,
             classifier,
             changed: false,
         };
@@ -1401,12 +1429,12 @@ pub(super) fn find_read_only_local_init(
         state: None,
     };
     scan.visit_stmts(body);
-    let (init_expr, nested_elems) = scan.state.and_then(LocalBindingState::into_bound)?;
+    let (init_expr, elem_kind) = scan.state.and_then(LocalBindingState::into_bound)?;
     let elems = table_elements(kind, &init_expr)?;
     let mut classifier = PathClassifier::new(elems, allow_bigint, *const_env);
 
     let (slice_aliases, container_aliases) =
-        collect_read_only_aliases(body, local, kind, nested_elems, &mut classifier);
+        collect_read_only_aliases(body, local, kind, elem_kind, &mut classifier);
 
     let mut verify = ReadOnlyUseVerifier {
         kind,
@@ -1440,7 +1468,7 @@ pub(super) fn strip_hoisted_table_stmts(
                     if self.hoisted.contains(n)
                         && (is_scalar_array_lit(rhs, self.min_len, true)
                             || is_nested_const_array_lit(rhs, 8, true, self.const_env)
-                            || is_pure_const_slice_lit(rhs, true, self.const_env).is_some())
+                            || is_pure_const_slice_lit(rhs, true, self.const_env).is_const())
             )
         }
 

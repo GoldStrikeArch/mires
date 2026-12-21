@@ -654,12 +654,12 @@ impl<'a> JsCx<'a> {
                     Root::Value(v) => self
                         .state
                         .soa_ref(*v)
-                        .map(|r| (r.buf.clone(), r.off.clone())),
+                        .map(|r| super::ptr::SlotParts::new(r.buf.clone(), r.off.clone())),
                     Root::Cell(_) => None,
                 })
                 .flatten();
-            let (buf, off) = match cached {
-                Some(pair) => pair,
+            let super::ptr::SlotParts { buf, off } = match cached {
+                Some(slot) => slot,
                 None => {
                     let value = self.read_place(&state.current);
                     self.soa_unpack_slot_expr_for_place(value)
@@ -1231,7 +1231,10 @@ impl<'a> JsCx<'a> {
             crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset: byte_off } => {
                 let total_off = flat_offset_const(base_off, byte_off);
                 if dynamic_witness::enabled() {
-                    let (checked_buf, checked_off) = self.pod_flat_guard_buf_expr(
+                    let super::ptr::SlotParts {
+                        buf: checked_buf,
+                        off: checked_off,
+                    } = self.pod_flat_guard_buf_expr(
                         buf,
                         exact_len,
                         total_off,
@@ -1249,7 +1252,10 @@ impl<'a> JsCx<'a> {
                 ty: sub_ty,
             } => {
                 let total_off = flat_offset_const(base_off, byte_off);
-                let (buf, total_off) = if dynamic_witness::enabled() {
+                let super::ptr::SlotParts {
+                    buf,
+                    off: total_off,
+                } = if dynamic_witness::enabled() {
                     self.pod_flat_guard_buf_expr(
                         buf,
                         exact_len,
@@ -1258,7 +1264,7 @@ impl<'a> JsCx<'a> {
                         "PodFlat place SubBytes length/bounds violated",
                     )
                 } else {
-                    (buf, total_off)
+                    super::ptr::SlotParts::new(buf, total_off)
                 };
                 state.current = JsPlace::FlatSub {
                     buf,
@@ -1346,7 +1352,10 @@ impl<'a> JsCx<'a> {
                     buf, off, width, ..
                 } => {
                     if dynamic_witness::enabled() {
-                        let (checked_buf, checked_off) = self.pod_flat_guard_index_expr(
+                        let super::ptr::SlotParts {
+                            buf: checked_buf,
+                            off: checked_off,
+                        } = self.pod_flat_guard_index_expr(
                             buf,
                             off,
                             index,
@@ -1368,7 +1377,8 @@ impl<'a> JsCx<'a> {
                             signed,
                         }
                     } else if self.soa_slice_layout(state.ty).is_some() {
-                        let (buf, base_off) = self.soa_unpack_slot_expr_for_place(base);
+                        let super::ptr::SlotParts { buf, off: base_off } =
+                            self.soa_unpack_slot_expr_for_place(base);
                         let total_off = if self.is_zero_slice_off(root, step, &base_off) {
                             index
                         } else {
@@ -1504,7 +1514,8 @@ impl<'a> JsCx<'a> {
                             );
                             (buf, base_off, index)
                         } else {
-                            let (buf, base_off) = self.soa_unpack_slot_expr_for_place(base);
+                            let super::ptr::SlotParts { buf, off: base_off } =
+                                self.soa_unpack_slot_expr_for_place(base);
                             (buf, base_off, jsast::num(idx_offset as f64))
                         };
                         let total_off = if self.is_zero_slice_off(root, step, &base_off) {
@@ -2547,9 +2558,11 @@ impl<'a> JsCx<'a> {
             ));
             jsast::id(name)
         };
-        let lo = jsast::member(base_ref.clone(), key_lo.to_owned());
-        let hi = jsast::member(base_ref, key_hi.to_owned());
-        let packed = super::i64_pair::pack_bigint(signed, lo, hi);
+        let pair = super::i64_pair::I64PairExpr::new(
+            super::i64_pair::Int32Expr::split_field(base_ref.clone(), key_lo),
+            super::i64_pair::Int32Expr::split_field(base_ref, key_hi),
+        );
+        let packed = pair.into_bigint(signed).into_expr();
         super::ptr::sequenced_vec(seq, packed)
     }
 
@@ -2568,10 +2581,13 @@ impl<'a> JsCx<'a> {
             }
             _ => None,
         };
-        let (lo, hi) = if let Some(base_lane) = const_lane {
-            (
-                jsast::index(buf_ref.clone(), jsast::num(base_lane)),
-                jsast::index(buf_ref, jsast::num(base_lane + 1.0)),
+        let pair = if let Some(base_lane) = const_lane {
+            super::i64_pair::I64PairExpr::new(
+                super::i64_pair::Int32Expr::int32_array_elem(
+                    buf_ref.clone(),
+                    jsast::num(base_lane),
+                ),
+                super::i64_pair::Int32Expr::int32_array_elem(buf_ref, jsast::num(base_lane + 1.0)),
             )
         } else {
             let name = self.alloc_temp();
@@ -2581,15 +2597,15 @@ impl<'a> JsCx<'a> {
                 lane,
             ));
             let lane_id = jsast::id(name);
-            (
-                jsast::index(buf_ref.clone(), lane_id.clone()),
-                jsast::index(
+            super::i64_pair::I64PairExpr::new(
+                super::i64_pair::Int32Expr::int32_array_elem(buf_ref.clone(), lane_id.clone()),
+                super::i64_pair::Int32Expr::int32_array_elem(
                     buf_ref,
                     jsast::binary(BinOp::BitOr, lane_id, jsast::num(1.0)),
                 ),
             )
         };
-        let packed = super::i64_pair::pack_bigint(signed, lo, hi);
+        let packed = pair.into_bigint(signed).into_expr();
         super::ptr::sequenced_vec(seq, packed)
     }
 
@@ -2760,8 +2776,8 @@ impl<'a> JsCx<'a> {
             } => Ok(self.write_flat_sub_stmts(buf, off, width, value)),
             JsPlace::FlatI64Elem { buf, index, .. } => {
                 let mut stmts = Vec::new();
-                let val_ref = super::i64_pair::materialize(self, &mut stmts, value);
-                let pair = super::i64_pair::unpack_bigint_exprs(val_ref);
+                let pair = super::i64_pair::BigIntExpr::from_bigint(value)
+                    .materialize_and_unpack(self, &mut stmts);
                 let const_idx = match &index {
                     Expr::Num(n)
                         if n.fract() == 0.0 && *n >= 0.0 && *n <= (usize::MAX / 2) as f64 =>
@@ -2787,8 +2803,8 @@ impl<'a> JsCx<'a> {
                 ..
             } => {
                 let mut stmts = Vec::new();
-                let val_ref = super::i64_pair::materialize(self, &mut stmts, value);
-                let pair = super::i64_pair::unpack_bigint_exprs(val_ref);
+                let pair = super::i64_pair::BigIntExpr::from_bigint(value)
+                    .materialize_and_unpack(self, &mut stmts);
                 self.emit_assign_split_i64_field_pair(&mut stmts, base, key_lo, key_hi, pair);
                 Ok(stmts)
             }
@@ -4236,7 +4252,7 @@ impl<'a> JsCx<'a> {
         off: Expr,
         width: u64,
         detail: &str,
-    ) -> (Expr, Expr) {
+    ) -> super::ptr::SlotParts {
         let (mut seq, b_id) =
             if matches!(&buf, Expr::Ident(_)) && !super::ast_util::expr_has_side_effect(&off) {
                 (Vec::new(), buf)
@@ -4281,7 +4297,7 @@ impl<'a> JsCx<'a> {
             cond,
         ));
         seq.push(b_id);
-        (jsast::seq(seq), o_id)
+        super::ptr::SlotParts::new(jsast::seq(seq), o_id)
     }
 
     /// Wraps a dynamic index projection into a `FlatSub` with a `PodFlat` dynamic shadow witness
@@ -4293,7 +4309,7 @@ impl<'a> JsCx<'a> {
         index: Expr,
         width: u64,
         detail: &str,
-    ) -> (Expr, Expr) {
+    ) -> super::ptr::SlotParts {
         let mut seq = Vec::with_capacity(5);
         let b_id = if matches!(&buf, Expr::Ident(_))
             && !super::ast_util::expr_has_side_effect(&off)
@@ -4350,7 +4366,7 @@ impl<'a> JsCx<'a> {
             cond,
         ));
         seq.push(b_id);
-        (jsast::seq(seq), o_id)
+        super::ptr::SlotParts::new(jsast::seq(seq), o_id)
     }
 
     pub(super) fn read_flat_sub(&mut self, buf: Expr, off: Expr, width: u64, ty: TypeId) -> Expr {

@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::OnceLock;
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee, ValueId};
@@ -64,22 +63,32 @@ pub enum StrProvenanceMode {
 
 /// Reads `MIRES_STR_PROVENANCE` (`auto`, `fat`, `off`; defaults to `auto`).
 pub fn env_mode() -> StrProvenanceMode {
-    match std::env::var("MIRES_STR_PROVENANCE").ok().as_deref() {
-        Some("fat" | "FAT" | "1" | "true") => StrProvenanceMode::Fat,
-        Some("off" | "OFF" | "0" | "false") => StrProvenanceMode::Off,
-        _ => StrProvenanceMode::Auto,
+    let Some(raw) = crate::env::read_knob(crate::env::EnvKnob::StrProvenance) else {
+        return StrProvenanceMode::Auto;
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("fat") {
+        return StrProvenanceMode::Fat;
+    }
+    match crate::env::parse_env_bool(trimmed) {
+        Some(true) => StrProvenanceMode::Fat,
+        Some(false) => StrProvenanceMode::Off,
+        None => StrProvenanceMode::Auto,
     }
 }
 
 fn str_prov_debug_level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(
-        || match std::env::var("MIRES_STR_PROV_DEBUG").ok().as_deref() {
-            None | Some("" | "0") => 0,
-            Some("2" | "verbose") => 2,
-            Some(_) => 1,
-        },
-    )
+    let Some(raw) = crate::env::read_knob(crate::env::EnvKnob::StrProvDebug) else {
+        return 0;
+    };
+    let trimmed = raw.trim();
+    if !crate::env::is_truthy_or_selector(trimmed) {
+        0
+    } else if trimmed == "2" || trimmed.eq_ignore_ascii_case("verbose") {
+        2
+    } else {
+        1
+    }
 }
 
 fn str_prov_debug_enabled() -> bool {

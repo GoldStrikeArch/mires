@@ -709,7 +709,7 @@ fn run_pre_prune_range(
         }
         crate::par::map(&work, |&(name, func, interns)| {
             let mut rewritten = func.clone();
-            let mut range_witnesses = Vec::new();
+            let mut range_witnesses = crate::opt::witness::WitnessBatch::new();
             let range_stats = crate::opt::range::run_with_interns_facts_and_effects(
                 &mut rewritten,
                 &interns.types,
@@ -730,10 +730,9 @@ fn run_pre_prune_range(
             // Check `BoundsRemoved` witnesses before cleanup DCE renumbers blocks or values.
             if check_witnesses && !range_witnesses.is_empty() {
                 if let Some(target) = fault {
-                    crate::opt::pipeline::corrupt_witnesses(&mut range_witnesses, target);
+                    range_witnesses.corrupt(target);
                 }
-                if let Err(err) = crate::opt::witness::check_all_with_effects(
-                    &range_witnesses,
+                if let Err(err) = range_witnesses.check_with_effects(
                     &verified,
                     &interns.types,
                     Some(interns),
@@ -775,14 +774,10 @@ fn run_pre_prune_range(
                         witnesses_recorded += cleanup_witnesses.len() as u32;
                         if check_witnesses && !cleanup_witnesses.is_empty() {
                             if let Some(target) = fault {
-                                crate::opt::pipeline::corrupt_witnesses(
-                                    &mut cleanup_witnesses,
-                                    target,
-                                );
+                                crate::opt::witness::corrupt_closed(&mut cleanup_witnesses, target);
                             }
-                            if let Err(err) = crate::opt::witness::check_all(
+                            if let Err(err) = crate::opt::witness::check_closed(
                                 &cleanup_witnesses,
-                                &verified,
                                 &interns.types,
                             ) {
                                 if crate::opt::witness::strict_zero_failures() {
@@ -1041,7 +1036,7 @@ fn run_summary_pure_call_dce(
             let checked = if !check_witnesses {
                 true
             } else {
-                match crate::opt::witness::check_all(&witnesses, &verified, &interns.types) {
+                match crate::opt::witness::check_closed(&witnesses, &interns.types) {
                     Ok(()) => true,
                     Err(err) => {
                         if crate::opt::witness::strict_zero_failures() {
@@ -1126,9 +1121,7 @@ fn run_pre_inline_atomic_switch_collapse(
                 return PassOutcome::VerifyFailed { witnesses_recorded };
             };
             if check_witnesses && !witnesses.is_empty() {
-                if let Err(err) =
-                    crate::opt::witness::check_all(&witnesses, &verified, &interns.types)
-                {
+                if let Err(err) = crate::opt::witness::check_closed(&witnesses, &interns.types) {
                     if crate::opt::witness::strict_zero_failures() {
                         eprintln!("[witness] failure ({}): {err:?}", name.as_str());
                     }
@@ -1430,7 +1423,7 @@ pub(super) fn o_group_with_cache(
     active_cache.summaries = summaries;
     *cache = Some(active_cache);
     // The `MIRES_REPR_DEBUG_FUNC` precedent, for the group's rewrites.
-    if let Ok(filter) = std::env::var("MIRES_O_DEBUG_FUNC") {
+    if let Some(filter) = crate::env::read_knob(crate::env::EnvKnob::ODebugFunc) {
         for (name, func) in funcs.iter() {
             if name.as_str().contains(&filter) {
                 if let Ok(func) = func {

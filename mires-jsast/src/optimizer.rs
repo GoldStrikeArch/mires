@@ -566,49 +566,19 @@ fn literal_value(expr: &Expr) -> Option<Literal<'_>> {
     }
 }
 
-#[inline]
-fn hash_str(s: &str) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (h ^ (h >> 32) ^ (h >> 16)) as usize
-}
-
 /// Zero-clone O(1) borrowed candidate-use tracker for `remove_unused_decls_in_place`.
 struct UnusedCandTracker<'a> {
-    names: Vec<&'a str>,
-    slots: Vec<u32>,
-    mask: usize,
+    index: crate::str_table::SortedStrIndex<'a>,
     used: Vec<bool>,
     remaining: usize,
 }
 
 impl<'a> UnusedCandTracker<'a> {
-    fn from_unsorted(mut names: Vec<&'a str>) -> Self {
-        names.sort_unstable();
-        names.dedup();
-        let n = names.len();
-        let (slots, mask) = if n <= 8 {
-            (Vec::new(), 0)
-        } else {
-            let cap = (n * 2).next_power_of_two();
-            let mask = cap - 1;
-            let mut slots = vec![0u32; cap];
-            for (idx, &name) in names.iter().enumerate() {
-                let mut pos = hash_str(name) & mask;
-                while slots[pos] != 0 {
-                    pos = (pos + 1) & mask;
-                }
-                slots[pos] = (idx as u32) + 1;
-            }
-            (slots, mask)
-        };
+    fn from_unsorted(names: Vec<&'a str>) -> Self {
+        let index = crate::str_table::SortedStrIndex::from_unsorted(names);
+        let n = index.len();
         Self {
-            names,
-            slots,
-            mask,
+            index,
             used: vec![false; n],
             remaining: n,
         }
@@ -616,25 +586,10 @@ impl<'a> UnusedCandTracker<'a> {
 
     #[inline]
     fn mark_used(&mut self, s: &str) -> bool {
-        let id = if self.slots.is_empty() {
-            let Some(i) = self.names.iter().position(|&n| n == s) else {
-                return false;
-            };
-            i
-        } else {
-            let mut pos = hash_str(s) & self.mask;
-            loop {
-                let entry = self.slots[pos];
-                if entry == 0 {
-                    return false;
-                }
-                let i = (entry - 1) as usize;
-                if self.names[i] == s {
-                    break i;
-                }
-                pos = (pos + 1) & self.mask;
-            }
+        let Some(id) = self.index.get(s) else {
+            return false;
         };
+        let id = id as usize;
         if !self.used[id] {
             self.used[id] = true;
             self.remaining -= 1;
@@ -721,7 +676,8 @@ fn remove_unused_decls_in_place(stmts: &mut Vec<Stmt>, ctx: &mut SimplifyCtx) {
             return;
         }
         scan.tracker
-            .names
+            .index
+            .names()
             .iter()
             .enumerate()
             .filter(|&(i, _)| !scan.tracker.used[i])

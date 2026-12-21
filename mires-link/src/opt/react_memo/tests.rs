@@ -16611,7 +16611,6 @@ fn scopes_does_not_absorb_stable_hook_setter_projection_off_reactive_pair() {
     out_fn
         .verify(&out_interns.types)
         .expect("rewritten function verifies");
-    assert!(crate::opt::witness::check_all(&[], out_fn, &out_interns.types).is_ok());
 
     // Scope 1 (`cb = BoxNew(clos)`): 0 deps + 1 output = 1 slot (MUST NOT depend on `use_state_pair`!).
     // Scope 2 (`el = jsx(...)`): 1 dep (`state`) + 1 output = 2 slots.
@@ -16868,7 +16867,6 @@ fn scopes_absorbs_multi_use_builder_aggregate_via_deferred_fixpoint() {
     out_fn
         .verify(&out_interns.types)
         .expect("rewritten builder component verifies");
-    assert!(crate::opt::witness::check_all(&[], out_fn, &out_interns.types).is_ok());
 
     // `Aggregate(PropsBuilder)` must have moved OUT of entry block `b0` into `miss_bb`!
     let agg_in_entry = out_fn.blocks[RBlockId(0)]
@@ -17581,7 +17579,6 @@ fn unbox_scalar_rewrites_boxnew_boxval_boxref_and_fails_closed_on_boxmut() {
     let make_fn = funcs[&JsName::from("make_i32")].as_ref().unwrap();
     let make_ins = table[&JsName::from("make_i32")].jir.interns().unwrap();
     make_fn.verify(&make_ins.types).expect("make_i32 verifies");
-    assert!(crate::opt::witness::check_all(&[], make_fn, &make_ins.types).is_ok());
     assert!(make_fn
         .blocks
         .iter()
@@ -17598,7 +17595,6 @@ fn unbox_scalar_rewrites_boxnew_boxval_boxref_and_fails_closed_on_boxmut() {
     let use_fn = funcs[&JsName::from("use_i32")].as_ref().unwrap();
     let use_ins = table[&JsName::from("use_i32")].jir.interns().unwrap();
     use_fn.verify(&use_ins.types).expect("use_i32 verifies");
-    assert!(crate::opt::witness::check_all(&[], use_fn, &use_ins.types).is_ok());
     let mut direct_callees = BTreeSet::new();
     let mut saw_raw_from = 0usize;
     for blk in &use_fn.blocks {

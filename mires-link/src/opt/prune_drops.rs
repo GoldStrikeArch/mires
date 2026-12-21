@@ -20,6 +20,8 @@ use mires_object::jir::semantic::{
 use mires_object::jir::types::{TypeKind, TypeTable};
 
 use crate::analysis::heap::HeapPlan;
+use crate::analysis::intrinsic::{BitOpKind, IntrinsicId, UncheckedArithOp, WrappingArithOp};
+use crate::analysis::vocab::{FnView, Types};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{Func, PassResult, VerifiedFunc};
@@ -526,8 +528,9 @@ impl<'a> DropPruner<'a> {
         direct_noop: &BTreeSet<JsName>,
         cand_dg: &BTreeSet<JsName>,
     ) -> Option<Vec<JsName>> {
-        let item = &self.table[name];
-        let interns = item.jir.interns()?;
+        let interns = self.table[name].jir.interns()?;
+        let view = FnView::new(name, func, Types::from_interns(interns));
+        let item = &self.table[view.name];
         let drop_info = match item.jir.semantic() {
             Some(BodySemantic::DropGlue { ty, loop_bound }) => Some((ty, loop_bound)),
             Some(BodySemantic::StdContainerDrop) if self.is_stdlib_container_drop_impl(item) => {
@@ -539,14 +542,14 @@ impl<'a> DropPruner<'a> {
         // Only allow CFG loops inside DropGlues / Drop::drop impls of known bounded standard
         // containers (`Vec<T, Global>`, `[T]`, `[T; N]`, `vec::into_iter::{IntoIter, DropGuard}`,
         // `RawVec`).
-        if Cfg::of(func).has_cycle() {
+        if Cfg::of(view.func).has_cycle() {
             let known_bounded = match drop_info {
                 Some((drop_ty, loop_bound)) => {
                     loop_bound == DropGlueLoop::BoundedStd
-                        || crate::analysis::heap::is_direct_global_vec_ty(&interns.types, drop_ty)
-                        || (interns.types.peeled(drop_ty) == drop_ty
+                        || crate::analysis::heap::is_direct_global_vec_ty(view.types.table, drop_ty)
+                        || (view.types.table.peeled(drop_ty) == drop_ty
                             && matches!(
-                                interns.types.get(drop_ty).map(|d| &d.kind),
+                                view.types.table.get(drop_ty).map(|d| &d.kind),
                                 Some(TypeKind::Slice(_) | TypeKind::Array { .. })
                             ))
                 }
@@ -558,28 +561,30 @@ impl<'a> DropPruner<'a> {
         }
 
         let mut deps: Vec<JsName> = Vec::new();
-        for b in &func.blocks {
+        for b in &view.func.blocks {
             for op in b.all_ops() {
-                let ok = self.is_pure_drop_op(func, &op.kind, interns, |target| match target {
-                    DirectTarget::Drop(s) => {
-                        if direct_noop.contains(s) {
-                            true
-                        } else if let Some(dep) = cand_dg.get(s) {
-                            deps.push(dep.clone());
-                            true
-                        } else {
-                            false
+                let ok = self.is_pure_drop_op(view.func, &op.kind, view.types.interns, |target| {
+                    match target {
+                        DirectTarget::Drop(s) => {
+                            if direct_noop.contains(s) {
+                                true
+                            } else if let Some(dep) = cand_dg.get(s) {
+                                deps.push(dep.clone());
+                                true
+                            } else {
+                                false
+                            }
                         }
-                    }
-                    DirectTarget::Call(s) => {
-                        if direct_noop.contains(s) {
-                            true
-                        } else if let Some(dep) = cand_dg.get(s) {
-                            deps.push(dep.clone());
-                            true
-                        } else {
-                            let mut visiting = BTreeSet::new();
-                            self.is_pure_acyclic_helper(s, funcs, 6, &mut visiting)
+                        DirectTarget::Call(s) => {
+                            if direct_noop.contains(s) {
+                                true
+                            } else if let Some(dep) = cand_dg.get(s) {
+                                deps.push(dep.clone());
+                                true
+                            } else {
+                                let mut visiting = BTreeSet::new();
+                                self.is_pure_acyclic_helper(s, funcs, 6, &mut visiting)
+                            }
                         }
                     }
                 });
@@ -691,7 +696,9 @@ impl<'a> DropPruner<'a> {
             | OpKind::Unary { .. }
             | OpKind::VtableEq { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
-            OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
+            OpKind::Intrinsic { name, .. } => {
+                IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
+            }
             OpKind::Drop { root, path, glue } => match glue {
                 DropGlue::None => true,
                 DropGlue::Direct(target) => interns
@@ -819,14 +826,7 @@ impl<'a> DropPruner<'a> {
             {
                 let witnesses_ok = !crate::opt::witness::enabled()
                     || witnesses.is_empty()
-                    || crate::opt::witness::check_all_with_interns(
-                        &witnesses,
-                        &verified,
-                        &interns.types,
-                        Some(interns),
-                        None,
-                    )
-                    .is_ok();
+                    || crate::opt::witness::check_closed(&witnesses, &interns.types).is_ok();
                 if witnesses_ok {
                     *func = verified;
                     modified.insert(name.clone());
@@ -1028,7 +1028,9 @@ impl<'a> DropPruner<'a> {
             | OpKind::Unary { .. }
             | OpKind::VtableEq { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
-            OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
+            OpKind::Intrinsic { name, .. } => {
+                IntrinsicId::try_from_interns(interns, *name).is_some_and(is_pure_intrinsic)
+            }
             OpKind::Drop { root, path, glue } => match glue {
                 DropGlue::None => true,
                 DropGlue::Direct(target) => interns
@@ -1351,25 +1353,29 @@ fn extract_unit_step(
             }
             _ => None,
         },
-        OpKind::Intrinsic { name, args, .. } if args.len() == 2 => match interns.str(*name)? {
-            "wrapping_add" | "unchecked_add" => {
-                if def_use.peel_copy_move(func, args[0]) == iv {
-                    const_unit_step(func, def_use, args[1], bits)
-                } else if def_use.peel_copy_move(func, args[1]) == iv {
-                    const_unit_step(func, def_use, args[0], bits)
-                } else {
-                    None
+        OpKind::Intrinsic { name, args, .. } if args.len() == 2 => {
+            match IntrinsicId::try_from_interns(interns, *name)? {
+                IntrinsicId::WrappingArith(WrappingArithOp::Add)
+                | IntrinsicId::UncheckedArith(UncheckedArithOp::Add) => {
+                    if def_use.peel_copy_move(func, args[0]) == iv {
+                        const_unit_step(func, def_use, args[1], bits)
+                    } else if def_use.peel_copy_move(func, args[1]) == iv {
+                        const_unit_step(func, def_use, args[0], bits)
+                    } else {
+                        None
+                    }
                 }
-            }
-            "wrapping_sub" | "unchecked_sub" => {
-                if def_use.peel_copy_move(func, args[0]) == iv {
-                    const_unit_step(func, def_use, args[1], bits).map(|s| -s)
-                } else {
-                    None
+                IntrinsicId::WrappingArith(WrappingArithOp::Sub)
+                | IntrinsicId::UncheckedArith(UncheckedArithOp::Sub) => {
+                    if def_use.peel_copy_move(func, args[0]) == iv {
+                        const_unit_step(func, def_use, args[1], bits).map(|s| -s)
+                    } else {
+                        None
+                    }
                 }
+                _ => None,
             }
-            _ => None,
-        },
+        }
         _ => None,
     }
 }
@@ -1508,24 +1514,21 @@ fn is_pure_runtime_member(m: &str) -> bool {
     )
 }
 
-fn is_pure_intrinsic(m: &str) -> bool {
+fn is_pure_intrinsic(id: IntrinsicId) -> bool {
     matches!(
-        m,
-        "wrapping_add"
-            | "wrapping_sub"
-            | "wrapping_mul"
-            | "integer_min"
-            | "integer_max"
-            | "unchecked_add"
-            | "unchecked_sub"
-            | "unchecked_mul"
-            | "arith_offset"
-            | "offset"
-            | "ptr_offset_from"
-            | "ptr_offset_from_unsigned"
-            | "size_of_val"
-            | "align_of_val"
-            | "min_align_of_val"
+        id,
+        IntrinsicId::WrappingArith(_)
+            | IntrinsicId::BitOp(BitOpKind::MinMax)
+            | IntrinsicId::UncheckedArith(
+                UncheckedArithOp::Add | UncheckedArithOp::Sub | UncheckedArithOp::Mul
+            )
+            | IntrinsicId::ArithOffset
+            | IntrinsicId::Offset
+            | IntrinsicId::PtrOffsetFrom
+            | IntrinsicId::PtrOffsetFromUnsigned
+            | IntrinsicId::SizeOfVal
+            | IntrinsicId::AlignOfVal
+            | IntrinsicId::MinAlignOfVal
     )
 }
 

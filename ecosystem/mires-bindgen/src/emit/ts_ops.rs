@@ -34,24 +34,31 @@ pub(super) fn is_string_branded_intersection(ty: &TsType) -> bool {
     has_string && rest_are_empty_objs
 }
 
+/// Extracted pure string-literal union with `>= 2` distinct string literals.
+#[derive(Clone, Debug)]
+pub(super) struct StringLiteralUnion {
+    pub(super) literals: Vec<String>,
+    pub(super) nullable: bool,
+}
+
 /// Extracts a pure string-literal union with `>= 2` distinct string literals (optionally nullable).
 ///
 /// Mixed unions like `'auto' | string` or `'auto' | (string & {})` or template literal unions
 /// return `None` so they stay `&str` / `JsString`.
-pub(super) fn extract_string_literal_union(ty: &TsType) -> Option<(Vec<String>, bool)> {
+pub(super) fn extract_string_literal_union(ty: &TsType) -> Option<StringLiteralUnion> {
     let TsType::Union(members) = unwrap_parens(ty) else {
         return None;
     };
     let mut flat = Vec::new();
     flatten_union(members, &mut flat);
 
-    let mut has_nullish = false;
+    let mut nullable = false;
     let mut seen = BTreeSet::new();
     let mut literals = Vec::new();
     for m in flat {
         match m {
             TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
-                has_nullish = true;
+                nullable = true;
             }
             TsType::Literal(TsLiteral::String(s)) => {
                 if seen.insert(s.clone()) {
@@ -62,7 +69,7 @@ pub(super) fn extract_string_literal_union(ty: &TsType) -> Option<(Vec<String>, 
         }
     }
     if literals.len() >= 2 {
-        Some((literals, has_nullish))
+        Some(StringLiteralUnion { literals, nullable })
     } else {
         None
     }
@@ -547,11 +554,21 @@ pub(super) fn has_construct_signature(members: &[TsInterfaceMember]) -> bool {
         .any(|m| matches!(m, TsInterfaceMember::ConstructSignature { .. }))
 }
 
+/// Whether constructor-interface properties/methods should also be merged as `static` class members.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CtorStaticHandling {
+    /// Separate constructor interface (`FooConstructor`): non-`prototype` members become `static`.
+    IncludeStaticMembers,
+    /// Constructor signature lives on the instance interface itself: only constructors are copied.
+    InstanceOnly,
+}
+
 pub(super) fn merge_ctor_interface_into_class(
     target: &mut TsClass,
     ctor_members: &[TsInterfaceMember],
-    same_as_instance: bool,
+    static_handling: CtorStaticHandling,
 ) {
+    let include_static = static_handling == CtorStaticHandling::IncludeStaticMembers;
     for member in ctor_members {
         match member {
             TsInterfaceMember::ConstructSignature { params, .. } => {
@@ -566,7 +583,7 @@ pub(super) fn merge_ctor_interface_into_class(
                 ty,
                 optional,
                 readonly,
-            } if !same_as_instance && name != "prototype" => {
+            } if include_static && name != "prototype" => {
                 target.members.push(TsClassMember::Property {
                     doc: doc.clone(),
                     name: name.clone(),
@@ -583,7 +600,7 @@ pub(super) fn merge_ctor_interface_into_class(
                 params,
                 return_type,
                 ..
-            } if !same_as_instance => {
+            } if include_static => {
                 target.members.push(TsClassMember::Method {
                     doc: doc.clone(),
                     name: name.clone(),

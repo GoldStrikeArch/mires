@@ -1389,11 +1389,11 @@ mod tests {
             &interns,
             &mut witnesses,
         ));
-        let verified = func
+        let _verified = func
             .clone()
             .into_verified::<PreAbi>(&interns.types)
             .expect("collapsed 5x3 cxchg verifies");
-        crate::opt::witness::check_all(&witnesses, &verified, &interns.types)
+        crate::opt::witness::check_closed(&witnesses, &interns.types)
             .expect("all DCE witnesses pass verification");
 
         // All 15 atomic arms must collapse to ONE single `atomic_cxchgweak_relaxed_relaxed` op!
@@ -1518,12 +1518,11 @@ mod tests {
             &interns,
             &mut w_xadd,
         ));
-        let v_xadd = f_xadd
+        let _v_xadd = f_xadd
             .clone()
             .into_verified::<PreAbi>(&interns.types)
             .expect("collapsed xadd verifies");
-        crate::opt::witness::check_all(&w_xadd, &v_xadd, &interns.types)
-            .expect("xadd witnesses pass");
+        crate::opt::witness::check_closed(&w_xadd, &interns.types).expect("xadd witnesses pass");
         assert!(
             !f_xadd
                 .blocks
@@ -1601,11 +1600,11 @@ mod tests {
             &interns,
             &mut w_load,
         ));
-        let v_load = f_load
+        let _v_load = f_load
             .clone()
             .into_verified::<PreAbi>(&interns.types)
             .expect("collapsed atomic_load verifies");
-        crate::opt::witness::check_all(&w_load, &v_load, &interns.types)
+        crate::opt::witness::check_closed(&w_load, &interns.types)
             .expect("atomic_load witnesses pass");
         let load_intrinsics: Vec<&str> = f_load
             .blocks

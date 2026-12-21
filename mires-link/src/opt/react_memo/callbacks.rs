@@ -18,8 +18,7 @@ use crate::jir::semantic::{CallSemantic, CastKind, ConstTree, DropGlue, TypeId};
 use crate::jir::types::{AdtKind, PointerForm, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::common::*;
 use super::MAX_INTERPROC_CALLBACK_STATES;
@@ -4920,71 +4919,28 @@ pub(super) fn stabilize_event_only_callbacks_with_counts(
             continue;
         };
 
-        let outcome = try_rewrite_func(
-            func,
-            &next_interns.types,
-            |candidate| {
-                let mut by_block: BTreeMap<RBlockId, BTreeMap<usize, &CallbackStabilizeEdit>> =
-                    BTreeMap::new();
-                for edit in &edits {
-                    by_block
-                        .entry(edit.box_block)
-                        .or_default()
-                        .insert(edit.box_oi, edit);
-                }
-                for (bi, block_edits) in by_block {
-                    let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
-                    let inv_oi = old_ops.len();
-                    let mut new_ops = Vec::with_capacity(old_ops.len() + block_edits.len() * 2);
-                    for (oi, mut op) in old_ops.into_iter().enumerate() {
-                        if let Some(&edit) = block_edits.get(&oi) {
-                            let origin = op.origin;
-                            let idx_val =
-                                candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
-                            let prev_val =
-                                candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
-                            new_ops.push(Op {
-                                result: Some(idx_val),
-                                origin,
-                                kind: OpKind::Const(ConstTree::Scalar {
-                                    bits: edit.slot as u128,
-                                    bytes: 4,
-                                }),
-                            });
-                            new_ops.push(host_marker_op(
-                                Some(prev_val),
-                                origin,
-                                ids.s_slotget,
-                                ids.s_memo_synth,
-                                vec![edit.cache_arr, idx_val],
-                                8,
-                            ));
-                            if let Some(payload) = edit.replace_wrapper_payload {
-                                op = host_marker_op(
-                                    op.result,
-                                    origin,
-                                    ids.s_boxnew,
-                                    ids.s_memo_synth,
-                                    vec![payload, prev_val],
-                                    9,
-                                );
-                            } else if let OpKind::Call { args, .. } = &mut op.kind {
-                                args.push(prev_val);
-                            }
-                        }
-                        new_ops.push(op);
-                    }
-                    if let Some(&edit) = block_edits.get(&inv_oi) {
-                        let inv_origin = candidate.blocks[bi]
-                            .invoke_op()
-                            .map_or(OriginId(0), |inv| inv.origin);
-                        let idx_val =
-                            candidate.push_value(ids.u32_ty, Carrier::Baseline, inv_origin);
+        let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+            let mut by_block: BTreeMap<RBlockId, BTreeMap<usize, &CallbackStabilizeEdit>> =
+                BTreeMap::new();
+            for edit in &edits {
+                by_block
+                    .entry(edit.box_block)
+                    .or_default()
+                    .insert(edit.box_oi, edit);
+            }
+            for (bi, block_edits) in by_block {
+                let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
+                let inv_oi = old_ops.len();
+                let mut new_ops = Vec::with_capacity(old_ops.len() + block_edits.len() * 2);
+                for (oi, mut op) in old_ops.into_iter().enumerate() {
+                    if let Some(&edit) = block_edits.get(&oi) {
+                        let origin = op.origin;
+                        let idx_val = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
                         let prev_val =
-                            candidate.push_value(ids.js_val_ty, Carrier::Baseline, inv_origin);
+                            candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
                         new_ops.push(Op {
                             result: Some(idx_val),
-                            origin: inv_origin,
+                            origin,
                             kind: OpKind::Const(ConstTree::Scalar {
                                 bits: edit.slot as u128,
                                 bytes: 4,
@@ -4992,38 +4948,78 @@ pub(super) fn stabilize_event_only_callbacks_with_counts(
                         });
                         new_ops.push(host_marker_op(
                             Some(prev_val),
-                            inv_origin,
+                            origin,
                             ids.s_slotget,
                             ids.s_memo_synth,
                             vec![edit.cache_arr, idx_val],
                             8,
                         ));
-                        if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
-                            let mut inner_op = inv.clone().into_op();
-                            if let Some(payload) = edit.replace_wrapper_payload {
-                                inner_op = host_marker_op(
-                                    inner_op.result,
-                                    inv_origin,
-                                    ids.s_boxnew,
-                                    ids.s_memo_synth,
-                                    vec![payload, prev_val],
-                                    9,
-                                );
-                            } else if let OpKind::Call { args, .. } = &mut inner_op.kind {
-                                args.push(prev_val);
-                            }
-                            if let Ok(next_inv) = crate::jir::repr::InvokeOp::try_from_op(inner_op)
-                            {
-                                **inv = next_inv;
-                            }
+                        if let Some(payload) = edit.replace_wrapper_payload {
+                            op = host_marker_op(
+                                op.result,
+                                origin,
+                                ids.s_boxnew,
+                                ids.s_memo_synth,
+                                vec![payload, prev_val],
+                                9,
+                            );
+                        } else if let OpKind::Call { args, .. } = &mut op.kind {
+                            args.push(prev_val);
                         }
                     }
-                    candidate.blocks[bi].plain_ops = new_ops;
+                    new_ops.push(op);
                 }
-                Some(())
-            },
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+                if let Some(&edit) = block_edits.get(&inv_oi) {
+                    let inv_origin = candidate.blocks[bi]
+                        .invoke_op()
+                        .map_or(OriginId(0), |inv| inv.origin);
+                    let idx_val = candidate.push_value(ids.u32_ty, Carrier::Baseline, inv_origin);
+                    let prev_val =
+                        candidate.push_value(ids.js_val_ty, Carrier::Baseline, inv_origin);
+                    new_ops.push(Op {
+                        result: Some(idx_val),
+                        origin: inv_origin,
+                        kind: OpKind::Const(ConstTree::Scalar {
+                            bits: edit.slot as u128,
+                            bytes: 4,
+                        }),
+                    });
+                    new_ops.push(host_marker_op(
+                        Some(prev_val),
+                        inv_origin,
+                        ids.s_slotget,
+                        ids.s_memo_synth,
+                        vec![edit.cache_arr, idx_val],
+                        8,
+                    ));
+                    if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
+                        let mut inner_op = inv.clone().into_op();
+                        if let Some(payload) = edit.replace_wrapper_payload {
+                            inner_op = host_marker_op(
+                                inner_op.result,
+                                inv_origin,
+                                ids.s_boxnew,
+                                ids.s_memo_synth,
+                                vec![payload, prev_val],
+                                9,
+                            );
+                        } else if let OpKind::Call { args, .. } = &mut inner_op.kind {
+                            args.push(prev_val);
+                        }
+                        if let Ok(next_inv) = crate::jir::repr::InvokeOp::try_from_op(inner_op) {
+                            **inv = next_inv;
+                        }
+                    }
+                }
+                candidate.blocks[bi].plain_ops = new_ops;
+            }
+            Some((
+                (),
+                Evidence::StructuralOnly(
+                    "React callback memoization rewrite; structural SSA transformation",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(&fname) {
                 item.jir.use_interns(next_interns);

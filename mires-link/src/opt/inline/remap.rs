@@ -22,6 +22,7 @@ use crate::jir::types::{
     FieldKey, JsFacts, SigAbi, SigDescriptor, SpecializedEnumRepr, TypeDescriptor, TypeId,
     TypeKind, TypeTable, VariantDescriptor,
 };
+use crate::ptr_key::InternsKey;
 use mires_object::object::Header;
 
 use super::super::observed_carriers;
@@ -29,24 +30,6 @@ use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
 use super::InlineDecline;
 
 type Res<T> = Result<T, InlineDecline>;
-
-/// Opaque identity of one object's `Interns` universe (pointer-backed).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct UniverseKey(usize);
-
-impl UniverseKey {
-    pub(crate) fn of_meta(meta: &Metadata<'_>) -> Self {
-        Self(std::ptr::from_ref(meta.universe) as usize)
-    }
-
-    pub(super) fn of_interns(interns: &Interns) -> Self {
-        Self(std::ptr::from_ref(interns) as usize)
-    }
-
-    pub(crate) const fn as_raw(self) -> usize {
-        self.0
-    }
-}
 
 /// Snapshot of a `TypeTable`'s descriptor count used to invalidate reachability/remap caches
 /// whenever cross-universe interning appends new descriptors.
@@ -224,8 +207,8 @@ impl<'m> WorkMeta<'m> {
     }
 
     #[inline]
-    pub(super) fn universe_key(&self) -> UniverseKey {
-        UniverseKey::of_interns(self.universe)
+    pub(super) fn universe_key(&self) -> InternsKey<'m> {
+        InternsKey::of(self.universe)
     }
 }
 
@@ -264,8 +247,8 @@ impl<'a> MetaRef<'a> {
     }
 
     #[inline]
-    pub(super) fn universe_key(self) -> UniverseKey {
-        UniverseKey::of_interns(self.universe)
+    pub(super) fn universe_key(self) -> InternsKey<'a> {
+        InternsKey::of(self.universe)
     }
 
     /// Resolves this item's wave-start base [`Interns`] through `universe_overrides` in
@@ -273,7 +256,7 @@ impl<'a> MetaRef<'a> {
     #[inline]
     pub(super) fn resolve_interns<'b>(
         self,
-        universe_overrides: &BTreeMap<UniverseKey, &'b Interns>,
+        universe_overrides: &BTreeMap<InternsKey<'b>, &'b Interns>,
     ) -> &'b Interns
     where
         'a: 'b,
@@ -706,7 +689,7 @@ impl DenseScratch {
 
 /// Immutable per-universe type reachability / validity graph shared across workers via `Arc`.
 ///
-/// Keyed by immutable `(UniverseKey, TypeTableLen)` so cross-universe growth automatically
+/// Keyed by immutable `(InternsKey, TypeTableLen)` so cross-universe growth automatically
 /// invalidates stale entries without risking glibc tcache ABA on transient copies.
 pub(super) enum SameUnivGraph {
     UnderBudget {
@@ -875,17 +858,17 @@ struct CachedSameUnivGraph {
 }
 
 /// Thread-safe cache of read-only [`SameUnivGraph`]s shared across all workers of one DAG or
-/// multi-wave execution, keyed by immutable original [`UniverseKey`] plus `(TypeTableLen, sigs_len)`
+/// multi-wave execution, keyed by immutable original [`InternsKey`] plus `(TypeTableLen, sigs_len)`
 /// so untouched universes stay cached across waves while grown universes rebuild with zero ABA risk.
 #[derive(Default)]
-pub(super) struct SameUnivGraphCache {
-    graphs: Mutex<BTreeMap<UniverseKey, CachedSameUnivGraph>>,
+pub(super) struct SameUnivGraphCache<'m> {
+    graphs: Mutex<BTreeMap<InternsKey<'m>, CachedSameUnivGraph>>,
 }
 
-impl SameUnivGraphCache {
+impl<'m> SameUnivGraphCache<'m> {
     pub(super) fn get_or_build(
         &self,
-        uk: Option<UniverseKey>,
+        uk: Option<InternsKey<'m>>,
         interns: &Interns,
     ) -> Arc<SameUnivGraph> {
         let cur_types = TypeTableLen::of(interns);
@@ -931,7 +914,12 @@ impl SameUnivGraphCache {
     /// Evicts any cached graph for `uk` whose recorded `(types_len, sigs_len)` no longer matches
     /// the committed universe snapshot, immediately freeing stale graph memory at wave boundaries
     /// while keeping string-only updates cached.
-    pub(super) fn evict_if_stale(&self, uk: UniverseKey, cur_types: TypeTableLen, cur_sigs: usize) {
+    pub(super) fn evict_if_stale(
+        &self,
+        uk: InternsKey<'m>,
+        cur_types: TypeTableLen,
+        cur_sigs: usize,
+    ) {
         let mut guard = self.graphs.lock().expect("same-univ graph cache poisoned");
         let stale = guard
             .get(&uk)
@@ -947,26 +935,26 @@ impl SameUnivGraphCache {
 /// Checks out a scratch copy of `caller_base` from [`UniverseScratchPool`] lazily only on the
 /// first actual miss (missing string/bytes/fact/sig/type/schema), uses O(delta) same-base fast
 /// paths when a caller reads a modified same-universe callee via [`InternsView::Delta`], and keys
-/// caches only on immutable original [`UniverseKey`]s.
-pub(super) struct ScratchBackend<'a, 'w, 'p> {
-    pub(super) scratch_pool: &'a UniverseScratchPool,
-    pub(super) graph_cache: &'a SameUnivGraphCache,
+/// caches only on immutable original [`InternsKey`]s.
+pub(super) struct ScratchBackend<'a, 'w, 'p, 'm> {
+    pub(super) scratch_pool: &'a UniverseScratchPool<'m>,
+    pub(super) graph_cache: &'a SameUnivGraphCache<'m>,
     pub(super) dense_scratch: &'p mut DenseScratch,
-    pub(super) caller_base_key: Option<UniverseKey>,
+    pub(super) caller_base_key: Option<InternsKey<'m>>,
     pub(super) caller_base: &'w Interns,
-    pub(super) universe_overrides: &'a BTreeMap<UniverseKey, &'w Interns>,
-    pub(super) checked_out: &'p mut Option<CheckedOutUniverse<'a>>,
-    pub(super) cross_verified: &'p mut BTreeMap<(UniverseKey, TypeTableLen), HashSet<TypeId>>,
+    pub(super) universe_overrides: &'a BTreeMap<InternsKey<'m>, &'w Interns>,
+    pub(super) checked_out: &'p mut Option<CheckedOutUniverse<'a, 'm>>,
+    pub(super) cross_verified: &'p mut BTreeMap<(InternsKey<'m>, TypeTableLen), HashSet<TypeId>>,
     /// Optional worker-persistent verified-type cache for the current immutable `caller_base`:
     /// populated only when verified types and their complete transitive closures reside in
     /// `caller_base` with zero added types, specialized enum reprs, or export schemas.
     pub(super) base_cross_verified:
-        Option<&'p mut BTreeMap<(UniverseKey, TypeTableLen), HashSet<TypeId>>>,
+        Option<&'p mut BTreeMap<(InternsKey<'m>, TypeTableLen), HashSet<TypeId>>>,
     pub(super) caller_base_graph: Option<Arc<SameUnivGraph>>,
-    pub(super) last_source_graph: Option<(UniverseKey, TypeTableLen, Arc<SameUnivGraph>)>,
+    pub(super) last_source_graph: Option<(InternsKey<'m>, TypeTableLen, Arc<SameUnivGraph>)>,
 }
 
-impl ScratchBackend<'_, '_, '_> {
+impl<'m> ScratchBackend<'_, '_, '_, 'm> {
     pub(super) fn caller_interns(&self) -> &Interns {
         if let Some(co) = self.checked_out.as_ref() {
             co.interns()
@@ -977,8 +965,9 @@ impl ScratchBackend<'_, '_, '_> {
 
     pub(super) fn import_in_place(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         provider_delta: Option<&InternsDelta>,
         body: &Func,
         call: OriginId,
@@ -987,6 +976,7 @@ impl ScratchBackend<'_, '_, '_> {
         let res = self.import_with_origin_mode(
             caller,
             provider,
+            provider_uk,
             provider_delta,
             body,
             OriginImportMode::Direct {
@@ -1000,8 +990,9 @@ impl ScratchBackend<'_, '_, '_> {
 
     pub(super) fn import_template(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         provider_delta: Option<&InternsDelta>,
         body: &Func,
     ) -> Res<PreparedCalleeTemplate> {
@@ -1010,6 +1001,7 @@ impl ScratchBackend<'_, '_, '_> {
         let (body, cross_universe) = self.import_with_origin_mode(
             caller,
             provider,
+            provider_uk,
             provider_delta,
             body,
             OriginImportMode::Template {
@@ -1027,8 +1019,9 @@ impl ScratchBackend<'_, '_, '_> {
 
     fn import_with_origin_mode(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         provider_delta: Option<&InternsDelta>,
         body: &Func,
         origin_mode: OriginImportMode<'_, '_>,
@@ -1156,14 +1149,10 @@ impl ScratchBackend<'_, '_, '_> {
             None => InternsView::Full(source_base),
         };
         let source_synth = source.enum_synth_owned();
-        let cache_key = effective_delta.is_none().then(|| {
-            let source_uk = if provider.interns_is_borrowed {
-                provider.universe_key()
-            } else {
-                UniverseKey::of_interns(source_base)
-            };
-            (source_uk, TypeTableLen::of(source_base))
-        });
+        let cache_key = (effective_delta.is_none() && provider.interns_is_borrowed)
+            .then_some(provider_uk)
+            .flatten()
+            .map(|source_uk| (source_uk, TypeTableLen::of(source_base)));
         let already_verified = cache_key.and_then(|k| self.cross_verified.get(&k));
         let base_already_verified = cache_key.and_then(|k| {
             self.base_cross_verified
@@ -1312,7 +1301,7 @@ impl EnumSynthOwned {
 }
 
 fn commit_remap_outputs(
-    co: &mut CheckedOutUniverse<'_>,
+    co: &mut CheckedOutUniverse<'_, '_>,
     source_synth: &EnumSynthOwned,
     new_types: Vec<TypeDescriptor>,
     new_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
@@ -1338,14 +1327,14 @@ fn commit_remap_outputs(
 ///
 /// Same-universe imports skip cloning and remapping `Interns` completely; cross-universe imports
 /// clone and index each caller universe at most once per inliner run instead of once per site.
-pub(crate) struct InternsPool {
-    universes: BTreeMap<UniverseKey, Interns>,
-    same_univ_cache: BTreeMap<UniverseKey, CachedSameUnivGraph>,
+pub(crate) struct InternsPool<'m> {
+    universes: BTreeMap<InternsKey<'m>, Interns>,
+    same_univ_cache: BTreeMap<InternsKey<'m>, CachedSameUnivGraph>,
     dense_scratch: DenseScratch,
-    cross_univ_verified: BTreeMap<(UniverseKey, UniverseKey, TypeTableLen), HashSet<TypeId>>,
+    cross_univ_verified: BTreeMap<(InternsKey<'m>, InternsKey<'m>, TypeTableLen), HashSet<TypeId>>,
 }
 
-impl InternsPool {
+impl<'m> InternsPool<'m> {
     pub(crate) fn new() -> Self {
         Self {
             universes: BTreeMap::new(),
@@ -1356,11 +1345,14 @@ impl InternsPool {
     }
 
     fn interns_from<'a>(
-        universes: &'a BTreeMap<UniverseKey, Interns>,
+        universes: &'a BTreeMap<InternsKey<'m>, Interns>,
         meta: &'a Metadata<'_>,
-    ) -> &'a Interns {
+    ) -> &'a Interns
+    where
+        'm: 'a,
+    {
         if matches!(meta.interns, Cow::Borrowed(_)) {
-            if let Some(indexed) = universes.get(&Self::universe_key(meta)) {
+            if let Some(indexed) = universes.get(&InternsKey::of(meta.universe)) {
                 return indexed;
             }
         }
@@ -1368,9 +1360,12 @@ impl InternsPool {
     }
 
     fn interns_from_ref<'a>(
-        universes: &'a BTreeMap<UniverseKey, Interns>,
+        universes: &'a BTreeMap<InternsKey<'m>, Interns>,
         meta: MetaRef<'a>,
-    ) -> &'a Interns {
+    ) -> &'a Interns
+    where
+        'm: 'a,
+    {
         if meta.interns_is_borrowed {
             if let Some(indexed) = universes.get(&meta.universe_key()) {
                 return indexed;
@@ -1379,32 +1374,41 @@ impl InternsPool {
         meta.interns
     }
 
-    pub(crate) fn universe_key(meta: &Metadata<'_>) -> UniverseKey {
-        UniverseKey::of_meta(meta)
+    pub(crate) fn universe_key(meta: &Metadata<'m>) -> InternsKey<'m> {
+        InternsKey::of(meta.universe)
     }
 
     /// Returns the canonical pooled [`Interns`] for `uk` if promoted.
-    pub(super) fn universe_interns(&self, uk: UniverseKey) -> Option<&Interns> {
+    pub(super) fn universe_interns(&self, uk: InternsKey<'m>) -> Option<&Interns> {
         self.universes.get(&uk)
     }
 
     /// Returns the active `Interns` for `meta` (its pooled mutable universe if promoted, else its
     /// own borrowed/owned table).
-    pub(crate) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns {
+    pub(crate) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns
+    where
+        'm: 'a,
+    {
         Self::interns_from(&self.universes, meta)
     }
 
-    pub(super) fn interns_of_ref<'a>(&'a self, meta: MetaRef<'a>) -> &'a Interns {
+    pub(super) fn interns_of_ref<'a>(&'a self, meta: MetaRef<'a>) -> &'a Interns
+    where
+        'm: 'a,
+    {
         Self::interns_from_ref(&self.universes, meta)
     }
 
-    pub(super) fn interns_of_work<'a>(&'a self, meta: &'a WorkMeta<'_>) -> &'a Interns {
+    pub(super) fn interns_of_work<'a>(&'a self, meta: &'a WorkMeta<'_>) -> &'a Interns
+    where
+        'm: 'a,
+    {
         Self::interns_from_ref(&self.universes, meta.as_ref())
     }
 
     fn get_or_build_same_univ_graph(
-        cache: &mut BTreeMap<UniverseKey, CachedSameUnivGraph>,
-        uk: Option<UniverseKey>,
+        cache: &mut BTreeMap<InternsKey<'m>, CachedSameUnivGraph>,
+        uk: Option<InternsKey<'m>>,
         interns: &Interns,
     ) -> Arc<SameUnivGraph> {
         let cur_types = TypeTableLen::of(interns);
@@ -1430,22 +1434,15 @@ impl InternsPool {
     }
 
     /// Removes and returns a finalized committed universe table, evicting any cache entries
-    /// keyed on the removed universe or its pooled `Interns` address so subsequent callers in the
-    /// same universe start cleanly without stale verification entries or ABA address reuse.
-    pub(crate) fn finalize_universe(&mut self, uk: UniverseKey) -> Option<Interns> {
-        let entry_key = self.universes.get(&uk).map(UniverseKey::of_interns);
+    /// keyed on `uk` so subsequent callers in the same universe start cleanly without stale
+    /// verification entries. Lifetime-branded [`InternsKey<'m>`] guarantees owned pooled tables
+    /// never enter cache keys.
+    pub(crate) fn finalize_universe(&mut self, uk: InternsKey<'m>) -> Option<Interns> {
         let removed = self.universes.remove(&uk);
         if removed.is_some() {
             self.cross_univ_verified
-                .retain(|&(target_uk, source_uk, _), _| {
-                    target_uk != uk
-                        && source_uk != uk
-                        && entry_key.is_none_or(|ek| target_uk != ek && source_uk != ek)
-                });
+                .retain(|&(target_uk, source_uk, _), _| target_uk != uk && source_uk != uk);
             self.same_univ_cache.remove(&uk);
-            if let Some(ek) = entry_key {
-                self.same_univ_cache.remove(&ek);
-            }
         }
         removed
     }
@@ -1457,7 +1454,7 @@ impl InternsPool {
     /// Rolls back `self.universes` atomically on any conflict or remap failure.
     pub(super) fn apply_delta(
         &mut self,
-        base_meta: &Metadata<'_>,
+        base_meta: &Metadata<'m>,
         delta: &InternsDelta,
         func: &mut VerifiedFunc<PreAbi>,
         origins: &mut Option<OriginRef<'_>>,
@@ -1500,8 +1497,8 @@ impl InternsPool {
     #[cfg(test)]
     pub(crate) fn pre_import_callee(
         &mut self,
-        caller: &Metadata<'_>,
-        provider: &Metadata<'_>,
+        caller: &Metadata<'m>,
+        provider: &Metadata<'m>,
         body: &Func,
     ) -> Res<Option<PreImportedCallee>> {
         let _scope = crate::profile::scope("inline.import");
@@ -1526,18 +1523,14 @@ impl InternsPool {
         };
         let mark = target.checkpoint();
         let source_interns = Self::interns_from(&self.universes, provider);
-        let source_uk = if matches!(provider.interns, Cow::Borrowed(_)) {
-            Self::universe_key(provider)
-        } else {
-            UniverseKey::of_interns(source_interns)
-        };
         let source_len = TypeTableLen::of(source_interns);
-        let cross_key = (caller_uk, source_uk, source_len);
+        let cross_key = matches!(provider.interns, Cow::Borrowed(_))
+            .then(|| (caller_uk, Self::universe_key(provider), source_len));
         let skip_verified = source_len.is_under_budget();
         let source_synth = EnumSynthOwned::from_interns(source_interns);
         let result = {
             let source = InternsView::Full(Self::interns_from(&self.universes, provider));
-            let already_verified = self.cross_univ_verified.get(&cross_key);
+            let already_verified = cross_key.and_then(|k| self.cross_univ_verified.get(&k));
             let mut remap = Remap::new(
                 source,
                 RemapTarget::Mut(&mut target),
@@ -1586,10 +1579,12 @@ impl InternsPool {
                     new_export_schemas,
                 );
                 self.universes.insert(caller_uk, target);
-                self.cross_univ_verified
-                    .entry(cross_key)
-                    .or_default()
-                    .extend(verified_ids);
+                if let Some(cross_key) = cross_key {
+                    self.cross_univ_verified
+                        .entry(cross_key)
+                        .or_default()
+                        .extend(verified_ids);
+                }
                 Ok(Some(PreImportedCallee { func, origins }))
             }
             Err(err) => {
@@ -1605,8 +1600,9 @@ impl InternsPool {
     /// error.
     pub(super) fn import_into_in_place(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         body: &Func,
         call: OriginId,
     ) -> Res<(Func, bool)> {
@@ -1614,6 +1610,7 @@ impl InternsPool {
         let res = self.import_with_origin_mode(
             caller,
             provider,
+            provider_uk,
             body,
             OriginImportMode::Direct {
                 caller_origins: &mut caller_origins,
@@ -1626,8 +1623,9 @@ impl InternsPool {
 
     pub(super) fn import_template(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         body: &Func,
     ) -> Res<PreparedCalleeTemplate> {
         let caller_orig_len = caller.origins.as_ref().map(|o| o.origins.len());
@@ -1635,6 +1633,7 @@ impl InternsPool {
         let (body, cross_universe) = self.import_with_origin_mode(
             caller,
             provider,
+            provider_uk,
             body,
             OriginImportMode::Template {
                 caller_orig_len,
@@ -1651,8 +1650,9 @@ impl InternsPool {
 
     fn import_with_origin_mode(
         &mut self,
-        caller: &mut WorkMeta<'_>,
+        caller: &mut WorkMeta<'m>,
         provider: MetaRef<'_>,
+        provider_uk: Option<InternsKey<'m>>,
         body: &Func,
         origin_mode: OriginImportMode<'_, '_>,
     ) -> Res<(Func, bool)> {
@@ -1680,21 +1680,21 @@ impl InternsPool {
         let mark = existing_target.as_ref().map(Interns::checkpoint);
         let mut owned_target = existing_target;
         let source_interns = Self::interns_from_ref(&self.universes, provider);
-        let source_uk = if provider.interns_is_borrowed {
-            provider.universe_key()
-        } else {
-            UniverseKey::of_interns(source_interns)
-        };
         let source_len = TypeTableLen::of(source_interns);
-        let cross_key = (caller_uk, source_uk, source_len);
+        let cross_key = provider
+            .interns_is_borrowed
+            .then_some(provider_uk)
+            .flatten()
+            .map(|source_uk| (caller_uk, source_uk, source_len));
         let skip_verified = source_len.is_under_budget();
         let source_synth = EnumSynthOwned::from_interns(source_interns);
         let result = {
             let source_interns = Self::interns_from_ref(&self.universes, provider);
             let source = InternsView::Full(source_interns);
-            let already_verified = self.cross_univ_verified.get(&cross_key);
+            let already_verified = cross_key.and_then(|k| self.cross_univ_verified.get(&k));
             let source_graph =
                 if !skip_verified && already_verified.is_some_and(|set| !set.is_empty()) {
+                    let (_, source_uk, _) = cross_key.expect("checked Some via already_verified");
                     Some(Self::get_or_build_same_univ_graph(
                         &mut self.same_univ_cache,
                         Some(source_uk),
@@ -1761,11 +1761,13 @@ impl InternsPool {
                 } else {
                     false
                 };
-                if !out.verified_ids.is_empty() {
-                    self.cross_univ_verified
-                        .entry(cross_key)
-                        .or_default()
-                        .extend(out.verified_ids);
+                if let Some(cross_key) = cross_key {
+                    if !out.verified_ids.is_empty() {
+                        self.cross_univ_verified
+                            .entry(cross_key)
+                            .or_default()
+                            .extend(out.verified_ids);
+                    }
                 }
                 if promoted {
                     caller.interns = Cow::Borrowed(caller.universe);
@@ -2474,7 +2476,7 @@ fn append_origins_same_universe(
 #[cfg(test)]
 fn pre_remap_origins(
     callee: Option<&OriginTable>,
-    remap: &mut Remap<'_, '_, '_, '_>,
+    remap: &mut Remap<'_, '_, '_, '_, '_>,
 ) -> Res<Option<OriginTable>> {
     let Some(callee) = callee else {
         return Ok(None);
@@ -2919,22 +2921,22 @@ struct VerifiedDenseSkip<'a> {
     visited: usize,
 }
 
-enum RemapTarget<'a, 'w, 'p> {
+enum RemapTarget<'a, 'w, 'p, 'm> {
     Mut(&'p mut Interns),
     LazyPool {
         base: &'w Interns,
         owned: &'p mut Option<Interns>,
     },
     LazyScratch {
-        scratch_pool: &'a UniverseScratchPool,
-        caller_base_key: Option<UniverseKey>,
+        scratch_pool: &'a UniverseScratchPool<'m>,
+        caller_base_key: Option<InternsKey<'m>>,
         caller_base: &'w Interns,
-        checked_out: &'p mut Option<CheckedOutUniverse<'a>>,
+        checked_out: &'p mut Option<CheckedOutUniverse<'a, 'm>>,
         mark: &'p mut Option<InternsCheckpoint>,
     },
 }
 
-impl RemapTarget<'_, '_, '_> {
+impl RemapTarget<'_, '_, '_, '_> {
     #[inline]
     fn as_ref(&self) -> &Interns {
         match self {
@@ -3092,9 +3094,9 @@ struct RemapImportOutput {
     verified_ids: HashSet<TypeId>,
 }
 
-fn run_remap_import_in_place<'t, 'a, 'w, 'p>(
+fn run_remap_import_in_place<'t, 'a, 'w, 'p, 'm>(
     source: InternsView<'t>,
-    target: RemapTarget<'a, 'w, 'p>,
+    target: RemapTarget<'a, 'w, 'p, 'm>,
     origin_mode: OriginImportMode<'_, '_>,
     provider_origins: Option<&OriginTable>,
     body: &Func,
@@ -3116,9 +3118,9 @@ fn run_remap_import_in_place<'t, 'a, 'w, 'p>(
     })
 }
 
-struct Remap<'t, 'a, 'w, 'p> {
+struct Remap<'t, 'a, 'w, 'p, 'm> {
     source: InternsView<'t>,
-    target: RemapTarget<'a, 'w, 'p>,
+    target: RemapTarget<'a, 'w, 'p, 'm>,
     pending: Vec<TypeId>,
     seen: HashSet<TypeId>,
     already_verified: Option<&'t HashSet<TypeId>>,
@@ -3135,10 +3137,10 @@ struct Remap<'t, 'a, 'w, 'p> {
     last_fact: Option<(SourceFactId, SourceFactId)>,
 }
 
-impl<'t, 'a, 'w, 'p> Remap<'t, 'a, 'w, 'p> {
+impl<'t, 'a, 'w, 'p, 'm> Remap<'t, 'a, 'w, 'p, 'm> {
     fn new(
         source: InternsView<'t>,
-        target: RemapTarget<'a, 'w, 'p>,
+        target: RemapTarget<'a, 'w, 'p, 'm>,
         opts: RemapOptions<'t>,
     ) -> Self {
         Self {
@@ -3320,7 +3322,7 @@ impl<'t, 'a, 'w, 'p> Remap<'t, 'a, 'w, 'p> {
     }
 }
 
-impl IdRemapper for Remap<'_, '_, '_, '_> {
+impl IdRemapper for Remap<'_, '_, '_, '_, '_> {
     const REJECT_DISALLOWED_OPS: bool = true;
 
     fn map_str(&mut self, id: StrId) -> Res<StrId> {
@@ -4455,6 +4457,7 @@ mod tests {
             .import_into_in_place(
                 &mut caller_work,
                 MetaRef::from_metadata(&provider_meta),
+                Some(InternsKey::of(provider_meta.universe)),
                 &failing_body,
                 OriginId(0),
             )
@@ -4605,7 +4608,7 @@ mod tests {
                 scratch_pool: &scratch_pool,
                 graph_cache: &graph_cache,
                 dense_scratch: &mut dense_scratch,
-                caller_base_key: Some(UniverseKey::of_interns(&base)),
+                caller_base_key: Some(InternsKey::of(&base)),
                 caller_base: &base,
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out,
@@ -4619,6 +4622,7 @@ mod tests {
                 .import_in_place(
                     &mut caller_work,
                     MetaRef::from_metadata(&prov_meta),
+                    Some(InternsKey::of(prov_meta.universe)),
                     None,
                     &prov_body,
                     OriginId(0),
@@ -4658,7 +4662,7 @@ mod tests {
                 scratch_pool: &scratch_pool,
                 graph_cache: &graph_cache,
                 dense_scratch: &mut dense_scratch,
-                caller_base_key: Some(UniverseKey::of_interns(&base)),
+                caller_base_key: Some(InternsKey::of(&base)),
                 caller_base: &base,
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out2,
@@ -4672,6 +4676,7 @@ mod tests {
                 .import_in_place(
                     &mut caller_work,
                     MetaRef::from_metadata(&base_meta),
+                    Some(InternsKey::of(base_meta.universe)),
                     Some(&delta1),
                     worker1_func.as_func(),
                     OriginId(0),
@@ -4695,7 +4700,7 @@ mod tests {
         pad_interns.intern_str("unrelated_commit_2");
         pad_interns.intern_bytes(b"unrelated_blob");
         pool.universes
-            .insert(UniverseKey::of_meta(&base_meta), pad_interns);
+            .insert(InternsKey::of(base_meta.universe), pad_interns);
 
         let mut origins = None;
         pool.apply_delta(&base_meta, &delta2, &mut worker2_func, &mut origins)
@@ -4858,7 +4863,7 @@ mod tests {
                 scratch_pool: &scratch_pool,
                 graph_cache: &graph_cache,
                 dense_scratch: &mut dense_scratch,
-                caller_base_key: Some(UniverseKey::of_interns(&base)),
+                caller_base_key: Some(InternsKey::of(&base)),
                 caller_base: &base,
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out,
@@ -4872,6 +4877,7 @@ mod tests {
                 .import_in_place(
                     &mut caller_work,
                     MetaRef::from_metadata(&prov_meta),
+                    Some(InternsKey::of(prov_meta.universe)),
                     None,
                     &prov_body,
                     OriginId(0),
@@ -4895,7 +4901,7 @@ mod tests {
             col: 1,
         });
         pool.universes
-            .insert(UniverseKey::of_meta(&base_meta), padded);
+            .insert(InternsKey::of(base_meta.universe), padded);
 
         // Also test TypeConflict rollback: pre-populate a conflicting descriptor for `prov_extra_ty`.
         let mut conflict_pool = InternsPool::new();
@@ -4922,7 +4928,7 @@ mod tests {
         let snapshot_before = conflict_interns.clone();
         conflict_pool
             .universes
-            .insert(UniverseKey::of_meta(&base_meta), conflict_interns);
+            .insert(InternsKey::of(base_meta.universe), conflict_interns);
         let mut conflict_func = verified.clone();
         let mut conflict_origins = imported_origins.clone();
         let err = conflict_pool
@@ -5069,7 +5075,7 @@ mod tests {
                 scratch_pool: &scratch_pool,
                 graph_cache: &graph_cache,
                 dense_scratch: &mut dense_scratch,
-                caller_base_key: Some(UniverseKey::of_interns(&base)),
+                caller_base_key: Some(InternsKey::of(&base)),
                 caller_base: &base,
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out,
@@ -5083,6 +5089,7 @@ mod tests {
                 .import_in_place(
                     &mut caller_work,
                     MetaRef::from_metadata(&base_meta),
+                    Some(InternsKey::of(base_meta.universe)),
                     Some(&delta),
                     &body,
                     OriginId(0),
@@ -5301,6 +5308,7 @@ mod tests {
             .import_into_in_place(
                 &mut work,
                 MetaRef::from_metadata(&prov_meta),
+                Some(InternsKey::of(prov_meta.universe)),
                 &callee_body,
                 OriginId(1),
             )
@@ -5488,53 +5496,8 @@ mod tests {
             summary: None,
         };
 
-        let scratch_pool = UniverseScratchPool::new(1);
-        let graph_cache = SameUnivGraphCache::default();
-        let empty_overrides = BTreeMap::new();
-        let mut dense_scratch = DenseScratch::default();
-        let mut checked_out = None;
-        let mut cross_verified = BTreeMap::new();
-        let mut base_cross_verified = BTreeMap::new();
-        {
-            let mut backend = ScratchBackend {
-                scratch_pool: &scratch_pool,
-                graph_cache: &graph_cache,
-                dense_scratch: &mut dense_scratch,
-                caller_base_key: Some(UniverseKey::of_interns(&base)),
-                caller_base: &base,
-                universe_overrides: &empty_overrides,
-                checked_out: &mut checked_out,
-                cross_verified: &mut cross_verified,
-                base_cross_verified: Some(&mut base_cross_verified),
-                caller_base_graph: None,
-                last_source_graph: None,
-            };
-            let mut caller_work = WorkMeta::from_metadata(&base_meta);
-            let (imported, used_scratch) = backend
-                .import_in_place(
-                    &mut caller_work,
-                    MetaRef::from_metadata(&prov_meta),
-                    None,
-                    &prov_body,
-                    OriginId(0),
-                )
-                .expect("matching cross-universe import succeeds");
-            assert!(
-                !used_scratch && backend.checked_out.is_none(),
-                "matching cross-universe import must not check out or clone scratch Interns"
-            );
-            imported
-                .verify(&base.types)
-                .expect("imported body verifies directly against immutable caller_base");
-            let key = (UniverseKey::of_interns(&prov), TypeTableLen::of(&prov));
-            let verified = base_cross_verified
-                .get(&key)
-                .expect("base_cross_verified populated");
-            assert!(verified.contains(&base_enum) && verified.contains(&base_u32));
-        }
-
-        // Now build a conflicting provider descriptor for `TypeId(10)` and verify read-only match
-        // falls back and still rejects with `TypeConflict` without leaving `checked_out` dirty.
+        // Pre-build a conflicting provider descriptor for `TypeId(10)` so it outlives the shared
+        // caches below and can verify that read-only match falls back and rejects `TypeConflict`.
         let mut conflict_prov = Interns::new();
         let conflict_ty = TypeId(10);
         conflict_prov.intern_type(TypeDescriptor {
@@ -5583,11 +5546,58 @@ mod tests {
             header: Some(&header),
             summary: None,
         };
+
+        let scratch_pool = UniverseScratchPool::new(1);
+        let graph_cache = SameUnivGraphCache::default();
+        let empty_overrides = BTreeMap::new();
+        let mut dense_scratch = DenseScratch::default();
+        let mut checked_out = None;
+        let mut cross_verified = BTreeMap::new();
+        let mut base_cross_verified = BTreeMap::new();
+        {
+            let mut backend = ScratchBackend {
+                scratch_pool: &scratch_pool,
+                graph_cache: &graph_cache,
+                dense_scratch: &mut dense_scratch,
+                caller_base_key: Some(InternsKey::of(&base)),
+                caller_base: &base,
+                universe_overrides: &empty_overrides,
+                checked_out: &mut checked_out,
+                cross_verified: &mut cross_verified,
+                base_cross_verified: Some(&mut base_cross_verified),
+                caller_base_graph: None,
+                last_source_graph: None,
+            };
+            let mut caller_work = WorkMeta::from_metadata(&base_meta);
+            let (imported, used_scratch) = backend
+                .import_in_place(
+                    &mut caller_work,
+                    MetaRef::from_metadata(&prov_meta),
+                    Some(InternsKey::of(prov_meta.universe)),
+                    None,
+                    &prov_body,
+                    OriginId(0),
+                )
+                .expect("matching cross-universe import succeeds");
+            assert!(
+                !used_scratch && backend.checked_out.is_none(),
+                "matching cross-universe import must not check out or clone scratch Interns"
+            );
+            imported
+                .verify(&base.types)
+                .expect("imported body verifies directly against immutable caller_base");
+            let key = (InternsKey::of(&prov), TypeTableLen::of(&prov));
+            let verified = base_cross_verified
+                .get(&key)
+                .expect("base_cross_verified populated");
+            assert!(verified.contains(&base_enum) && verified.contains(&base_u32));
+        }
+
         let mut backend = ScratchBackend {
             scratch_pool: &scratch_pool,
             graph_cache: &graph_cache,
             dense_scratch: &mut dense_scratch,
-            caller_base_key: Some(UniverseKey::of_interns(&base)),
+            caller_base_key: Some(InternsKey::of(&base)),
             caller_base: &base,
             universe_overrides: &empty_overrides,
             checked_out: &mut checked_out,
@@ -5601,6 +5611,7 @@ mod tests {
             .import_in_place(
                 &mut caller_work,
                 MetaRef::from_metadata(&conflict_meta),
+                Some(InternsKey::of(conflict_meta.universe)),
                 None,
                 &conflict_body,
                 OriginId(0),
@@ -5723,6 +5734,7 @@ mod tests {
             .import_into_in_place(
                 &mut direct_work,
                 MetaRef::from_metadata(&prov_meta),
+                Some(InternsKey::of(prov_meta.universe)),
                 &prov_body,
                 OriginId(0),
             )
@@ -5731,6 +5743,7 @@ mod tests {
             .import_into_in_place(
                 &mut direct_work,
                 MetaRef::from_metadata(&prov_meta),
+                Some(InternsKey::of(prov_meta.universe)),
                 &prov_body,
                 OriginId(1),
             )
@@ -5743,6 +5756,7 @@ mod tests {
             .import_template(
                 &mut tpl_work,
                 MetaRef::from_metadata(&prov_meta),
+                Some(InternsKey::of(prov_meta.universe)),
                 &prov_body,
             )
             .expect("template import");

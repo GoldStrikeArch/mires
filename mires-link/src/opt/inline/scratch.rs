@@ -11,23 +11,24 @@ use mires_object::jir::interns::FullInternsCheckpoint;
 
 use crate::jir::interns::Interns;
 use crate::jir::semantic::TypeId;
+use crate::ptr_key::InternsKey;
 
-use super::remap::{InternsDelta, UniverseKey};
+use super::remap::InternsDelta;
 
-struct ScratchPoolInner {
+struct ScratchPoolInner<'m> {
     /// Idle pristine copies of base [`Interns`], ordered least-recently-used at index 0 and
     /// most-recently-used at the back. Bounded to `capacity` entries across all universes.
-    idle: Vec<(UniverseKey, Interns)>,
+    idle: Vec<(InternsKey<'m>, Interns)>,
     capacity: usize,
 }
 
 /// Thread-safe, LRU-bounded pool of pristine per-universe [`Interns`] scratch tables shared
 /// across all workers of one DAG or wave execution.
-pub(super) struct UniverseScratchPool {
-    inner: Mutex<ScratchPoolInner>,
+pub(super) struct UniverseScratchPool<'m> {
+    inner: Mutex<ScratchPoolInner<'m>>,
 }
 
-impl UniverseScratchPool {
+impl<'m> UniverseScratchPool<'m> {
     pub(super) fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
@@ -44,17 +45,16 @@ impl UniverseScratchPool {
     ///
     /// When `uk` is `None` (a non-pooled owned caller `Interns`), returns an unpooled clone so
     /// transient addresses never enter the pool.
-    pub(super) fn checkout(
-        &self,
-        uk: Option<UniverseKey>,
+    pub(super) fn checkout<'a>(
+        &'a self,
+        uk: Option<InternsKey<'m>>,
         base: &Interns,
-    ) -> CheckedOutUniverse<'_> {
+    ) -> CheckedOutUniverse<'a, 'm> {
         let Some(uk) = uk else {
             let interns = base.clone();
             let base_mark = interns.checkpoint_full();
             return CheckedOutUniverse {
                 pool: None,
-                uk: UniverseKey::of_interns(base),
                 interns: Some(interns),
                 base_mark,
                 added_export_schemas: Vec::new(),
@@ -74,15 +74,14 @@ impl UniverseScratchPool {
         }
         let base_mark = interns.checkpoint_full();
         CheckedOutUniverse {
-            pool: Some(self),
-            uk,
+            pool: Some((self, uk)),
             interns: Some(interns),
             base_mark,
             added_export_schemas: Vec::new(),
         }
     }
 
-    fn checkin(&self, uk: UniverseKey, interns: Interns) {
+    fn checkin(&self, uk: InternsKey<'m>, interns: Interns) {
         let evicted = {
             let mut guard = self.inner.lock().expect("universe scratch pool poisoned");
             if guard.capacity == 0 {
@@ -101,7 +100,7 @@ impl UniverseScratchPool {
     }
 
     #[cfg(test)]
-    fn idle_keys(&self) -> Vec<UniverseKey> {
+    fn idle_keys(&self) -> Vec<InternsKey<'m>> {
         self.inner
             .lock()
             .expect("universe scratch pool poisoned")
@@ -224,15 +223,14 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
 /// Dropping the guard always rolls back all appended strings, bytes, signatures, source facts,
 /// type descriptors, specialized enum repr overlays, `sentinel_none`, and `export_schemas` in
 /// O(delta) time before returning the pristine table to [`UniverseScratchPool`].
-pub(super) struct CheckedOutUniverse<'a> {
-    pool: Option<&'a UniverseScratchPool>,
-    uk: UniverseKey,
+pub(super) struct CheckedOutUniverse<'a, 'm> {
+    pool: Option<(&'a UniverseScratchPool<'m>, InternsKey<'m>)>,
     interns: Option<Interns>,
     base_mark: FullInternsCheckpoint,
     added_export_schemas: Vec<TypeId>,
 }
 
-impl CheckedOutUniverse<'_> {
+impl CheckedOutUniverse<'_, '_> {
     pub(super) fn interns(&self) -> &Interns {
         self.interns
             .as_ref()
@@ -254,12 +252,12 @@ impl CheckedOutUniverse<'_> {
     }
 }
 
-impl Drop for CheckedOutUniverse<'_> {
+impl Drop for CheckedOutUniverse<'_, '_> {
     fn drop(&mut self) {
         if let Some(mut interns) = self.interns.take() {
-            if let Some(pool) = self.pool {
+            if let Some((pool, uk)) = self.pool {
                 interns.rollback_full(self.base_mark, &self.added_export_schemas);
-                pool.checkin(self.uk, interns);
+                pool.checkin(uk, interns);
             }
         }
     }
@@ -304,9 +302,9 @@ mod tests {
         let mut base_c = Interns::new();
         base_c.intern_str("base_c");
 
-        let uk_a = UniverseKey::of_interns(&base_a);
-        let uk_b = UniverseKey::of_interns(&base_b);
-        let uk_c = UniverseKey::of_interns(&base_c);
+        let uk_a = InternsKey::of(&base_a);
+        let uk_b = InternsKey::of(&base_b);
+        let uk_c = InternsKey::of(&base_c);
 
         let pool = UniverseScratchPool::new(2);
 
@@ -394,7 +392,7 @@ mod tests {
             },
         );
 
-        let uk = UniverseKey::of_interns(&wave1_base);
+        let uk = InternsKey::of(&wave1_base);
         let pool = UniverseScratchPool::new(2);
 
         // Wave 1: populate the scratch pool with `wave1_base`.

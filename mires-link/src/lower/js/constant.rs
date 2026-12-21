@@ -80,8 +80,12 @@ impl<'a> JsCx<'a> {
         self.const_expr_at(tree, ty, 0)
     }
 
-    /// Lowers a 64-bit integer [`ConstTree`] directly to a signed-`Int32` `(lo, hi)` pair.
-    pub fn const_i64_pair(&self, tree: &ConstTree, ty: TypeId) -> Option<(Expr, Expr)> {
+    /// Lowers a 64-bit integer [`ConstTree`] directly to a signed-`Int32` [`super::i64_pair::I64PairExpr`].
+    pub(in crate::lower::js) fn const_i64_pair_expr(
+        &self,
+        tree: &ConstTree,
+        ty: TypeId,
+    ) -> Option<super::i64_pair::I64PairExpr> {
         let mut cur_ty = ty;
         let mut cur_tree = tree;
         for _ in 0..16 {
@@ -116,10 +120,20 @@ impl<'a> JsCx<'a> {
             return None;
         }
         match cur_tree {
-            ConstTree::Scalar { bits, .. } => Some(super::i64_pair::literal_pair(*bits)),
-            ConstTree::Unit => Some((jsast::num(0.0), jsast::num(0.0))),
+            ConstTree::Scalar { bits, .. } => Some(super::i64_pair::I64PairExpr::literal(*bits)),
+            ConstTree::Unit => Some(super::i64_pair::I64PairExpr::zero()),
             _ => None,
         }
+    }
+
+    /// Lowers a 64-bit integer [`ConstTree`] directly to a signed-`Int32` `(lo, hi)` pair.
+    ///
+    /// Kept for unit tests outside `lower::js` (`plan::enum_repr::tests`); internal callers use
+    /// [`Self::const_i64_pair_expr`].
+    #[cfg(test)]
+    pub fn const_i64_pair(&self, tree: &ConstTree, ty: TypeId) -> Option<(Expr, Expr)> {
+        self.const_i64_pair_expr(tree, ty)
+            .map(super::i64_pair::I64PairExpr::into_pair)
     }
 
     fn const_expr_at(&mut self, tree: &ConstTree, ty: TypeId, depth: u32) -> Res<Expr> {
@@ -543,7 +557,7 @@ impl<'a> JsCx<'a> {
                         carried = true;
                         if self.is_split_i64_field(ty, fi as u32) {
                             let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
-                            let (lo, hi) = super::i64_pair::literal_pair(bits);
+                            let (lo, hi) = super::i64_pair::I64PairExpr::literal(bits).into_pair();
                             entries.push((k_lo, lo));
                             entries.push((k_hi, hi));
                             continue;
@@ -654,12 +668,15 @@ impl<'a> JsCx<'a> {
                     let key = self.field_key_name(field.key)?;
                     if self.is_split_i64_field(ty, fi as u32) {
                         let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
-                        let (lo, hi) = if let Some(pair) = self.const_i64_pair(tree, field.ty) {
-                            pair
+                        let (lo, hi) = if let Some(pair) = self.const_i64_pair_expr(tree, field.ty)
+                        {
+                            pair.into_pair()
                         } else {
                             let expr = self.const_expr_at(tree, field.ty, depth + 1)?;
                             if super::i64_pair::is_trivial(&expr) {
-                                super::i64_pair::unpack_bigint_exprs(expr)
+                                super::i64_pair::BigIntExpr::from_bigint(expr)
+                                    .unpack_to_pair()
+                                    .into_pair()
                             } else {
                                 return Err(decline(
                                     OpClass::Constant,
@@ -2208,7 +2225,7 @@ pub(super) fn flat_i64_array_const_expr(
     }
     let mut lanes = Vec::with_capacity(values.len() * 2);
     for bits in values {
-        let (lo, hi) = super::i64_pair::literal_pair(u128::from(bits));
+        let (lo, hi) = super::i64_pair::I64PairExpr::literal(u128::from(bits)).into_pair();
         lanes.push(lo);
         lanes.push(hi);
     }

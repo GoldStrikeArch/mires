@@ -25,6 +25,7 @@ pub mod host_args;
 pub mod inline;
 pub mod licm;
 pub(crate) mod memo_slots;
+pub(crate) mod native_map_fold;
 pub mod partial_escape;
 pub mod pass_config;
 pub mod pipeline;

@@ -134,7 +134,7 @@ impl<'a> JsCx<'a> {
                         let signed =
                             super::super::i64_pair::i64_signedness(self.table, self.ty_of(result)?)
                                 .unwrap_or(false);
-                        let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+                        let packed = pair.into_bigint(signed).into_expr();
                         self.cache_expr(result, packed);
                         out.extend(prelude);
                         return Ok(());
@@ -155,15 +155,18 @@ impl<'a> JsCx<'a> {
             };
             if self.is_i64_pair_value(result) {
                 let mut pair_prelude = prelude;
-                let value = super::super::i64_pair::materialize(self, &mut pair_prelude, value);
-                let pair = super::super::i64_pair::unpack_bigint_exprs(value);
+                let pair = super::super::i64_pair::BigIntExpr::from_bigint(value)
+                    .materialize_and_unpack(self, &mut pair_prelude);
                 out.extend(self.bind_i64_pair_result(result, pair_prelude, pair)?);
                 return Ok(());
             }
             if self.is_i128_limbs_value(result) {
                 let mut limbs_prelude = prelude;
-                let limbs =
-                    super::super::i128_limbs::unpack_bigint_stmts(self, &mut limbs_prelude, value);
+                let limbs = super::super::i128_limbs::I128LimbsExpr::unpack_bigint_stmts(
+                    self,
+                    &mut limbs_prelude,
+                    super::super::i64_pair::BigIntExpr::from_bigint(value),
+                );
                 out.extend(self.bind_i128_limbs_result(result, limbs_prelude, limbs)?);
                 return Ok(());
             }
@@ -507,9 +510,8 @@ impl<'a> JsCx<'a> {
                         Ok(folded)
                     } else {
                         let operand = self.expr_of(*v)?;
-                        let int32_only = self.uses_i32_wrap(result);
-                        let smi_i31 = self.is_smi_i31_u32(result);
-                        self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                        let norm = self.u32_norm(result);
+                        self.cast_with_norm(*kind, *from, *to, operand, norm)
                     }
                 } else if *kind == mires_object::jir::semantic::CastKind::IntToInt
                     && table.int_repr(*from) == IntRepr::Number
@@ -525,22 +527,19 @@ impl<'a> JsCx<'a> {
                         Some((true, 32)) => Ok(self.word32_of(*v)?.into_expr()),
                         Some((_, bits)) if bits < 32 => {
                             let operand = self.bit32_of(*v)?;
-                            let int32_only = self.uses_i32_wrap(result);
-                            let smi_i31 = self.is_smi_i31_u32(result);
-                            self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                            let norm = self.u32_norm(result);
+                            self.cast_with_norm(*kind, *from, *to, operand, norm)
                         }
                         _ => {
                             let operand = self.expr_of(*v)?;
-                            let int32_only = self.uses_i32_wrap(result);
-                            let smi_i31 = self.is_smi_i31_u32(result);
-                            self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                            let norm = self.u32_norm(result);
+                            self.cast_with_norm(*kind, *from, *to, operand, norm)
                         }
                     }
                 } else {
                     let operand = self.expr_of(*v)?;
-                    let int32_only = self.uses_i32_wrap(result);
-                    let smi_i31 = self.is_smi_i31_u32(result);
-                    self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                    let norm = self.u32_norm(result);
+                    self.cast_with_norm(*kind, *from, *to, operand, norm)
                 }
             }
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
@@ -913,8 +912,8 @@ impl<'a> JsCx<'a> {
             }
         }
         if let Some(info) = self.null_niche_i64_info(base) {
-            let (lo, hi) = self.null_niche_pair_of(base)?;
-            let or_expr = super::super::i64_pair::null_niche_or_expr(lo, hi);
+            let pair = self.null_niche_pair_of(base)?;
+            let or_expr = super::super::i64_pair::null_niche_or_expr(pair);
             if self.plan.tag_values.contains(&result) {
                 return Ok(or_expr);
             }
@@ -1640,8 +1639,11 @@ impl<'a> JsCx<'a> {
             Lowered::Pair(prelude, pair) => {
                 let Some(result) = op.result else {
                     out.extend(prelude);
-                    if !super::super::i64_pair::is_trivial(&pair.0) {
-                        out.push(jsast::expr_stmt(pair.0));
+                    if !pair.lo.is_trivial() {
+                        out.push(jsast::expr_stmt(pair.lo.into_expr()));
+                    }
+                    if !pair.hi.is_trivial() {
+                        out.push(jsast::expr_stmt(pair.hi.into_expr()));
                     }
                     return Ok(());
                 };
@@ -1649,7 +1651,7 @@ impl<'a> JsCx<'a> {
                     let signed =
                         super::super::i64_pair::i64_signedness(self.table, self.ty_of(result)?)
                             .unwrap_or(false);
-                    let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+                    let packed = pair.into_bigint(signed).into_expr();
                     (prelude, packed)
                 } else {
                     out.extend(self.bind_i64_pair_result(result, prelude, pair)?);
@@ -1671,15 +1673,18 @@ impl<'a> JsCx<'a> {
         if let Some(result) = op.result {
             if self.is_i64_pair_value(result) {
                 let mut pair_prelude = prelude;
-                let value = super::super::i64_pair::materialize(self, &mut pair_prelude, value);
-                let pair = super::super::i64_pair::unpack_bigint_exprs(value);
+                let pair = super::super::i64_pair::BigIntExpr::from_bigint(value)
+                    .materialize_and_unpack(self, &mut pair_prelude);
                 out.extend(self.bind_i64_pair_result(result, pair_prelude, pair)?);
                 return Ok(());
             }
             if self.is_i128_limbs_value(result) {
                 let mut limbs_prelude = prelude;
-                let limbs =
-                    super::super::i128_limbs::unpack_bigint_stmts(self, &mut limbs_prelude, value);
+                let limbs = super::super::i128_limbs::I128LimbsExpr::unpack_bigint_stmts(
+                    self,
+                    &mut limbs_prelude,
+                    super::super::i64_pair::BigIntExpr::from_bigint(value),
+                );
                 out.extend(self.bind_i128_limbs_result(result, limbs_prelude, limbs)?);
                 return Ok(());
             }

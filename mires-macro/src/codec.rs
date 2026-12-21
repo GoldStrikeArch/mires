@@ -186,6 +186,7 @@ pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream
         TO_JS_SCHEMA_CONST_NAME,
         "queried by rustc_codegen_mires for #[derive(ToJs)] MarshalPool lowering",
         &encoded_schema,
+        &[],
     );
 
     let bound = quote! { #rt::ToJs };
@@ -238,6 +239,7 @@ pub(crate) fn expand_derive_from_js(input: TokenStream) -> syn::Result<TokenStre
         FROM_JS_SCHEMA_CONST_NAME,
         "queried by rustc_codegen_mires for #[derive(FromJs)] MarshalPool lowering",
         &encoded_schema,
+        &[],
     );
 
     let bound = quote! { #rt::FromJs };

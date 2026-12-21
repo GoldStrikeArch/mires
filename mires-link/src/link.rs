@@ -70,7 +70,7 @@ pub fn run(manifest: &Manifest) -> u32 {
 fn should_skip_cli_exit_cleanup(dcx: &Sink) -> bool {
     dcx.errors() == 0
         && crate::daemon::active_caches().is_none()
-        && std::env::var_os("MIRES_LINK_ONESHOT_EXIT").is_some_and(|v| v == "1")
+        && crate::env::oneshot_exit_enabled()
 }
 
 /// Runs one link step with an optional resolved test harness `main` symbol.
@@ -801,6 +801,20 @@ struct DecodedProgram<'a> {
     pruned_dropped_bytes: usize,
 }
 
+/// Result of pre-scanning ThinLTO function bodies for `BoxSymMode::NonEnumerable` triggers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum BoxSymPrescan {
+    /// No pre-scan ran (monolithic or partitioned-baseline build); `select_box_sym_mode` must
+    /// scan function bodies itself.
+    #[default]
+    NotScanned,
+    /// Pre-scan confirmed no function body requires non-enumerable box symbols; body scanning can
+    /// be skipped while still verifying entry-point boundary signatures.
+    BodiesSafe,
+    /// Pre-scan found a body requiring non-enumerable box symbols; fail closed immediately.
+    NeedsNonEnumerable,
+}
+
 struct LoweredProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: partition::CguPartitionMap,
@@ -810,7 +824,7 @@ struct LoweredProgram<'a> {
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
     lane_run: compile::LaneRun,
-    thin_lto_needs_box_sym_non_enum: Option<bool>,
+    box_sym_prescan: BoxSymPrescan,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
 }
@@ -1016,7 +1030,7 @@ impl<'a> DedupedTable<'a> {
 impl<'a> DecodedProgram<'a> {
     fn run_lane(mut self, dcx: &Sink) -> LoweredProgram<'a> {
         materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
-        let (lane_run, mut thin_lto_needs_box_sym_non_enum) = compile::run_with_cgu(
+        let (lane_run, mut box_sym_prescan) = compile::run_with_cgu(
             dcx,
             &mut self.table,
             &self.reachable,
@@ -1028,7 +1042,7 @@ impl<'a> DecodedProgram<'a> {
         // entry points (and any `(js_export wrapper)` `$rs` inner target) before dropping backing
         // S3 sections so `select_box_sym_mode_with_prescan` can verify entry boundary types and
         // enable `BoxSymMode::FastDirect` on both cold and warm ThinLTO builds.
-        if thin_lto_needs_box_sym_non_enum == Some(false)
+        if box_sym_prescan == BoxSymPrescan::BodiesSafe
             && !self.config.is_split()
             && self.config.opts.is_optimized()
         {
@@ -1073,7 +1087,7 @@ impl<'a> DecodedProgram<'a> {
                             item.jir.interns(),
                         )
                     {
-                        thin_lto_needs_box_sym_non_enum = Some(true);
+                        box_sym_prescan = BoxSymPrescan::NeedsNonEnumerable;
                         break;
                     }
                 }
@@ -1113,7 +1127,7 @@ impl<'a> DecodedProgram<'a> {
             reachable: self.reachable,
             parent_idx: self.parent_idx,
             lane_run,
-            thin_lto_needs_box_sym_non_enum,
+            box_sym_prescan,
             pruned_dropped_items: self.pruned_dropped_items,
             pruned_dropped_bytes: self.pruned_dropped_bytes,
         }
@@ -1422,7 +1436,7 @@ impl<'a> LoweredProgram<'a> {
         };
         let precomputed_box_sym = if !self.config.is_split()
             && (self.config.opts.optimization_report.is_none()
-                || self.thin_lto_needs_box_sym_non_enum.is_some())
+                || self.box_sym_prescan != BoxSymPrescan::NotScanned)
         {
             if !self.config.opts.is_optimized() {
                 Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
@@ -1443,7 +1457,7 @@ impl<'a> LoweredProgram<'a> {
                     &self.config.opts,
                     1,
                     &probe_unit,
-                    self.thin_lto_needs_box_sym_non_enum,
+                    self.box_sym_prescan,
                 ))
             }
         } else {
@@ -2070,12 +2084,8 @@ pub(crate) fn thin_lto_enabled(opts: &Opts) -> bool {
     if !opts.is_optimized() {
         return false;
     }
-    if let Ok(raw) = std::env::var("MIRES_THIN_LTO") {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" => return true,
-            "0" | "off" | "false" => return false,
-            _ => {}
-        }
+    if let Some(enabled) = crate::env::read_bool_knob(crate::env::EnvKnob::ThinLto) {
+        return enabled;
     }
     opts.use_thin_lto()
 }
@@ -2145,7 +2155,7 @@ fn write_reports_and_sidecars(
         }
     }
 
-    if let Ok(mode) = std::env::var("MIRES_REACT_REPORT") {
+    if let Some(mode) = crate::env::read_knob(crate::env::EnvKnob::ReactReport) {
         let mode = mode.trim();
         if mode == "1" || mode.eq_ignore_ascii_case("table") {
             if let Some(react) = program_state.lane_run.react_report() {
@@ -2323,7 +2333,7 @@ fn decode_reachable_bodies(
             "an unreachable body was decoded"
         );
     }
-    if std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|value| value == "1") {
+    if crate::env::read_bool_knob(crate::env::EnvKnob::JirSelfcheck) == Some(true) {
         eprintln!(
             "mires jir selfcheck: reachable items {}, with JIR body {with_body}, decoded {decoded}",
             reachable.len()
@@ -3097,7 +3107,10 @@ mod tests {
             signature: Signature {
                 arguments: vec![cfg_ty],
                 result: unit_ty,
-                abi: Default::default(),
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..Default::default()
+                },
             },
         });
         use crate::jir::origin::{Origin, OriginId, OriginKind};

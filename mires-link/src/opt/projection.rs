@@ -18,7 +18,7 @@ use crate::lower::fuse::{op_purity, Purity};
 
 use super::candidates;
 use super::cfg::{Cfg, DefUse};
-use super::tx::{try_rewrite_func, TxOutcome};
+use super::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 /// What the pass changed.
 #[derive(Clone, Debug, Default)]
@@ -59,19 +59,16 @@ pub fn run<S>(
         let Some(Ok(func)) = funcs.get(&name) else {
             continue;
         };
-        match try_rewrite_func::<_, S>(
-            func,
-            &table.types,
-            |rewritten| {
-                let fields = expand_copies(rewritten, table, &contracts);
-                (fields > 0).then_some(fields)
-            },
-            |_, _| true,
-        ) {
-            // `check_witnesses` is a no-op (`|_, _| true`), so `RolledBack` reflects carrier
-            // verification rejection rather than a proof witness failure, and `Committed` records
-            // no proof witnesses.
-            TxOutcome::Unchanged | TxOutcome::RolledBack(_) => {}
+        match try_rewrite_func::<_, S>(func, &table.types, |rewritten| {
+            let fields = expand_copies(rewritten, table, &contracts);
+            (fields > 0).then_some((
+                fields,
+                Evidence::StructuralOnly(
+                    "projection field-copy expansion is validated by call contracts and SSA carrier verification",
+                ),
+            ))
+        }) {
+            TxOutcome::Unchanged | TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {}
             TxOutcome::Committed {
                 func: rewritten, ..
             } => {

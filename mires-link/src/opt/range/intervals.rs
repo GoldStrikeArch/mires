@@ -16,7 +16,7 @@ use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, Cfg};
-use super::super::witness::{CmpOp, IntBytes, ScalarBits, Witness};
+use super::super::witness::{ClosedWitness, CmpOp, IntBytes, ScalarBits};
 use super::gvn::LenOrigin;
 use super::iv::{
     binary_transfer, bitand_transfer, eval_cmp_ord, eval_interval_cmp, flip_cmp,
@@ -2057,7 +2057,7 @@ impl Analysis {
         op_index: usize,
         deleted: &BTreeSet<OpSite>,
         kind: &OpKind,
-    ) -> Option<(bool, Option<Witness>)> {
+    ) -> Option<(bool, Option<ClosedWitness>)> {
         let &OpKind::Binary { op, l, r, ty } = kind else {
             return None;
         };
@@ -2108,7 +2108,7 @@ impl Analysis {
             eval_interval_cmp(cmp_op, (l_iv.lo(), l_iv.hi()), (r_iv.lo(), r_iv.hi()))
         {
             let witness = if orig_l_iv.lo() == orig_l_iv.hi() && orig_r_iv.lo() == orig_r_iv.hi() {
-                IntBytes::from_bits(bits).map(|bytes| Witness::ConstFold {
+                IntBytes::from_bits(bits).map(|bytes| ClosedWitness::ConstFold {
                     op: cmp_op,
                     ty,
                     l: ScalarBits {
@@ -2390,10 +2390,10 @@ impl Analysis {
         scrut_ty: TypeId,
         cases: &[SwitchCase],
         default: &BlockTarget,
-    ) -> Option<(BlockTarget, Witness, bool)> {
+    ) -> Option<(BlockTarget, ClosedWitness, bool)> {
         let bytes = scrut_byte_width(table, scrut_ty)?;
         let raw_bytes = bytes.as_u8();
-        let make_witness = |sample_bits: u128, taken: &BlockTarget| Witness::BranchFold {
+        let make_witness = |sample_bits: u128, taken: &BlockTarget| ClosedWitness::BranchFold {
             scrut: sample_bits,
             bytes,
             cases: cases

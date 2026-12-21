@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::build;
-use crate::cli::{BuildCliOptions, TypesCliOptions};
+use crate::cli::{
+    BuildCliOptions, BuildOverrides, CargoSelection, SharedCompileOptions, TypesCliOptions,
+};
 use crate::error::{io_err, MiresError, Result};
 
 /// Leading comment banner written to auto-generated `mires-env.d.ts` shims.
@@ -105,23 +107,30 @@ pub fn run(opts: &TypesCliOptions) -> Result<()> {
 
 fn build_options_from_types(opts: &TypesCliOptions) -> BuildCliOptions {
     BuildCliOptions {
-        package: opts.package.clone(),
-        manifest_path: opts.manifest_path.clone(),
-        target_selection: opts.target_selection.clone(),
-        profile: opts.profile,
-        dts: Some(true),
-        source_map: Some(false),
-        npm: Some(false),
-        out_dir: opts.out_dir.clone(),
-        target_dir: opts.target_dir.clone(),
-        mires_root: opts.mires_root.clone(),
-        features: opts.features.clone(),
-        all_features: opts.all_features,
-        no_default_features: opts.no_default_features,
-        cfgs: opts.cfgs.clone(),
-        reexport: opts.reexport.clone(),
-        verbose: opts.verbose,
-        ..BuildCliOptions::default()
+        cargo: CargoSelection {
+            package: opts.package.clone(),
+            manifest_path: opts.manifest_path.clone(),
+            target_selection: opts.target_selection.clone(),
+            features: opts.features.clone(),
+            all_features: opts.all_features,
+            no_default_features: opts.no_default_features,
+            target_dir: opts.target_dir.clone(),
+        },
+        compile: SharedCompileOptions {
+            profile: opts.profile,
+            cfgs: opts.cfgs.clone(),
+            mires_root: opts.mires_root.clone(),
+            verbose: opts.verbose,
+            ..SharedCompileOptions::default()
+        },
+        emit: BuildOverrides {
+            dts: Some(true),
+            source_map: Some(false),
+            npm: Some(false),
+            out_dir: opts.out_dir.clone(),
+            reexport: opts.reexport.clone(),
+            ..BuildOverrides::default()
+        },
     }
 }
 
@@ -486,12 +495,12 @@ mod tests {
         };
         let build_opts = build_options_from_types(&opts);
         assert_eq!(
-            build_opts.target_selection,
+            build_opts.cargo.target_selection,
             TargetSelection::Bin("app".to_owned())
         );
-        assert_eq!(build_opts.dts, Some(true));
-        assert_eq!(build_opts.source_map, Some(false));
-        assert_eq!(build_opts.npm, Some(false));
+        assert_eq!(build_opts.emit.dts, Some(true));
+        assert_eq!(build_opts.emit.source_map, Some(false));
+        assert_eq!(build_opts.emit.npm, Some(false));
     }
 
     #[test]

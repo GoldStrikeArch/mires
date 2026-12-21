@@ -109,12 +109,7 @@ fn func_sig_may_carry_str(af: &ActiveFunc<'_>) -> bool {
 }
 
 fn region_disabled_by_env() -> bool {
-    std::env::var("MIRES_FAT_STR_REGION").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false"
-        )
-    })
+    crate::env::read_bool_knob(crate::env::EnvKnob::FatStrRegion) == Some(false)
 }
 
 fn collect_const_region_refs<'a>(
@@ -866,6 +861,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     };
 
     let (r_all_pass1, fat_vtables_pass1) = run_downward(&BTreeSet::new());
+    let debug_verbose = str_prov_debug_level() >= 2;
     let mut exit_candidates: BTreeMap<&str, usize> = BTreeMap::new();
     for &f in &r_all_pass1 {
         let called_from_outside = callers_of
@@ -874,9 +870,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         if called_from_outside {
             if let Some(pidx) = exit_direct_str_param(f, &mut leaf_cache) {
                 exit_candidates.insert(f, pidx);
-            } else if str_prov_debug_level() >= 2
-                && by_name.get(f).is_some_and(|af| af.func.blocks.len() >= 24)
-            {
+            } else if debug_verbose && by_name.get(f).is_some_and(|af| af.func.blocks.len() >= 24) {
                 let af = by_name[f];
                 eprintln!(
                     "[str-prov.region] exit reject `{f}` (blks={}): r_up={} addr={} mut={} leaves={:?} ret_str={} sum={:?}",

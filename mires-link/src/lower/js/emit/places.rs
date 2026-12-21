@@ -575,8 +575,8 @@ impl<'a> JsCx<'a> {
                 return Ok(jsast::undefined());
             }
             if variant == Some(info.some_variant) && field == info.some_field {
-                let (lo, hi) = self.null_niche_pair_of(base)?;
-                return Ok(super::super::i64_pair::pack_bigint(info.signed, lo, hi));
+                let pair = self.null_niche_pair_of(base)?;
+                return Ok(pair.into_bigint(info.signed).into_expr());
             }
         }
         let base_ty = self.ty_of(base)?;
@@ -659,7 +659,10 @@ impl<'a> JsCx<'a> {
                         let base_expr = self.expr_of(root_base)?;
                         let idx = jsast::num((base_offset + offset) as f64);
                         if dynamic_witness::enabled() {
-                            let (checked_base, checked_idx) = self.pod_flat_guard_buf_expr(
+                            let super::super::ptr::SlotParts {
+                                buf: checked_base,
+                                off: checked_idx,
+                            } = self.pod_flat_guard_buf_expr(
                                 base_expr,
                                 Some(root_len),
                                 idx,
@@ -674,7 +677,10 @@ impl<'a> JsCx<'a> {
                     crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, ty } => {
                         let total_off = base_offset + offset;
                         let base_expr = self.expr_of(root_base)?;
-                        let (base_expr, off_expr) = if dynamic_witness::enabled() {
+                        let super::super::ptr::SlotParts {
+                            buf: base_expr,
+                            off: off_expr,
+                        } = if dynamic_witness::enabled() {
                             self.pod_flat_guard_buf_expr(
                                 base_expr,
                                 Some(root_len),
@@ -683,7 +689,10 @@ impl<'a> JsCx<'a> {
                                 "PodFlat Field SubBytes length/bounds violated",
                             )
                         } else {
-                            (base_expr, jsast::num(total_off as f64))
+                            super::super::ptr::SlotParts::new(
+                                base_expr,
+                                jsast::num(total_off as f64),
+                            )
                         };
                         if self.is_pod_flat_alias_field(result) {
                             if total_off == 0 && len == root_len {
@@ -1240,15 +1249,9 @@ impl<'a> JsCx<'a> {
                 ));
             };
             let (dst_lo, dst_hi) = super::super::i64_pair::pair_names(name);
-            let (src_lo, src_hi) = self.pair_of(v)?;
+            let src_pair = self.pair_of(v)?;
             let mut stmts = Vec::new();
-            super::super::i64_pair::emit_assign_pair(
-                self,
-                &mut stmts,
-                &dst_lo,
-                &dst_hi,
-                (src_lo, src_hi),
-            );
+            super::super::i64_pair::emit_assign_pair(self, &mut stmts, &dst_lo, &dst_hi, src_pair);
             return Ok(stmts);
         }
         if variant.is_none() && self.is_soa_boxed_value(base) {
@@ -1326,7 +1329,10 @@ impl<'a> JsCx<'a> {
                         let val = self.expr_of(v)?;
                         let base_expr = self.expr_of(base)?;
                         if dynamic_witness::enabled() {
-                            let (checked_base, checked_off) = self.pod_flat_guard_buf_expr(
+                            let super::super::ptr::SlotParts {
+                                buf: checked_base,
+                                off: checked_off,
+                            } = self.pod_flat_guard_buf_expr(
                                 base_expr,
                                 Some(layout.len),
                                 jsast::num(offset as f64),
@@ -1350,20 +1356,25 @@ impl<'a> JsCx<'a> {
                         let val = self.expr_of(v)?;
                         let base_expr = self.expr_of(base)?;
                         if dynamic_witness::enabled() {
-                            let (checked_base, checked_off) = self.pod_flat_guard_buf_expr(
+                            let super::super::ptr::SlotParts {
+                                buf: checked_base,
+                                off: checked_off,
+                            } = self.pod_flat_guard_buf_expr(
                                 base_expr,
                                 Some(layout.len),
                                 jsast::num(offset as f64),
                                 len,
                                 "PodFlat SetField SubBytes target length/bounds violated",
                             );
-                            let (checked_val, _) = self.pod_flat_guard_buf_expr(
-                                val,
-                                Some(len),
-                                jsast::num(0.0),
-                                len,
-                                "PodFlat SetField SubBytes value length violated",
-                            );
+                            let checked_val = self
+                                .pod_flat_guard_buf_expr(
+                                    val,
+                                    Some(len),
+                                    jsast::num(0.0),
+                                    len,
+                                    "PodFlat SetField SubBytes value length violated",
+                                )
+                                .buf;
                             Ok(self.write_flat_sub_stmts(
                                 checked_base,
                                 checked_off,

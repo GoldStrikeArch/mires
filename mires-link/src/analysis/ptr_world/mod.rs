@@ -1174,7 +1174,7 @@ pub fn analyze_ptr_world<F: Borrow<Func>>(
 
 /// Helper checking whether `MIRES_WITNESS_CHECK` is enabled in the environment.
 pub fn witness_check_enabled() -> bool {
-    std::env::var_os("MIRES_WITNESS_CHECK").is_some_and(|v| v != "0" && !v.is_empty())
+    crate::env::knob_enabled(crate::env::EnvKnob::WitnessCheck)
 }
 
 pub(crate) fn is_vec_op_for_heap(op: mires_object::jir::semantic::StandardOperation) -> bool {

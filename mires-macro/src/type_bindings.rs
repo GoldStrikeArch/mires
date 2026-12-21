@@ -25,10 +25,11 @@ use syn::{
 };
 
 use crate::attr_common::{
-    check_existing_clone_copy, parse_extends_arg, parse_rename_rule, parse_required_str,
-    parse_ts_attr, push_extends_bases, reject_flag_value, rt_support_path, set_once,
-    strip_raw_ident, try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts,
-    where_clause_with_predicate, ExtendsAttrSyntax, TsEmptyPolicy,
+    cfg_conjuncts, cfg_sets_contradict, check_existing_clone_copy, extract_cfg_attrs,
+    parse_extends_arg, parse_rename_rule, parse_required_str, parse_ts_attr, parse_ts_import_attr,
+    push_extends_bases, reject_flag_value, rt_support_path, set_once, strip_raw_ident,
+    try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts, validate_ts_import,
+    where_clause_with_predicate, CfgAtom, ExtendsAttrSyntax, OpaqueTsSpec, TsEmptyPolicy,
 };
 use crate::{inline_marker, is_js_name, marker, opaque, JsAttr, RootOverride, ValidatedShape};
 
@@ -297,9 +298,82 @@ struct DeclaredTypeInfo {
     js_name: Option<String>,
 }
 
+/// One `pub type` declaration's `impl`-inherited metadata, tagged with its canonical conjunctive
+/// `#[cfg]` atoms and source position so mutually-exclusive `#[cfg]` declarations with the same
+/// Rust identifier resolve unambiguously (including stricter `#[cfg(all(..))]` `impl` blocks).
+struct DeclaredTypeEntry {
+    index: usize,
+    cfg_atoms: BTreeSet<CfgAtom>,
+    info: DeclaredTypeInfo,
+}
+
+fn lookup_declared_type<'a>(
+    entries: &'a [DeclaredTypeEntry],
+    impl_cfg_atoms: &BTreeSet<CfgAtom>,
+    impl_index: usize,
+) -> Option<&'a DeclaredTypeInfo> {
+    if entries.is_empty() {
+        return None;
+    }
+    // 1. Exact conjunctive `#[cfg]` match.
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| &entry.cfg_atoms == impl_cfg_atoms)
+    {
+        return Some(&entry.info);
+    }
+    // 2. Provably implied subset match (e.g. `#[cfg(feature = "a")] pub type T` matched by
+    //    `#[cfg(all(feature = "a", feature = "extra"))] impl T`): pick the most specific subset.
+    if !impl_cfg_atoms.is_empty() {
+        let mut best: Option<&DeclaredTypeEntry> = None;
+        for entry in entries {
+            if !entry.cfg_atoms.is_empty() && entry.cfg_atoms.is_subset(impl_cfg_atoms) {
+                let better = match best {
+                    None => true,
+                    Some(prev) => {
+                        let a_spec = entry.cfg_atoms.len();
+                        let b_spec = prev.cfg_atoms.len();
+                        let a_before = entry.index < impl_index;
+                        let b_before = prev.index < impl_index;
+                        (a_spec, a_before, entry.index) > (b_spec, b_before, prev.index)
+                    }
+                };
+                if better {
+                    best = Some(entry);
+                }
+            }
+        }
+        if let Some(entry) = best {
+            return Some(&entry.info);
+        }
+    }
+    // 3. Single declaration in the block.
+    if let [only] = entries {
+        return Some(&only.info);
+    }
+    // 4. Unconditional declaration.
+    if let Some(entry) = entries.iter().find(|entry| entry.cfg_atoms.is_empty()) {
+        return Some(&entry.info);
+    }
+    // 5. Fallback among entries that do not directly contradict `impl_cfg_atoms`.
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.index < impl_index && !cfg_sets_contradict(&entry.cfg_atoms, impl_cfg_atoms)
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| !cfg_sets_contradict(&entry.cfg_atoms, impl_cfg_atoms))
+        })
+        .map(|entry| &entry.info)
+}
+
 /// One entry inside `#[js(..)]` on a `type Foo;` declaration.
 enum TypeJsEntry {
     Ts(Span, String),
+    TsImport(Span, String),
     Module(Span, String),
     Global(Span),
     JsName(Span, String),
@@ -318,6 +392,10 @@ impl Parse for TypeJsEntry {
             "ts" => {
                 let (span, value) = parse_ts_attr(key.span(), input, "js", "Chart")?;
                 Ok(Self::Ts(span, value))
+            }
+            "ts_import" => {
+                let (span, value) = parse_ts_import_attr(key.span(), input, "js")?;
+                Ok(Self::TsImport(span, value))
             }
             "module" => {
                 let lit = parse_required_str(
@@ -346,8 +424,8 @@ impl Parse for TypeJsEntry {
                 key.span(),
                 format!(
                     "unknown `type` attribute `{other}` in `#[js(..)]`; expected `ts = \"..\"`, \
-                     `module = \"..\"`, `global`, `js_name = \"..\"`, `extends = <Type>`, \
-                     `extends(<Type>, ..)`, or `crate = <path>`"
+                     `ts_import = \"..\"`, `module = \"..\"`, `global`, `js_name = \"..\"`, \
+                     `extends = <Type>`, `extends(<Type>, ..)`, or `crate = <path>`"
                 ),
             )),
         }
@@ -357,7 +435,7 @@ impl Parse for TypeJsEntry {
 /// Parsed `#[js(..)]` options for one `type Foo;` declaration.
 #[derive(Default)]
 struct TypeAttr {
-    ts: Option<String>,
+    ts: OpaqueTsSpec,
     module: Option<RootOverride>,
     js_name: Option<String>,
     extends: Vec<TypePath>,
@@ -366,6 +444,7 @@ struct TypeAttr {
 
 fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<(TypeAttr, Vec<&Attribute>)> {
     let mut ts: Option<String> = None;
+    let mut ts_import: Option<(Span, String)> = None;
     let mut module: Option<(Span, String)> = None;
     let mut global: Option<Span> = None;
     let mut js_name: Option<String> = None;
@@ -390,6 +469,10 @@ fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<(TypeAttr, Vec<&Attribut
                     "js",
                     TsEmptyPolicy::AllowEmptyForBranded,
                 )?,
+                TypeJsEntry::TsImport(span, value) => {
+                    let validated = validate_ts_import(span, value, "js")?;
+                    set_once(&mut ts_import, span, (span, validated), "ts_import", "js")?;
+                }
                 TypeJsEntry::Module(span, value) => {
                     set_once(&mut module, span, (span, value), "module", "js")?;
                 }
@@ -417,6 +500,12 @@ fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<(TypeAttr, Vec<&Attribut
             }
         }
     }
+
+    let ts = OpaqueTsSpec::from_raw(
+        ts,
+        ts_import,
+        "`#[js(ts_import = \"..\")]` requires a non-empty `ts = \"..\"` type",
+    )?;
 
     let resolved_module = RootOverride::from_flags(global, module)?;
     Ok((
@@ -494,7 +583,6 @@ struct ImplAttr {
     module: Option<RootOverride>,
     js_name: Option<String>,
     rename_all: Option<RenameRule>,
-    crate_path: Option<Path>,
 }
 
 fn parse_impl_attrs(attrs: &[Attribute]) -> syn::Result<(ImplAttr, Vec<&Attribute>)> {
@@ -542,6 +630,7 @@ fn parse_impl_attrs(attrs: &[Attribute]) -> syn::Result<(ImplAttr, Vec<&Attribut
                     rename_all = Some(parse_rename_rule(&value, span)?);
                 }
                 ImplJsEntry::Crate(span, path) => {
+                    // Accepted and validated for duplicate errors for API symmetry with `type`.
                     set_once(&mut crate_path, span, path, "crate", "js")?;
                 }
             }
@@ -554,7 +643,6 @@ fn parse_impl_attrs(attrs: &[Attribute]) -> syn::Result<(ImplAttr, Vec<&Attribut
             module: resolved_module,
             js_name,
             rename_all,
-            crate_path,
         },
         kept_attrs,
     ))
@@ -737,27 +825,34 @@ fn parse_method_attrs(attrs: &[Attribute]) -> syn::Result<(MethodAttr, Vec<&Attr
 /// declarations, and inherent `impl` blocks.
 pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
     // Pass 1: parse all `type` attributes first so `impl Foo` blocks can inherit `Foo`'s
-    // `module` / `js_name` regardless of declaration order inside the block.
-    let mut type_registry = BTreeMap::<String, DeclaredTypeInfo>::new();
+    // `module` / `js_name` regardless of declaration order inside the block, keyed per `#[cfg]`
+    // predicate so mutually-exclusive `#[cfg]` declarations with the same name never clobber one
+    // another.
+    let mut type_registry = BTreeMap::<String, Vec<DeclaredTypeEntry>>::new();
     let mut parsed_types = Vec::new();
-    for item in &bindings.items {
+    for (index, item) in bindings.items.iter().enumerate() {
         if let BindingItem::Type(binding_type) = item {
             let (type_attr, kept_attrs) = parse_type_attrs(&binding_type.attrs)?;
-            type_registry.insert(
-                binding_type.ident.to_string(),
-                DeclaredTypeInfo {
-                    module: type_attr.module.clone(),
-                    js_name: type_attr.js_name.clone(),
-                },
-            );
-            parsed_types.push((type_attr, kept_attrs));
+            let cfg_attrs = extract_cfg_attrs(kept_attrs.iter().copied());
+            type_registry
+                .entry(binding_type.ident.to_string())
+                .or_default()
+                .push(DeclaredTypeEntry {
+                    index,
+                    cfg_atoms: cfg_conjuncts(&cfg_attrs),
+                    info: DeclaredTypeInfo {
+                        module: type_attr.module.clone(),
+                        js_name: type_attr.js_name.clone(),
+                    },
+                });
+            parsed_types.push((type_attr, kept_attrs, cfg_attrs));
         }
     }
 
     // Pass 2: expand every item in source order.
     let mut parsed_type_iter = parsed_types.into_iter();
     let mut out = TokenStream::new();
-    for item in &bindings.items {
+    for (index, item) in bindings.items.iter().enumerate() {
         match item {
             BindingItem::Fn(function) => {
                 out.extend(marker(
@@ -768,19 +863,21 @@ pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
                 )?);
             }
             BindingItem::Type(binding_type) => {
-                let (type_attr, kept_attrs) = parsed_type_iter
+                let (type_attr, kept_attrs, cfg_attrs) = parsed_type_iter
                     .next()
                     .expect("pass 1 parsed every BindingItem::Type");
                 out.extend(expand_binding_type(
                     binding_type,
                     &type_attr,
                     &kept_attrs,
+                    &cfg_attrs,
                     bindings.crate_path.as_ref(),
                 )?);
             }
             BindingItem::Impl(binding_impl) => {
                 out.extend(expand_binding_impl(
                     binding_impl,
+                    index,
                     bindings.module.as_ref(),
                     &type_registry,
                 )?);
@@ -796,16 +893,15 @@ fn expand_binding_type(
     binding_type: &BindingType,
     type_attr: &TypeAttr,
     kept_attrs: &[&Attribute],
+    cfg_attrs: &[TokenStream],
     block_crate_path: Option<&Path>,
 ) -> syn::Result<TokenStream> {
     let mut phantom_elems = Vec::<TokenStream>::new();
-    let mut ts_type_params = Vec::<String>::new();
     for param in &binding_type.generics.params {
         match param {
             GenericParam::Type(tp) => {
                 let ident = &tp.ident;
                 phantom_elems.push(quote! { #ident });
-                ts_type_params.push(strip_raw_ident(ident));
             }
             GenericParam::Lifetime(lt) => {
                 let lifetime = &lt.lifetime;
@@ -824,26 +920,17 @@ fn expand_binding_type(
     let effective_crate = type_attr.crate_path.as_ref().or(block_crate_path);
     let rt = rt_support_path(effective_crate);
     let ident = &binding_type.ident;
-    let raw_ident = strip_raw_ident(ident);
 
-    // Default `ts` is the type name (or `js_name`, plus `<T, ..>` for generic types); explicit
-    // `ts = ""` maps to branded opaque by omitting `ts` when delegating to `expand_opaque`.
-    let ts_for_opaque: Option<String> = match type_attr.ts.as_deref() {
-        Some("") => None,
-        Some(explicit) => Some(explicit.to_owned()),
-        None => {
-            let base = type_attr.js_name.as_deref().unwrap_or(&raw_ident);
-            if ts_type_params.is_empty() {
-                Some(base.to_owned())
-            } else {
-                Some(format!("{base}<{}>", ts_type_params.join(", ")))
-            }
-        }
-    };
-
+    // Omitted `ts` (or explicit `ts = ""`) maps to a distinct branded opaque TypeScript type
+    // (`__MIRES_TS_TYPE = ""`), matching standalone `#[js_opaque]` so emitted `.d.mts` files are
+    // self-contained and pass `tsc --strict`. Ambient DOM/Web globals or imported TS types opt in
+    // explicitly via `#[js(ts = "...")]` (and optional `ts_import = "..."`).
     let mut opaque_parts = Vec::<TokenStream>::new();
-    if let Some(ts) = ts_for_opaque {
+    if let OpaqueTsSpec::Explicit { ts, ts_import } = &type_attr.ts {
         opaque_parts.push(quote! { ts = #ts });
+        if let Some(ts_import) = ts_import {
+            opaque_parts.push(quote! { ts_import = #ts_import });
+        }
     }
     if !type_attr.extends.is_empty() {
         let bases = &type_attr.extends;
@@ -900,6 +987,7 @@ fn expand_binding_type(
                 where_clause.cloned()
             };
             expanded.extend(quote! {
+                #(#cfg_attrs)*
                 impl #impl_generics ::core::clone::Clone for #ident #ty_generics #clone_where {
                     #[inline]
                     fn clone(&self) -> Self {
@@ -918,6 +1006,7 @@ fn expand_binding_type(
                 where_clause.cloned()
             };
             expanded.extend(quote! {
+                #(#cfg_attrs)*
                 impl #impl_generics ::core::marker::Copy for #ident #ty_generics #copy_where {}
             });
         }
@@ -966,16 +1055,18 @@ struct ImplContext<'a> {
 /// Expands one inherent `impl Type { ... }` block inside `js_bindings!`.
 fn expand_binding_impl(
     binding_impl: &BindingImpl,
+    impl_index: usize,
     block_module: Option<&ModuleSpecifier>,
-    type_registry: &BTreeMap<String, DeclaredTypeInfo>,
+    type_registry: &BTreeMap<String, Vec<DeclaredTypeEntry>>,
 ) -> syn::Result<TokenStream> {
     let (impl_attr, kept_attrs) = parse_impl_attrs(&binding_impl.attrs)?;
-    // Touch `crate_path` intentionally: accepted and validated on `impl` for API symmetry.
-    let _ = &impl_attr.crate_path;
 
     let (type_ident, is_local_ident) = extract_impl_type_ident(&binding_impl.self_ty)?;
+    let impl_cfg_atoms = cfg_conjuncts(&extract_cfg_attrs(kept_attrs.iter().copied()));
     let declared_info = if is_local_ident {
-        type_registry.get(&type_ident.to_string())
+        type_registry
+            .get(&type_ident.to_string())
+            .and_then(|entries| lookup_declared_type(entries, &impl_cfg_atoms, impl_index))
     } else {
         None
     };
@@ -2749,5 +2840,197 @@ mod tests {
                 "expected `{expected}` for `{source}`, got `{err}`"
             );
         }
+    }
+
+    #[test]
+    fn omitted_ts_defaults_to_branded_opaque_and_ts_import_forwards() {
+        let expanded = expand_str(
+            r#"
+            pub type NumSignal;
+
+            pub type GenericSignal<T>;
+
+            #[js(js_name = "JsAliasOnly")]
+            pub type LocalHandle;
+
+            #[js(ts = "HTMLElement")]
+            pub type Element;
+
+            #[js(ts = "Chart", ts_import = "{ Chart } from \"chart.js\"")]
+            pub type Chart;
+            "#,
+        )
+        .unwrap();
+        syn::parse_file(&expanded).expect("expanded types parse as valid Rust");
+        assert_no_unsafe_outside_link_section(&expanded);
+
+        // NumSignal, GenericSignal<T>, and LocalHandle all default to branded opaque ("").
+        assert_eq!(
+            expanded
+                .matches(r#"pub const __MIRES_TS_TYPE : & 'static str = "" ;"#)
+                .count(),
+            3,
+            "{expanded}"
+        );
+        // Explicit `ts` and `ts_import` are preserved verbatim.
+        assert!(
+            expanded.contains(r#"pub const __MIRES_TS_TYPE : & 'static str = "HTMLElement" ;"#),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(r#"pub const __MIRES_TS_TYPE : & 'static str = "Chart" ;"#),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(
+                r#"pub const __MIRES_TS_IMPORT : & 'static str = "{ Chart } from \"chart.js\"" ;"#
+            ),
+            "{expanded}"
+        );
+
+        // `ts_import` requires a non-empty `ts = ".."` and valid import syntax.
+        for (source, expected) in [
+            (
+                r#"#[js(ts_import = "{ Chart } from \"chart.js\"")] pub type Chart;"#,
+                "requires a non-empty `ts = \"..\"` type",
+            ),
+            (
+                r#"#[js(ts = "", ts_import = "{ Chart } from \"chart.js\"")] pub type Chart;"#,
+                "requires a non-empty `ts = \"..\"` type",
+            ),
+            (
+                r#"#[js(ts = "Chart", ts_import = "")] pub type Chart;"#,
+                "must not be empty",
+            ),
+            (
+                r#"#[js(ts = "Chart", ts_import = "import type { Chart } from \"chart.js\"")] pub type Chart;"#,
+                "clause after `import type`",
+            ),
+            (
+                r#"#[js(ts = "Chart", ts_import = "{ Chart } from \"chart.js\";")] pub type Chart;"#,
+                "without newlines or `;`",
+            ),
+            (
+                r#"#[js(ts = "Chart", ts_import = "{ Chart }")] pub type Chart;"#,
+                "must contain ` from `",
+            ),
+            (
+                r#"#[js(ts = "Chart", ts_import = "{ A } from \"a\"", ts_import = "{ B } from \"b\"")] pub type Chart;"#,
+                "duplicate `ts_import`",
+            ),
+        ] {
+            let err = expand_str(source).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected `{expected}` for `{source}`, got `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_gates_propagate_across_types_generics_fns_and_mutually_exclusive_impls() {
+        let expanded = expand_str(
+            r#"
+            #[cfg(feature = "v2")]
+            #[js(module = "lib-v2", js_name = "ClientV2", extends = BaseV2)]
+            pub type Client<T>;
+
+            #[cfg(not(feature = "v2"))]
+            #[js(module = "lib-v1", js_name = "ClientV1")]
+            pub type Client<T>;
+
+            #[cfg(feature = "v2")]
+            impl<T> Client<T> {
+                #[js(constructor)]
+                pub fn new() -> Self;
+            }
+
+            #[cfg(not(feature = "v2"))]
+            impl<T> Client<T> {
+                #[js(constructor)]
+                pub fn new() -> Self;
+            }
+
+            #[cfg(feature = "v2")]
+            #[js(call = "v2Init")]
+            pub fn init();
+
+            #[cfg(not(feature = "v2"))]
+            #[js(call = "v1Init")]
+            pub fn init();
+            "#,
+        )
+        .unwrap();
+
+        let file = syn::parse_file(&expanded).expect("cfg expansion parses as valid Rust");
+        assert_no_unsafe_outside_link_section(&expanded);
+
+        // Every top-level emitted item (structs, inherent/trait/Clone/Copy/extends impls, mods, uses)
+        // must carry one of the two mutually-exclusive `#[cfg(..)]` gates.
+        for item in &file.items {
+            let attrs = match item {
+                syn::Item::Struct(s) => &s.attrs,
+                syn::Item::Impl(i) => &i.attrs,
+                syn::Item::Mod(m) => &m.attrs,
+                syn::Item::Use(u) => &u.attrs,
+                other => panic!("unexpected top-level item: {}", quote!(#other)),
+            };
+            let has_v2_cfg = attrs.iter().any(|a| {
+                let s = quote!(#a).to_string();
+                s == r#"# [cfg (feature = "v2")]"# || s == r#"# [cfg (not (feature = "v2"))]"#
+            });
+            assert!(
+                has_v2_cfg,
+                "top-level item missing cfg gate: {}",
+                quote!(#item)
+            );
+        }
+
+        // Verify mutually-exclusive `type Client` metadata did NOT clobber each other in Pass 1.
+        let descriptors = extract_descriptors(&expanded);
+        assert_eq!(descriptors.len(), 4, "{descriptors:#?}");
+        assert_eq!(descriptors[0].1.module(), Some("lib-v2"));
+        assert_eq!(descriptors[0].1.name, "ClientV2");
+        assert_eq!(descriptors[1].1.module(), Some("lib-v1"));
+        assert_eq!(descriptors[1].1.name, "ClientV1");
+        assert_eq!(descriptors[2].1.name, "v2Init");
+        assert_eq!(descriptors[3].1.name, "v1Init");
+    }
+
+    #[test]
+    fn stricter_composite_cfg_impl_inherits_matching_subset_type_metadata() {
+        let expanded = expand_str(
+            r#"
+            #[cfg(feature = "a")]
+            #[js(module = "mod-a", js_name = "ClientA")]
+            pub type Client;
+
+            #[cfg(not(feature = "a"))]
+            #[js(module = "mod-b", js_name = "ClientB")]
+            pub type Client;
+
+            #[cfg(all(feature = "a", feature = "extra"))]
+            impl Client {
+                #[js(static_method = "extra")]
+                pub fn extra();
+            }
+
+            #[cfg(not(feature = "a"))]
+            #[cfg(feature = "fallback")]
+            impl Client {
+                #[js(static_method = "fallback")]
+                pub fn fallback();
+            }
+            "#,
+        )
+        .expect("stricter composite cfg impl must expand cleanly");
+
+        syn::parse_file(&expanded).expect("valid Rust");
+        let descriptors = extract_descriptors(&expanded);
+        assert_eq!(descriptors.len(), 2, "{descriptors:#?}");
+        assert_eq!(descriptors[0].1.module(), Some("mod-a"));
+        assert_eq!(descriptors[0].1.name, "ClientA.extra");
+        assert_eq!(descriptors[1].1.module(), Some("mod-b"));
+        assert_eq!(descriptors[1].1.name, "ClientB.fallback");
     }
 }

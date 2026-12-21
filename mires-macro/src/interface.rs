@@ -15,11 +15,12 @@ use syn::{
 };
 
 use crate::attr_common::{
-    check_existing_clone_copy, check_existing_repr, emit_extends_impls, extract_option_inner,
+    cfg_conjuncts, cfg_sets_contradict, check_existing_clone_copy, check_existing_repr,
+    const_join_cfg_str_expr, emit_extends_impls, extract_cfg_attrs, extract_option_inner,
     parse_extends_arg, parse_rename_rule, parse_required_str, parse_ts_attr, push_extends_bases,
     reject_flag_value, resolve_js_name, rt_support_path, set_once, strip_raw_ident,
     try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts, where_clause_with_predicate,
-    ExtendsAttrSyntax, ExtendsFromStyle, TsEmptyPolicy,
+    CfgAtom, ExtendsAttrSyntax, ExtendsFromStyle, TsEmptyPolicy,
 };
 use crate::is_js_ident;
 
@@ -364,6 +365,7 @@ struct InterfaceField {
     js_key: String,
     mutability: FieldMutability,
     docs: Vec<Attribute>,
+    cfg_attrs: Vec<TokenStream>,
 }
 
 impl InterfaceField {
@@ -509,11 +511,13 @@ fn parse_fields(
     type_params: &BTreeSet<String>,
 ) -> syn::Result<Vec<InterfaceField>> {
     let mut parsed = Vec::with_capacity(named.named.len());
-    let mut seen_keys = BTreeSet::new();
+    let mut seen_keys: BTreeMap<String, Vec<BTreeSet<CfgAtom>>> = BTreeMap::new();
 
     for field in &named.named {
         let item = parse_one_field(field, args, type_params)?;
-        if !seen_keys.insert(item.js_key.clone()) {
+        let atoms = cfg_conjuncts(&item.cfg_attrs);
+        let prior = seen_keys.entry(item.js_key.clone()).or_default();
+        if prior.iter().any(|prev| !cfg_sets_contradict(prev, &atoms)) {
             return Err(syn::Error::new(
                 field.span(),
                 format!(
@@ -522,6 +526,7 @@ fn parse_fields(
                 ),
             ));
         }
+        prior.push(atoms);
         parsed.push(item);
     }
 
@@ -557,6 +562,7 @@ fn parse_one_field(
         .filter(|attr| attr.path().is_ident("doc"))
         .cloned()
         .collect();
+    let cfg_attrs = extract_cfg_attrs(&field.attrs);
 
     Ok(InterfaceField {
         vis: field.vis.clone(),
@@ -567,6 +573,7 @@ fn parse_one_field(
         js_key,
         mutability,
         docs,
+        cfg_attrs,
     })
 }
 
@@ -771,49 +778,44 @@ fn format_extends_base_ts(base: &TypePath, type_params: &BTreeSet<String>) -> St
     }
 }
 
-/// Synthesizes an inline TypeScript interface (or intersection with `extends` bases) from the
-/// parsed fields and base types.
-fn synthesize_ts_interface(
+/// Synthesizes a `const` `&'static str` expression for the inline TypeScript interface (or
+/// intersection with `extends` bases) from the parsed fields and base types, filtering any
+/// `#[cfg]`-gated fields at compile time.
+fn synthesize_ts_interface_expr(
     fields: &[InterfaceField],
     extends: &[TypePath],
     type_params: &BTreeSet<String>,
-) -> String {
-    let object_body = if fields.is_empty() {
-        None
-    } else {
-        let members: Vec<String> = fields
-            .iter()
-            .map(|field| {
-                let prefix = match field.mutability {
-                    FieldMutability::Mutable => "",
-                    FieldMutability::Readonly => "readonly ",
-                };
-                let key = format_ts_prop_key(&field.js_key);
-                match &field.field_ty {
-                    FieldType::Optional { inner, .. } => {
-                        format!("{prefix}{key}?: {}", rust_type_to_ts(inner, type_params))
-                    }
-                    FieldType::Required(ty) => {
-                        format!("{prefix}{key}: {}", rust_type_to_ts(ty, type_params))
-                    }
+) -> TokenStream {
+    let entries: Vec<(Vec<TokenStream>, String)> = fields
+        .iter()
+        .map(|field| {
+            let prefix = match field.mutability {
+                FieldMutability::Mutable => "",
+                FieldMutability::Readonly => "readonly ",
+            };
+            let key = format_ts_prop_key(&field.js_key);
+            let member = match &field.field_ty {
+                FieldType::Optional { inner, .. } => {
+                    format!("{prefix}{key}?: {}", rust_type_to_ts(inner, type_params))
                 }
-            })
-            .collect();
-        Some(format!("{{ {} }}", members.join("; ")))
-    };
-
-    if extends.is_empty() {
-        return object_body.unwrap_or_else(|| "{}".to_owned());
-    }
-
-    let mut parts: Vec<String> = extends
+                FieldType::Required(ty) => {
+                    format!("{prefix}{key}: {}", rust_type_to_ts(ty, type_params))
+                }
+            };
+            (field.cfg_attrs.clone(), member)
+        })
+        .collect();
+    let extends_prefix = extends
         .iter()
         .map(|base| format_extends_base_ts(base, type_params))
-        .collect();
-    if let Some(body) = object_body {
-        parts.push(body);
-    }
-    parts.join(" & ")
+        .collect::<Vec<_>>()
+        .join(" & ");
+    let (empty_str, prefix) = if extends_prefix.is_empty() {
+        ("{}".to_owned(), "{ ".to_owned())
+    } else {
+        (extends_prefix.clone(), format!("{extends_prefix} & {{ "))
+    };
+    const_join_cfg_str_expr(&empty_str, &prefix, "; ", " }", &entries)
 }
 
 /// Encodes a `#[js_extern]` / `js_bindings!` descriptor section string for one property op.
@@ -837,6 +839,7 @@ fn emit_field_getter(
     let field_ident = &field.ident;
     let field_ty = field.field_ty.full();
     let field_docs = &field.docs;
+    let field_cfgs = &field.cfg_attrs;
     let js_key = &field.js_key;
     let return_kind = if field.field_ty.is_optional() {
         ReturnKind::Nullable
@@ -857,6 +860,7 @@ fn emit_field_getter(
             js_key.clone(),
         );
         quote! {
+            #(#field_cfgs)*
             #(#field_docs)*
             #[must_use]
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
@@ -882,6 +886,7 @@ fn emit_field_getter(
             String::new(),
         );
         quote! {
+            #(#field_cfgs)*
             #(#field_docs)*
             #[must_use]
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
@@ -910,6 +915,7 @@ fn emit_field_setter(
 ) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let field_vis = &field.vis;
+    let field_cfgs = &field.cfg_attrs;
     let setter_ident = format_ident!("set_{}", field.raw_name);
     let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
@@ -956,6 +962,7 @@ fn emit_field_setter(
             js_key.clone(),
         );
         quote! {
+            #(#field_cfgs)*
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
             #field_vis fn #setter_ident(&self, value: #field_ty) #method_where {
                 #[cfg_attr(mires, unsafe(link_section = #section))]
@@ -979,6 +986,7 @@ fn emit_field_setter(
             String::new(),
         );
         quote! {
+            #(#field_cfgs)*
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
             #field_vis fn #setter_ident(&self, value: #field_ty) #method_where {
                 #[cfg_attr(mires, unsafe(link_section = #section))]
@@ -1000,6 +1008,7 @@ fn emit_field_setter(
 /// Emits the value builder method for one `#[js_interface]` field.
 fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> TokenStream {
     let field_vis = &field.vis;
+    let field_cfgs = &field.cfg_attrs;
     let field_ident = &field.ident;
     let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
@@ -1008,6 +1017,7 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
     if field.field_ty.is_optional() {
         let some_expr = field.erase_expr(quote! { v }, rt);
         quote! {
+            #(#field_cfgs)*
             #[must_use]
             #field_vis fn #field_ident(self, value: #field_ty) -> Self #method_where {
                 let __mires_val = match value {
@@ -1020,6 +1030,7 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
         }
     } else if matches!(field.lowering, FieldValueLowering::HostValue { .. }) {
         quote! {
+            #(#field_cfgs)*
             #[must_use]
             #field_vis fn #field_ident(self, value: #field_ty) -> Self #method_where {
                 let _ = self.obj.set(#js_key, #rt::JsValue::erase(value));
@@ -1029,6 +1040,7 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
     } else {
         let value_expr = field.erase_expr(quote! { value }, rt);
         quote! {
+            #(#field_cfgs)*
             #[must_use]
             #field_vis fn #field_ident(self, value: #field_ty) -> Self {
                 let _ = self.obj.set(#js_key, #value_expr);
@@ -1046,6 +1058,7 @@ fn emit_builder(
     parsed_generics: &ParsedGenerics<'_>,
     fields: &[InterfaceField],
     rt: &TokenStream,
+    cfg_attrs: &[TokenStream],
 ) -> TokenStream {
     let generics = parsed_generics.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
@@ -1066,11 +1079,13 @@ fn emit_builder(
     };
 
     quote! {
+        #(#cfg_attrs)*
         #vis struct #builder_ident #generics #where_clause {
             obj: #rt::JsObject,
             #builder_marker_field
         }
 
+        #(#cfg_attrs)*
         impl #impl_generics #builder_ident #ty_generics #where_clause {
             /// Creates a new empty builder backed by a fresh JavaScript object.
             #[must_use]
@@ -1090,6 +1105,7 @@ fn emit_builder(
             }
         }
 
+        #(#cfg_attrs)*
         impl #impl_generics ::core::default::Default for #builder_ident #ty_generics #where_clause {
             fn default() -> Self {
                 Self::new()
@@ -1122,6 +1138,7 @@ fn emit_clone_copy_and_host_impls(
     parsed_generics: &ParsedGenerics<'_>,
     attrs: &[Attribute],
     rt: &TokenStream,
+    cfg_attrs: &[TokenStream],
 ) -> CloneCopyAndHostTokens {
     let generics = parsed_generics.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
@@ -1135,8 +1152,10 @@ fn emit_clone_copy_and_host_impls(
             (false, false) => quote! { #[derive(::core::clone::Clone, ::core::marker::Copy)] },
         };
         let host_impls = quote! {
+            #(#cfg_attrs)*
             impl #impl_generics #rt::HostSealed for #ident #ty_generics #where_clause {}
 
+            #(#cfg_attrs)*
             impl #impl_generics #rt::HostValue for #ident #ty_generics #where_clause {
                 #[inline(always)]
                 fn accepts(value: #rt::JsValue) -> bool {
@@ -1160,6 +1179,7 @@ fn emit_clone_copy_and_host_impls(
             syn::parse_quote!(Self: ::core::marker::Copy),
         );
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics ::core::clone::Clone for #ident #ty_generics #clone_where {
                 fn clone(&self) -> Self {
                     *self
@@ -1168,6 +1188,7 @@ fn emit_clone_copy_and_host_impls(
         }
     } else {
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics ::core::clone::Clone for #ident #ty_generics #where_clause {
                 fn clone(&self) -> Self {
                     *self
@@ -1184,10 +1205,12 @@ fn emit_clone_copy_and_host_impls(
             syn::parse_quote!(Self: ::core::clone::Clone),
         );
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics ::core::marker::Copy for #ident #ty_generics #copy_where {}
         }
     } else {
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics ::core::marker::Copy for #ident #ty_generics #where_clause {}
         }
     };
@@ -1199,8 +1222,10 @@ fn emit_clone_copy_and_host_impls(
             syn::parse_quote!(Self: ::core::marker::Copy),
         );
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
 
+            #(#cfg_attrs)*
             impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
                 #[inline(always)]
                 fn accepts(value: #rt::JsValue) -> bool {
@@ -1210,8 +1235,10 @@ fn emit_clone_copy_and_host_impls(
         }
     } else {
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics #rt::HostSealed for #ident #ty_generics #where_clause {}
 
+            #(#cfg_attrs)*
             impl #impl_generics #rt::HostValue for #ident #ty_generics #where_clause {
                 #[inline(always)]
                 fn accepts(value: #rt::JsValue) -> bool {
@@ -1229,6 +1256,39 @@ fn emit_clone_copy_and_host_impls(
         },
         host_impls,
         accessors_need_copy_bound,
+    }
+}
+
+/// Emits the hidden `__mires_ts_deps` helper whose parameter list references all non-borrowed
+/// field and `extends` base types so `rustc_codegen_mires` discovers transitively referenced `.d.ts`
+/// definitions.
+fn emit_ts_deps_fn(extends: &[TypePath], fields: &[InterfaceField]) -> TokenStream {
+    let mut unconditional_ts_dep_tys: Vec<TokenStream> =
+        extends.iter().map(|base| quote! { #base }).collect();
+    let mut cfg_ts_dep_params: Vec<TokenStream> = Vec::new();
+    for field in fields {
+        let ty = field.field_ty.full();
+        if !matches!(unwrap_type_parens(ty), Type::Reference(_) | Type::Slice(_)) {
+            if field.cfg_attrs.is_empty() {
+                unconditional_ts_dep_tys.push(quote! { #ty });
+            } else {
+                let field_cfgs = &field.cfg_attrs;
+                cfg_ts_dep_params.push(quote! { #(#field_cfgs)* _: #ty });
+            }
+        }
+    }
+    if unconditional_ts_dep_tys.is_empty() && cfg_ts_dep_params.is_empty() {
+        return quote! {};
+    }
+    let mut params = Vec::new();
+    if !unconditional_ts_dep_tys.is_empty() {
+        params.push(quote! { _: (#(#unconditional_ts_dep_tys,)*) });
+    }
+    params.extend(cfg_ts_dep_params);
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code, reason = "queried by rustc_codegen_mires to emit referenced TypeScript definitions")]
+        fn __mires_ts_deps(#(#params),*) {}
     }
 }
 
@@ -1274,14 +1334,18 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
     let ident = &item_struct.ident;
     let vis = &item_struct.vis;
     let kept_attrs = &item_struct.attrs;
+    let cfg_attrs = extract_cfg_attrs(kept_attrs);
     let generics = &item_struct.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let builder_ident = format_ident!("{ident}Builder");
     let builder_prefix = parsed_generics.type_path_prefix(&builder_ident);
     let ts_const_ident = Ident::new(OPAQUE_TS_CONST_NAME, Span::call_site());
-    let ts_type = args.ts.unwrap_or_else(|| {
-        synthesize_ts_interface(&fields, &args.extends, &parsed_generics.type_param_names)
-    });
+    let ts_type = match args.ts {
+        Some(explicit) => quote! { #explicit },
+        None => {
+            synthesize_ts_interface_expr(&fields, &args.extends, &parsed_generics.type_param_names)
+        }
+    };
 
     let extends_impls = emit_extends_impls(
         ident,
@@ -1289,11 +1353,13 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         &args.extends,
         "#[js_interface]",
         ExtendsFromStyle::Inline,
+        &cfg_attrs,
     )?;
     let from_js_object_impl = if extends_contains_js_object(&args.extends) {
         quote! {}
     } else {
         quote! {
+            #(#cfg_attrs)*
             impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsObject #where_clause {
                 fn from(value: #ident #ty_generics) -> Self {
                     value.as_object()
@@ -1307,7 +1373,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         clone_copy_impls,
         host_impls,
         accessors_need_copy_bound,
-    } = emit_clone_copy_and_host_impls(ident, &parsed_generics, kept_attrs, &rt);
+    } = emit_clone_copy_and_host_impls(ident, &parsed_generics, kept_attrs, &rt, &cfg_attrs);
 
     let (marker_field, marker_init) = if parsed_generics.is_generic() {
         let phantom_tuple = parsed_generics.phantom_tuple();
@@ -1334,6 +1400,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         (
             quote! {},
             quote! {
+                #(#cfg_attrs)*
                 impl #impl_generics #ident #ty_generics #acc_where {
                     #(#accessors)*
                 }
@@ -1343,24 +1410,16 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         (quote! { #(#accessors)* }, quote! {})
     };
 
-    let builder_tokens = emit_builder(ident, &builder_ident, vis, &parsed_generics, &fields, &rt);
-    let mut ts_dep_tys: Vec<TokenStream> =
-        args.extends.iter().map(|base| quote! { #base }).collect();
-    for field in &fields {
-        let ty = field.field_ty.full();
-        if !matches!(unwrap_type_parens(ty), Type::Reference(_) | Type::Slice(_)) {
-            ts_dep_tys.push(quote! { #ty });
-        }
-    }
-    let ts_deps_fn = if ts_dep_tys.is_empty() {
-        quote! {}
-    } else {
-        quote! {
-            #[doc(hidden)]
-            #[allow(dead_code, reason = "queried by rustc_codegen_mires to emit referenced TypeScript definitions")]
-            fn __mires_ts_deps(_: (#(#ts_dep_tys,)*)) {}
-        }
-    };
+    let builder_tokens = emit_builder(
+        ident,
+        &builder_ident,
+        vis,
+        &parsed_generics,
+        &fields,
+        &rt,
+        &cfg_attrs,
+    );
+    let ts_deps_fn = emit_ts_deps_fn(&args.extends, &fields);
 
     Ok(quote! {
         #(#kept_attrs)*
@@ -1376,6 +1435,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
 
         #host_impls
 
+        #(#cfg_attrs)*
         impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsValue #where_clause {
             fn from(value: #ident #ty_generics) -> Self {
                 value.as_value()
@@ -1386,6 +1446,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
 
         #(#extends_impls)*
 
+        #(#cfg_attrs)*
         impl #impl_generics #ident #ty_generics #where_clause {
             #[doc(hidden)]
             pub const #ts_const_ident: &'static str = #ts_type;
@@ -2130,5 +2191,68 @@ mod tests {
                 "expected `{expected}` for `#[js_interface({attr})] {item}`, got `{err}`"
             );
         }
+    }
+
+    #[test]
+    fn js_interface_propagates_cfg_to_every_generated_item_and_builder() {
+        let expanded = expand_str(
+            "extends = BaseProps",
+            r#"
+            #[cfg(feature = "ui")]
+            #[cfg_attr(feature = "dbg", derive(Debug))]
+            pub struct PanelProps<T> {
+                pub item: T,
+            }
+            "#,
+        )
+        .unwrap();
+        let file = syn::parse_file(&expanded).expect("parses as valid Rust");
+        assert!(file.items.len() >= 10, "{expanded}");
+        for item in &file.items[1..] {
+            let attrs = match item {
+                syn::Item::Struct(s) => &s.attrs,
+                syn::Item::Impl(i) => &i.attrs,
+                other => panic!("unexpected item: {}", quote!(#other)),
+            };
+            let rendered: Vec<String> = attrs.iter().map(|a| quote!(#a).to_string()).collect();
+            assert_eq!(
+                rendered,
+                vec![r#"# [cfg (feature = "ui")]"#],
+                "every generated item/impl must carry cfg without leaking derive: {}",
+                quote!(#item)
+            );
+        }
+    }
+
+    #[test]
+    fn js_interface_propagates_field_level_cfg_to_accessors_builder_ts_and_deps() {
+        let expanded = expand_str(
+            "mutable",
+            r#"
+            pub struct CfgFieldProps {
+                pub x: i32,
+                #[cfg(feature = "extra")]
+                pub extra: MissingType,
+            }
+            "#,
+        )
+        .unwrap();
+        let _file = syn::parse_file(&expanded).expect("parses as valid Rust");
+        assert!(
+            expanded.contains(r#"# [cfg (feature = "extra")] # [must_use] pub fn extra"#),
+            "getter must carry field cfg: {expanded}"
+        );
+        assert!(
+            expanded.contains(r#"# [cfg (feature = "extra")] # [allow (unexpected_cfgs"#),
+            "setter must carry field cfg: {expanded}"
+        );
+        assert!(
+            expanded.contains(r#"# [cfg (feature = "extra")] _ : MissingType"#),
+            "__mires_ts_deps must gate cfg field type: {expanded}"
+        );
+        assert!(
+            expanded.contains("__MIRES_ITEMS"),
+            "__MIRES_TS_TYPE must use cfg-filtered const joiner: {expanded}"
+        );
     }
 }

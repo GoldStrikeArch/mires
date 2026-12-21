@@ -49,7 +49,7 @@ use crate::opt::pipeline::{optimize_verified_with_facts_and_effects, OptStats};
 use crate::opt::range;
 use crate::opt::slice_forward;
 use crate::opt::slice_iter;
-use crate::opt::witness::{self, Witness};
+use crate::opt::witness::{self, AnchoredWitness, WitnessBatch};
 use crate::opts::{OptimizerConfig, OptimizerPassMask, Opts, Profile};
 
 // ---------------------------------------------------------------------------
@@ -96,8 +96,7 @@ impl Rng {
 }
 
 fn configured_seeds(default_count: u64) -> u64 {
-    std::env::var("MIRES_SSA_FUZZ_SEEDS")
-        .ok()
+    crate::env::read_test_var("MIRES_SSA_FUZZ_SEEDS")
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default_count)
@@ -2807,13 +2806,19 @@ fn run_ablation_pass_subset(seed: u64, base: &Func, interns: &Interns, rng: &mut
         if !rng.chance(3, 5) {
             continue;
         }
-        let mut witnesses: Vec<Witness> = Vec::new();
+        let mut witnesses = WitnessBatch::new();
         match step {
             0 => {
                 let _ = partial_escape::promote_cell_borrows(&mut func, table);
             }
             1 => {
-                let _ = dce::run_with_interns(&mut func, table, interns, &dce_opts, &mut witnesses);
+                let _ = dce::run_with_interns(
+                    &mut func,
+                    table,
+                    interns,
+                    &dce_opts,
+                    &mut witnesses.closed,
+                );
             }
             2 => {
                 let _ = partial_escape::run_with_options(
@@ -2827,11 +2832,11 @@ fn run_ablation_pass_subset(seed: u64, base: &Func, interns: &Interns, rng: &mut
             3 => {
                 let lowered = slice_iter::run(&mut func, table);
                 if !lowered.is_empty() {
-                    let slice_witnesses: Vec<Witness> = lowered
+                    let slice_witnesses: Vec<AnchoredWitness> = lowered
                         .iter()
                         .map(slice_iter::SliceIteratorLoop::to_witness)
                         .collect();
-                    witness::check_all_with_effects(
+                    witness::check_anchored_with_effects(
                         &slice_witnesses,
                         &func,
                         table,
@@ -2844,8 +2849,13 @@ fn run_ablation_pass_subset(seed: u64, base: &Func, interns: &Interns, rng: &mut
                     });
                     // Mirror `pipeline::run_slice_iter`: compact orphaned adapter ValueIds via
                     // cleanup DCE right after checking `SliceCursorLoop` witnesses.
-                    let _ =
-                        dce::run_with_interns(&mut func, table, interns, &dce_opts, &mut witnesses);
+                    let _ = dce::run_with_interns(
+                        &mut func,
+                        table,
+                        interns,
+                        &dce_opts,
+                        &mut witnesses.closed,
+                    );
                 }
             }
             4 => {
@@ -2861,7 +2871,7 @@ fn run_ablation_pass_subset(seed: u64, base: &Func, interns: &Interns, rng: &mut
                     table,
                     Some(interns),
                     None,
-                    &mut witnesses,
+                    &mut witnesses.closed,
                     false,
                 );
             }
@@ -2881,7 +2891,8 @@ fn run_ablation_pass_subset(seed: u64, base: &Func, interns: &Interns, rng: &mut
             panic!("seed={seed} ablation step {step} broke SSA verification: {err}")
         });
         if !witnesses.is_empty() {
-            witness::check_all_with_effects(&witnesses, &func, table, Some(interns), None, None)
+            witnesses
+                .check_with_effects(&func, table, Some(interns), None, None)
                 .unwrap_or_else(|err| {
                     panic!("seed={seed} ablation step {step} failed witness check: {err}")
                 });

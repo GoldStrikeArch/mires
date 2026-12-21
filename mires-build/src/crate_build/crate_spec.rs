@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mires_config::{EntryKind, SafeRelPath, Sha256Hex};
+use mires_config::SafeRelPath;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -20,12 +20,18 @@ use crate::{
 use super::publish::{
     build_artifacts_from_json, collect_published_relative_paths, parse_cargo_mires_json,
     reconcile_published_outputs, validate_relative_module_path, write_rust_module_rel,
+    RustModuleSource,
 };
 use super::toolchain::{
     collect_included_asset_paths, collect_rs_paths, derive_cargo_target_root, locate_cargo_mires,
     manifest_crate_name, resolve_manifest_and_dir, SkipEnv,
 };
-use super::{CommonBuildSpec, DEFAULT_TARGET_SUBDIR, SKIP_BUILD_ENV};
+use super::{
+    BuildOutcome, CargoMiresRun, CommonBuildSpec, InvocationContext, DEFAULT_TARGET_SUBDIR,
+};
+
+#[cfg(doc)]
+use super::SKIP_BUILD_ENV;
 
 /// Paired on-disk linker `.artifacts.json` manifest path and its raw JSON contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,14 +42,16 @@ pub struct ArtifactManifestFile {
     pub json: String,
 }
 
-/// Named code-split chunk request (`--chunk <name>:<entry>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChunkSpec {
-    /// Output chunk name.
-    pub name: String,
-    /// Exported Rust entry symbol rooted in this chunk.
-    pub entry: String,
+impl ArtifactManifestFile {
+    pub(super) fn from_parts(path: Option<&PathBuf>, json: Option<&String>) -> Option<Self> {
+        Some(Self {
+            path: path?.clone(),
+            json: json?.clone(),
+        })
+    }
 }
+
+pub use mires_config::{ChunkSpec, JsonChunkInfo as CrateChunk};
 
 /// Structured Cargo feature selection for [`Crate`].
 ///
@@ -92,24 +100,6 @@ impl FeatureSelection {
     }
 }
 
-/// Metadata and paths for one code-split chunk emitted by [`Crate::build`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CrateChunk {
-    /// Chunk name (e.g., `"counter"`, `"shared"`).
-    pub name: String,
-    pub kind: EntryKind,
-    /// Published JavaScript file path inside `out_dir`.
-    pub path: PathBuf,
-    /// Source map emitted beside this chunk, if present.
-    pub source_map: Option<PathBuf>,
-    /// TypeScript declarations emitted beside this chunk, if present.
-    pub dts: Option<PathBuf>,
-    /// Validated lowercase hexadecimal SHA-256 digest of the chunk bytes.
-    pub sha256: Sha256Hex,
-    /// Size of the chunk in bytes.
-    pub bytes: u64,
-}
-
 /// Artifacts emitted by [`Crate::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateArtifacts {
@@ -152,10 +142,21 @@ impl CrateArtifacts {
     /// emitted.
     #[must_use]
     pub fn manifest(&self) -> Option<ArtifactManifestFile> {
-        Some(ArtifactManifestFile {
-            path: self.manifest_path.clone()?,
-            json: self.manifest_json.clone()?,
-        })
+        ArtifactManifestFile::from_parts(self.manifest_path.as_ref(), self.manifest_json.as_ref())
+    }
+
+    pub(super) fn as_rust_module_source(&self) -> RustModuleSource<'_> {
+        RustModuleSource {
+            out_dir: &self.out_dir,
+            program: &self.program,
+            source_map: self.source_map.as_deref(),
+            runtime: self.runtime.as_deref(),
+            chunks: &self.chunks,
+            extra_files: &self.extra_files,
+            external_imports: &self.external_imports,
+            manifest_path: self.manifest_path.as_deref(),
+            manifest_json: self.manifest_json.as_deref(),
+        }
     }
 }
 
@@ -397,6 +398,23 @@ impl Crate {
         self
     }
 
+    /// Compile the Cargo crate via `cargo-mires build --message-format=json`, returning a typed
+    /// [`BuildOutcome`] distinguishing a real compiled bundle ([`BuildOutcome::Built`]) from
+    /// compilable stub artifacts ([`BuildOutcome::Stub`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if builder options are invalid, `OUT_DIR` is unset (and [`out_dir`](Self::out_dir)
+    /// was not called), the client `Cargo.toml` is missing, `cargo-mires` cannot be located
+    /// (unless [`optional`](Self::optional) is enabled), `cargo-mires build` fails, its JSON
+    /// output cannot be parsed, or generating the optional Rust assets module fails.
+    pub fn build_outcome(self) -> Result<BuildOutcome<CrateArtifacts>> {
+        let skip_env = SkipEnv::from_process();
+        self.build_outcome_with_env_locator_and_sink(&skip_env, locate_cargo_mires, &mut |line| {
+            println!("{line}")
+        })
+    }
+
     /// Compile the Cargo crate via `cargo-mires build --message-format=json`, emit Cargo
     /// check-cfg and rerun directives (including transitive local path dependencies), and
     /// return the emitted artifacts.
@@ -406,6 +424,9 @@ impl Crate {
     /// skips invoking `cargo-mires` and writes a minimal stub program (plus stub Rust assets
     /// module if [`emit_rust_module`](Self::emit_rust_module) was configured).
     ///
+    /// Prefer [`build_outcome`](Self::build_outcome) when distinguishing real builds from stubs
+    /// explicitly via [`BuildOutcome`].
+    ///
     /// # Errors
     ///
     /// Returns `Err` if `OUT_DIR` is unset (and [`out_dir`](Self::out_dir) was not called),
@@ -413,8 +434,7 @@ impl Crate {
     /// `cargo-mires build` fails, if its JSON output cannot be parsed, or if generating the
     /// optional Rust assets module fails.
     pub fn build(self) -> Result<CrateArtifacts> {
-        let skip_env = SkipEnv::from_process();
-        self.build_with_env(&skip_env)
+        self.build_outcome().map(BuildOutcome::into_artifacts)
     }
 
     /// Build the crate when `cargo-mires` is available (and not skipped), returning `Ok(None)`
@@ -424,12 +444,9 @@ impl Crate {
     ///
     /// Configuration errors and real Rust compilation errors still return `Err(...)`.
     pub fn build_if_available(self) -> Result<Option<CrateArtifacts>> {
-        let artifacts = self.optional(true).build()?;
-        if artifacts.is_stub {
-            Ok(None)
-        } else {
-            Ok(Some(artifacts))
-        }
+        self.optional(true)
+            .build_outcome()
+            .map(BuildOutcome::into_built)
     }
 
     pub(super) fn validate(&self) -> Result<Option<SafeRelPath>> {
@@ -460,10 +477,12 @@ impl Crate {
             .transpose()
     }
 
+    #[cfg(test)]
     pub(super) fn build_with_env(self, skip_env: &SkipEnv) -> Result<CrateArtifacts> {
         self.build_with_env_and_locator(skip_env, locate_cargo_mires)
     }
 
+    #[cfg(test)]
     pub(super) fn build_with_env_and_locator<F>(
         self,
         skip_env: &SkipEnv,
@@ -475,12 +494,27 @@ impl Crate {
         self.build_with_env_locator_and_sink(skip_env, locate, &mut |line| println!("{line}"))
     }
 
+    #[cfg(test)]
     pub(super) fn build_with_env_locator_and_sink<F, E>(
         self,
         skip_env: &SkipEnv,
         locate: F,
         emit: &mut E,
     ) -> Result<CrateArtifacts>
+    where
+        F: FnOnce(Option<&Path>) -> Result<PathBuf>,
+        E: FnMut(String),
+    {
+        self.build_outcome_with_env_locator_and_sink(skip_env, locate, emit)
+            .map(BuildOutcome::into_artifacts)
+    }
+
+    pub(super) fn build_outcome_with_env_locator_and_sink<F, E>(
+        self,
+        skip_env: &SkipEnv,
+        locate: F,
+        emit: &mut E,
+    ) -> Result<BuildOutcome<CrateArtifacts>>
     where
         F: FnOnce(Option<&Path>) -> Result<PathBuf>,
         E: FnMut(String),
@@ -498,12 +532,14 @@ impl Crate {
             for directive in self.skip_env_rerun_directives() {
                 emit(directive);
             }
-            return self.write_stub_artifacts(
-                &out_dir,
-                rust_module.as_ref(),
-                embed_source_map,
-                "MIRES_SKIP_BUILD",
-            );
+            return self
+                .write_stub_artifacts(
+                    &out_dir,
+                    rust_module.as_ref(),
+                    embed_source_map,
+                    "MIRES_SKIP_BUILD",
+                )
+                .map(BuildOutcome::Stub);
         }
 
         let toolchain_root = self.common.resolve_toolchain_root();
@@ -523,53 +559,23 @@ impl Crate {
             });
         }
 
-        let cargo_mires = match locate(toolchain_root.as_deref()) {
-            Ok(bin) => bin,
-            Err(BuildError::CargoMiresMissing { .. }) if self.common.optional => {
-                emit("cargo:rerun-if-env-changed=PATH".to_owned());
-                emit("cargo:rerun-if-env-changed=CARGO_HOME".to_owned());
-                emit(format!(
-                    "cargo:warning=mires-build: cargo-mires not found; emitting stub artifacts for \
-                     {} (install `cargo-mires` or set {SKIP_BUILD_ENV}=1 to silence)",
-                    self.manifest_path.display()
-                ));
-                return self.write_stub_artifacts(
-                    &out_dir,
-                    rust_module.as_ref(),
-                    embed_source_map,
-                    "cargo-mires not found",
-                );
-            }
-            Err(err) => return Err(err),
-        };
         let target_dir = self.resolved_target_dir(&out_dir);
-        let args = self.build_args(&out_dir, &target_dir, profile, toolchain_root.as_deref());
-        let stdout = match self.common.run_cargo_mires(&cargo_mires, &args) {
-            Ok(out) => out,
-            Err(err)
-                if self.common.optional && CommonBuildSpec::is_missing_toolchain_error(&err) =>
-            {
-                emit(format!(
-                    "cargo:warning=mires-build: Mires toolchain not set up yet; emitting stub artifacts for \
-                     {} (run `cargo mires setup` or set {SKIP_BUILD_ENV}=1 to silence)",
-                    self.manifest_path.display()
-                ));
-                return self.write_stub_artifacts(
-                    &out_dir,
-                    rust_module.as_ref(),
-                    embed_source_map,
-                    "Mires toolchain not set up",
-                );
-            }
-            Err(err) => {
-                if let BuildError::CargoMires { stderr, .. } = &err {
-                    eprint!("{stderr}");
-                    emit(format!(
-                        "cargo::error=mires-build: cargo-mires failed building {}",
-                        self.manifest_path.display()
-                    ));
-                }
-                return Err(err);
+        let invocation = InvocationContext {
+            toolchain_root: toolchain_root.as_deref(),
+            target_label: &self.manifest_path,
+            error_context: "cargo-mires failed building",
+        };
+        let stdout = match self.common.invoke_cargo_mires_or_stub(
+            &invocation,
+            locate,
+            || self.build_args(&out_dir, &target_dir, profile, toolchain_root.as_deref()),
+            emit,
+        )? {
+            CargoMiresRun::Succeeded(out) => out,
+            CargoMiresRun::Stubbed(reason) => {
+                return self
+                    .write_stub_artifacts(&out_dir, rust_module.as_ref(), embed_source_map, reason)
+                    .map(BuildOutcome::Stub);
             }
         };
         let parsed = parse_cargo_mires_json(&stdout)?;
@@ -583,7 +589,8 @@ impl Crate {
         let mut artifacts = build_artifacts_from_json(parsed)?;
 
         if let Some(rel) = &rust_module {
-            let module_path = write_rust_module_rel(&artifacts, rel, embed_source_map)?;
+            let module_path =
+                write_rust_module_rel(&artifacts.as_rust_module_source(), rel, embed_source_map)?;
             artifacts.rust_module = Some(module_path);
         }
 
@@ -591,7 +598,7 @@ impl Crate {
         let published = collect_published_relative_paths(&out_dir, &artifacts);
         reconcile_published_outputs(&out_dir, &stamp_path, &published)?;
 
-        Ok(artifacts)
+        Ok(BuildOutcome::Built(artifacts))
     }
 
     pub(super) fn should_skip_build(&self, skip_env: &SkipEnv) -> bool {
@@ -671,7 +678,8 @@ impl Crate {
         };
 
         if let Some(rel) = rust_module {
-            let module_path = write_rust_module_rel(&artifacts, rel, embed_source_map)?;
+            let module_path =
+                write_rust_module_rel(&artifacts.as_rust_module_source(), rel, embed_source_map)?;
             artifacts.rust_module = Some(module_path);
         }
 

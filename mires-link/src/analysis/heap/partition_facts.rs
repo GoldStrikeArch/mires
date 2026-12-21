@@ -9,8 +9,8 @@
 //! `needs_tier_a_isolation` when exact inter-procedural Tier-A isolation verification is needed.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 
 use crate::jir::decline::Decline;
@@ -39,12 +39,14 @@ use crate::analysis::ptr_world::{
 };
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
-use crate::analysis::type_escape::{InternsKey, TrackedSet, TypeTableKey};
+use crate::analysis::type_escape::TrackedSet;
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
+use crate::ptr_key::{InternsKey, TypeTableKey};
 
 use super::addr_free::{
     extract_func_addr_free_ref_param_summaries, extract_func_offset0_only_param_summaries,
@@ -76,85 +78,7 @@ use super::{
     World2FuncFlags, World2Mode, ZstKey,
 };
 
-const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Clone, Copy, Default)]
-struct FastBuildHasher;
-
-struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
-    }
-}
-
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            self.mix(tail);
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        self.mix(i as u64);
-        self.mix((i >> 64) as u64);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-/// Lookup-only deterministic hash map (never iterated for ordered output; materialized into sorted
-/// `BTreeMap`/`BTreeSet`/`Vec` before any ordered traversal).
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-/// Lookup-only deterministic hash set (never iterated for ordered output; materialized into sorted
-/// `BTreeSet`/`Vec` before any ordered traversal).
-type FastSet<K> = HashSet<K, FastBuildHasher>;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct HashZstKey(ZstKey);
 
 impl Hash for HashZstKey {
@@ -172,7 +96,7 @@ impl Hash for HashZstKey {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct HashFieldSlotKey(FieldSlotKey);
 
 impl Hash for HashFieldSlotKey {
@@ -842,9 +766,9 @@ type WirePartitionHeapFactsRef<'a> = (
 
 #[derive(Default)]
 struct WirePoolsBuilder {
-    def_index: FastMap<DefinitionId, u32>,
+    def_index: LookupMap<DefinitionId, u32>,
     defs: Vec<DefinitionId>,
-    type_index: FastMap<TypeId, u32>,
+    type_index: LookupMap<TypeId, u32>,
     types: Vec<TypeId>,
 }
 
@@ -1995,7 +1919,7 @@ fn collect_const_refs<'a>(c: &ConstTree, interns: &'a Interns, out: &mut BTreeSe
 
 #[derive(Default)]
 struct StrPoolBuilder {
-    index: FastMap<JsName, u32>,
+    index: LookupMap<JsName, u32>,
     strs: Vec<JsName>,
 }
 
@@ -2549,8 +2473,8 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
 
     let mut allocator_provider = AllocatorProvider::Unknown;
     let mut has_native_type_candidate = false;
-    let mut tail_ptr_maps: HashMap<TypeTableKey, HashMap<TypeId, TypeId>> = HashMap::new();
-    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    let mut tail_ptr_maps: LookupMap<TypeTableKey<'_>, HashMap<TypeId, TypeId>> = LookupMap::new();
+    let mut seen_interns: BTreeSet<InternsKey<'_>> = BTreeSet::new();
     let mut ref_adt_defs: BTreeSet<DefinitionId> = BTreeSet::new();
     let mut ref_adt_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut ref_non_adt_keys: BTreeSet<NonAdtBoxKey> = BTreeSet::new();
@@ -2912,10 +2836,10 @@ struct NativeBodyResolved {
 struct DenseHeapIndex<'a> {
     items: Vec<IndexedItem<'a>>,
     seeds: Vec<u32>,
-    vtables: FastMap<(TypeId, Option<DefinitionId>), u32>,
+    vtables: LookupMap<(TypeId, Option<DefinitionId>), u32>,
     part_str_maps: Vec<Vec<u32>>,
     part_str_pools: Vec<&'a [JsName]>,
-    native_bodies: FastMap<u32, NativeBodyResolved>,
+    native_bodies: LookupMap<u32, NativeBodyResolved>,
 }
 
 impl<'a> DenseHeapIndex<'a> {
@@ -2932,12 +2856,11 @@ impl<'a> DenseHeapIndex<'a> {
         );
 
         let mut items: Vec<IndexedItem<'a>> = Vec::with_capacity(total_items);
-        let mut name_to_item: FastMap<&'a str, u32> =
-            FastMap::with_capacity_and_hasher(total_items, FastBuildHasher);
-        let extra_roots: FastSet<&str> = if opts.roots.is_empty() {
-            FastSet::default()
+        let mut name_to_item: LookupMap<&'a str, u32> = LookupMap::with_capacity(total_items);
+        let extra_roots: LookupSet<&str> = if opts.roots.is_empty() {
+            LookupSet::new()
         } else {
-            let mut set = FastSet::with_capacity_and_hasher(opts.roots.len(), FastBuildHasher);
+            let mut set = LookupSet::with_capacity(opts.roots.len());
             set.extend(opts.roots.iter().map(String::as_str));
             set
         };
@@ -2968,8 +2891,8 @@ impl<'a> DenseHeapIndex<'a> {
             }
         }
 
-        let mut vtables: FastMap<(TypeId, Option<DefinitionId>), u32> =
-            FastMap::with_capacity_and_hasher(total_vtables, FastBuildHasher);
+        let mut vtables: LookupMap<(TypeId, Option<DefinitionId>), u32> =
+            LookupMap::with_capacity(total_vtables);
         for &part in facts {
             let str_pool = &part.str_pool;
             for &(concrete, principal, vname_idx) in &part.vtables {
@@ -3000,7 +2923,7 @@ impl<'a> DenseHeapIndex<'a> {
             facts.iter().map(|&part| resolve_part_strs(part)).collect()
         };
 
-        let mut resolved_native: FastMap<u32, NativeBodyResolved> = FastMap::default();
+        let mut resolved_native: LookupMap<u32, NativeBodyResolved> = LookupMap::new();
         if !native_bodies.is_empty() {
             resolved_native.reserve(native_bodies.len());
             for (nb_name, body) in native_bodies {
@@ -3699,7 +3622,7 @@ fn run_partition_heap_reachability_dense(
 
 #[derive(Default)]
 struct FastBoxedSet {
-    boxed_defs: FastSet<DefinitionId>,
+    boxed_defs: LookupSet<DefinitionId>,
     boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     boxed_array_elems: BTreeSet<NonAdtElemKey>,
     all_arrays_boxed: bool,
@@ -3725,7 +3648,7 @@ impl FastBoxedSet {
 
     fn into_boxed_set(self) -> BoxedSet {
         BoxedSet {
-            boxed_defs: self.boxed_defs.into_iter().collect(),
+            boxed_defs: self.boxed_defs.into_btree_set(),
             boxed_non_adt_keys: self.boxed_non_adt_keys,
             boxed_array_elems: self.boxed_array_elems,
             all_arrays_boxed: self.all_arrays_boxed,
@@ -3742,19 +3665,19 @@ struct FastBoxScanAcc {
     tail_adts: FastBoxedSet,
     dyn_unsized: FastBoxedSet,
     dyn_unsized_zsts_all: bool,
-    dyn_unsized_zsts: FastSet<HashZstKey>,
+    dyn_unsized_zsts: LookupSet<HashZstKey>,
     any_dyn_unref: bool,
-    zst_erased_refs: FastMap<HashZstKey, FastBoxedSet>,
-    zst_ptr_edges: FastSet<(HashZstKey, HashZstKey)>,
-    observed_zst_ptrs: FastSet<HashZstKey>,
-    zst_field_containers: FastMap<HashZstKey, FastBoxedSet>,
-    ref_to_raw_zst_ptrs: FastSet<HashZstKey>,
-    field_slot_containers: FastMap<HashFieldSlotKey, FastBoxedSet>,
-    slot_ptr_edges: FastSet<(HashFieldSlotKey, HashFieldSlotKey)>,
-    slot_to_zst_edges: FastSet<(HashFieldSlotKey, HashZstKey)>,
-    observed_slot_ptrs: FastSet<HashFieldSlotKey>,
-    ref_to_raw_slot_ptrs: FastSet<HashFieldSlotKey>,
-    needs_weakmap_box: FastSet<DefinitionId>,
+    zst_erased_refs: LookupMap<HashZstKey, FastBoxedSet>,
+    zst_ptr_edges: LookupSet<(HashZstKey, HashZstKey)>,
+    observed_zst_ptrs: LookupSet<HashZstKey>,
+    zst_field_containers: LookupMap<HashZstKey, FastBoxedSet>,
+    ref_to_raw_zst_ptrs: LookupSet<HashZstKey>,
+    field_slot_containers: LookupMap<HashFieldSlotKey, FastBoxedSet>,
+    slot_ptr_edges: LookupSet<(HashFieldSlotKey, HashFieldSlotKey)>,
+    slot_to_zst_edges: LookupSet<(HashFieldSlotKey, HashZstKey)>,
+    observed_slot_ptrs: LookupSet<HashFieldSlotKey>,
+    ref_to_raw_slot_ptrs: LookupSet<HashFieldSlotKey>,
+    needs_weakmap_box: LookupSet<DefinitionId>,
     raw_field_projected: FastBoxedSet,
 }
 
@@ -3835,7 +3758,13 @@ impl FastBoxScanAcc {
         let dyn_unsized_zsts = if self.dyn_unsized_zsts_all {
             TrackedSet::All
         } else {
-            TrackedSet::Specific(self.dyn_unsized_zsts.into_iter().map(|z| z.0).collect())
+            TrackedSet::Specific(
+                self.dyn_unsized_zsts
+                    .into_sorted_vec()
+                    .into_iter()
+                    .map(|z| z.0)
+                    .collect(),
+            )
         };
         BoxScanAcc {
             boxed: self.boxed.into_boxed_set(),
@@ -3846,39 +3775,65 @@ impl FastBoxScanAcc {
             any_dyn_unref: self.any_dyn_unref,
             zst_erased_refs: self
                 .zst_erased_refs
+                .into_sorted_vec()
                 .into_iter()
                 .map(|(k, v)| (k.0, v.into_boxed_set()))
                 .collect(),
             zst_ptr_edges: self
                 .zst_ptr_edges
+                .into_sorted_vec()
                 .into_iter()
                 .map(|(a, b)| (a.0, b.0))
                 .collect(),
-            observed_zst_ptrs: self.observed_zst_ptrs.into_iter().map(|z| z.0).collect(),
+            observed_zst_ptrs: self
+                .observed_zst_ptrs
+                .into_sorted_vec()
+                .into_iter()
+                .map(|z| z.0)
+                .collect(),
             zst_field_containers: self
                 .zst_field_containers
+                .into_sorted_vec()
                 .into_iter()
                 .map(|(k, v)| (k.0, v.into_boxed_set()))
                 .collect(),
-            ref_to_raw_zst_ptrs: self.ref_to_raw_zst_ptrs.into_iter().map(|z| z.0).collect(),
+            ref_to_raw_zst_ptrs: self
+                .ref_to_raw_zst_ptrs
+                .into_sorted_vec()
+                .into_iter()
+                .map(|z| z.0)
+                .collect(),
             field_slot_containers: self
                 .field_slot_containers
+                .into_sorted_vec()
                 .into_iter()
                 .map(|(k, v)| (k.0, v.into_boxed_set()))
                 .collect(),
             slot_ptr_edges: self
                 .slot_ptr_edges
+                .into_sorted_vec()
                 .into_iter()
                 .map(|(a, b)| (a.0, b.0))
                 .collect(),
             slot_to_zst_edges: self
                 .slot_to_zst_edges
+                .into_sorted_vec()
                 .into_iter()
                 .map(|(f, z)| (f.0, z.0))
                 .collect(),
-            observed_slot_ptrs: self.observed_slot_ptrs.into_iter().map(|f| f.0).collect(),
-            ref_to_raw_slot_ptrs: self.ref_to_raw_slot_ptrs.into_iter().map(|f| f.0).collect(),
-            needs_weakmap_box: self.needs_weakmap_box.into_iter().collect(),
+            observed_slot_ptrs: self
+                .observed_slot_ptrs
+                .into_sorted_vec()
+                .into_iter()
+                .map(|f| f.0)
+                .collect(),
+            ref_to_raw_slot_ptrs: self
+                .ref_to_raw_slot_ptrs
+                .into_sorted_vec()
+                .into_iter()
+                .map(|f| f.0)
+                .collect(),
+            needs_weakmap_box: self.needs_weakmap_box.into_btree_set(),
             raw_field_projected: self.raw_field_projected.into_boxed_set(),
         }
     }
@@ -4064,7 +4019,7 @@ fn solve_addr_free_ref_params_dense(
         }
     }
 
-    for (&key, &vidx) in &index.vtables {
+    for (&key, &vidx) in index.vtables.sorted_entries() {
         if vidx == TARGET_NONE || color[vidx as usize] == 0 {
             continue;
         }
@@ -4550,7 +4505,7 @@ fn solve_packed_arr_vec_types_dense(
     reachable_jir_list: &[u32],
     fallback_items_list: &[u32],
 ) -> BTreeSet<TypeId> {
-    let mut disq: FastSet<TypeId> = FastSet::default();
+    let mut disq: LookupSet<TypeId> = LookupSet::new();
     for &idx in fallback_items_list {
         let fact = index.items[idx as usize].fact;
         if fact.kind == ItemKind::Fn {
@@ -4563,13 +4518,17 @@ fn solve_packed_arr_vec_types_dense(
             disq.extend(fact.packed_arr_disqualified.iter().copied());
         }
     }
-    let mut cands: FastSet<TypeId> = FastSet::default();
+    let mut cands: LookupSet<TypeId> = LookupSet::new();
     for &idx in reachable_jir_list {
         let fact = index.items[idx as usize].fact;
         cands.extend(fact.packed_arr_candidates.iter().copied());
         disq.extend(fact.packed_arr_disqualified.iter().copied());
     }
-    cands.into_iter().filter(|ty| !disq.contains(ty)).collect()
+    cands
+        .into_sorted_vec()
+        .into_iter()
+        .filter(|ty| !disq.contains(ty))
+        .collect()
 }
 
 /// Deterministically solves whole-program [`ByteViewPlan`] and [`HeapAnalysis`] from merged

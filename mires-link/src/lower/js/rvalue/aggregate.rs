@@ -535,7 +535,9 @@ impl<'a> JsCx<'a> {
                 }
                 tmp
             };
-            let (lo, hi) = super::super::i64_pair::unpack_bigint_exprs(atom);
+            let (lo, hi) = super::super::i64_pair::BigIntExpr::from_bigint(atom)
+                .unpack_to_pair()
+                .into_pair();
             lanes.push(lo);
             lanes.push(hi);
         }
@@ -556,9 +558,9 @@ impl<'a> JsCx<'a> {
         &mut self,
         seq: &mut Vec<Expr>,
         v: ValueId,
-    ) -> Res<(Expr, Expr)> {
-        if let Some((lo, hi)) = self.state.i64_pair(v) {
-            return Ok((lo.clone(), hi.clone()));
+    ) -> Res<super::super::i64_pair::I64PairExpr> {
+        if let Some(pair) = self.state.i64_pair(v) {
+            return Ok(pair.clone());
         }
         if self.is_i64_pair_value(v) {
             return self.pair_of(v);
@@ -568,7 +570,7 @@ impl<'a> JsCx<'a> {
             ..
         }) = self.def_of(v)
         {
-            if let Some(pair) = self.const_i64_pair(tree, self.ty_of(v)?) {
+            if let Some(pair) = self.const_i64_pair_expr(tree, self.ty_of(v)?) {
                 return Ok(pair);
             }
         }
@@ -582,7 +584,7 @@ impl<'a> JsCx<'a> {
             }
             tmp
         };
-        Ok(super::super::i64_pair::unpack_bigint_exprs(atom))
+        Ok(super::super::i64_pair::BigIntExpr::from_bigint(atom).unpack_to_pair())
     }
 
     /// Lowers `[e0, e1, ...]` of a committed `FlatI64Array` into an interleaved
@@ -603,15 +605,14 @@ impl<'a> JsCx<'a> {
             ));
         }
         let mut seq: Vec<Expr> = Vec::new();
-        let mut pairs: Vec<(Expr, Expr)> = Vec::with_capacity(info.len);
+        let mut pairs: Vec<super::super::i64_pair::I64PairExpr> = Vec::with_capacity(info.len);
         for &fv in fields {
             pairs.push(self.flat_i64_operand_pair(&mut seq, fv)?);
         }
-        let all_zero = pairs.iter().all(|(lo, hi)| {
-            super::super::i64_pair::const_i32(lo) == Some(0)
-                && super::super::i64_pair::const_i32(hi) == Some(0)
-                && jsast::is_droppable(lo)
-                && jsast::is_droppable(hi)
+        let all_zero = pairs.iter().all(|pair| {
+            pair.is_zero()
+                && jsast::is_droppable(pair.lo.as_expr())
+                && jsast::is_droppable(pair.hi.as_expr())
         });
         let constructed = if all_zero {
             jsast::new(
@@ -620,7 +621,8 @@ impl<'a> JsCx<'a> {
             )
         } else {
             let mut lanes = Vec::with_capacity(info.len * 2);
-            for (lo, hi) in pairs {
+            for pair in pairs {
+                let (lo, hi) = pair.into_pair();
                 lanes.push(lo);
                 lanes.push(hi);
             }
@@ -643,12 +645,11 @@ impl<'a> JsCx<'a> {
         v: ValueId,
     ) -> Res<Expr> {
         let mut seq: Vec<Expr> = Vec::new();
-        let (mut lo, mut hi) = self.flat_i64_operand_pair(&mut seq, v)?;
+        let pair = self.flat_i64_operand_pair(&mut seq, v)?;
         let lanes = info.len * 2;
-        if super::super::i64_pair::const_i32(&lo) == Some(0)
-            && super::super::i64_pair::const_i32(&hi) == Some(0)
-            && jsast::is_droppable(&lo)
-            && jsast::is_droppable(&hi)
+        if pair.is_zero()
+            && jsast::is_droppable(pair.lo.as_expr())
+            && jsast::is_droppable(pair.hi.as_expr())
         {
             let alloc = jsast::new(jsast::id("Int32Array"), vec![jsast::num(lanes as f64)]);
             return Ok(if seq.is_empty() {
@@ -658,11 +659,11 @@ impl<'a> JsCx<'a> {
                 jsast::seq(seq)
             });
         }
-        if let (Some(cl), Some(ch)) = (
-            super::super::i64_pair::const_i32(&lo),
-            super::super::i64_pair::const_i32(&hi),
-        ) {
-            if cl == ch && jsast::is_droppable(&lo) && jsast::is_droppable(&hi) {
+        if let (Some(cl), Some(ch)) = (pair.lo.const_val(), pair.hi.const_val()) {
+            if cl == ch
+                && jsast::is_droppable(pair.lo.as_expr())
+                && jsast::is_droppable(pair.hi.as_expr())
+            {
                 let filled = jsast::method_call(
                     jsast::new(jsast::id("Int32Array"), vec![jsast::num(lanes as f64)]),
                     "fill",
@@ -676,6 +677,7 @@ impl<'a> JsCx<'a> {
                 });
             }
         }
+        let (mut lo, mut hi) = pair.into_pair();
         let constructed = if info.len <= 16 {
             if info.len > 1 && !super::super::ast_util::is_pure_atom(&lo) {
                 let (bind, tmp) = self.temp(lo);
@@ -759,7 +761,8 @@ impl<'a> JsCx<'a> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
-    ) -> Res<Option<(Expr, Expr)>> {
+    ) -> Res<Option<super::super::i64_pair::I64PairExpr>> {
+        use super::super::i64_pair::{I64PairExpr, Int32Expr};
         if !self.is_i64_ty(to_ty) || !is_byte_array_of_len(self.table, from_ty, 8) {
             return Ok(None);
         }
@@ -769,18 +772,15 @@ impl<'a> JsCx<'a> {
         match splat_src {
             ByteSplatSource::Const(byte) => {
                 let lane = u32::from(byte).wrapping_mul(0x0101_0101) as i32;
-                let lit = jsast::num(f64::from(lane));
-                Ok(Some((lit.clone(), lit)))
+                let lit = Int32Expr::lit(lane);
+                Ok(Some(I64PairExpr::new(lit.clone(), lit)))
             }
             ByteSplatSource::Value(v) => {
                 let x = self.expr_of(v)?;
                 let byte = jsast::binary(jsast::BinOp::BitAnd, x, jsast::num(255));
-                let splat = jsast::call(
-                    jsast::member(jsast::id("Math"), "imul"),
-                    vec![byte, jsast::num(f64::from(0x0101_0101u32))],
-                );
-                let lane = super::super::i64_pair::materialize(self, stmts, splat);
-                Ok(Some((lane.clone(), lane)))
+                let lane = Int32Expr::imul(byte, jsast::num(f64::from(0x0101_0101u32)))
+                    .materialize(self, stmts);
+                Ok(Some(I64PairExpr::new(lane.clone(), lane)))
             }
         }
     }
@@ -793,7 +793,9 @@ impl<'a> JsCx<'a> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
-    ) -> Res<Option<[Expr; 4]>> {
+    ) -> Res<Option<super::super::i128_limbs::I128LimbsExpr>> {
+        use super::super::i128_limbs::I128LimbsExpr;
+        use super::super::i64_pair::Int32Expr;
         if !self.is_i128_ty(to_ty) || !is_byte_array_of_len(self.table, from_ty, 16) {
             return Ok(None);
         }
@@ -803,18 +805,25 @@ impl<'a> JsCx<'a> {
         match splat_src {
             ByteSplatSource::Const(byte) => {
                 let lane = u32::from(byte).wrapping_mul(0x0101_0101) as i32;
-                let lit = jsast::num(f64::from(lane));
-                Ok(Some([lit.clone(), lit.clone(), lit.clone(), lit]))
+                let lit = Int32Expr::lit(lane);
+                Ok(Some(I128LimbsExpr::new([
+                    lit.clone(),
+                    lit.clone(),
+                    lit.clone(),
+                    lit,
+                ])))
             }
             ByteSplatSource::Value(v) => {
                 let x = self.expr_of(v)?;
                 let byte = jsast::binary(jsast::BinOp::BitAnd, x, jsast::num(255));
-                let splat = jsast::call(
-                    jsast::member(jsast::id("Math"), "imul"),
-                    vec![byte, jsast::num(f64::from(0x0101_0101u32))],
-                );
-                let lane = super::super::i64_pair::materialize(self, stmts, splat);
-                Ok(Some([lane.clone(), lane.clone(), lane.clone(), lane]))
+                let lane = Int32Expr::imul(byte, jsast::num(f64::from(0x0101_0101u32)))
+                    .materialize(self, stmts);
+                Ok(Some(I128LimbsExpr::new([
+                    lane.clone(),
+                    lane.clone(),
+                    lane.clone(),
+                    lane,
+                ])))
             }
         }
     }

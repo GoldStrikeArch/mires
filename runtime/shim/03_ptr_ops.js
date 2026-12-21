@@ -1144,10 +1144,31 @@ globalThis.__rt._copy_slow = (dst, src, count, clone, plain, overlap) => {
     d.buf.set(s.buf.subarray(s.off, s.off + s.n), d.off);
     return;
   }
-  const down = overlap &&
-    (globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(d.buf) : d.buf) ===
-    (globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(s.buf) : s.buf) &&
-    d.off > s.off;
+  const unwrapCopyBuf = (b) => {
+    let seen = 0;
+    while (seen < 8 && b !== null && typeof b === "object") {
+      const next = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(b) : b;
+      if (next !== b) { b = next; seen++; continue; }
+      const sv = globalThis.__rt._sign_view_of !== null ? globalThis.__rt._sign_view_of.get(b) : undefined;
+      if (sv !== undefined) { b = sv; seen++; continue; }
+      const pv = globalThis.__rt._pod_view_of !== null ? globalThis.__rt._pod_view_of.get(b) : undefined;
+      if (pv !== undefined) { b = pv.orig !== undefined ? pv.orig.$b : pv.buf; seen++; continue; }
+      break;
+    }
+    return b;
+  };
+  let down = false;
+  if (overlap && typeof d.off === "number" && typeof s.off === "number") {
+    const db = unwrapCopyBuf(d.buf);
+    const sb = unwrapCopyBuf(s.buf);
+    if (db === sb) {
+      down = d.off > s.off;
+    } else if (ArrayBuffer.isView(db) && ArrayBuffer.isView(sb) && db.buffer === sb.buffer) {
+      const dByte = db.byteOffset + d.off * (db.BYTES_PER_ELEMENT || 1);
+      const sByte = sb.byteOffset + s.off * (sb.BYTES_PER_ELEMENT || 1);
+      down = dByte > sByte;
+    }
+  }
   if (typeof d.off === "string" || typeof s.off === "string") {
     if (s.n === 0) return;
     const sv = typeof s.off === "string" && !Object.prototype.hasOwnProperty.call(s.buf, s.off) ? undefined : s.buf[s.off];

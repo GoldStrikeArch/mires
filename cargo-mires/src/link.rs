@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use crate::build;
 use crate::cli::{
-    ChunkArg, EcmaTarget, LinkCliOptions, MinifyMode, OutputFormat, Profile, ProfileSelection,
-    ResolvedRuntime, RuntimeMode,
+    ChunkSpec, EcmaTarget, LinkCliOptions, MinifyMode, OutputFormat, Profile, ProfileSelection,
+    RuntimeDelivery, RuntimeMode,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot;
@@ -58,9 +58,9 @@ pub struct ResolvedLinkConfig {
     pub out_dir: PathBuf,
     pub inputs: LinkInputs,
     pub roots: Vec<String>,
-    pub chunks: Vec<ChunkArg>,
+    pub chunks: Vec<ChunkSpec>,
     pub format: OutputFormat,
-    pub runtime: ResolvedRuntime,
+    pub runtime: RuntimeDelivery,
     pub profile: Option<Profile>,
     pub ecma_target: EcmaTarget,
     pub opt: bool,
@@ -231,9 +231,8 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     let inputs = LinkInputs::new(opts.objects.clone(), opts.rlibs.clone())?;
 
     let format = opts.format.unwrap_or(OutputFormat::Esm);
-    let runtime = ResolvedRuntime::resolve(
+    let runtime = RuntimeDelivery::resolve_esm(
         opts.runtime.unwrap_or(RuntimeMode::Inline),
-        format,
         opts.shim_module.clone(),
     );
 
@@ -317,7 +316,7 @@ pub fn build_mires_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     args.push("--runtime".to_owned());
     args.push(cfg.runtime.mode().as_str().to_owned());
 
-    if let (OutputFormat::Esm, ResolvedRuntime::External { shim_module }) =
+    if let (OutputFormat::Esm, RuntimeDelivery::External { shim_module }) =
         (cfg.format, &cfg.runtime)
     {
         args.push("--shim-module".to_owned());
@@ -417,7 +416,7 @@ mod tests {
         assert_eq!(cfg.out, PathBuf::from("dist/app.mjs"));
         assert_eq!(cfg.out_dir, PathBuf::from("dist"));
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
+        assert_eq!(cfg.runtime, RuntimeDelivery::Inline);
         assert_eq!(cfg.profile, None);
         assert_eq!(cfg.ecma_target, EcmaTarget::Latest);
         assert!(!cfg.opt);
@@ -469,7 +468,7 @@ mod tests {
         assert_eq!(ov_cfg.minify, MinifyMode::Locals);
         assert_eq!(
             ov_cfg.runtime,
-            ResolvedRuntime::External {
+            RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned()
             }
         );
@@ -490,7 +489,7 @@ mod tests {
             objects: vec![PathBuf::from("build/a.o"), PathBuf::from("build/b.o")],
             rlibs: vec![PathBuf::from("sysroot/libcore.rlib")],
             roots: vec!["boot".to_owned()],
-            chunks: vec![ChunkArg::parse_chunk("app:boot").unwrap()],
+            chunks: vec![crate::cli::parse_chunk_spec("app:boot").unwrap()],
             format: Some(OutputFormat::Esm),
             runtime: Some(RuntimeMode::External),
             shim_module: Some("./rt.mjs".to_owned()),

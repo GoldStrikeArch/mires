@@ -14,3 +14,4 @@ pub mod optimizer;
 pub mod ptr;
 pub mod sourcemap;
 pub mod sroa;
+pub(crate) mod str_table;

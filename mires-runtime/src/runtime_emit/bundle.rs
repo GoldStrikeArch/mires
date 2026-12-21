@@ -6,9 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use mires_jsast::artifact::{Artifact, ArtifactKind, ArtifactManifest, VerifiedManifest};
+use mires_jsast::artifact::{
+    Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, ValidatedManifest, VerifiedManifest,
+};
 use mires_object::jslex::{self, TokenKind};
 
+use crate::rt_helper::ShimHelper;
 use crate::runtime_shim::{self, ShimIndex};
 
 use super::elide::{
@@ -21,8 +24,8 @@ use super::mangle::{
     scan_non_trivia_tokens, DelimDepth, MangleScope,
 };
 use super::{
-    BoxSymMode, DirectInlinePrelude, EmitRuntimeOptions, LexicalFormat, RuntimeBundleOptions,
-    RuntimeEmitError, RuntimeFormat, ShimMode, DEVTOOLS_FORMATTERS_MEMBER,
+    DirectInlinePrelude, EmitRuntimeOptions, LexicalFormat, RuntimeBundleOptions, RuntimeEmitError,
+    RuntimeFormat, RuntimeKnob, ShimMode, DEVTOOLS_FORMATTERS_MEMBER,
 };
 
 #[derive(Debug)]
@@ -48,18 +51,18 @@ pub(super) fn try_emit_runtime_from_manifest(
     let verified = VerifiedManifest::read_and_verify(manifest_path, manifest_dir)
         .map_err(|err| RuntimeEmitError::Manifest(err.to_string()))?;
     let directory = verified.directory().to_path_buf();
-    let mut manifest = verified.into_inner();
 
     let (output_identity, provider_name) =
-        resolve_provider_output(&directory, out_path, &manifest)?;
+        resolve_provider_output(&directory, out_path, verified.manifest())?;
 
     let mut resources = BTreeSet::new();
-    for entry_name in manifest.entries.keys() {
-        let reachable = manifest
+    for entry_name in verified.manifest().entries.keys() {
+        let reachable = verified
             .reachable(entry_name)
             .map_err(|err| RuntimeEmitError::Manifest(err.to_string()))?;
-        resources.extend(reachable);
+        resources.extend(reachable.into_iter().map(ArtifactPath::into_string));
     }
+    let mut manifest = verified.into_inner();
     // Include every `ArtifactKind::Program` artifact present in the manifest (for example, the
     // unsplit entry module alongside attribute-discovered chunks when `split == true`) so the
     // emitted shared runtime shim satisfies every program artifact in the package.
@@ -120,12 +123,14 @@ pub(super) fn try_emit_runtime_from_manifest(
     }
     manifest.artifacts.insert(provider_name, runtime_artifact);
 
-    manifest.write(manifest_path).map_err(|err| {
-        RuntimeEmitError::Manifest(format!(
-            "error writing `{}`: {err}",
-            manifest_path.display()
-        ))
-    })?;
+    ValidatedManifest::validate(manifest)
+        .and_then(|validated| validated.write(manifest_path))
+        .map_err(|err| {
+            RuntimeEmitError::Manifest(format!(
+                "error writing `{}`: {err}",
+                manifest_path.display()
+            ))
+        })?;
     VerifiedManifest::read_and_verify(manifest_path, manifest_dir)
         .map_err(|err| RuntimeEmitError::VerificationFailed(err.to_string()))?;
     Ok(())
@@ -324,12 +329,16 @@ fn resolve_minimal_subset(
         let mut all_false_flags: BTreeSet<String> = BTreeSet::new();
         for _ in 0..6 {
             let plan = ElisionPlan::from_needed(direct, &needed, options);
-            let round_false_flags = collect_dead_false_flags(needed.iter().map(|name| {
-                pruned_stmts
-                    .get(name)
-                    .unwrap_or(&index.members[name])
-                    .as_str()
-            }));
+            let candidates = index.false_init_let_candidates(needed.iter().map(String::as_str));
+            let round_false_flags = collect_dead_false_flags(
+                candidates,
+                needed.iter().map(|name| {
+                    pruned_stmts
+                        .get(name)
+                        .unwrap_or(&index.members[name])
+                        .as_str()
+                }),
+            );
             all_false_flags.extend(round_false_flags);
             let mut next_pruned: BTreeMap<String, String> = BTreeMap::new();
             for name in &needed {
@@ -551,14 +560,21 @@ fn render_script_shim(
     lines.push("// The subset of runtime/shim.js this program reaches. Generated; do not edit.");
     lines.push("globalThis.__rt = globalThis.__rt || {};");
     for name in names {
-        if options.box_sym_mode == BoxSymMode::FastDirect && name == "_fast_sym" {
-            lines.push("globalThis.__rt._fast_sym = true;");
-        } else if name == "_has_w" && plan.replacement("_has_w").is_some() {
-            lines.push("globalThis.__rt._has_w = false;");
-        } else if name == "_unwind_panic" && plan.replacement("_unwind_panic").is_some() {
-            lines.push("globalThis.__rt._unwind_panic = null;");
-        } else {
-            lines.push(index.members[name].as_str());
+        match RuntimeKnob::from_name(name) {
+            Some(RuntimeKnob::FastSym) if plan.knob_value(RuntimeKnob::FastSym) => {
+                lines.push("globalThis.__rt._fast_sym = true;");
+            }
+            Some(RuntimeKnob::HasW) if !plan.knob_value(RuntimeKnob::HasW) => {
+                lines.push("globalThis.__rt._has_w = false;");
+            }
+            _ if ShimHelper::from_name(name) == Some(ShimHelper::UnwindPanic)
+                && plan.is_null_replaced(ShimHelper::UnwindPanic) =>
+            {
+                lines.push("globalThis.__rt._unwind_panic = null;");
+            }
+            _ => {
+                lines.push(index.members[name].as_str());
+            }
         }
     }
     lines.push("");
@@ -631,7 +647,8 @@ fn render_lexical_shim(
 
     let raw_body = statements.join("\n");
     let folded_body = if pruned_stmts.is_none() {
-        let false_flags = collect_dead_false_flags(std::iter::once(raw_body.as_str()));
+        let candidates = index.false_init_let_candidates(names.iter().map(String::as_str));
+        let false_flags = collect_dead_false_flags(candidates, std::iter::once(raw_body.as_str()));
         if false_flags.is_empty() {
             raw_body
         } else {

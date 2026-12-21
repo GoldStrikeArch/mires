@@ -19,6 +19,8 @@ pub(crate) use mires_marker_abi::{block, descriptor};
 
 mod analysis;
 pub(crate) mod decline;
+pub(crate) mod env;
+pub(crate) mod fast_hash;
 mod link;
 mod link_dedup;
 mod lower;
@@ -26,6 +28,7 @@ mod opt;
 mod par;
 mod plan;
 mod profile;
+pub(crate) mod ptr_key;
 mod report;
 
 /// The shared wire and consumer modules, re-exported under canonical internal names.
@@ -38,5 +41,5 @@ pub(crate) mod jir {
 }
 
 pub use link::run;
-pub use opt::witness::StrictZeroFailuresGuard;
+pub use opt::witness::{StrictZeroFailuresGuard, WitnessStrictness};
 pub use plan_api::{link_plan, LinkPlan, LinkResult};

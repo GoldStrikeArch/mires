@@ -37,6 +37,10 @@ use mires_object::jir::semantic::{ConstTree, DirectItemRef};
 use mires_object::jir::types::TypeId;
 
 use super::call::Lowered;
+use super::i128_limbs::I128LimbsExpr;
+use super::i64_pair::{FreshPair, I64PairExpr};
+use super::ptr::SlotParts;
+use super::rvalue::U32Norm;
 use super::{decline, value, JsCx, Res};
 
 pub(super) use math::try_lower_math_runtime_call;
@@ -47,10 +51,12 @@ pub(super) use ptr::try_lower_unscale_scalar_read_pair;
 enum Outcome {
     /// The value to bind to the result.
     Value(Expr),
-    /// The 64-bit integer `(lo, hi)` pair to bind to the result.
-    Pair((Expr, Expr)),
+    /// A settled 64-bit integer `(lo, hi)` pair to bind to the result.
+    Pair(I64PairExpr),
+    /// A 64-bit integer pair whose high (or both) lanes may still reference helper scratch globals.
+    FreshPair(FreshPair),
     /// The 128-bit integer `[l0, l1, l2, l3]` signed-`Int32` limbs to bind to the result.
-    Limbs([Expr; 4]),
+    Limbs(I128LimbsExpr),
     /// Statements that are the whole lowering; there is no value.
     Done(Vec<Stmt>),
 }
@@ -94,8 +100,10 @@ pub fn lower(
         }
     }
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
-    let int32_only = op.result.is_some_and(|result| cx.uses_i32_wrap(result));
-    let smi_i31 = op.result.is_some_and(|result| cx.is_smi_i31_u32(result));
+    let u32_norm = op
+        .result
+        .map_or(U32Norm::Unsigned, |result| cx.u32_norm(result));
+    let int32_only = u32_norm.uses_i32_wrap();
     if cx.opts.is_optimized() {
         if let Some(lowered) =
             ptr::try_lower_unscale_scalar_access(cx, name, types, args, result_ty, int32_only)?
@@ -193,7 +201,7 @@ pub fn lower(
                     .find(|(k, _)| k == js_ptr::OFF)
                     .map(|(_, v)| v.clone());
                 match (buf, off) {
-                    (Some(b), Some(o)) if fields.len() == 2 => Some((b, o)),
+                    (Some(b), Some(o)) if fields.len() == 2 => Some(SlotParts::new(b, o)),
                     _ => None,
                 }
             } else {
@@ -219,7 +227,7 @@ pub fn lower(
         } else {
             None
         };
-        if let Some((buf, off)) = unwrapped_slot {
+        if let Some(SlotParts { buf, off }) = unwrapped_slot {
             let rest = arguments.split_off(1);
             if rest.iter().all(jsast::is_droppable)
                 && jsast::is_droppable(&buf)
@@ -244,17 +252,17 @@ pub fn lower(
             }
         } else if let Some((s0, s1)) = unwrapped_copy_slots {
             let mut flat = Vec::with_capacity(5);
-            let s0_unwrapped = if let Some((b, o)) = s0 {
-                flat.push(b);
-                flat.push(o);
+            let s0_unwrapped = if let Some(SlotParts { buf, off }) = s0 {
+                flat.push(buf);
+                flat.push(off);
                 true
             } else {
                 flat.push(arguments[0].clone());
                 false
             };
-            let s1_unwrapped = if let Some((b, o)) = s1 {
-                flat.push(b);
-                flat.push(o);
+            let s1_unwrapped = if let Some(SlotParts { buf, off }) = s1 {
+                flat.push(buf);
+                flat.push(off);
                 true
             } else {
                 flat.push(arguments[1].clone());
@@ -305,8 +313,7 @@ pub fn lower(
         args,
         result: op.result,
         result_ty,
-        int32_only,
-        smi_i31,
+        u32_norm,
         track_caller,
         captured,
         prelude,
@@ -330,6 +337,7 @@ pub fn lower(
     Ok(match outcome {
         Outcome::Value(value) => Lowered::Value(prelude, value),
         Outcome::Pair(pair) => Lowered::Pair(prelude, pair),
+        Outcome::FreshPair(fresh) => lower_outcome_fresh_pair(cx, op.result, prelude, fresh)?,
         Outcome::Limbs(limbs) => lower_outcome_limbs(cx, op.result, prelude, limbs)?,
         Outcome::Done(stmts) => {
             let mut out = prelude;
@@ -369,11 +377,31 @@ fn lower_intrinsic_fallback(
     }
 }
 
+fn lower_outcome_fresh_pair(
+    cx: &mut JsCx<'_>,
+    result: Option<ValueId>,
+    mut prelude: Vec<Stmt>,
+    fresh: FreshPair,
+) -> Res<Lowered> {
+    if let Some(res) = result {
+        if cx.is_i64_pair_value(res) && !cx.is_inline(res) {
+            return cx
+                .bind_fresh_i64_pair_result(res, prelude, fresh)
+                .map(Lowered::Done);
+        }
+        let settled = fresh.settle(cx, &mut prelude);
+        Ok(Lowered::Pair(prelude, settled))
+    } else {
+        fresh.discard(&mut prelude);
+        Ok(Lowered::Done(prelude))
+    }
+}
+
 fn lower_outcome_limbs(
     cx: &mut JsCx<'_>,
     result: Option<ValueId>,
     prelude: Vec<Stmt>,
-    limbs: [Expr; 4],
+    limbs: I128LimbsExpr,
 ) -> Res<Lowered> {
     if let Some(res) = result {
         if cx.is_i128_limbs_value(res) {
@@ -384,13 +412,13 @@ fn lower_outcome_limbs(
         let signed = super::i128_limbs::i128_signedness(cx.table, cx.ty_of(res)?).unwrap_or(false);
         Ok(Lowered::Value(
             prelude,
-            super::i128_limbs::pack_bigint(signed, limbs),
+            limbs.into_bigint(signed).into_expr(),
         ))
     } else {
         let mut out = prelude;
-        for lane in limbs {
-            if !super::i64_pair::is_trivial(&lane) {
-                out.push(jsast::expr_stmt(lane));
+        for lane in limbs.0 {
+            if !lane.is_trivial() {
+                out.push(jsast::expr_stmt(lane.into_expr()));
             }
         }
         Ok(Lowered::Done(out))
@@ -404,8 +432,7 @@ struct Intrinsic<'a, 'b> {
     args: &'a [ValueId],
     result: Option<ValueId>,
     result_ty: Option<TypeId>,
-    int32_only: bool,
-    smi_i31: bool,
+    u32_norm: U32Norm,
     track_caller: CallerLocation,
     captured: Option<Vec<Expr>>,
     prelude: Vec<Stmt>,
@@ -968,7 +995,7 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
 /// Extracts `(buf, off)` from a plain `{ buf, off }` (or droppable-len `{ buf, off, len }`) slot
 /// literal, or a zero-offset guard `c === 0 ? { buf, off: num } : { buf, off: ... }` whose `then`
 /// arm is already a numeric slot literal, safe to evaluate even when `count === 0`.
-fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
+fn unwrap_safe_slot(expr: &Expr) -> Option<SlotParts> {
     let fields = match expr {
         Expr::Object(fields) => fields,
         Expr::Cond(cond, then_expr, else_expr)
@@ -1010,7 +1037,7 @@ fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
         .iter()
         .find(|(k, _)| k == js_ptr::OFF)
         .map(|(_, v)| v.clone())?;
-    Some((buf, off))
+    Some(SlotParts::new(buf, off))
 }
 
 #[cfg(test)]

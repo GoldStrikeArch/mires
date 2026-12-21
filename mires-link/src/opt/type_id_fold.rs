@@ -888,7 +888,7 @@ pub(crate) fn fold_const_type_id_branches<S>(
     if !program_uses_type_id(table, live, funcs) {
         return;
     }
-    let debug = std::env::var_os("MIRES_TYPEID_DEBUG").is_some();
+    let debug = crate::env::knob_enabled(crate::env::EnvKnob::TypeIdDebug);
     let mut const_type_id_fns: BTreeMap<JsName, (TypeId, u128)> = BTreeMap::new();
     let mut const_bool_fns: BTreeMap<JsName, bool> = BTreeMap::new();
     let mut const_int_fns: BTreeMap<JsName, (u128, u8)> = BTreeMap::new();

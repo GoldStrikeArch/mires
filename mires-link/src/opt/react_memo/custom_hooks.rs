@@ -17,8 +17,7 @@ use crate::jir::repr::{
 use crate::jir::semantic::{CallSemantic, CastKind, ConstTree, HostPayload, ItemId, TypeId};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
-use crate::opt::tx::{try_rewrite_func, TxOutcome};
-use crate::opt::witness;
+use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
 
 use super::analysis::ProgramReactFacts;
 use super::common::*;
@@ -682,294 +681,290 @@ pub(super) fn memoize_custom_hooks_with_stats(
             cur_slot += s.deps.len() + 1;
         }
 
-        let outcome = try_rewrite_func(
-            func,
-            &next_interns.types,
-            |candidate| {
-                // 1. Prepend `let $ = c(total_slots);` at the entry block start.
-                let entry_origin = candidate.blocks[RBlockId(0)]
-                    .plain_ops
-                    .first()
-                    .map_or(OriginId(0), |op| op.origin);
-                let n_val = candidate.push_value(ids.u32_ty, Carrier::Baseline, entry_origin);
-                let cache_arr =
-                    candidate.push_value(ids.js_val_ty, Carrier::Baseline, entry_origin);
-                let c_def = synthetic_def(1);
-                let prepend = [
-                    Op {
-                        result: Some(n_val),
-                        origin: entry_origin,
-                        kind: OpKind::Const(ConstTree::Scalar {
-                            bits: total_slots as u128,
-                            bytes: 4,
-                        }),
-                    },
-                    Op {
-                        result: Some(cache_arr),
-                        origin: entry_origin,
-                        kind: OpKind::Call {
-                            callee: RCallee::Direct {
-                                item: ItemId {
-                                    definition: c_def,
-                                    instantiation: 0,
-                                },
-                                link_name: ids.s_memo_synth,
+        let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+            // 1. Prepend `let $ = c(total_slots);` at the entry block start.
+            let entry_origin = candidate.blocks[RBlockId(0)]
+                .plain_ops
+                .first()
+                .map_or(OriginId(0), |op| op.origin);
+            let n_val = candidate.push_value(ids.u32_ty, Carrier::Baseline, entry_origin);
+            let cache_arr = candidate.push_value(ids.js_val_ty, Carrier::Baseline, entry_origin);
+            let c_def = synthetic_def(1);
+            let prepend = [
+                Op {
+                    result: Some(n_val),
+                    origin: entry_origin,
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: total_slots as u128,
+                        bytes: 4,
+                    }),
+                },
+                Op {
+                    result: Some(cache_arr),
+                    origin: entry_origin,
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: c_def,
+                                instantiation: 0,
                             },
-                            args: vec![n_val],
-                            track_caller: CallerLocation::None,
-                            semantic: CallSemantic::Host(HostPayload::Extern(ids.c_extern_bytes)),
+                            link_name: ids.s_memo_synth,
                         },
+                        args: vec![n_val],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Host(HostPayload::Extern(ids.c_extern_bytes)),
                     },
-                ];
-                let entry_shift = prepend.len();
-                let old_entry = std::mem::take(&mut candidate.blocks[RBlockId(0)].plain_ops);
-                candidate.blocks[RBlockId(0)].plain_ops =
-                    prepend.into_iter().chain(old_entry).collect();
+                },
+            ];
+            let entry_shift = prepend.len();
+            let old_entry = std::mem::take(&mut candidate.blocks[RBlockId(0)].plain_ops);
+            candidate.blocks[RBlockId(0)].plain_ops =
+                prepend.into_iter().chain(old_entry).collect();
 
-                // 2. Wrap each site in reverse order so block splits never shift earlier indices.
-                for (site_idx, site) in sites.iter().enumerate().rev() {
-                    let shift = if site.block == RBlockId(0) {
-                        entry_shift
+            // 2. Wrap each site in reverse order so block splits never shift earlier indices.
+            for (site_idx, site) in sites.iter().enumerate().rev() {
+                let shift = if site.block == RBlockId(0) {
+                    entry_shift
+                } else {
+                    0
+                };
+                let bi = site.block;
+                let start_oi = site.start_oi + shift;
+                let end_oi = site.end_oi + shift;
+                let base_slot = base_slots[site_idx];
+                let origin = candidate.blocks[bi].plain_ops[start_oi].origin;
+
+                let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
+                let old_term =
+                    std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable);
+                let mut pre_ops = Vec::with_capacity(start_oi + site.deps.len() * 4);
+                let mut memo_ops = Vec::with_capacity(end_oi - start_oi + 1);
+                let mut post_ops = Vec::with_capacity(old_ops.len().saturating_sub(end_oi + 1));
+                for (idx, op) in old_ops.into_iter().enumerate() {
+                    if idx < start_oi {
+                        pre_ops.push(op);
+                    } else if idx <= end_oi {
+                        memo_ops.push(op);
                     } else {
-                        0
-                    };
-                    let bi = site.block;
-                    let start_oi = site.start_oi + shift;
-                    let end_oi = site.end_oi + shift;
-                    let base_slot = base_slots[site_idx];
-                    let origin = candidate.blocks[bi].plain_ops[start_oi].origin;
+                        post_ops.push(op);
+                    }
+                }
 
-                    let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
-                    let old_term =
-                        std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable);
-                    let mut pre_ops = Vec::with_capacity(start_oi + site.deps.len() * 4);
-                    let mut memo_ops = Vec::with_capacity(end_oi - start_oi + 1);
-                    let mut post_ops = Vec::with_capacity(old_ops.len().saturating_sub(end_oi + 1));
-                    for (idx, op) in old_ops.into_iter().enumerate() {
-                        if idx < start_oi {
-                            pre_ops.push(op);
-                        } else if idx <= end_oi {
-                            memo_ops.push(op);
-                        } else {
-                            post_ops.push(op);
+                // Materialize dep values before the dep comparison chain.
+                let mut dep_vals = Vec::with_capacity(site.deps.len());
+                for dep in &site.deps {
+                    match *dep {
+                        DepSource::Value(v) => dep_vals.push(v),
+                        DepSource::CellLoad(cell) => {
+                            let ty = candidate.cells[cell].ty;
+                            let loaded = candidate.push_value(ty, Carrier::Baseline, origin);
+                            pre_ops.push(Op {
+                                result: Some(loaded),
+                                origin,
+                                kind: OpKind::CellLoad(cell),
+                            });
+                            dep_vals.push(loaded);
                         }
                     }
+                }
+                candidate.blocks[bi].plain_ops = pre_ops;
 
-                    // Materialize dep values before the dep comparison chain.
-                    let mut dep_vals = Vec::with_capacity(site.deps.len());
-                    for dep in &site.deps {
-                        match *dep {
-                            DepSource::Value(v) => dep_vals.push(v),
-                            DepSource::CellLoad(cell) => {
-                                let ty = candidate.cells[cell].ty;
-                                let loaded = candidate.push_value(ty, Carrier::Baseline, origin);
-                                pre_ops.push(Op {
-                                    result: Some(loaded),
-                                    origin,
-                                    kind: OpKind::CellLoad(cell),
-                                });
-                                dep_vals.push(loaded);
-                            }
-                        }
-                    }
-                    candidate.blocks[bi].plain_ops = pre_ops;
+                let miss_bb = candidate.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Unreachable,
+                });
+                let hit_bb = candidate.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Unreachable,
+                });
+                let join_param = candidate.push_value(site.out_ty, Carrier::Baseline, origin);
+                let join_bb = candidate.blocks.push(RBlock {
+                    params: vec![join_param],
+                    plain_ops: post_ops,
+                    term: old_term,
+                });
 
-                    let miss_bb = candidate.blocks.push(RBlock {
-                        params: Vec::new(),
-                        plain_ops: Vec::new(),
-                        term: RTerm::Unreachable,
-                    });
-                    let hit_bb = candidate.blocks.push(RBlock {
-                        params: Vec::new(),
-                        plain_ops: Vec::new(),
-                        term: RTerm::Unreachable,
-                    });
-                    let join_param = candidate.push_value(site.out_ty, Carrier::Baseline, origin);
-                    let join_bb = candidate.blocks.push(RBlock {
-                        params: vec![join_param],
-                        plain_ops: post_ops,
-                        term: old_term,
-                    });
-
-                    // Build short-circuiting dep-check chain: `c[s0] === d0 && c[s1] === d1 ...`.
-                    let mut cur_chk_bb = bi;
-                    for (j, &dep_v) in dep_vals.iter().enumerate() {
-                        let slot_idx_v =
-                            candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
-                        let prev_dep =
-                            candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
-                        let eq_v = candidate.push_value(ids.bool_ty, Carrier::Baseline, origin);
-                        candidate.blocks[cur_chk_bb].plain_ops.push(Op {
-                            result: Some(slot_idx_v),
-                            origin,
-                            kind: OpKind::Const(ConstTree::Scalar {
-                                bits: (base_slot + j) as u128,
-                                bytes: 4,
-                            }),
-                        });
-                        candidate.blocks[cur_chk_bb].plain_ops.push(host_marker_op(
-                            Some(prev_dep),
-                            origin,
-                            ids.s_slotget,
-                            ids.s_memo_synth,
-                            vec![cache_arr, slot_idx_v],
-                            2,
-                        ));
-                        candidate.blocks[cur_chk_bb].plain_ops.push(host_marker_op(
-                            Some(eq_v),
-                            origin,
-                            ids.s_stricteq,
-                            ids.s_memo_synth,
-                            vec![prev_dep, dep_v],
-                            3,
-                        ));
-                        let next_on_match = if j + 1 < dep_vals.len() {
-                            candidate.blocks.push(RBlock {
-                                params: Vec::new(),
-                                plain_ops: Vec::new(),
-                                term: RTerm::Unreachable,
-                            })
-                        } else {
-                            hit_bb
-                        };
-                        candidate.blocks[cur_chk_bb].term = RTerm::Switch {
-                            scrut: eq_v,
-                            scrut_ty: ids.bool_ty,
-                            cases: vec![SwitchCase {
-                                value: 1,
-                                target: BlockTarget {
-                                    block: next_on_match,
-                                    args: Vec::new(),
-                                },
-                            }],
-                            default: BlockTarget {
-                                block: miss_bb,
-                                args: Vec::new(),
-                            },
-                        };
-                        cur_chk_bb = next_on_match;
-                    }
-
-                    // Populate `miss_bb`: execute memoized ops, write deps + result slots, jump
-                    // to `join_bb(out_val)`.
-                    let mut miss_ops = memo_ops;
-                    for (j, &dep_v) in dep_vals.iter().enumerate() {
-                        let slot_idx_v =
-                            candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
-                        miss_ops.push(Op {
-                            result: Some(slot_idx_v),
-                            origin,
-                            kind: OpKind::Const(ConstTree::Scalar {
-                                bits: (base_slot + j) as u128,
-                                bytes: 4,
-                            }),
-                        });
-                        miss_ops.push(host_marker_op(
-                            None,
-                            origin,
-                            ids.s_slotset,
-                            ids.s_memo_synth,
-                            vec![cache_arr, slot_idx_v, dep_v],
-                            4,
-                        ));
-                    }
-                    let val_slot_idx = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
-                    miss_ops.push(Op {
-                        result: Some(val_slot_idx),
+                // Build short-circuiting dep-check chain: `c[s0] === d0 && c[s1] === d1 ...`.
+                let mut cur_chk_bb = bi;
+                for (j, &dep_v) in dep_vals.iter().enumerate() {
+                    let slot_idx_v = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
+                    let prev_dep = candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
+                    let eq_v = candidate.push_value(ids.bool_ty, Carrier::Baseline, origin);
+                    candidate.blocks[cur_chk_bb].plain_ops.push(Op {
+                        result: Some(slot_idx_v),
                         origin,
                         kind: OpKind::Const(ConstTree::Scalar {
-                            bits: (base_slot + dep_vals.len()) as u128,
+                            bits: (base_slot + j) as u128,
                             bytes: 4,
                         }),
                     });
-                    let stored_val = if site.use_raw_js {
-                        let packed = candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
-                        miss_ops.push(host_marker_op(
-                            Some(packed),
-                            origin,
-                            ids.s_rawtojs,
-                            ids.s_memo_synth,
-                            vec![site.out_val],
-                            9,
-                        ));
-                        packed
+                    candidate.blocks[cur_chk_bb].plain_ops.push(host_marker_op(
+                        Some(prev_dep),
+                        origin,
+                        ids.s_slotget,
+                        ids.s_memo_synth,
+                        vec![cache_arr, slot_idx_v],
+                        2,
+                    ));
+                    candidate.blocks[cur_chk_bb].plain_ops.push(host_marker_op(
+                        Some(eq_v),
+                        origin,
+                        ids.s_stricteq,
+                        ids.s_memo_synth,
+                        vec![prev_dep, dep_v],
+                        3,
+                    ));
+                    let next_on_match = if j + 1 < dep_vals.len() {
+                        candidate.blocks.push(RBlock {
+                            params: Vec::new(),
+                            plain_ops: Vec::new(),
+                            term: RTerm::Unreachable,
+                        })
                     } else {
-                        site.out_val
+                        hit_bb
                     };
+                    candidate.blocks[cur_chk_bb].term = RTerm::Switch {
+                        scrut: eq_v,
+                        scrut_ty: ids.bool_ty,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget {
+                                block: next_on_match,
+                                args: Vec::new(),
+                            },
+                        }],
+                        default: BlockTarget {
+                            block: miss_bb,
+                            args: Vec::new(),
+                        },
+                    };
+                    cur_chk_bb = next_on_match;
+                }
+
+                // Populate `miss_bb`: execute memoized ops, write deps + result slots, jump
+                // to `join_bb(out_val)`.
+                let mut miss_ops = memo_ops;
+                for (j, &dep_v) in dep_vals.iter().enumerate() {
+                    let slot_idx_v = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
+                    miss_ops.push(Op {
+                        result: Some(slot_idx_v),
+                        origin,
+                        kind: OpKind::Const(ConstTree::Scalar {
+                            bits: (base_slot + j) as u128,
+                            bytes: 4,
+                        }),
+                    });
                     miss_ops.push(host_marker_op(
                         None,
                         origin,
                         ids.s_slotset,
                         ids.s_memo_synth,
-                        vec![cache_arr, val_slot_idx, stored_val],
-                        5,
+                        vec![cache_arr, slot_idx_v, dep_v],
+                        4,
                     ));
-                    candidate.blocks[miss_bb].plain_ops = miss_ops;
-                    candidate.blocks[miss_bb].term = RTerm::Goto(BlockTarget {
-                        block: join_bb,
-                        args: vec![site.out_val],
-                    });
-
-                    // Populate `hit_bb`: load `$[val_slot]`, recover via `mires.host.rawfromjs`
-                    // (for GC aggregates) or `mires.host.read` (for scalars/handles), jump to
-                    // `join_bb(cached)`.
-                    let hit_idx = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
-                    let raw_cached = candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
-                    let cached_val = candidate.push_value(site.out_ty, Carrier::Baseline, origin);
-                    let recover_section = if site.use_raw_js {
-                        ids.s_rawfromjs
-                    } else {
-                        ids.s_read
-                    };
-                    let recover_salt = if site.use_raw_js { 10 } else { 7 };
-                    candidate.blocks[hit_bb].plain_ops = vec![
-                        Op {
-                            result: Some(hit_idx),
-                            origin,
-                            kind: OpKind::Const(ConstTree::Scalar {
-                                bits: (base_slot + dep_vals.len()) as u128,
-                                bytes: 4,
-                            }),
-                        },
-                        host_marker_op(
-                            Some(raw_cached),
-                            origin,
-                            ids.s_slotget,
-                            ids.s_memo_synth,
-                            vec![cache_arr, hit_idx],
-                            6,
-                        ),
-                        host_marker_op(
-                            Some(cached_val),
-                            origin,
-                            recover_section,
-                            ids.s_memo_synth,
-                            vec![raw_cached],
-                            recover_salt,
-                        ),
-                    ];
-                    candidate.blocks[hit_bb].term = RTerm::Goto(BlockTarget {
-                        block: join_bb,
-                        args: vec![cached_val],
-                    });
-
-                    // Substitute every downstream use of `site.out_val` (outside `miss_bb`) with
-                    // `join_param`.
-                    for (other_bi, other_blk) in candidate.blocks.iter_enumerated_mut() {
-                        if other_bi == miss_bb {
-                            continue;
-                        }
-                        other_blk.visit_values_mut(|v| {
-                            if *v == site.out_val {
-                                *v = join_param;
-                            }
-                        });
-                    }
                 }
-                Some(())
-            },
-            |verified, _| witness::check_all(&[], verified, &next_interns.types).is_ok(),
-        );
+                let val_slot_idx = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
+                miss_ops.push(Op {
+                    result: Some(val_slot_idx),
+                    origin,
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: (base_slot + dep_vals.len()) as u128,
+                        bytes: 4,
+                    }),
+                });
+                let stored_val = if site.use_raw_js {
+                    let packed = candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
+                    miss_ops.push(host_marker_op(
+                        Some(packed),
+                        origin,
+                        ids.s_rawtojs,
+                        ids.s_memo_synth,
+                        vec![site.out_val],
+                        9,
+                    ));
+                    packed
+                } else {
+                    site.out_val
+                };
+                miss_ops.push(host_marker_op(
+                    None,
+                    origin,
+                    ids.s_slotset,
+                    ids.s_memo_synth,
+                    vec![cache_arr, val_slot_idx, stored_val],
+                    5,
+                ));
+                candidate.blocks[miss_bb].plain_ops = miss_ops;
+                candidate.blocks[miss_bb].term = RTerm::Goto(BlockTarget {
+                    block: join_bb,
+                    args: vec![site.out_val],
+                });
+
+                // Populate `hit_bb`: load `$[val_slot]`, recover via `mires.host.rawfromjs`
+                // (for GC aggregates) or `mires.host.read` (for scalars/handles), jump to
+                // `join_bb(cached)`.
+                let hit_idx = candidate.push_value(ids.u32_ty, Carrier::Baseline, origin);
+                let raw_cached = candidate.push_value(ids.js_val_ty, Carrier::Baseline, origin);
+                let cached_val = candidate.push_value(site.out_ty, Carrier::Baseline, origin);
+                let recover_section = if site.use_raw_js {
+                    ids.s_rawfromjs
+                } else {
+                    ids.s_read
+                };
+                let recover_salt = if site.use_raw_js { 10 } else { 7 };
+                candidate.blocks[hit_bb].plain_ops = vec![
+                    Op {
+                        result: Some(hit_idx),
+                        origin,
+                        kind: OpKind::Const(ConstTree::Scalar {
+                            bits: (base_slot + dep_vals.len()) as u128,
+                            bytes: 4,
+                        }),
+                    },
+                    host_marker_op(
+                        Some(raw_cached),
+                        origin,
+                        ids.s_slotget,
+                        ids.s_memo_synth,
+                        vec![cache_arr, hit_idx],
+                        6,
+                    ),
+                    host_marker_op(
+                        Some(cached_val),
+                        origin,
+                        recover_section,
+                        ids.s_memo_synth,
+                        vec![raw_cached],
+                        recover_salt,
+                    ),
+                ];
+                candidate.blocks[hit_bb].term = RTerm::Goto(BlockTarget {
+                    block: join_bb,
+                    args: vec![cached_val],
+                });
+
+                // Substitute every downstream use of `site.out_val` (outside `miss_bb`) with
+                // `join_param`.
+                for (other_bi, other_blk) in candidate.blocks.iter_enumerated_mut() {
+                    if other_bi == miss_bb {
+                        continue;
+                    }
+                    other_blk.visit_values_mut(|v| {
+                        if *v == site.out_val {
+                            *v = join_param;
+                        }
+                    });
+                }
+            }
+            Some((
+                (),
+                Evidence::StructuralOnly(
+                    "React custom-hook memoization rewrite; structural SSA transformation",
+                ),
+            ))
+        });
         if let TxOutcome::Committed { func: updated, .. } = outcome {
             if let Some(item) = table.get_mut(&hook_name) {
                 item.jir.use_interns(next_interns);

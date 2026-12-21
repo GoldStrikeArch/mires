@@ -229,6 +229,7 @@ dependencies = [
 name = "mires-link"
 version = "0.2.0"
 dependencies = [
+ "mires-config",
  "mires-interp",
  "mires-jir-ssa",
  "mires-jsast",

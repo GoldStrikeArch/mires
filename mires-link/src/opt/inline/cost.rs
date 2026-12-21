@@ -1,11 +1,13 @@
 //! Size-first and speed-first inlining cost model and budget tickets.
 
+use std::sync::Arc;
+
 use crate::item::JsName;
 use crate::jir::repr::Func;
 
 use super::eligibility::{callee_is_inline_leaf, callee_is_single_call_wrapper, Criterion};
 use super::{
-    debug_func_filter, is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
+    is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
     PROGRAM_BUDGET_DENOMINATOR, SIZE_CALLER_CAP, SPEED_BUDGET_FLOOR, SPEED_CALLER_CAP,
     SPEED_COLD_DIVERGING_CALLER_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_CALLEE_FOOTPRINT,
     SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT,
@@ -80,6 +82,8 @@ pub(super) struct CostModel {
     pub(super) budget: u64,
     /// Growth spent so far, signed: a site that shrinks its caller gives headroom back.
     pub(super) growth: i64,
+    /// Per-run `MIRES_O_DEBUG_FUNC` filter captured once in [`CostModel::new`].
+    pub(super) debug_func_filter: Option<Arc<str>>,
 }
 
 pub(super) struct SiteCostInput<'a> {
@@ -157,6 +161,8 @@ impl CostModel {
             policy,
             budget,
             growth: 0,
+            debug_func_filter: crate::env::read_knob(crate::env::EnvKnob::ODebugFunc)
+                .map(Arc::<str>::from),
         }
     }
 
@@ -282,7 +288,11 @@ impl CostModel {
         } else {
             net.max(MIN_SITE_CHARGE)
         };
-        if debug_func_filter().is_some_and(|filter| input.caller.as_str().contains(filter)) {
+        if self
+            .debug_func_filter
+            .as_deref()
+            .is_some_and(|filter| input.caller.as_str().contains(filter))
+        {
             eprintln!(
                 "inline {:?} <- {:?}: {:?}, before={}, after={}, callee={}, delta={delta}, removed={}, net={net}, limit={}, growth={}, charge={charge}, budget={}",
                 input.caller,

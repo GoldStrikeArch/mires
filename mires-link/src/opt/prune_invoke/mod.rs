@@ -15,7 +15,8 @@ use std::sync::OnceLock;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::{Idx, IndexVec};
 
-use super::witness::{self, InvokePruneReason, InvokePrunedSite};
+use super::tx::{try_rewrite_func, Evidence, TxOutcome, WitnessProof};
+use super::witness::{self, ClosedWitness, InvokePruneReason, InvokePrunedSite};
 use crate::analysis::refs::{self, RefScan};
 use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
@@ -29,6 +30,7 @@ use crate::jir::semantic::{
     StandardOperation, UnaryOp, VtableMethod,
 };
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
+use crate::jir::NonEmpty;
 use crate::rt_helper::ShimHelper;
 
 /// Statistics and witness outcomes for one [`run_checked`] pass.
@@ -1346,27 +1348,20 @@ impl<S> ThrowAnalysis<'_, VerifiedFunc<S>> {
             let pre_verified = self.funcs[name]
                 .as_ref()
                 .expect("ok_entries only contains Ok funcs");
-            let outcome = super::tx::try_rewrite_func(
-                pre_verified,
-                &interns.types,
-                |rewritten| {
-                    Some(apply_pruned_invokes_and_dce(
-                        rewritten,
+            let outcome = try_rewrite_func(pre_verified, &interns.types, |rewritten| {
+                let sites = NonEmpty::from_vec(pruned_sites.to_vec())?;
+                let dce_witnesses = apply_pruned_invokes_and_dce(rewritten, interns, pruned_sites);
+                Some((
+                    (),
+                    Evidence::Witnessed(WitnessProof::InvokePrune {
+                        program: &check_program,
+                        pre_func,
                         interns,
-                        pruned_sites,
-                    ))
-                },
-                |rewritten, dce_witnesses| {
-                    witness::check_all(dce_witnesses, rewritten, &interns.types).is_ok()
-                        && witness::check_invoke_pruning_with_program(
-                            &check_program,
-                            pre_func,
-                            interns,
-                            pruned_sites,
-                        )
-                        .is_ok()
-                },
-            );
+                        pruned_sites: sites,
+                        dce_witnesses,
+                    }),
+                ))
+            });
             (plan_idx, name, outcome)
         };
 
@@ -1381,14 +1376,11 @@ impl<S> ThrowAnalysis<'_, VerifiedFunc<S>> {
         let mut approved = Vec::new();
         for (_, name, outcome) in outcomes {
             match outcome {
-                super::tx::TxOutcome::Unchanged => {}
-                super::tx::TxOutcome::RolledBack(
-                    super::tx::RollbackReason::VerifyFailed(_)
-                    | super::tx::RollbackReason::WitnessFailed,
-                ) => {
+                TxOutcome::Unchanged => {}
+                TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {
                     stats.witnesses_failed += 1;
                 }
-                super::tx::TxOutcome::Committed {
+                TxOutcome::Committed {
                     func: rewritten, ..
                 } => {
                     stats.witnesses_recorded += 1;
@@ -1647,7 +1639,7 @@ fn apply_pruned_invokes_and_dce(
     rewritten: &mut Func,
     interns: &Interns,
     pruned_sites: &[InvokePrunedSite],
-) -> Vec<witness::Witness> {
+) -> Vec<ClosedWitness> {
     for site in pruned_sites {
         let block = &mut rewritten.blocks[site.block];
         let RTerm::Invoke { op, normal, .. } =

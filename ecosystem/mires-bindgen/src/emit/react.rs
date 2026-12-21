@@ -14,7 +14,7 @@ use super::ident::{
     strip_raw_prefix,
 };
 use super::index::IndexedProgram;
-use super::render::EmitContext;
+use super::render::{EmitContext, ScopeEmitCtx};
 use super::rust_type::{is_react_namespace_ident, MiresBuiltin, RustType, TypePos};
 use super::scope::ScopeId;
 use super::ts_ops::{
@@ -22,26 +22,251 @@ use super::ts_ops::{
     merge_union_object_members, strip_undefined, substitute_iface_member, substitute_type,
     substitute_type_ref, unwrap_parens,
 };
+use super::type_map::{LocalTypeDef, VisitedGuard};
 
 const MAX_COMPOUND_DEPTH: usize = 6;
+
+/// Resolved props representation for a detected React component.
+///
+/// Makes the illegal combination of a concrete props type alongside an untyped wrapper
+/// diagnostic unrepresentable.
+#[derive(Clone, Debug)]
+pub(super) enum PropsSpec {
+    /// Component explicitly accepts no props parameter (e.g. `() => JSX.Element`).
+    None,
+    /// Component arrived via a bare React wrapper (`FC`, `ForwardRefExoticComponent`, ...) without
+    /// props type arguments; emits a zero-prop binding with a diagnostic warning.
+    UntypedWrapper(&'static str),
+    /// Component takes props described by the given TypeScript type expression.
+    Typed(TsType),
+}
+
+impl PropsSpec {
+    pub(super) fn from_option(props: Option<TsType>) -> Self {
+        match props {
+            Some(ty) => Self::Typed(ty),
+            None => Self::None,
+        }
+    }
+
+    pub(super) fn from_wrapper_arg(props: Option<TsType>, wrapper: &'static str) -> Self {
+        match props {
+            Some(ty) => Self::Typed(ty),
+            None => Self::UntypedWrapper(wrapper),
+        }
+    }
+
+    pub(super) fn as_typed(&self) -> Option<&TsType> {
+        match self {
+            Self::Typed(ty) => Some(ty),
+            Self::None | Self::UntypedWrapper(_) => None,
+        }
+    }
+
+    pub(super) fn substitute(self, subst: &BTreeMap<String, TsType>) -> Self {
+        if subst.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Typed(ty) => Self::Typed(substitute_type(&ty, subst)),
+            other @ (Self::None | Self::UntypedWrapper(_)) => other,
+        }
+    }
+
+    /// Merges two overloaded call signatures' props specifications.
+    pub(super) fn merge_overload(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Typed(a), Self::Typed(b)) => Self::Typed(TsType::Union(vec![a, b])),
+            (Self::Typed(a), _) | (_, Self::Typed(a)) => Self::Typed(a),
+            (Self::UntypedWrapper(w), _) | (Self::None, Self::UntypedWrapper(w)) => {
+                Self::UntypedWrapper(w)
+            }
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
+/// Generic parameters and props specification of a single renderable React component.
+#[derive(Clone, Debug)]
+pub(super) struct ComponentSig {
+    pub(super) type_params: Vec<TsTypeParam>,
+    pub(super) props: PropsSpec,
+}
+
+impl ComponentSig {
+    pub(super) fn new(type_params: Vec<TsTypeParam>, props: PropsSpec) -> Self {
+        Self { type_params, props }
+    }
+
+    fn untyped(wrapper: &'static str) -> Self {
+        Self {
+            type_params: Vec::new(),
+            props: PropsSpec::UntypedWrapper(wrapper),
+        }
+    }
+}
+
+/// Whether an exported React symbol is directly renderable or a namespace-only compound bundle
+/// (`Dialog = { Root, Trigger }`, `motion = { div, button }`).
+#[derive(Clone, Debug)]
+pub(super) enum ComponentRoot {
+    /// Non-callable container object exposing renderable compound sub-components.
+    BundleOnly,
+    /// Directly renderable component with its generic parameters and props specification.
+    Callable(ComponentSig),
+}
+
+impl ComponentRoot {
+    pub(super) fn is_callable(&self) -> bool {
+        matches!(self, Self::Callable(_))
+    }
+
+    pub(super) fn as_callable(&self) -> Option<&ComponentSig> {
+        match self {
+            Self::Callable(sig) => Some(sig),
+            Self::BundleOnly => None,
+        }
+    }
+}
+
+/// Whether bare JSX-returning call signatures/functions should be treated as components.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FnShapePolicy {
+    /// Only explicit React wrappers (`React.FC`, `ForwardRefExoticComponent`, ...) and compound bundles.
+    WrappersOnly,
+    /// Also recognize bare JSX-returning functions and callable interfaces.
+    AllowCallables,
+}
+
+/// JavaScript export binding of a detected React component relative to the active scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ComponentExport {
+    /// Named export or dotted compound member relative to the current scope's `js_prefix`.
+    Named(String),
+    /// Default export of the current module (falls back to `"default"` if global or namespaced).
+    Default,
+}
+
+impl ComponentExport {
+    pub(super) fn from_export_kind(export: &crate::ast::ExportKind, declared_name: &str) -> Self {
+        if export.is_default() {
+            Self::Default
+        } else {
+            Self::Named(export.js_name(declared_name).to_owned())
+        }
+    }
+
+    pub(super) fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    pub(super) fn js_name(&self) -> &str {
+        match self {
+            Self::Named(name) => name.as_str(),
+            Self::Default => "default",
+        }
+    }
+}
 
 struct CompoundSubcomponent {
     doc: Option<String>,
     /// Dotted JS property segments relative to the parent export (e.g. `["Field", "Label"]`).
     js_segments: Vec<String>,
-    type_params: Vec<TsTypeParam>,
-    props_ty: Option<TsType>,
-    untyped_wrapper: Option<&'static str>,
+    sig: ComponentSig,
 }
 
 struct ComponentShape {
-    /// `true` when the root itself is a renderable component (false for namespace-object bundles
-    /// like `export const Dialog = { Root, Trigger }` or `export const motion = { div, button }`).
-    is_callable: bool,
-    type_params: Vec<TsTypeParam>,
-    props_ty: Option<TsType>,
-    untyped_wrapper: Option<&'static str>,
+    root: ComponentRoot,
     compounds: Vec<CompoundSubcomponent>,
+}
+
+impl ComponentShape {
+    fn callable(sig: ComponentSig) -> Self {
+        Self {
+            root: ComponentRoot::Callable(sig),
+            compounds: Vec::new(),
+        }
+    }
+}
+
+/// Accumulator for merging callable signatures across `TsType::Intersection` branches.
+enum IntersectionRootAcc {
+    None,
+    Single(ComponentSig),
+    Overloaded {
+        overload_props: Vec<TsType>,
+        untyped_wrapper: Option<&'static str>,
+    },
+}
+
+impl IntersectionRootAcc {
+    fn push_callable(&mut self, sig: ComponentSig) {
+        let instantiate_props = |s: ComponentSig| -> (Option<TsType>, Option<&'static str>) {
+            let subst = default_type_param_subst(&s.type_params);
+            match s.props.substitute(&subst) {
+                PropsSpec::Typed(ty) => (Some(ty), None),
+                PropsSpec::UntypedWrapper(w) => (None, Some(w)),
+                PropsSpec::None => (None, None),
+            }
+        };
+
+        let prev = std::mem::replace(self, Self::None);
+        *self = match prev {
+            Self::None => Self::Single(sig),
+            Self::Single(first) => {
+                let (first_prop, first_wrapper) = instantiate_props(first);
+                let (next_prop, next_wrapper) = instantiate_props(sig);
+                let mut overload_props = Vec::new();
+                if let Some(p) = first_prop {
+                    overload_props.push(p);
+                }
+                if let Some(p) = next_prop {
+                    overload_props.push(p);
+                }
+                Self::Overloaded {
+                    overload_props,
+                    untyped_wrapper: first_wrapper.or(next_wrapper),
+                }
+            }
+            Self::Overloaded {
+                mut overload_props,
+                mut untyped_wrapper,
+            } => {
+                let (next_prop, next_wrapper) = instantiate_props(sig);
+                if untyped_wrapper.is_none() {
+                    untyped_wrapper = next_wrapper;
+                }
+                if let Some(p) = next_prop {
+                    overload_props.push(p);
+                }
+                Self::Overloaded {
+                    overload_props,
+                    untyped_wrapper,
+                }
+            }
+        };
+    }
+
+    fn finish(self) -> ComponentRoot {
+        match self {
+            Self::None => ComponentRoot::BundleOnly,
+            Self::Single(sig) => ComponentRoot::Callable(sig),
+            Self::Overloaded {
+                mut overload_props,
+                untyped_wrapper,
+            } => {
+                let props = match overload_props.len() {
+                    0 => match untyped_wrapper {
+                        Some(w) => PropsSpec::UntypedWrapper(w),
+                        None => PropsSpec::None,
+                    },
+                    1 => PropsSpec::Typed(overload_props.pop().expect("checked len == 1")),
+                    _ => PropsSpec::Typed(TsType::Union(overload_props)),
+                };
+                ComponentRoot::Callable(ComponentSig::new(Vec::new(), props))
+            }
+        }
+    }
 }
 
 /// HTML/SVG prop mixin inferred from `React.*HTMLAttributes` / `SVGProps` / `ComponentProps*`.
@@ -68,15 +293,15 @@ pub(super) struct DetectedReactComponent {
     pub(super) doc: Option<String>,
     /// Rust-facing base name (before collision disambiguation).
     pub(super) rust_base_name: String,
-    /// JavaScript export/property path relative to the current scope's `js_prefix`.
-    pub(super) js_name: String,
-    pub(super) is_default_export: bool,
-    pub(super) type_params: Vec<TsTypeParam>,
-    pub(super) props_ty: Option<TsType>,
-    /// Set when the component came from a bare typed React wrapper (`ForwardRefExoticComponent`,
-    /// `MemoExoticComponent`, `ExoticComponent`, `FC`, `FunctionComponent`, `ComponentType`, ...)
-    /// without props type arguments, so emission can surface a diagnostic warning.
-    pub(super) untyped_wrapper: Option<&'static str>,
+    pub(super) export: ComponentExport,
+    pub(super) sig: ComponentSig,
+}
+
+struct EmittedReactProp {
+    allowed_values_doc: Option<String>,
+    rename_attr: Option<String>,
+    param_ident: String,
+    mapped_ty: RustType,
 }
 
 /// Returns `true` when `cls` explicitly extends `React.Component`, `React.PureComponent`, or
@@ -303,16 +528,19 @@ impl IndexedProgram {
         c: &TsConst,
         scope_id: ScopeId<'_>,
     ) -> Vec<DetectedReactComponent> {
-        let allow_fn_shape = is_pascal_case_ident(&c.name) || c.export.is_default();
+        let fn_policy = if is_pascal_case_ident(&c.name) || c.export.is_default() {
+            FnShapePolicy::AllowCallables
+        } else {
+            FnShapePolicy::WrappersOnly
+        };
         let mut visited = BTreeSet::new();
-        let Some(shape) =
-            self.extract_component_shape(&c.ty, scope_id, allow_fn_shape, &mut visited, 0)
+        let Some(shape) = self.extract_component_shape(&c.ty, scope_id, fn_policy, &mut visited, 0)
         else {
             return Vec::new();
         };
 
-        let is_default = c.export.is_default();
-        let js_target = c.export.js_name(&c.name).to_owned();
+        let export = ComponentExport::from_export_kind(&c.export, &c.name);
+        let js_target = export.js_name().to_owned();
         let base_rust = if c.name == "default" {
             "DefaultComponent".to_owned()
         } else {
@@ -320,15 +548,12 @@ impl IndexedProgram {
         };
 
         let mut out = Vec::new();
-        if shape.is_callable {
+        if let ComponentRoot::Callable(sig) = shape.root {
             out.push(DetectedReactComponent {
                 doc: c.doc.clone(),
                 rust_base_name: base_rust.clone(),
-                js_name: js_target.clone(),
-                is_default_export: is_default,
-                type_params: shape.type_params,
-                props_ty: shape.props_ty,
-                untyped_wrapper: shape.untyped_wrapper,
+                export,
+                sig,
             });
         }
 
@@ -343,11 +568,8 @@ impl IndexedProgram {
             out.push(DetectedReactComponent {
                 doc: sub.doc,
                 rust_base_name: sub_rust,
-                js_name: compound_js,
-                is_default_export: false,
-                type_params: sub.type_params,
-                props_ty: sub.props_ty,
-                untyped_wrapper: sub.untyped_wrapper,
+                export: ComponentExport::Named(compound_js),
+                sig: sub.sig,
             });
         }
 
@@ -360,22 +582,7 @@ impl IndexedProgram {
             return None;
         }
         let ret = f.return_type.as_ref()?;
-        if !is_react_element_return_type(ret, &self.react_namespaces) {
-            return None;
-        }
-        let non_this: Vec<&TsParam> = f.params.iter().filter(|p| p.name != "this").collect();
-        if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
-            return None;
-        }
-        let (kept_params, subst) =
-            split_component_type_params(&f.type_params, &self.react_namespaces);
-        let props_ty = non_this.first().map(|p| {
-            if subst.is_empty() {
-                p.ty.clone()
-            } else {
-                substitute_type(&p.ty, &subst)
-            }
-        });
+        let sig = self.extract_fn_component_sig(&f.type_params, &f.params, ret)?;
         let rust_base_name = if f.name == "default" {
             "DefaultComponent".to_owned()
         } else {
@@ -384,11 +591,8 @@ impl IndexedProgram {
         Some(DetectedReactComponent {
             doc: f.doc.clone(),
             rust_base_name,
-            js_name: f.export.js_name(&f.name).to_owned(),
-            is_default_export: f.export.is_default(),
-            type_params: kept_params,
-            props_ty,
-            untyped_wrapper: None,
+            export: ComponentExport::from_export_kind(&f.export, &f.name),
+            sig,
         })
     }
 
@@ -400,13 +604,7 @@ impl IndexedProgram {
         let ext = cls.extends.as_ref()?;
         let (kept_params, subst) =
             split_component_type_params(&cls.type_params, &self.react_namespaces);
-        let props_ty = ext.type_args.first().map(|ty| {
-            if subst.is_empty() {
-                ty.clone()
-            } else {
-                substitute_type(ty, &subst)
-            }
-        });
+        let props = PropsSpec::from_option(ext.type_args.first().cloned()).substitute(&subst);
         let rust_base_name = if cls.name == "default" {
             "DefaultComponent".to_owned()
         } else {
@@ -415,23 +613,35 @@ impl IndexedProgram {
         Some(DetectedReactComponent {
             doc: cls.doc.clone(),
             rust_base_name,
-            js_name: cls.export.js_name(&cls.name).to_owned(),
-            is_default_export: cls.export.is_default(),
-            type_params: kept_params,
-            props_ty,
-            untyped_wrapper: None,
+            export: ComponentExport::from_export_kind(&cls.export, &cls.name),
+            sig: ComponentSig::new(kept_params, props),
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "React component shape extractor dispatches across TS references, functions, objects, mapped types, and intersections"
-    )]
+    fn extract_fn_component_sig(
+        &self,
+        type_params: &[TsTypeParam],
+        params: &[TsParam],
+        return_type: &TsType,
+    ) -> Option<ComponentSig> {
+        if !is_react_element_return_type(return_type, &self.react_namespaces) {
+            return None;
+        }
+        let non_this: Vec<&TsParam> = params.iter().filter(|p| p.name != "this").collect();
+        if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
+            return None;
+        }
+        let (kept_params, subst) = split_component_type_params(type_params, &self.react_namespaces);
+        let props =
+            PropsSpec::from_option(non_this.first().map(|p| p.ty.clone())).substitute(&subst);
+        Some(ComponentSig::new(kept_params, props))
+    }
+
     fn extract_component_shape(
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
-        allow_fn_shape: bool,
+        fn_policy: FnShapePolicy,
         visited: &mut BTreeSet<String>,
         depth: usize,
     ) -> Option<ComponentShape> {
@@ -440,291 +650,238 @@ impl IndexedProgram {
         }
         match unwrap_parens(ty) {
             TsType::Reference(r) => {
-                if let Some(name) = strip_react_prefix(&r.path, &self.react_namespaces) {
-                    match name {
-                        "FC"
-                        | "FunctionComponent"
-                        | "VFC"
-                        | "VoidFunctionComponent"
-                        | "ComponentType"
-                        | "StatelessComponent"
-                        | "SFC"
-                        | "NamedExoticComponent"
-                        | "ExoticComponent"
-                        | "ForwardRefExoticComponent"
-                        | "JSXElementConstructor" => {
-                            let props_ty = r.type_args.first().cloned();
-                            let untyped_wrapper =
-                                props_ty.is_none().then(|| static_react_wrapper_name(name));
-                            return Some(ComponentShape {
-                                is_callable: true,
-                                type_params: Vec::new(),
-                                props_ty,
-                                untyped_wrapper,
-                                compounds: Vec::new(),
-                            });
-                        }
-                        "ForwardRefRenderFunction" => {
-                            let props_ty = r.type_args.get(1).cloned();
-                            let untyped_wrapper =
-                                props_ty.is_none().then_some("ForwardRefRenderFunction");
-                            return Some(ComponentShape {
-                                is_callable: true,
-                                type_params: Vec::new(),
-                                props_ty,
-                                untyped_wrapper,
-                                compounds: Vec::new(),
-                            });
-                        }
-                        "MemoExoticComponent" | "LazyExoticComponent" => {
-                            if let Some(inner) = r.type_args.first() {
-                                if let Some(found) = self
-                                    .extract_component_shape(inner, scope_id, true, visited, depth)
-                                {
-                                    return Some(found);
-                                }
-                            }
-                            return Some(ComponentShape {
-                                is_callable: true,
-                                type_params: Vec::new(),
-                                props_ty: None,
-                                untyped_wrapper: Some(static_react_wrapper_name(name)),
-                                compounds: Vec::new(),
-                            });
-                        }
-                        _ => {}
-                    }
+                if let Some(shape) =
+                    self.extract_react_wrapper_component_shape(r, scope_id, visited, depth)
+                {
+                    return Some(shape);
                 }
-
-                // Follow local type aliases & interfaces (e.g. `type IconComp = ForwardRefExoticComponent<...>`
-                // or `interface DialogBundle { Root: FC<...>; Trigger: FC<...> }`).
-                let (key_name, iface_opt, alias_opt) =
-                    self.lookup_interface_or_alias(scope_id, &r.path);
-                if !visited.insert(key_name.clone()) {
-                    return None;
-                }
-                let result = if let Some(alias) = alias_opt {
-                    let subst = build_type_param_subst(&alias.type_params, &r.type_args)
-                        .unwrap_or_else(|| default_type_param_subst(&alias.type_params));
-                    let instantiated = if subst.is_empty() {
-                        alias.ty
-                    } else {
-                        substitute_type(&alias.ty, &subst)
-                    };
-                    self.extract_component_shape(
-                        &instantiated,
-                        scope_id,
-                        allow_fn_shape,
-                        visited,
-                        depth,
-                    )
-                } else if let Some(iface) = iface_opt {
-                    let subst = build_type_param_subst(&iface.type_params, &r.type_args)
-                        .unwrap_or_else(|| default_type_param_subst(&iface.type_params));
-                    let members: Vec<TsInterfaceMember> = if subst.is_empty() {
-                        iface.members
-                    } else {
-                        iface
-                            .members
-                            .iter()
-                            .map(|m| substitute_iface_member(m, &subst))
-                            .collect()
-                    };
-                    let direct = self.extract_component_from_members(
-                        &members,
-                        scope_id,
-                        allow_fn_shape,
-                        visited,
-                        depth,
-                    );
-                    if let Some(mut shape) = direct {
-                        for ext in &iface.extends {
-                            let ext_ref = if subst.is_empty() {
-                                ext.clone()
-                            } else {
-                                substitute_type_ref(ext, &subst)
-                            };
-                            if let Some(mut base) = self.extract_component_shape(
-                                &TsType::Reference(ext_ref),
-                                scope_id,
-                                allow_fn_shape,
-                                visited,
-                                depth,
-                            ) {
-                                if !shape.is_callable && base.is_callable {
-                                    shape.is_callable = true;
-                                    shape.type_params = base.type_params;
-                                    shape.props_ty = base.props_ty;
-                                    shape.untyped_wrapper = base.untyped_wrapper;
-                                }
-                                shape.compounds.append(&mut base.compounds);
-                            }
-                        }
-                        Some(shape)
-                    } else {
-                        let mut inherited: Option<ComponentShape> = None;
-                        for ext in &iface.extends {
-                            let ext_ref = if subst.is_empty() {
-                                ext.clone()
-                            } else {
-                                substitute_type_ref(ext, &subst)
-                            };
-                            if let Some(mut base) = self.extract_component_shape(
-                                &TsType::Reference(ext_ref),
-                                scope_id,
-                                allow_fn_shape,
-                                visited,
-                                depth,
-                            ) {
-                                self.collect_compound_subcomponents(
-                                    &members,
-                                    scope_id,
-                                    visited,
-                                    depth,
-                                    &mut base.compounds,
-                                );
-                                inherited = Some(base);
-                                break;
-                            }
-                        }
-                        inherited
-                    }
-                } else {
-                    None
-                };
-                visited.remove(&key_name);
-                result
+                self.extract_local_type_component_shape(r, scope_id, fn_policy, visited, depth)
             }
             TsType::Function {
                 type_params,
                 params,
                 return_type,
-            } if allow_fn_shape => {
-                if !is_react_element_return_type(return_type, &self.react_namespaces) {
-                    return None;
-                }
-                let non_this: Vec<&TsParam> = params.iter().filter(|p| p.name != "this").collect();
-                if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
-                    return None;
-                }
-                let (kept_params, subst) =
-                    split_component_type_params(type_params, &self.react_namespaces);
-                let props_ty = non_this.first().map(|p| {
-                    if subst.is_empty() {
-                        p.ty.clone()
-                    } else {
-                        substitute_type(&p.ty, &subst)
-                    }
-                });
-                Some(ComponentShape {
-                    is_callable: true,
-                    type_params: kept_params,
-                    props_ty,
-                    untyped_wrapper: None,
-                    compounds: Vec::new(),
-                })
+            } if fn_policy == FnShapePolicy::AllowCallables => self
+                .extract_fn_component_sig(type_params, params, return_type)
+                .map(ComponentShape::callable),
+            TsType::Object(members) => {
+                self.extract_component_from_members(members, scope_id, fn_policy, visited, depth)
             }
-            TsType::Object(members) => self.extract_component_from_members(
-                members,
-                scope_id,
-                allow_fn_shape,
-                visited,
-                depth,
-            ),
             TsType::Mapped { .. } => {
                 let evaluated = self.eval_ts_type(ty, scope_id, visited, 12)?;
-                self.extract_component_shape(&evaluated, scope_id, allow_fn_shape, visited, depth)
+                self.extract_component_shape(&evaluated, scope_id, fn_policy, visited, depth)
             }
-            TsType::Intersection(parts) => {
-                let mut overload_props: Vec<TsType> = Vec::new();
-                let mut primary_type_params: Option<Vec<TsTypeParam>> = None;
-                let mut primary_untyped_wrapper: Option<&'static str> = None;
-                let mut multi_call = false;
-                let mut saw_primary = false;
-                let mut compounds = Vec::new();
-                for part in parts {
-                    if let Some(mut shape) =
-                        self.extract_component_shape(part, scope_id, allow_fn_shape, visited, depth)
-                    {
-                        if shape.is_callable {
-                            if saw_primary {
-                                multi_call = true;
-                            }
-                            saw_primary = true;
-                            if primary_untyped_wrapper.is_none() {
-                                primary_untyped_wrapper = shape.untyped_wrapper;
-                            }
-                            if primary_type_params.is_none() {
-                                primary_type_params = Some(shape.type_params);
-                            } else if !shape.type_params.is_empty() {
-                                let subst = default_type_param_subst(&shape.type_params);
-                                shape.props_ty =
-                                    shape.props_ty.map(|p| substitute_type(&p, &subst));
-                            }
-                            if let Some(p) = shape.props_ty {
-                                overload_props.push(p);
-                            }
-                        }
-                        compounds.append(&mut shape.compounds);
-                        continue;
-                    }
-                    if let TsType::Object(members) = unwrap_parens(part) {
-                        self.collect_compound_subcomponents(
-                            members,
-                            scope_id,
-                            visited,
-                            depth,
-                            &mut compounds,
-                        );
+            TsType::Intersection(parts) => self
+                .extract_intersection_component_shape(parts, scope_id, fn_policy, visited, depth),
+            _ => None,
+        }
+    }
+
+    fn extract_react_wrapper_component_shape(
+        &self,
+        r: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<ComponentShape> {
+        let name = strip_react_prefix(&r.path, &self.react_namespaces)?;
+        match name {
+            "FC"
+            | "FunctionComponent"
+            | "VFC"
+            | "VoidFunctionComponent"
+            | "ComponentType"
+            | "StatelessComponent"
+            | "SFC"
+            | "NamedExoticComponent"
+            | "ExoticComponent"
+            | "ForwardRefExoticComponent"
+            | "JSXElementConstructor" => {
+                let props = PropsSpec::from_wrapper_arg(
+                    r.type_args.first().cloned(),
+                    static_react_wrapper_name(name),
+                );
+                Some(ComponentShape::callable(ComponentSig::new(
+                    Vec::new(),
+                    props,
+                )))
+            }
+            "ForwardRefRenderFunction" => {
+                let props = PropsSpec::from_wrapper_arg(
+                    r.type_args.get(1).cloned(),
+                    "ForwardRefRenderFunction",
+                );
+                Some(ComponentShape::callable(ComponentSig::new(
+                    Vec::new(),
+                    props,
+                )))
+            }
+            "MemoExoticComponent" | "LazyExoticComponent" => {
+                if let Some(inner) = r.type_args.first() {
+                    if let Some(found) = self.extract_component_shape(
+                        inner,
+                        scope_id,
+                        FnShapePolicy::AllowCallables,
+                        visited,
+                        depth,
+                    ) {
+                        return Some(found);
                     }
                 }
-                if !saw_primary && compounds.is_empty() {
-                    return None;
-                }
-                let type_params = if multi_call {
-                    if let Some(tps) = primary_type_params.filter(|v| !v.is_empty()) {
-                        let subst = default_type_param_subst(&tps);
-                        overload_props = overload_props
-                            .into_iter()
-                            .map(|p| substitute_type(&p, &subst))
-                            .collect();
-                    }
-                    Vec::new()
-                } else {
-                    primary_type_params.unwrap_or_default()
-                };
-                let props_ty = match overload_props.len() {
-                    0 => None,
-                    1 => overload_props.pop(),
-                    _ => Some(TsType::Union(overload_props)),
-                };
-                let untyped_wrapper = if props_ty.is_none() {
-                    primary_untyped_wrapper
-                } else {
-                    None
-                };
-                Some(ComponentShape {
-                    is_callable: saw_primary,
-                    type_params,
-                    props_ty,
-                    untyped_wrapper,
-                    compounds,
-                })
+                Some(ComponentShape::callable(ComponentSig::untyped(
+                    static_react_wrapper_name(name),
+                )))
             }
             _ => None,
         }
+    }
+
+    /// Follows local type aliases & interfaces (e.g. `type IconComp = ForwardRefExoticComponent<...>`
+    /// or `interface DialogBundle { Root: FC<...>; Trigger: FC<...> }`).
+    fn extract_local_type_component_shape(
+        &self,
+        r: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        fn_policy: FnShapePolicy,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<ComponentShape> {
+        let (key_name, def) = self.lookup_interface_or_alias(scope_id, &r.path)?;
+        let mut guard = VisitedGuard::enter(visited, key_name)?;
+        match def {
+            LocalTypeDef::TypeAlias(alias) => {
+                let subst = build_type_param_subst(&alias.type_params, &r.type_args)
+                    .unwrap_or_else(|| default_type_param_subst(&alias.type_params));
+                let instantiated = if subst.is_empty() {
+                    alias.ty
+                } else {
+                    substitute_type(&alias.ty, &subst)
+                };
+                self.extract_component_shape(
+                    &instantiated,
+                    scope_id,
+                    fn_policy,
+                    guard.set_mut(),
+                    depth,
+                )
+            }
+            LocalTypeDef::Interface(iface) => {
+                let subst = build_type_param_subst(&iface.type_params, &r.type_args)
+                    .unwrap_or_else(|| default_type_param_subst(&iface.type_params));
+                let members: Vec<TsInterfaceMember> = if subst.is_empty() {
+                    iface.members
+                } else {
+                    iface
+                        .members
+                        .iter()
+                        .map(|m| substitute_iface_member(m, &subst))
+                        .collect()
+                };
+                let direct = self.extract_component_from_members(
+                    &members,
+                    scope_id,
+                    fn_policy,
+                    guard.set_mut(),
+                    depth,
+                );
+                if let Some(mut shape) = direct {
+                    for ext in &iface.extends {
+                        let ext_ref = if subst.is_empty() {
+                            ext.clone()
+                        } else {
+                            substitute_type_ref(ext, &subst)
+                        };
+                        if let Some(mut base) = self.extract_component_shape(
+                            &TsType::Reference(ext_ref),
+                            scope_id,
+                            fn_policy,
+                            guard.set_mut(),
+                            depth,
+                        ) {
+                            if !shape.root.is_callable() && base.root.is_callable() {
+                                shape.root = base.root;
+                            }
+                            shape.compounds.append(&mut base.compounds);
+                        }
+                    }
+                    Some(shape)
+                } else {
+                    for ext in &iface.extends {
+                        let ext_ref = if subst.is_empty() {
+                            ext.clone()
+                        } else {
+                            substitute_type_ref(ext, &subst)
+                        };
+                        if let Some(mut base) = self.extract_component_shape(
+                            &TsType::Reference(ext_ref),
+                            scope_id,
+                            fn_policy,
+                            guard.set_mut(),
+                            depth,
+                        ) {
+                            self.collect_compound_subcomponents(
+                                &members,
+                                scope_id,
+                                guard.set_mut(),
+                                depth,
+                                &mut base.compounds,
+                            );
+                            return Some(base);
+                        }
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    fn extract_intersection_component_shape(
+        &self,
+        parts: &[TsType],
+        scope_id: ScopeId<'_>,
+        fn_policy: FnShapePolicy,
+        visited: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> Option<ComponentShape> {
+        let mut root_acc = IntersectionRootAcc::None;
+        let mut compounds = Vec::new();
+        for part in parts {
+            if let Some(mut shape) =
+                self.extract_component_shape(part, scope_id, fn_policy, visited, depth)
+            {
+                if let ComponentRoot::Callable(sig) = shape.root {
+                    root_acc.push_callable(sig);
+                }
+                compounds.append(&mut shape.compounds);
+                continue;
+            }
+            if let TsType::Object(members) = unwrap_parens(part) {
+                self.collect_compound_subcomponents(
+                    members,
+                    scope_id,
+                    visited,
+                    depth,
+                    &mut compounds,
+                );
+            }
+        }
+        let root = root_acc.finish();
+        if !root.is_callable() && compounds.is_empty() {
+            return None;
+        }
+        Some(ComponentShape { root, compounds })
     }
 
     fn extract_component_from_members(
         &self,
         members: &[TsInterfaceMember],
         scope_id: ScopeId<'_>,
-        allow_fn_shape: bool,
+        fn_policy: FnShapePolicy,
         visited: &mut BTreeSet<String>,
         depth: usize,
     ) -> Option<ComponentShape> {
         let mut raw_calls: Vec<(&[TsTypeParam], Option<&TsType>)> = Vec::new();
-        if allow_fn_shape {
+        if fn_policy == FnShapePolicy::AllowCallables {
             for m in members {
                 if let TsInterfaceMember::CallSignature {
                     type_params,
@@ -748,51 +905,41 @@ impl IndexedProgram {
             }
         }
 
-        let saw_call = !raw_calls.is_empty();
-        let (type_params, props_ty) = if raw_calls.len() == 1 {
-            let (tps, prop_opt) = raw_calls[0];
-            let (kept, subst) = split_component_type_params(tps, &self.react_namespaces);
-            let props = prop_opt.map(|p| {
-                if subst.is_empty() {
-                    p.clone()
-                } else {
-                    substitute_type(p, &subst)
-                }
-            });
-            (kept, props)
-        } else {
-            let mut overload_props = Vec::new();
-            for (tps, prop_opt) in raw_calls {
-                let subst = default_type_param_subst(tps);
-                if let Some(p) = prop_opt {
-                    let inst = if subst.is_empty() {
-                        p.clone()
-                    } else {
-                        substitute_type(p, &subst)
-                    };
-                    overload_props.push(inst);
-                }
+        let root = match raw_calls.as_slice() {
+            [] => ComponentRoot::BundleOnly,
+            [(tps, prop_opt)] => {
+                let (kept, subst) = split_component_type_params(tps, &self.react_namespaces);
+                let props = PropsSpec::from_option(prop_opt.cloned()).substitute(&subst);
+                ComponentRoot::Callable(ComponentSig::new(kept, props))
             }
-            let props = match overload_props.len() {
-                0 => None,
-                1 => overload_props.pop(),
-                _ => Some(TsType::Union(overload_props)),
-            };
-            (Vec::new(), props)
+            many => {
+                let mut overload_props = Vec::new();
+                for &(tps, prop_opt) in many {
+                    let subst = default_type_param_subst(tps);
+                    if let Some(p) = prop_opt {
+                        let inst = if subst.is_empty() {
+                            p.clone()
+                        } else {
+                            substitute_type(p, &subst)
+                        };
+                        overload_props.push(inst);
+                    }
+                }
+                let props = match overload_props.len() {
+                    0 => PropsSpec::None,
+                    1 => PropsSpec::Typed(overload_props.pop().expect("checked len == 1")),
+                    _ => PropsSpec::Typed(TsType::Union(overload_props)),
+                };
+                ComponentRoot::Callable(ComponentSig::new(Vec::new(), props))
+            }
         };
 
         let mut compounds = Vec::new();
         self.collect_compound_subcomponents(members, scope_id, visited, depth, &mut compounds);
-        if !saw_call && compounds.is_empty() {
+        if !root.is_callable() && compounds.is_empty() {
             return None;
         }
-        Some(ComponentShape {
-            is_callable: saw_call,
-            type_params,
-            props_ty,
-            untyped_wrapper: None,
-            compounds,
-        })
+        Some(ComponentShape { root, compounds })
     }
 
     fn collect_compound_subcomponents(
@@ -811,16 +958,18 @@ impl IndexedProgram {
                 if !is_pascal_case_ident(name) && !is_known_html_or_svg_tag(name) {
                     continue;
                 }
-                if let Some(sub_shape) =
-                    self.extract_component_shape(ty, scope_id, true, visited, depth + 1)
-                {
-                    if sub_shape.is_callable {
+                if let Some(sub_shape) = self.extract_component_shape(
+                    ty,
+                    scope_id,
+                    FnShapePolicy::AllowCallables,
+                    visited,
+                    depth + 1,
+                ) {
+                    if let ComponentRoot::Callable(sig) = sub_shape.root {
                         out.push(CompoundSubcomponent {
                             doc: doc.clone(),
                             js_segments: vec![name.clone()],
-                            type_params: sub_shape.type_params,
-                            props_ty: sub_shape.props_ty,
-                            untyped_wrapper: sub_shape.untyped_wrapper,
+                            sig,
                         });
                     }
                     for mut nested in sub_shape.compounds {
@@ -845,10 +994,6 @@ impl IndexedProgram {
     /// Flattens a React component's props type expression into concrete interface members while
     /// optionally recording `#[props(html = "...")]` / `#[props(svg)]` mixins instead of dumping
     /// boilerplate HTML/SVG attribute lists.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "React props resolver dispatches across React utilities, TS utilities, HTML/SVG mixins, and local interfaces"
-    )]
     fn resolve_react_props_with_mixins(
         &self,
         ty: &TsType,
@@ -909,249 +1054,262 @@ impl IndexedProgram {
                 Vec::new()
             }
             TsType::Reference(r) => {
-                if let Some(react_name) = strip_react_prefix(&r.path, &self.react_namespaces) {
-                    match react_name {
-                        "PropsWithChildren" => {
-                            let mut members = r
-                                .type_args
-                                .first()
-                                .map(|inner| {
-                                    self.resolve_react_props_with_mixins(
-                                        inner, scope_id, visited, mixins,
-                                    )
-                                })
-                                .unwrap_or_default();
-                            ensure_prop(
-                                &mut members,
-                                "children",
-                                react_type_ref(&["React", "ReactNode"]),
-                                true,
-                            );
-                            return members;
-                        }
-                        "PropsWithoutRef" => {
-                            return r
-                                .type_args
-                                .first()
-                                .map(|inner| {
-                                    self.resolve_react_props_with_mixins(
-                                        inner, scope_id, visited, mixins,
-                                    )
-                                })
-                                .unwrap_or_default();
-                        }
-                        "PropsWithRef" => {
-                            let mut members = r
-                                .type_args
-                                .first()
-                                .map(|inner| {
-                                    self.resolve_react_props_with_mixins(
-                                        inner,
-                                        scope_id,
-                                        visited,
-                                        mixins.as_deref_mut(),
-                                    )
-                                })
-                                .unwrap_or_default();
-                            if mixins.as_ref().is_none_or(|m| m.is_empty()) {
-                                ensure_prop(
-                                    &mut members,
-                                    "ref",
-                                    react_type_ref(&["React", "Ref"]),
-                                    true,
-                                );
-                            }
-                            return members;
-                        }
-                        "RefAttributes" | "ClassAttributes" => {
-                            let ref_ty = TsType::Reference(TsTypeRef {
-                                path: vec!["React".to_owned(), "Ref".to_owned()],
-                                type_args: r.type_args.clone(),
-                            });
-                            return vec![opt_prop("ref", ref_ty)];
-                        }
-                        "Attributes" => {
-                            return Vec::new();
-                        }
-                        "ComponentProps" | "ComponentPropsWithRef" => {
-                            let before = mixins.as_ref().map_or(0, |m| m.len());
-                            let mut members = self.resolve_component_props_arg(
-                                r.type_args.first(),
-                                scope_id,
-                                visited,
-                                mixins.as_deref_mut(),
-                            );
-                            let added_mixin = mixins.as_ref().is_some_and(|m| m.len() > before);
-                            if !added_mixin {
-                                ensure_prop(
-                                    &mut members,
-                                    "ref",
-                                    react_type_ref(&["React", "Ref"]),
-                                    true,
-                                );
-                            }
-                            return members;
-                        }
-                        "ComponentPropsWithoutRef" => {
-                            return self.resolve_component_props_arg(
-                                r.type_args.first(),
-                                scope_id,
-                                visited,
-                                mixins,
-                            );
-                        }
-                        name if is_react_html_attributes_name(name) => {
-                            if let Some(mixin_set) = mixins {
-                                mixin_set.insert(react_html_attributes_to_mixin(name));
-                                return Vec::new();
-                            }
-                            return synthesize_react_html_attr_members(name);
-                        }
-                        _ => {}
-                    }
+                if let Some(members) = self.resolve_react_builtin_props_ref(
+                    r,
+                    scope_id,
+                    visited,
+                    mixins.as_deref_mut(),
+                ) {
+                    return members;
                 }
-
-                if r.path.len() == 1 && r.path[0] == "Record" {
-                    if let Some(evaluated) = self.eval_ts_type(ty, scope_id, visited, 12) {
-                        return self.resolve_react_props_with_mixins(
-                            &evaluated, scope_id, visited, mixins,
-                        );
-                    }
+                if let Some(members) = self.resolve_ts_utility_props_ref(
+                    ty,
+                    r,
+                    scope_id,
+                    visited,
+                    mixins.as_deref_mut(),
+                ) {
+                    return members;
                 }
-
-                if r.path.len() == 1 {
-                    match r.path[0].as_str() {
-                        "Partial" => {
-                            let Some(target) = r.type_args.first() else {
-                                return Vec::new();
-                            };
-                            let mut members = self
-                                .resolve_react_props_with_mixins(target, scope_id, visited, mixins);
-                            for m in &mut members {
-                                match m {
-                                    TsInterfaceMember::Property { optional, .. }
-                                    | TsInterfaceMember::Method { optional, .. } => {
-                                        *optional = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            return members;
-                        }
-                        "Required" => {
-                            let Some(target) = r.type_args.first() else {
-                                return Vec::new();
-                            };
-                            let mut members = self
-                                .resolve_react_props_with_mixins(target, scope_id, visited, mixins);
-                            for m in &mut members {
-                                match m {
-                                    TsInterfaceMember::Property { optional, ty, .. } => {
-                                        *optional = false;
-                                        *ty = strip_undefined(ty);
-                                    }
-                                    TsInterfaceMember::Method { optional, .. } => {
-                                        *optional = false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            return members;
-                        }
-                        "Readonly" => {
-                            return r
-                                .type_args
-                                .first()
-                                .map(|inner| {
-                                    self.resolve_react_props_with_mixins(
-                                        inner, scope_id, visited, mixins,
-                                    )
-                                })
-                                .unwrap_or_default();
-                        }
-                        "Pick" => {
-                            let (Some(target), Some(key_ty)) =
-                                (r.type_args.first(), r.type_args.get(1))
-                            else {
-                                return Vec::new();
-                            };
-                            let Some(keys) = self.extract_string_literal_keys(
-                                key_ty,
-                                scope_id,
-                                &mut BTreeSet::new(),
-                            ) else {
-                                return Vec::new();
-                            };
-                            // Pass `None` for mixins so `Pick<HTMLAttributes, "id">` keeps ONLY the
-                            // picked fields rather than emitting the full HTML mixin.
-                            return self
-                                .resolve_react_props_with_mixins(target, scope_id, visited, None)
-                                .into_iter()
-                                .filter(|m| match m {
-                                    TsInterfaceMember::Property { name, .. }
-                                    | TsInterfaceMember::Method { name, .. } => keys.contains(name),
-                                    _ => false,
-                                })
-                                .collect();
-                        }
-                        "Omit" | "DistributiveOmit" => {
-                            let (Some(target), Some(key_ty)) =
-                                (r.type_args.first(), r.type_args.get(1))
-                            else {
-                                return Vec::new();
-                            };
-                            let Some(keys) = self.extract_string_literal_keys(
-                                key_ty,
-                                scope_id,
-                                &mut BTreeSet::new(),
-                            ) else {
-                                return self.resolve_react_props_with_mixins(
-                                    target, scope_id, visited, mixins,
-                                );
-                            };
-                            return self
-                                .resolve_react_props_with_mixins(target, scope_id, visited, mixins)
-                                .into_iter()
-                                .filter(|m| match m {
-                                    TsInterfaceMember::Property { name, .. }
-                                    | TsInterfaceMember::Method { name, .. } => {
-                                        !keys.contains(name)
-                                    }
-                                    _ => false,
-                                })
-                                .collect();
-                        }
-                        _ => {}
-                    }
-                }
-
-                let (key_name, iface_opt, alias_opt) =
-                    self.lookup_interface_or_alias(scope_id, &r.path);
-                if !visited.insert(key_name.clone()) {
-                    return Vec::new();
-                }
-                let result = if let Some(iface) = iface_opt {
-                    self.flatten_react_props_interface(
-                        &iface,
-                        &r.type_args,
-                        scope_id,
-                        visited,
-                        mixins,
-                    )
-                } else if let Some(alias) = alias_opt {
-                    let instantiated =
-                        instantiate_type_alias(&alias, &r.type_args).unwrap_or_else(|| {
-                            let subst = default_type_param_subst(&alias.type_params);
-                            substitute_type(&alias.ty, &subst)
-                        });
-                    self.resolve_react_props_with_mixins(&instantiated, scope_id, visited, mixins)
-                } else {
-                    Vec::new()
-                };
-                visited.remove(&key_name);
-                result
+                self.resolve_local_props_ref(r, scope_id, visited, mixins)
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn resolve_react_builtin_props_ref(
+        &self,
+        r: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        mut mixins: Option<&mut BTreeSet<DetectedPropsMixin>>,
+    ) -> Option<Vec<TsInterfaceMember>> {
+        let react_name = strip_react_prefix(&r.path, &self.react_namespaces)?;
+        match react_name {
+            "PropsWithChildren" => {
+                let mut members = r
+                    .type_args
+                    .first()
+                    .map(|inner| {
+                        self.resolve_react_props_with_mixins(inner, scope_id, visited, mixins)
+                    })
+                    .unwrap_or_default();
+                ensure_prop(
+                    &mut members,
+                    "children",
+                    react_type_ref(&["React", "ReactNode"]),
+                    true,
+                );
+                Some(members)
+            }
+            "PropsWithoutRef" => Some(
+                r.type_args
+                    .first()
+                    .map(|inner| {
+                        self.resolve_react_props_with_mixins(inner, scope_id, visited, mixins)
+                    })
+                    .unwrap_or_default(),
+            ),
+            "PropsWithRef" => {
+                let mut members = r
+                    .type_args
+                    .first()
+                    .map(|inner| {
+                        self.resolve_react_props_with_mixins(
+                            inner,
+                            scope_id,
+                            visited,
+                            mixins.as_deref_mut(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if mixins.as_ref().is_none_or(|m| m.is_empty()) {
+                    ensure_prop(&mut members, "ref", react_type_ref(&["React", "Ref"]), true);
+                }
+                Some(members)
+            }
+            "RefAttributes" | "ClassAttributes" => {
+                let ref_ty = TsType::Reference(TsTypeRef {
+                    path: vec!["React".to_owned(), "Ref".to_owned()],
+                    type_args: r.type_args.clone(),
+                });
+                Some(vec![opt_prop("ref", ref_ty)])
+            }
+            "Attributes" => Some(Vec::new()),
+            "ComponentProps" | "ComponentPropsWithRef" => {
+                let before = mixins.as_ref().map_or(0, |m| m.len());
+                let mut members = self.resolve_component_props_arg(
+                    r.type_args.first(),
+                    scope_id,
+                    visited,
+                    mixins.as_deref_mut(),
+                );
+                let added_mixin = mixins.as_ref().is_some_and(|m| m.len() > before);
+                if !added_mixin {
+                    ensure_prop(&mut members, "ref", react_type_ref(&["React", "Ref"]), true);
+                }
+                Some(members)
+            }
+            "ComponentPropsWithoutRef" => Some(self.resolve_component_props_arg(
+                r.type_args.first(),
+                scope_id,
+                visited,
+                mixins,
+            )),
+            name if is_react_html_attributes_name(name) => {
+                if let Some(mixin_set) = mixins {
+                    mixin_set.insert(react_html_attributes_to_mixin(name));
+                    return Some(Vec::new());
+                }
+                Some(synthesize_react_html_attr_members(name))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_ts_utility_props_ref(
+        &self,
+        ty: &TsType,
+        r: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        mixins: Option<&mut BTreeSet<DetectedPropsMixin>>,
+    ) -> Option<Vec<TsInterfaceMember>> {
+        let [name] = r.path.as_slice() else {
+            return None;
+        };
+        match name.as_str() {
+            "Record" => {
+                let evaluated = self.eval_ts_type(ty, scope_id, visited, 12)?;
+                Some(self.resolve_react_props_with_mixins(&evaluated, scope_id, visited, mixins))
+            }
+            "Partial" => {
+                let Some(target) = r.type_args.first() else {
+                    return Some(Vec::new());
+                };
+                let mut members =
+                    self.resolve_react_props_with_mixins(target, scope_id, visited, mixins);
+                for m in &mut members {
+                    match m {
+                        TsInterfaceMember::Property { optional, .. }
+                        | TsInterfaceMember::Method { optional, .. } => {
+                            *optional = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(members)
+            }
+            "Required" => {
+                let Some(target) = r.type_args.first() else {
+                    return Some(Vec::new());
+                };
+                let mut members =
+                    self.resolve_react_props_with_mixins(target, scope_id, visited, mixins);
+                for m in &mut members {
+                    match m {
+                        TsInterfaceMember::Property { optional, ty, .. } => {
+                            *optional = false;
+                            *ty = strip_undefined(ty);
+                        }
+                        TsInterfaceMember::Method { optional, .. } => {
+                            *optional = false;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(members)
+            }
+            "Readonly" => Some(
+                r.type_args
+                    .first()
+                    .map(|inner| {
+                        self.resolve_react_props_with_mixins(inner, scope_id, visited, mixins)
+                    })
+                    .unwrap_or_default(),
+            ),
+            "Pick" => {
+                let (Some(target), Some(key_ty)) = (r.type_args.first(), r.type_args.get(1)) else {
+                    return Some(Vec::new());
+                };
+                let Some(keys) =
+                    self.extract_string_literal_keys(key_ty, scope_id, &mut BTreeSet::new())
+                else {
+                    return Some(Vec::new());
+                };
+                // Pass `None` for mixins so `Pick<HTMLAttributes, "id">` keeps ONLY the
+                // picked fields rather than emitting the full HTML mixin.
+                Some(
+                    self.resolve_react_props_with_mixins(target, scope_id, visited, None)
+                        .into_iter()
+                        .filter(|m| match m {
+                            TsInterfaceMember::Property { name, .. }
+                            | TsInterfaceMember::Method { name, .. } => keys.contains(name),
+                            _ => false,
+                        })
+                        .collect(),
+                )
+            }
+            "Omit" | "DistributiveOmit" => {
+                let (Some(target), Some(key_ty)) = (r.type_args.first(), r.type_args.get(1)) else {
+                    return Some(Vec::new());
+                };
+                let Some(keys) =
+                    self.extract_string_literal_keys(key_ty, scope_id, &mut BTreeSet::new())
+                else {
+                    return Some(
+                        self.resolve_react_props_with_mixins(target, scope_id, visited, mixins),
+                    );
+                };
+                Some(
+                    self.resolve_react_props_with_mixins(target, scope_id, visited, mixins)
+                        .into_iter()
+                        .filter(|m| match m {
+                            TsInterfaceMember::Property { name, .. }
+                            | TsInterfaceMember::Method { name, .. } => !keys.contains(name),
+                            _ => false,
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_local_props_ref(
+        &self,
+        r: &TsTypeRef,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        mixins: Option<&mut BTreeSet<DetectedPropsMixin>>,
+    ) -> Vec<TsInterfaceMember> {
+        let Some((key_name, def)) = self.lookup_interface_or_alias(scope_id, &r.path) else {
+            return Vec::new();
+        };
+        let Some(mut guard) = VisitedGuard::enter(visited, key_name) else {
+            return Vec::new();
+        };
+        match def {
+            LocalTypeDef::Interface(iface) => self.flatten_react_props_interface(
+                &iface,
+                &r.type_args,
+                scope_id,
+                guard.set_mut(),
+                mixins,
+            ),
+            LocalTypeDef::TypeAlias(alias) => {
+                let instantiated =
+                    instantiate_type_alias(&alias, &r.type_args).unwrap_or_else(|| {
+                        let subst = default_type_param_subst(&alias.type_params);
+                        substitute_type(&alias.ty, &subst)
+                    });
+                self.resolve_react_props_with_mixins(
+                    &instantiated,
+                    scope_id,
+                    guard.set_mut(),
+                    mixins,
+                )
+            }
         }
     }
 
@@ -1182,12 +1340,20 @@ impl IndexedProgram {
             }
             TsType::TypeQuery(segments) => {
                 if let Some(const_ty) = self.lookup_const_type(scope_id, segments) {
-                    if let Some(shape) =
-                        self.extract_component_shape(&const_ty, scope_id, true, visited, 0)
-                    {
-                        if let Some(props_ty) = shape.props_ty {
+                    if let Some(shape) = self.extract_component_shape(
+                        &const_ty,
+                        scope_id,
+                        FnShapePolicy::AllowCallables,
+                        visited,
+                        0,
+                    ) {
+                        if let Some(props_ty) = shape
+                            .root
+                            .as_callable()
+                            .and_then(|sig| sig.props.as_typed())
+                        {
                             return self.resolve_react_props_with_mixins(
-                                &props_ty, scope_id, visited, mixins,
+                                props_ty, scope_id, visited, mixins,
                             );
                         }
                     }
@@ -1208,11 +1374,20 @@ impl IndexedProgram {
                 return synthesize_html_tag_attr_members("div");
             }
             other => {
-                if let Some(shape) = self.extract_component_shape(other, scope_id, true, visited, 0)
-                {
-                    if let Some(props_ty) = shape.props_ty {
+                if let Some(shape) = self.extract_component_shape(
+                    other,
+                    scope_id,
+                    FnShapePolicy::AllowCallables,
+                    visited,
+                    0,
+                ) {
+                    if let Some(props_ty) = shape
+                        .root
+                        .as_callable()
+                        .and_then(|sig| sig.props.as_typed())
+                    {
                         return self.resolve_react_props_with_mixins(
-                            &props_ty,
+                            props_ty,
                             scope_id,
                             visited,
                             mixins.as_deref_mut(),
@@ -1569,23 +1744,16 @@ fn synthesize_react_html_attr_members(name: &str) -> Vec<TsInterfaceMember> {
 
 impl<'a> EmitContext<'a> {
     /// Emits one detected React component declaration into `mires_react::extern_components!`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "component emission requires explicit scope, module, prefix, and name tracking"
-    )]
     pub(super) fn emit_react_component(
         &mut self,
         out: &mut String,
         comp: &DetectedReactComponent,
-        scope_id: ScopeId<'_>,
-        scope_module: Option<&str>,
-        js_prefix: Option<&str>,
-        indent: usize,
+        scope: ScopeEmitCtx<'_>,
         used_type_ns: &mut BTreeSet<String>,
     ) -> bool {
         let use_default_attr =
-            comp.is_default_export && scope_module.is_some() && js_prefix.is_none();
-        let js_path = qualify_js_name(js_prefix, &comp.js_name);
+            comp.export.is_default() && scope.import_mode.is_module() && scope.js_prefix.is_none();
+        let js_path = qualify_js_name(scope.js_prefix, comp.export.js_name());
         if !use_default_attr && !is_js_name(&js_path) {
             self.sink.warnings.push(format!(
                 "skipped React component `{js_path}`: not a valid JS identifier path"
@@ -1593,20 +1761,16 @@ impl<'a> EmitContext<'a> {
             return false;
         }
 
-        if comp.props_ty.is_none() {
-            if let Some(wrapper) = comp.untyped_wrapper {
-                self.sink.warnings.push(format!(
-                    "React component `{js_path}` arrived as bare `{wrapper}` without props type arguments; emitting zero-prop binding"
-                ));
-            }
+        if let PropsSpec::UntypedWrapper(wrapper) = &comp.sig.props {
+            self.sink.warnings.push(format!(
+                "React component `{js_path}` arrived as bare `{wrapper}` without props type arguments; emitting zero-prop binding"
+            ));
         }
 
         let rust_ident = allocate_component_ident(&comp.rust_base_name, used_type_ns);
-        let pad = " ".repeat(indent);
-
-        let (all_tp_list, tp_renames) = sanitize_type_params_with_renames(&comp.type_params);
+        let (all_tp_list, tp_renames) = sanitize_type_params_with_renames(&comp.sig.type_params);
         let active_tp_set: BTreeSet<String> = all_tp_list.iter().cloned().collect();
-        let renamed_props_ty = comp.props_ty.as_ref().map(|ty| {
+        let renamed_props_ty = comp.sig.props.as_typed().map(|ty| {
             if tp_renames.is_empty() {
                 ty.clone()
             } else {
@@ -1620,7 +1784,7 @@ impl<'a> EmitContext<'a> {
             .map(|ty| {
                 self.program.resolve_react_props_with_mixins(
                     ty,
-                    scope_id,
+                    scope.scope_id,
                     &mut BTreeSet::new(),
                     Some(&mut mixins),
                 )
@@ -1636,14 +1800,71 @@ impl<'a> EmitContext<'a> {
             mixins.remove(&DetectedPropsMixin::Html);
         }
 
+        let props = self.collect_emitted_react_props(
+            &raw_members,
+            &js_path,
+            scope.scope_id,
+            &active_tp_set,
+            !mixins.is_empty(),
+        );
+
+        // Prune generic parameters that do not appear in any emitted prop type.
+        let kept_tps: Vec<String> = all_tp_list
+            .into_iter()
+            .filter(|tp| props.iter().any(|prop| prop.mapped_ty.mentions_param(tp)))
+            .collect();
+        let generics_decl = format_generics(&kept_tps);
+
+        let pad = " ".repeat(scope.indent);
+        emit_doc_comment(out, comp.doc.as_deref(), scope.indent);
+        if use_default_attr {
+            let _ = writeln!(out, "{pad}#[js(default)]");
+        } else if js_path != rust_ident {
+            let _ = writeln!(out, "{pad}#[js(name = \"{}\")]", escape_rust_str(&js_path));
+        }
+        if !mixins.is_empty() {
+            let mixin_args: Vec<String> = mixins
+                .into_iter()
+                .map(DetectedPropsMixin::render_arg)
+                .collect();
+            let _ = writeln!(out, "{pad}#[props({})]", mixin_args.join(", "));
+        }
+
+        if props.is_empty() {
+            let _ = writeln!(out, "{pad}pub fn {rust_ident}{generics_decl}();\n");
+        } else {
+            let _ = writeln!(out, "{pad}pub fn {rust_ident}{generics_decl}(");
+            for prop in props {
+                let ty_str = self.program.render_type(scope.scope_id, &prop.mapped_ty);
+                if let Some(doc) = prop.allowed_values_doc {
+                    let _ = writeln!(out, "{pad}    /// {doc}");
+                }
+                if let Some(rename) = prop.rename_attr {
+                    let _ = writeln!(out, "{pad}    #[js({rename})]");
+                }
+                let _ = writeln!(out, "{pad}    {}: {ty_str},", prop.param_ident);
+            }
+            let _ = writeln!(out, "{pad});\n");
+        }
+        true
+    }
+
+    fn collect_emitted_react_props(
+        &mut self,
+        raw_members: &[TsInterfaceMember],
+        js_path: &str,
+        scope_id: ScopeId<'_>,
+        active_tp_set: &BTreeSet<String>,
+        has_mixins: bool,
+    ) -> Vec<EmittedReactProp> {
         let mut seen_js_keys = BTreeSet::new();
         let mut used_prop_idents: BTreeSet<String> = ["build", "__mires_spread", "__mires_attr"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut props: Vec<(Option<String>, Option<String>, String, RustType)> = Vec::new();
+        let mut props = Vec::new();
 
-        for member in &raw_members {
+        for member in raw_members {
             let (name, ty, optional) = match member {
                 TsInterfaceMember::Property {
                     name, ty, optional, ..
@@ -1686,7 +1907,7 @@ impl<'a> EmitContext<'a> {
                     &ty,
                     TypePos::ReactProp,
                     scope_id,
-                    &active_tp_set,
+                    active_tp_set,
                     None,
                     Some(&mut self.sink),
                 )
@@ -1704,9 +1925,12 @@ impl<'a> EmitContext<'a> {
             let allowed_values_doc = if mapped_is_string {
                 self.program
                     .extract_resolved_string_literal_union(&ty, scope_id)
-                    .map(|(lits, _)| {
-                        let formatted: Vec<String> =
-                            lits.into_iter().map(|s| format!("`\"{s}\"`")).collect();
+                    .map(|su| {
+                        let formatted: Vec<String> = su
+                            .literals
+                            .into_iter()
+                            .map(|s| format!("`\"{s}\"`"))
+                            .collect();
                         format!("Allowed values: {}", formatted.join(" | "))
                     })
             } else {
@@ -1724,7 +1948,7 @@ impl<'a> EmitContext<'a> {
             // Skip redundant bare `r#ref: Option<mires_react::NodeRef>` when an HTML/SVG mixin
             // already provides `r#ref`, while preserving typed `NodeRef<mires_web::...>` refs.
             if name == "ref"
-                && !mixins.is_empty()
+                && has_mixins
                 && matches!(
                     &mapped_ty,
                     RustType::Option(inner)
@@ -1743,47 +1967,14 @@ impl<'a> EmitContext<'a> {
             } else {
                 None
             };
-            props.push((allowed_values_doc, rename_attr, rust_param, mapped_ty));
+            props.push(EmittedReactProp {
+                allowed_values_doc,
+                rename_attr,
+                param_ident: rust_param,
+                mapped_ty,
+            });
         }
-
-        // Prune generic parameters that do not appear in any emitted prop type.
-        let kept_tps: Vec<String> = all_tp_list
-            .into_iter()
-            .filter(|tp| props.iter().any(|(_, _, _, rt)| rt.mentions_param(tp)))
-            .collect();
-        let generics_decl = format_generics(&kept_tps);
-
-        emit_doc_comment(out, comp.doc.as_deref(), indent);
-        if use_default_attr {
-            let _ = writeln!(out, "{pad}#[js(default)]");
-        } else if js_path != rust_ident {
-            let _ = writeln!(out, "{pad}#[js(name = \"{}\")]", escape_rust_str(&js_path));
-        }
-        if !mixins.is_empty() {
-            let mixin_args: Vec<String> = mixins
-                .into_iter()
-                .map(DetectedPropsMixin::render_arg)
-                .collect();
-            let _ = writeln!(out, "{pad}#[props({})]", mixin_args.join(", "));
-        }
-
-        if props.is_empty() {
-            let _ = writeln!(out, "{pad}pub fn {rust_ident}{generics_decl}();\n");
-        } else {
-            let _ = writeln!(out, "{pad}pub fn {rust_ident}{generics_decl}(");
-            for (allowed_doc, rename_attr, param_ident, mapped_ty) in props {
-                let ty_str = self.program.render_type(scope_id, &mapped_ty);
-                if let Some(doc) = allowed_doc {
-                    let _ = writeln!(out, "{pad}    /// {doc}");
-                }
-                if let Some(rename) = rename_attr {
-                    let _ = writeln!(out, "{pad}    #[js({rename})]");
-                }
-                let _ = writeln!(out, "{pad}    {param_ident}: {ty_str},");
-            }
-            let _ = writeln!(out, "{pad});\n");
-        }
-        true
+        props
     }
 }
 

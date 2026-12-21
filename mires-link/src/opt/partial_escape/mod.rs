@@ -42,10 +42,11 @@
 //! trivial-parameter removal deletes the invariant ones. The result is built with a `FuncBuilder`
 //! rather than edited in place, and the pipeline verifies it afterwards.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
+
+use crate::fast_hash::{LookupMap, LookupSet};
 
 use crate::jir::interns::Interns;
 use crate::jir::origin::OriginId;
@@ -89,79 +90,6 @@ impl PeaStats {
 
 mod copy_elide;
 mod slice_sink;
-
-const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct FastBuildHasher;
-
-pub(super) struct FastHasher(u64);
-
-impl BuildHasher for FastBuildHasher {
-    type Hasher = FastHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
-    }
-}
-
-impl FastHasher {
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            self.mix(tail);
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.mix(u64::from(i));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-}
-
-pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-pub(super) type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 #[inline]
 pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
@@ -1086,7 +1014,7 @@ fn record_cell_alias(
     table: &TypeTable,
     res: Option<ValueId>,
     target: (Vec<CellProjStep>, TypeId),
-    aliases: &mut FastMap<ValueId, (Vec<CellProjStep>, TypeId)>,
+    aliases: &mut LookupMap<ValueId, (Vec<CellProjStep>, TypeId)>,
     queue: &mut Vec<ValueId>,
 ) -> bool {
     let Some(res) = res else {
@@ -1257,8 +1185,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                 continue;
             }
 
-            let mut aliases: FastMap<ValueId, (Vec<CellProjStep>, TypeId)> =
-                FastMap::with_hasher(FastBuildHasher);
+            let mut aliases: LookupMap<ValueId, (Vec<CellProjStep>, TypeId)> = LookupMap::new();
             let mut queue: Vec<ValueId> = Vec::new();
             aliases.insert(root_val, (root_steps, root_ty));
             queue.push(root_val);
@@ -2340,10 +2267,10 @@ struct DiscoverCx<'a> {
     table: &'a TypeTable,
     built_variant: IndexVec<ValueId, Option<u32>>,
     is_call_result: IndexVec<ValueId, bool>,
-    store_through_tys: FastSet<TypeId>,
-    discriminant_tys: FastMap<TypeId, Vec<TypeId>>,
+    store_through_tys: LookupSet<TypeId>,
+    discriminant_tys: LookupMap<TypeId, Vec<TypeId>>,
     int_types: Option<IntTypeTableCache>,
-    enum_info_cache: FastMap<TypeId, Option<EnumInfo>>,
+    enum_info_cache: LookupMap<TypeId, Option<EnumInfo>>,
     agg_nodes: Vec<(NodeId, RBlockId, usize)>,
     phase1_ops: Vec<(RBlockId, usize)>,
     phase2_ops: Vec<(RBlockId, usize)>,
@@ -2357,9 +2284,8 @@ impl<'a> DiscoverCx<'a> {
         let n_values = func.values.len();
         let mut built_variant: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
         let mut is_call_result: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-        let mut store_through_tys: FastSet<TypeId> = FastSet::with_hasher(FastBuildHasher);
-        let mut discriminant_tys: FastMap<TypeId, Vec<TypeId>> =
-            FastMap::with_hasher(FastBuildHasher);
+        let mut store_through_tys: LookupSet<TypeId> = LookupSet::new();
+        let mut discriminant_tys: LookupMap<TypeId, Vec<TypeId>> = LookupMap::new();
         let mut phase1_ops: Vec<(RBlockId, usize)> = Vec::new();
         let mut phase2_ops: Vec<(RBlockId, usize)> = Vec::new();
         let mut has_clone_copy = false;
@@ -2491,7 +2417,7 @@ impl<'a> DiscoverCx<'a> {
             store_through_tys,
             discriminant_tys,
             int_types: None,
-            enum_info_cache: FastMap::with_hasher(FastBuildHasher),
+            enum_info_cache: LookupMap::new(),
             agg_nodes: Vec::new(),
             phase1_ops,
             phase2_ops,
@@ -2711,7 +2637,7 @@ struct EscapeConstraints {
     track_unpinned: bool,
     /// Slots whose contents the analysis cannot pin to one node: a `Field` read of one is a
     /// value, so a node that lives there has to be a real object. Lookup-only (never iterated).
-    unpinned: FastSet<(NodeId, u32)>,
+    unpinned: LookupSet<(NodeId, u32)>,
     deferred_unpinned: Vec<(NodeId, NodeId)>,
 }
 
@@ -2723,7 +2649,7 @@ impl EscapeConstraints {
             worklist: Vec::new(),
             implications: Vec::new(),
             track_unpinned,
-            unpinned: FastSet::with_hasher(FastBuildHasher),
+            unpinned: LookupSet::new(),
             deferred_unpinned: Vec::new(),
         }
     }
@@ -4288,8 +4214,8 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
         exit: vec![Vec::new(); func.blocks.len()],
         merged: vec![Vec::new(); func.blocks.len()],
         live_in: live_nodes(func, analysis, cfg),
-        constants: FastMap::with_hasher(FastBuildHasher),
-        materialized: FastMap::with_hasher(FastBuildHasher),
+        constants: LookupMap::new(),
+        materialized: LookupMap::new(),
         invoke_ops,
         params_added: 0,
     };
@@ -4477,10 +4403,10 @@ struct Rewriter<'a> {
     live_in: Vec<Vec<NodeId>>,
     /// Lookup-only bit pattern of scalar constants emitted during rewrite (only populated when
     /// `track_constants` is true).
-    constants: FastMap<ValueId, u128>,
+    constants: LookupMap<ValueId, u128>,
     /// Per predecessor block, the real object built for a virtual node one of its edges passes
     /// into a real parameter — one `Aggregate` per block however many edges share it (lookup-only).
-    materialized: FastMap<(RBlockId, NodeId), ValueId>,
+    materialized: LookupMap<(RBlockId, NodeId), ValueId>,
     /// Remapped protected ops for `RTerm::Invoke` blocks, prepared during the RPO op walk so
     /// their result values are mapped before `normal` successors run.
     invoke_ops: Vec<Option<InvokeOp>>,

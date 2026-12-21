@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{JsName, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{
@@ -20,7 +21,6 @@ use crate::plan::names::NamePool;
 
 use super::plan::{func_targets_entry, refuses, FuncEntry, PartitionIndex, PlannedAbi};
 use super::shapes::{FlatParam, FlatParamKind, FlatSig, LaneComponent, ProductNode};
-use super::{FastMap, FastSet};
 
 /// Read-only program context passed into [`specialize_zero_offset_slices`].
 pub(super) struct ZeroOffsetContext<'a, F> {
@@ -99,8 +99,8 @@ struct OffZeroBody<'a> {
     func: &'a Func,
     types: &'a TypeTable,
     calls: Vec<OffZeroCall<'a>>,
-    pure_cell_stores: FastMap<CellId, Vec<ValueId>>,
-    block_param_incomings: FastMap<ValueId, Vec<ValueId>>,
+    pure_cell_stores: LookupMap<CellId, Vec<ValueId>>,
+    block_param_incomings: LookupMap<ValueId, Vec<ValueId>>,
     value_defs: Vec<(RBlockId, u32)>,
     mutated_bits: Vec<u64>,
     tracked_slices: Vec<ValueId>,
@@ -128,9 +128,9 @@ impl OffZeroBody<'_> {
 
 struct CollectedBodies<'a> {
     bodies: Vec<OffZeroBody<'a>>,
-    untrusted_callees: FastSet<ItemId>,
-    entry_targeted_items: FastSet<ItemId>,
-    callee_has_sites: FastSet<ItemId>,
+    untrusted_callees: LookupSet<ItemId>,
+    entry_targeted_items: LookupSet<ItemId>,
+    callee_has_sites: LookupSet<ItemId>,
 }
 
 #[inline]
@@ -157,9 +157,9 @@ fn bitset_clear(words: &mut [u64], v: ValueId) {
     }
 }
 
-fn collect_recursive_slice_callees(plan: &PlannedAbi) -> (bool, FastSet<ItemId>) {
+fn collect_recursive_slice_callees(plan: &PlannedAbi) -> (bool, LookupSet<ItemId>) {
     let mut has_any = plan.has_slice_result();
-    let mut recursive_callees = FastSet::default();
+    let mut recursive_callees = LookupSet::new();
     for (&item, sig) in plan.flat_map() {
         for param in sig.params.iter().flatten() {
             match &param.kind {
@@ -235,7 +235,7 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
 fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'_, F>,
     plan: &PlannedAbi,
-) -> Option<FastSet<ItemId>> {
+) -> Option<LookupSet<ItemId>> {
     if ctx.chunked {
         return None;
     }
@@ -325,11 +325,9 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
         entries.iter().map(scan_one).collect()
     };
 
-    let mut seen: FastSet<ItemId> =
-        FastSet::with_capacity_and_hasher(entries.len(), Default::default());
+    let mut seen: LookupSet<ItemId> = LookupSet::with_capacity(entries.len());
     let mut work: Vec<ItemId> = Vec::new();
-    let mut edges: FastMap<ItemId, Vec<ItemId>> =
-        FastMap::with_capacity_and_hasher(entries.len(), Default::default());
+    let mut edges: LookupMap<ItemId, Vec<ItemId>> = LookupMap::with_capacity(entries.len());
     for (item, is_root, callees) in scanned {
         if is_root && seen.insert(item) {
             work.push(item);
@@ -406,8 +404,8 @@ fn collect_one_body<'a>(
     chunked: bool,
     native_vec_enabled: bool,
     slice_pooling_possible: bool,
-    clone_sources: &FastSet<&str>,
-    recursive_callees: &FastSet<ItemId>,
+    clone_sources: &LookupSet<&str>,
+    recursive_callees: &LookupSet<ItemId>,
     plan: &PlannedAbi,
 ) -> BodyWorkResult<'a> {
     match *work {
@@ -570,10 +568,10 @@ fn collect_one_body<'a>(
 fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'a, F>,
     plan: &PlannedAbi,
-    reachable: Option<&FastSet<ItemId>>,
-    recursive_callees: &FastSet<ItemId>,
+    reachable: Option<&LookupSet<ItemId>>,
+    recursive_callees: &LookupSet<ItemId>,
 ) -> CollectedBodies<'a> {
-    let clone_sources: FastSet<&str> = plan.clones().values().map(JsName::as_str).collect();
+    let clone_sources: LookupSet<&str> = plan.clones().values().map(JsName::as_str).collect();
     let mut work: Vec<BodyWorkItem<'a, '_>> =
         Vec::with_capacity(ctx.index.entries.len() + plan.clones().len());
 
@@ -647,9 +645,9 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
 
     let mut collected = CollectedBodies {
         bodies: Vec::with_capacity(results.len()),
-        untrusted_callees: FastSet::default(),
-        entry_targeted_items: FastSet::default(),
-        callee_has_sites: FastSet::with_capacity_and_hasher(results.len(), Default::default()),
+        untrusted_callees: LookupSet::new(),
+        entry_targeted_items: LookupSet::new(),
+        callee_has_sites: LookupSet::with_capacity(results.len()),
     };
     for result in results {
         match result {
@@ -676,8 +674,8 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
 fn seed_fixpoint_sets(
     collected: &CollectedBodies<'_>,
     plan: &PlannedAbi,
-) -> (FastMap<ItemId, Vec<SliceSlot>>, FastSet<ItemId>) {
-    let mut param_zero: FastMap<ItemId, Vec<SliceSlot>> = FastMap::default();
+) -> (LookupMap<ItemId, Vec<SliceSlot>>, LookupSet<ItemId>) {
+    let mut param_zero: LookupMap<ItemId, Vec<SliceSlot>> = LookupMap::new();
     for (&item, sig) in plan.flat_map() {
         if !collected.callee_has_sites.contains(&item)
             || collected.untrusted_callees.contains(&item)
@@ -722,7 +720,7 @@ fn seed_fixpoint_sets(
         }
     }
     if param_zero.is_empty() && !plan.has_slice_result() {
-        return (param_zero, FastSet::default());
+        return (param_zero, LookupSet::new());
     }
 
     // Also seed trusted internal non-flat forwarders so `entry -> forwarder -> flat_callee`
@@ -746,7 +744,7 @@ fn seed_fixpoint_sets(
         }
     }
 
-    let ret_zero: FastSet<ItemId> = collected
+    let ret_zero: LookupSet<ItemId> = collected
         .bodies
         .iter()
         .filter(|b| b.ret_zero.is_candidate())
@@ -757,7 +755,7 @@ fn seed_fixpoint_sets(
 
 #[inline]
 fn param_zero_contains(
-    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    param_zero: &LookupMap<ItemId, Vec<SliceSlot>>,
     item: ItemId,
     slot: SliceSlot,
 ) -> bool {
@@ -773,8 +771,8 @@ struct DirtyBodyRemovals {
 
 fn compute_body_slice_bits(
     body: &OffZeroBody<'_>,
-    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
-    ret_zero: &FastSet<ItemId>,
+    param_zero: &LookupMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &LookupSet<ItemId>,
 ) -> Vec<u64> {
     if body.tracked_slices.is_empty() {
         return Vec::new();
@@ -827,8 +825,8 @@ fn compute_body_slice_bits(
 
 fn evaluate_dirty_body(
     body: &OffZeroBody<'_>,
-    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
-    ret_zero: &FastSet<ItemId>,
+    param_zero: &LookupMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &LookupSet<ItemId>,
 ) -> DirtyBodyRemovals {
     let slice_bits = compute_body_slice_bits(body, param_zero, ret_zero);
 
@@ -873,26 +871,28 @@ fn evaluate_dirty_body(
 
 fn solve_zero_offset_fixpoint(
     bodies: &[OffZeroBody<'_>],
-    param_zero: &mut FastMap<ItemId, Vec<SliceSlot>>,
-    ret_zero: &mut FastSet<ItemId>,
+    param_zero: &mut LookupMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &mut LookupSet<ItemId>,
 ) {
-    let mut item_dependents: FastMap<ItemId, Vec<usize>> = FastMap::default();
+    let mut item_dependents: LookupMap<ItemId, Vec<usize>> = LookupMap::new();
     let mut dirty: Vec<bool> = vec![false; bodies.len()];
     for (bi, body) in bodies.iter().enumerate() {
         if body.trust_own_params || body.ret_zero.is_candidate() {
-            item_dependents.entry(body.item).or_default().push(bi);
+            let deps = item_dependents.entry(body.item).or_default();
+            if deps.last() != Some(&bi) {
+                deps.push(bi);
+            }
             dirty[bi] = true;
         }
         for call in &body.calls {
             if param_zero.contains_key(&call.callee) || ret_zero.contains(&call.callee) {
-                item_dependents.entry(call.callee).or_default().push(bi);
+                let deps = item_dependents.entry(call.callee).or_default();
+                if deps.last() != Some(&bi) {
+                    deps.push(bi);
+                }
                 dirty[bi] = true;
             }
         }
-    }
-    for deps in item_dependents.values_mut() {
-        deps.sort_unstable();
-        deps.dedup();
     }
 
     loop {
@@ -963,14 +963,15 @@ fn solve_zero_offset_fixpoint(
 
 fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     collected: &CollectedBodies<'_>,
-    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
-    ret_zero: &FastSet<ItemId>,
+    param_zero: &LookupMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &LookupSet<ItemId>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     plan: &mut PlannedAbi,
 ) {
     let mut updated_items: BTreeSet<ItemId> = BTreeSet::new();
     let mut sorted_params: Vec<(ItemId, SliceSlot)> = param_zero
-        .iter()
+        .sorted_entries()
+        .into_iter()
         .flat_map(|(&item, slots)| slots.iter().map(move |&slot| (item, slot)))
         .collect();
     sorted_params.sort_unstable();
@@ -985,9 +986,7 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
             updated_items.insert(item);
         }
     }
-    let mut sorted_rets: Vec<ItemId> = ret_zero.iter().copied().collect();
-    sorted_rets.sort_unstable();
-    for item in sorted_rets {
+    for item in ret_zero.sorted_vec() {
         if collected.untrusted_callees.contains(&item)
             || collected.entry_targeted_items.contains(&item)
         {
@@ -1121,9 +1120,9 @@ struct RankedZeroClone {
 fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'a, F>,
     collected: &mut CollectedBodies<'a>,
-    param_zero: &mut FastMap<ItemId, Vec<SliceSlot>>,
-    ret_zero: &mut FastSet<ItemId>,
-    recursive_callees: &FastSet<ItemId>,
+    param_zero: &mut LookupMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &mut LookupSet<ItemId>,
+    recursive_callees: &LookupSet<ItemId>,
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
 ) {
@@ -1131,7 +1130,7 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
     let max_cloned_ops =
         (total_program_ops / 16).clamp(MIXED_ZERO_CLONE_MAX_OPS, MIXED_ZERO_CLONE_TOTAL_OP_CAP);
 
-    let mut existing_items: FastSet<ItemId> = ctx
+    let mut existing_items: LookupSet<ItemId> = ctx
         .funcs
         .values()
         .filter_map(|r| r.as_ref().ok().map(|f| f.borrow().item))
@@ -1141,7 +1140,7 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
     let mut clones_created: usize = 0;
     let mut cloned_ops: usize = 0;
     let mut clone_by_base: BTreeMap<ItemId, MixedZeroCloneInfo> = BTreeMap::new();
-    let mut synth_clone_ids: FastSet<ItemId> = FastSet::default();
+    let mut synth_clone_ids: LookupSet<ItemId> = LookupSet::new();
 
     for pass in 0..2 {
         // Compute per-body zero-offset slice bitsets under current `param_zero` / `ret_zero`.
@@ -1642,7 +1641,7 @@ fn build_off_zero_body<'a>(
     ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
-    recursive_callees: &FastSet<ItemId>,
+    recursive_callees: &LookupSet<ItemId>,
     plan: &PlannedAbi,
 ) -> OffZeroBody<'a> {
     let mut tracked_slices = Vec::new();
@@ -1724,8 +1723,8 @@ fn build_off_zero_body<'a>(
     } else {
         Vec::new()
     };
-    let mut pure_cell_stores: FastMap<CellId, Vec<ValueId>> = FastMap::default();
-    let mut block_param_incomings: FastMap<ValueId, Vec<ValueId>> = FastMap::default();
+    let mut pure_cell_stores: LookupMap<CellId, Vec<ValueId>> = LookupMap::new();
+    let mut block_param_incomings: LookupMap<ValueId, Vec<ValueId>> = LookupMap::new();
 
     if needs_defs {
         let track_cells = has_tracked_slices && !func.cells.is_empty();
@@ -1879,7 +1878,7 @@ fn arg_recursive_field_is_zero(
     mut v: ValueId,
     field_idx: usize,
     slice_bits: &[u64],
-    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    param_zero: &LookupMap<ItemId, Vec<SliceSlot>>,
 ) -> bool {
     for _ in 0..16 {
         if body.is_mutated(v) {
@@ -1919,8 +1918,8 @@ fn value_is_zero_offset_slice(
     v: ValueId,
     slice_bits: &[u64],
     ptr_bits: &[u64],
-    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
-    ret_zero: &FastSet<ItemId>,
+    param_zero: &LookupMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &LookupSet<ItemId>,
 ) -> bool {
     if let Some(p) = body.param_index(v) {
         return body.trust_own_params
