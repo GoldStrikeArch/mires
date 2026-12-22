@@ -16,8 +16,8 @@ use super::repr::{
     fn_to_int32_arrow, identity_arrow, int32_to_fn_arrow, int_mask_arrow, is_struct_vs_array_pair,
     live_writeback_proxy_with_action, other_is_none_cond, pod_view_direct, pod_view_direct_tagged,
     pod_view_maybe_direct, pointee_reprs_differ, ptr_option_info, raw_to_fn_arrow,
-    u32_from_f32_expr, undef_guarded_arrow, undef_guarded_expr_arrow, wrap_pod_arrow_undef,
-    DirectRepr, PtrOptionInfo,
+    u32_from_f32_expr, undef_guarded_arrow, undef_guarded_expr_arrow, wide_pointee_reprs_differ,
+    wrap_pod_arrow_undef, DirectRepr, PtrOptionInfo,
 };
 use super::{CastMaterialization, ThinPtrConv, CAST_DEPTH};
 
@@ -887,11 +887,22 @@ impl<'a> JsCx<'a> {
                     Ok(ThinPtrConv::Convert(bstr_from_slice(u8_slice)))
                 }
             }
-            (
-                Some(TypeKind::Dynamic { principal: pr1, .. }),
-                Some(TypeKind::Dynamic { principal: pr2, .. }),
-            ) if pr1.is_some() && pr1 == pr2 => Ok(ThinPtrConv::Identity),
-            _ => Ok(ThinPtrConv::Unsupported),
+            _ => {
+                let mut visited = BTreeSet::new();
+                if !wide_pointee_reprs_differ(
+                    table,
+                    self.interns,
+                    self.plans.pod_flat,
+                    (from_ty, from_pt),
+                    (to_ty, to_pt),
+                    0,
+                    &mut visited,
+                ) {
+                    Ok(ThinPtrConv::Identity)
+                } else {
+                    Ok(ThinPtrConv::Unsupported)
+                }
+            }
         }
     }
 

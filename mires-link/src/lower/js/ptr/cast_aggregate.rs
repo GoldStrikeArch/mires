@@ -5739,4 +5739,554 @@ mod tests {
             t, &interns, None, T_REC_A, T_REC_B
         ));
     }
+
+    mod unsized_tail_and_enum_shape_fixture {
+        use super::*;
+        use mires_object::jir::types::{
+            EnumTagLayout, FieldIdx, JsShape, SpecializedEnumRepr, TransparentField,
+            VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        pub const T_U32: TypeId = TypeId(1);
+        pub const T_I32: TypeId = TypeId(2);
+        pub const T_DYN_FN_A: TypeId = TypeId(3);
+        pub const T_DYN_FN_B: TypeId = TypeId(4);
+        pub const T_DYN_OTHER: TypeId = TypeId(5);
+        pub const T_DYN_AUTO: TypeId = TypeId(6);
+        pub const T_SLICE_U32: TypeId = TypeId(7);
+        pub const T_SLICE_I32: TypeId = TypeId(8);
+        pub const T_ARC_INNER_A: TypeId = TypeId(10);
+        pub const T_ARC_INNER_B: TypeId = TypeId(11);
+        pub const T_ARC_INNER_OTHER: TypeId = TypeId(12);
+        pub const T_ARC_INNER_AUTO: TypeId = TypeId(13);
+        pub const T_ARC_INNER_BAD_HDR: TypeId = TypeId(14);
+        pub const T_ARC_INNER_SLICE_U32: TypeId = TypeId(15);
+        pub const T_ARC_INNER_SLICE_I32: TypeId = TypeId(16);
+        pub const T_PTR_ARC_A: TypeId = TypeId(20);
+        pub const T_PTR_ARC_B: TypeId = TypeId(21);
+        pub const T_REF_ARC_A: TypeId = TypeId(22);
+        pub const T_PTR_ARC_OTHER: TypeId = TypeId(23);
+        pub const T_PTR_ARC_AUTO: TypeId = TypeId(24);
+        pub const T_PTR_ARC_BAD_HDR: TypeId = TypeId(25);
+        pub const T_PTR_ARC_SLICE_U32: TypeId = TypeId(26);
+        pub const T_PTR_ARC_SLICE_I32: TypeId = TypeId(27);
+        pub const T_PTR_DYN_A: TypeId = TypeId(30);
+        pub const T_PTR_DYN_B: TypeId = TypeId(31);
+        pub const T_PTR_DYN_OTHER: TypeId = TypeId(32);
+        pub const T_WRAP_DYN_A: TypeId = TypeId(33);
+        pub const T_WRAP_DYN_B: TypeId = TypeId(34);
+        pub const T_OPT_WRAP_DYN_A: TypeId = TypeId(35);
+        pub const T_OPT_WRAP_DYN_B: TypeId = TypeId(36);
+        pub const T_OPT_PTR_DYN_A: TypeId = TypeId(37);
+        pub const T_OPT_PTR_DYN_B: TypeId = TypeId(38);
+        pub const T_OPT_PTR_DYN_OTHER: TypeId = TypeId(39);
+        pub const T_SENT_A: TypeId = TypeId(40);
+        pub const T_SENT_B: TypeId = TypeId(41);
+        pub const T_SENT_BAD: TypeId = TypeId(42);
+        pub const T_ERRBOX_A: TypeId = TypeId(43);
+        pub const T_ERRBOX_B: TypeId = TypeId(44);
+        pub const T_ERRBOX_BAD: TypeId = TypeId(45);
+        pub const T_STORE_A: TypeId = TypeId(50);
+        pub const T_STORE_B: TypeId = TypeId(51);
+        pub const T_STORE_BAD_TRAMP: TypeId = TypeId(52);
+        pub const T_STORE_BAD_REF: TypeId = TypeId(53);
+        pub const T_STORE_BAD_HDR: TypeId = TypeId(54);
+        pub const T_STORE_BAD_AUTO: TypeId = TypeId(55);
+        pub const T_STORE_SLICE_U32: TypeId = TypeId(56);
+        pub const T_STORE_SLICE_I32: TypeId = TypeId(57);
+        pub const T_STORE_BAD_OPT: TypeId = TypeId(58);
+        pub const T_STORE_SENT_A: TypeId = TypeId(59);
+        pub const T_STORE_SENT_B: TypeId = TypeId(60);
+        pub const T_STORE_SENT_BAD: TypeId = TypeId(61);
+        pub const T_STORE_ERR_A: TypeId = TypeId(62);
+        pub const T_STORE_ERR_B: TypeId = TypeId(63);
+        pub const T_STORE_ERR_BAD: TypeId = TypeId(64);
+
+        fn mk_struct(
+            id: TypeId,
+            k_name: mires_object::jir::interns::StrId,
+            fields: Vec<FieldDescriptor>,
+            size: u64,
+        ) -> TypeDescriptor {
+            let mut d = mk_test_type_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 11,
+                        local_hash: id.0 as u64,
+                    },
+                    args: vec![],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: k_name,
+                        fields: mires_object::index_vec::IndexVec::from(fields),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                size,
+                true,
+                None,
+            );
+            d.name = Some(k_name);
+            d
+        }
+
+        fn intern_arc_and_dyn_types(
+            interns: &mut Interns,
+            k_name: mires_object::jir::interns::StrId,
+            k_0: mires_object::jir::interns::StrId,
+        ) {
+            let k_strong = interns.intern_str("strong");
+            let k_weak = interns.intern_str("weak");
+            let k_data = interns.intern_str("data");
+            let fn_def = DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            };
+            let other_def = DefinitionId {
+                crate_id: 1,
+                local_hash: 200,
+            };
+
+            interns.intern_type(mk_test_type_desc(
+                T_U32,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                false,
+                None,
+            ));
+            interns.intern_type(mk_test_type_desc(
+                T_I32,
+                TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                4,
+                false,
+                None,
+            ));
+            for (id, principal) in [
+                (T_DYN_FN_A, Some(fn_def)),
+                (T_DYN_FN_B, Some(fn_def)),
+                (T_DYN_OTHER, Some(other_def)),
+                (T_DYN_AUTO, None),
+            ] {
+                let mut d = mk_test_type_desc(
+                    id,
+                    TypeKind::Dynamic {
+                        principal,
+                        auto: vec![],
+                    },
+                    0,
+                    true,
+                    None,
+                );
+                d.layout = LayoutFacts::unknown(false);
+                interns.intern_type(d);
+            }
+            for (id, elem) in [(T_SLICE_U32, T_U32), (T_SLICE_I32, T_I32)] {
+                let mut d = mk_test_type_desc(id, TypeKind::Slice(elem), 0, true, None);
+                d.layout = LayoutFacts::unknown(false);
+                interns.intern_type(d);
+            }
+
+            let mk_arc_inner = |id: TypeId, hdr_ty: TypeId, tail_ty: TypeId| {
+                let mut d = mk_struct(
+                    id,
+                    k_name,
+                    vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_strong),
+                            ty: hdr_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_weak),
+                            ty: T_U32,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_data),
+                            ty: tail_ty,
+                            offset: 8,
+                        },
+                    ],
+                    8,
+                );
+                d.layout = LayoutFacts::unknown(false);
+                d.js.shape = JsShape::UnsizedTail(TransparentField {
+                    field: FieldIdx(2),
+                    ty: tail_ty,
+                });
+                d
+            };
+            for (id, hdr, tail) in [
+                (T_ARC_INNER_A, T_U32, T_DYN_FN_A),
+                (T_ARC_INNER_B, T_U32, T_DYN_FN_B),
+                (T_ARC_INNER_OTHER, T_U32, T_DYN_OTHER),
+                (T_ARC_INNER_AUTO, T_U32, T_DYN_AUTO),
+                (T_ARC_INNER_BAD_HDR, T_I32, T_DYN_FN_B),
+                (T_ARC_INNER_SLICE_U32, T_U32, T_SLICE_U32),
+                (T_ARC_INNER_SLICE_I32, T_U32, T_SLICE_I32),
+            ] {
+                interns.intern_type(mk_arc_inner(id, hdr, tail));
+            }
+            for (id, pointee, raw, pf) in [
+                (T_PTR_ARC_A, T_ARC_INNER_A, true, PointerForm::FatTail),
+                (T_PTR_ARC_B, T_ARC_INNER_B, true, PointerForm::FatTail),
+                (T_REF_ARC_A, T_ARC_INNER_A, false, PointerForm::FatTail),
+                (
+                    T_PTR_ARC_OTHER,
+                    T_ARC_INNER_OTHER,
+                    true,
+                    PointerForm::FatTail,
+                ),
+                (T_PTR_ARC_AUTO, T_ARC_INNER_AUTO, true, PointerForm::FatTail),
+                (
+                    T_PTR_ARC_BAD_HDR,
+                    T_ARC_INNER_BAD_HDR,
+                    true,
+                    PointerForm::FatTail,
+                ),
+                (
+                    T_PTR_ARC_SLICE_U32,
+                    T_ARC_INNER_SLICE_U32,
+                    true,
+                    PointerForm::FatTail,
+                ),
+                (
+                    T_PTR_ARC_SLICE_I32,
+                    T_ARC_INNER_SLICE_I32,
+                    true,
+                    PointerForm::FatTail,
+                ),
+                (T_PTR_DYN_A, T_DYN_FN_A, true, PointerForm::FatDyn),
+                (T_PTR_DYN_B, T_DYN_FN_B, true, PointerForm::FatDyn),
+                (T_PTR_DYN_OTHER, T_DYN_OTHER, true, PointerForm::FatDyn),
+            ] {
+                let kind = if raw {
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: false,
+                    }
+                } else {
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: false,
+                    }
+                };
+                interns.intern_type(mk_test_type_desc(id, kind, 8, false, Some(pf)));
+            }
+            for (id, inner) in [(T_WRAP_DYN_A, T_PTR_DYN_A), (T_WRAP_DYN_B, T_PTR_DYN_B)] {
+                interns.intern_type(mk_struct(
+                    id,
+                    k_name,
+                    vec![FieldDescriptor {
+                        key: FieldKey::Name(k_0),
+                        ty: inner,
+                        offset: 0,
+                    }],
+                    8,
+                ));
+            }
+        }
+
+        fn intern_specialized_enums(
+            interns: &mut Interns,
+            k_name: mires_object::jir::interns::StrId,
+            k_0: mires_object::jir::interns::StrId,
+        ) {
+            let k_none = interns.intern_str("None");
+            let k_some = interns.intern_str("Some");
+            let k_ok = interns.intern_str("Ok");
+            let k_err = interns.intern_str("Err");
+            let k_tag = interns.intern_str("TAG");
+
+            let intern_direct_opt =
+                |interns: &mut Interns, id: TypeId, payload: TypeId, spec: SpecializedEnumRepr| {
+                    let mut d = mk_test_type_desc(
+                        id,
+                        TypeKind::Adt {
+                            def: DefinitionId {
+                                crate_id: 11,
+                                local_hash: id.0 as u64,
+                            },
+                            args: vec![payload],
+                            abi: mires_object::jir::types::NominalAbi::Rust,
+                            boundary: mires_object::jir::types::PinnedBoundary::None,
+                            kind: mires_object::jir::types::AdtKind::Enum {
+                                variants: mires_object::index_vec::IndexVec::from(vec![
+                                    VariantDescriptor {
+                                        name: k_none,
+                                        logical_discr: 0,
+                                        fields: mires_object::index_vec::IndexVec::new(),
+                                    },
+                                    VariantDescriptor {
+                                        name: k_some,
+                                        logical_discr: 1,
+                                        fields: mires_object::index_vec::IndexVec::from(vec![
+                                            FieldDescriptor {
+                                                key: FieldKey::Name(k_0),
+                                                ty: payload,
+                                                offset: 0,
+                                            },
+                                        ]),
+                                    },
+                                ]),
+                                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                                result_ok_variant: None,
+                                tag_key: Some(k_tag),
+                                meta: mires_object::jir::types::EnumMeta::default(),
+                            },
+                        },
+                        8,
+                        false,
+                        None,
+                    );
+                    d.name = Some(k_name);
+                    d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+                    interns.intern_type(d);
+                    interns.types.set_specialized_enum_repr(id, spec);
+                };
+
+            let null_niche = SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            };
+            let sent_niche = SpecializedEnumRepr::SentinelNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            };
+            interns.types.set_sentinel_none(Some("$sn".to_owned()));
+            interns.types.set_err_box_ctor(Some("$er".to_owned()));
+
+            for (id, payload, spec) in [
+                (T_OPT_WRAP_DYN_A, T_WRAP_DYN_A, null_niche),
+                (T_OPT_WRAP_DYN_B, T_WRAP_DYN_B, null_niche),
+                (T_OPT_PTR_DYN_A, T_PTR_DYN_A, null_niche),
+                (T_OPT_PTR_DYN_B, T_PTR_DYN_B, null_niche),
+                (T_OPT_PTR_DYN_OTHER, T_PTR_DYN_OTHER, null_niche),
+                (T_SENT_A, T_PTR_DYN_A, sent_niche),
+                (T_SENT_B, T_PTR_DYN_B, sent_niche),
+                (T_SENT_BAD, T_PTR_DYN_OTHER, sent_niche),
+            ] {
+                intern_direct_opt(interns, id, payload, spec);
+            }
+
+            let err_box = SpecializedEnumRepr::ErrBox {
+                ok_variant: VariantIdx(0),
+                ok_field: FieldIdx(0),
+                err_variant: VariantIdx(1),
+                err_field: FieldIdx(0),
+            };
+            for (id, ok_ty, err_ty) in [
+                (T_ERRBOX_A, T_PTR_DYN_A, T_U32),
+                (T_ERRBOX_B, T_PTR_DYN_B, T_U32),
+                (T_ERRBOX_BAD, T_PTR_DYN_B, T_I32),
+            ] {
+                let mut d = mk_test_type_desc(
+                    id,
+                    TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 11,
+                            local_hash: id.0 as u64,
+                        },
+                        args: vec![ok_ty, err_ty],
+                        abi: mires_object::jir::types::NominalAbi::Rust,
+                        boundary: mires_object::jir::types::PinnedBoundary::None,
+                        kind: mires_object::jir::types::AdtKind::Enum {
+                            variants: mires_object::index_vec::IndexVec::from(vec![
+                                VariantDescriptor {
+                                    name: k_ok,
+                                    logical_discr: 0,
+                                    fields: mires_object::index_vec::IndexVec::from(vec![
+                                        FieldDescriptor {
+                                            key: FieldKey::Name(k_0),
+                                            ty: ok_ty,
+                                            offset: 0,
+                                        },
+                                    ]),
+                                },
+                                VariantDescriptor {
+                                    name: k_err,
+                                    logical_discr: 1,
+                                    fields: mires_object::index_vec::IndexVec::from(vec![
+                                        FieldDescriptor {
+                                            key: FieldKey::Name(k_0),
+                                            ty: err_ty,
+                                            offset: 0,
+                                        },
+                                    ]),
+                                },
+                            ]),
+                            tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                            result_ok_variant: Some(VariantIdx(0)),
+                            tag_key: Some(k_tag),
+                            meta: mires_object::jir::types::EnumMeta::default(),
+                        },
+                    },
+                    12,
+                    false,
+                    None,
+                );
+                d.name = Some(k_name);
+                d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+                interns.intern_type(d);
+                interns.types.set_specialized_enum_repr(id, err_box);
+            }
+        }
+
+        pub fn build_interns() -> Interns {
+            let mut interns = Interns::default();
+            let k_name = interns.intern_str("S");
+            let k_0 = interns.intern_str("_0");
+            let k_ptr = interns.intern_str("ptr");
+            let k_limiter = interns.intern_str("limiter");
+            let k_tramp = interns.intern_str("trampolines");
+
+            intern_arc_and_dyn_types(&mut interns, k_name, k_0);
+            intern_specialized_enums(&mut interns, k_name, k_0);
+
+            for (id, tramp_ty, lim_ty) in [
+                (T_STORE_A, T_PTR_ARC_A, T_OPT_WRAP_DYN_A),
+                (T_STORE_B, T_PTR_ARC_B, T_OPT_WRAP_DYN_B),
+                (T_STORE_BAD_TRAMP, T_PTR_ARC_OTHER, T_OPT_WRAP_DYN_B),
+                (T_STORE_BAD_REF, T_REF_ARC_A, T_OPT_WRAP_DYN_A),
+                (T_STORE_BAD_HDR, T_PTR_ARC_BAD_HDR, T_OPT_WRAP_DYN_B),
+                (T_STORE_BAD_AUTO, T_PTR_ARC_AUTO, T_OPT_WRAP_DYN_B),
+                (T_STORE_SLICE_U32, T_PTR_ARC_SLICE_U32, T_OPT_PTR_DYN_A),
+                (T_STORE_SLICE_I32, T_PTR_ARC_SLICE_I32, T_OPT_PTR_DYN_B),
+                (T_STORE_BAD_OPT, T_PTR_ARC_B, T_OPT_PTR_DYN_OTHER),
+                (T_STORE_SENT_A, T_PTR_ARC_A, T_SENT_A),
+                (T_STORE_SENT_B, T_PTR_ARC_B, T_SENT_B),
+                (T_STORE_SENT_BAD, T_PTR_ARC_B, T_SENT_BAD),
+            ] {
+                interns.intern_type(mk_struct(
+                    id,
+                    k_name,
+                    vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_tramp),
+                            ty: tramp_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_limiter),
+                            ty: lim_ty,
+                            offset: 8,
+                        },
+                    ],
+                    16,
+                ));
+            }
+            for (id, err_ty) in [
+                (T_STORE_ERR_A, T_ERRBOX_A),
+                (T_STORE_ERR_B, T_ERRBOX_B),
+                (T_STORE_ERR_BAD, T_ERRBOX_BAD),
+            ] {
+                interns.intern_type(mk_struct(
+                    id,
+                    k_name,
+                    vec![FieldDescriptor {
+                        key: FieldKey::Name(k_ptr),
+                        ty: err_ty,
+                        offset: 0,
+                    }],
+                    12,
+                ));
+            }
+            interns
+        }
+    }
+
+    #[test]
+    fn has_distinct_indirect_field_shape_handles_unsized_tail_structs_and_specialized_direct_enums()
+    {
+        use unsized_tail_and_enum_shape_fixture::*;
+        let interns = build_interns();
+        let t = &interns.types;
+        // Matching `ArcInner<dyn Fn>` wide pointers + 8-byte `NullNiche` over struct/wide-ptr share
+        // identical JS runtime representations (type-erased generic store transmute pattern).
+        assert!(!has_distinct_indirect_field_shape(
+            t, &interns, None, T_STORE_A, T_STORE_B
+        ));
+        assert!(!has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_SENT_A,
+            T_STORE_SENT_B
+        ));
+        assert!(!has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_ERR_A,
+            T_STORE_ERR_B
+        ));
+
+        // Fail closed on mismatched trait principal, auto-only dyn, ref-vs-raw wide ptr, prefix
+        // header mismatch, slice tail element repr mismatch, and niche/ErrBox payload mismatches.
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_A,
+            T_STORE_BAD_TRAMP
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_A,
+            T_STORE_BAD_REF
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_A,
+            T_STORE_BAD_HDR
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_A,
+            T_STORE_BAD_AUTO
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_SLICE_U32,
+            T_STORE_SLICE_I32
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_A,
+            T_STORE_BAD_OPT
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_SENT_A,
+            T_STORE_SENT_BAD
+        ));
+        assert!(has_distinct_indirect_field_shape(
+            t,
+            &interns,
+            None,
+            T_STORE_ERR_A,
+            T_STORE_ERR_BAD
+        ));
+    }
 }

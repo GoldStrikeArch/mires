@@ -419,26 +419,258 @@ pub(in super::super) fn direct_reprs_differ_at(
     let ra = DirectRepr::of(table, a);
     let rb = DirectRepr::of(table, b);
     match (ra, rb) {
-        (DirectRepr::Other, DirectRepr::Other) => match (
-            ptr_option_info(table, interns, a),
-            ptr_option_info(table, interns, b),
-        ) {
-            (Some(opt1), Some(opt2))
-                if opt1.repr == opt2.repr && opt1.some_field_key == opt2.some_field_key =>
-            {
-                direct_repr_pair_differs(
-                    table,
-                    interns,
-                    pod_flat,
-                    opt1.payload,
-                    opt2.payload,
-                    depth + 1,
-                    visited,
-                )
-            }
-            _ => true,
-        },
+        (DirectRepr::Other, DirectRepr::Other) => {
+            direct_enum_reprs_differ_at(table, interns, pod_flat, a, b, depth, visited)
+        }
         _ => direct_repr_pair_differs(table, interns, pod_flat, ra, rb, depth, visited),
+    }
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum FieldShapeKey {
+    Name(String),
+    Index(u32),
+}
+
+fn field_shape_key(interns: &Interns, key: FieldKey) -> Option<FieldShapeKey> {
+    match key {
+        FieldKey::Name(id) => Some(FieldShapeKey::Name(interns.str(id)?.to_owned())),
+        FieldKey::Index(idx) => Some(FieldShapeKey::Index(idx)),
+        FieldKey::Transparent => None,
+    }
+}
+
+fn unique_non_zst_variant_field<'a>(
+    table: &TypeTable,
+    variant: &'a mires_object::jir::types::VariantDescriptor,
+) -> Option<(
+    mires_object::jir::types::FieldIdx,
+    &'a mires_object::jir::types::FieldDescriptor,
+)> {
+    let mut found = None;
+    for (idx, field) in variant.fields.iter_enumerated() {
+        if table.is_zst(field.ty) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((idx, field));
+    }
+    found
+}
+
+fn direct_enum_payload_differs(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    f1: &mires_object::jir::types::FieldDescriptor,
+    f2: &mires_object::jir::types::FieldDescriptor,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    if f1.offset != f2.offset {
+        return true;
+    }
+    let (Some(s1), Some(s2)) = (size_of(table, f1.ty), size_of(table, f2.ty)) else {
+        return true;
+    };
+    if s1 == 0 || s1 != s2 {
+        return true;
+    }
+    let p1 = table.peeled(f1.ty);
+    let p2 = table.peeled(f2.ty);
+    if p1 == p2 {
+        return false;
+    }
+    let ind1 = table.is_indirect(p1);
+    if ind1 != table.is_indirect(p2) {
+        return true;
+    }
+    if !ind1 {
+        direct_reprs_differ_at(table, interns, pod_flat, p1, p2, depth + 1, visited)
+    } else {
+        is_struct_vs_array_pair(table, pod_flat, p1, p2)
+            || has_distinct_indirect_field_shape_at(
+                table,
+                interns,
+                pod_flat,
+                p1,
+                p2,
+                depth + 1,
+                visited,
+            )
+    }
+}
+
+/// Whether two direct (`!is_indirect`) enums classified as `DirectRepr::Other`
+/// (`NullNiche`, `SentinelNiche`, `ErrBox`, or fieldless `Tag`/`IntTag`) have distinct JS value
+/// representations.
+fn direct_enum_reprs_differ_at(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    a: TypeId,
+    b: TypeId,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    let (
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants: va, .. },
+            ..
+        }),
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants: vb, .. },
+            ..
+        }),
+    ) = (value::kind(table, a), value::kind(table, b))
+    else {
+        return true;
+    };
+    let (Some(ra), Some(rb)) = (table.enum_repr(a), table.enum_repr(b)) else {
+        return true;
+    };
+    if !visited.insert((a, b)) {
+        return false;
+    }
+    match (ra, rb) {
+        (
+            EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                none_variant: n1,
+                some_variant: s1,
+            }),
+            EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                none_variant: n2,
+                some_variant: s2,
+            }),
+        ) => {
+            if va.len() != 2 || vb.len() != 2 || n1 != n2 || s1 != s2 || n1 == s1 {
+                return true;
+            }
+            let (Some(nv1), Some(nv2), Some(sv1), Some(sv2)) =
+                (va.get(n1), vb.get(n2), va.get(s1), vb.get(s2))
+            else {
+                return true;
+            };
+            if nv1.fields.iter().any(|f| !table.is_zst(f.ty))
+                || nv2.fields.iter().any(|f| !table.is_zst(f.ty))
+            {
+                return true;
+            }
+            let (Some((_, f1)), Some((_, f2))) = (
+                unique_non_zst_variant_field(table, sv1),
+                unique_non_zst_variant_field(table, sv2),
+            ) else {
+                return true;
+            };
+            direct_enum_payload_differs(table, interns, pod_flat, f1, f2, depth, visited)
+        }
+        (
+            EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
+                none_variant: n1,
+                some_variant: s1,
+                some_field: sf1,
+            }),
+            EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
+                none_variant: n2,
+                some_variant: s2,
+                some_field: sf2,
+            }),
+        ) => {
+            if va.len() != 2 || vb.len() != 2 || n1 != n2 || s1 != s2 || n1 == s1 {
+                return true;
+            }
+            let none1 = value::niche_none_expr(table, ra);
+            if none1.is_none() || none1 != value::niche_none_expr(table, rb) {
+                return true;
+            }
+            let (Some(nv1), Some(nv2), Some(sv1), Some(sv2)) =
+                (va.get(n1), vb.get(n2), va.get(s1), vb.get(s2))
+            else {
+                return true;
+            };
+            if nv1.fields.iter().any(|f| !table.is_zst(f.ty))
+                || nv2.fields.iter().any(|f| !table.is_zst(f.ty))
+            {
+                return true;
+            }
+            let (Some((i1, f1)), Some((i2, f2))) = (
+                unique_non_zst_variant_field(table, sv1),
+                unique_non_zst_variant_field(table, sv2),
+            ) else {
+                return true;
+            };
+            if i1 != sf1 || i2 != sf2 {
+                return true;
+            }
+            direct_enum_payload_differs(table, interns, pod_flat, f1, f2, depth, visited)
+        }
+        (
+            EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
+                ok_variant: o1,
+                ok_field: of1,
+                err_variant: e1,
+                err_field: ef1,
+            }),
+            EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
+                ok_variant: o2,
+                ok_field: of2,
+                err_variant: e2,
+                err_field: ef2,
+            }),
+        ) => {
+            if va.len() != 2
+                || vb.len() != 2
+                || o1 != o2
+                || e1 != e2
+                || o1 == e1
+                || table.err_box_ctor().is_none()
+            {
+                return true;
+            }
+            let (Some(ov1), Some(ov2), Some(ev1), Some(ev2)) =
+                (va.get(o1), vb.get(o2), va.get(e1), vb.get(e2))
+            else {
+                return true;
+            };
+            let (Some((oi1, ofd1)), Some((oi2, ofd2)), Some((ei1, efd1)), Some((ei2, efd2))) = (
+                unique_non_zst_variant_field(table, ov1),
+                unique_non_zst_variant_field(table, ov2),
+                unique_non_zst_variant_field(table, ev1),
+                unique_non_zst_variant_field(table, ev2),
+            ) else {
+                return true;
+            };
+            if oi1 != of1 || oi2 != of2 || ei1 != ef1 || ei2 != ef2 {
+                return true;
+            }
+            direct_enum_payload_differs(table, interns, pod_flat, ofd1, ofd2, depth, visited)
+                || direct_enum_payload_differs(table, interns, pod_flat, efd1, efd2, depth, visited)
+        }
+        (
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true }),
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true }),
+        )
+        | (
+            EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+            EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+        ) => {
+            if va.len() != vb.len() {
+                return true;
+            }
+            for (vi, (v1, v2)) in va.iter().zip(vb.iter()).enumerate() {
+                if v1.logical_discr != v2.logical_discr {
+                    return true;
+                }
+                let t1 = value::variant_tag(table, interns, a, vi as u32);
+                if t1.is_none() || t1 != value::variant_tag(table, interns, b, vi as u32) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => true,
     }
 }
 
@@ -498,7 +730,7 @@ pub(in super::super) fn pointee_reprs_differ(
     }
 }
 
-fn wide_pointee_reprs_differ(
+pub(super) fn wide_pointee_reprs_differ(
     table: &TypeTable,
     interns: &Interns,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
@@ -527,9 +759,168 @@ fn wide_pointee_reprs_differ(
         (
             Some(TypeKind::Dynamic { principal: pr1, .. }),
             Some(TypeKind::Dynamic { principal: pr2, .. }),
-        ) => pr1.is_none() || pr1 != pr2,
-        _ => true,
+        ) => value::is_raw(table, ty1) != value::is_raw(table, ty2) || pr1.is_none() || pr1 != pr2,
+        _ => {
+            value::is_raw(table, ty1) != value::is_raw(table, ty2)
+                || unsized_tail_struct_reprs_differ(
+                    table,
+                    interns,
+                    pod_flat,
+                    k1,
+                    k2,
+                    depth + 1,
+                    visited,
+                )
+        }
     }
+}
+
+fn unsized_tail_leaf_reprs_differ(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    t1: TypeId,
+    t2: TypeId,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    let k1 = table.peeled(t1);
+    let k2 = table.peeled(t2);
+    if k1 == k2 {
+        return false;
+    }
+    if depth > 32 {
+        return true;
+    }
+    match (value::kind(table, k1), value::kind(table, k2)) {
+        (Some(TypeKind::Slice(e1)), Some(TypeKind::Slice(e2))) => {
+            pointee_reprs_differ(table, interns, pod_flat, *e1, *e2, depth + 1, visited)
+        }
+        (Some(TypeKind::Str), Some(TypeKind::Str)) => false,
+        (
+            Some(TypeKind::Dynamic { principal: pr1, .. }),
+            Some(TypeKind::Dynamic { principal: pr2, .. }),
+        ) => pr1.is_none() || pr1 != pr2,
+        _ => unsized_tail_struct_reprs_differ(table, interns, pod_flat, k1, k2, depth + 1, visited),
+    }
+}
+
+/// Whether two unsized-tail structs (e.g. `ArcInner<dyn Fn(...)>` / `RcInner<[T]>`) differ in
+/// their sized prefix field layout/representations or their unsized tail representation.
+fn unsized_tail_struct_reprs_differ(
+    table: &TypeTable,
+    interns: &Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    k1: TypeId,
+    k2: TypeId,
+    depth: usize,
+    visited: &mut BTreeSet<(TypeId, TypeId)>,
+) -> bool {
+    let k1 = table.peeled(k1);
+    let k2 = table.peeled(k2);
+    if k1 == k2 {
+        return false;
+    }
+    if depth > 32 {
+        return true;
+    }
+    let (Some(tail1), Some(tail2)) = (table.unsized_tail(k1), table.unsized_tail(k2)) else {
+        return true;
+    };
+    if !visited.insert((k1, k2)) {
+        return false;
+    }
+    let (Some(d1), Some(d2)) = (table.get(k1), table.get(k2)) else {
+        return true;
+    };
+    if (d1.candidate().is_special_repr() || d2.candidate().is_special_repr())
+        && d1.candidate() != d2.candidate()
+    {
+        return true;
+    }
+    let (
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields: f1, .. },
+            ..
+        },
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields: f2, .. },
+            ..
+        },
+    ) = (&d1.kind, &d2.kind)
+    else {
+        return true;
+    };
+    let (Some(tf1), Some(tf2)) = (f1.get(tail1.field), f2.get(tail2.field)) else {
+        return true;
+    };
+    let Some(tk1) = field_shape_key(interns, tf1.key) else {
+        return true;
+    };
+    if tf1.offset != tf2.offset || Some(tk1) != field_shape_key(interns, tf2.key) {
+        return true;
+    }
+    let collect_prefix = |fields: &mires_object::index_vec::IndexVec<
+        mires_object::jir::types::FieldIdx,
+        mires_object::jir::types::FieldDescriptor,
+    >,
+                          tail_idx: mires_object::jir::types::FieldIdx|
+     -> Option<Vec<(u64, FieldShapeKey, TypeId, u64)>> {
+        let mut live = Vec::new();
+        for (idx, f) in fields.iter_enumerated() {
+            if idx == tail_idx || table.is_zst(f.ty) {
+                continue;
+            }
+            let key = field_shape_key(interns, f.key)?;
+            let size = size_of(table, f.ty)?;
+            live.push((f.offset, key, table.peeled(f.ty), size));
+        }
+        live.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Some(live)
+    };
+    let (Some(p1), Some(p2)) = (
+        collect_prefix(f1, tail1.field),
+        collect_prefix(f2, tail2.field),
+    ) else {
+        return true;
+    };
+    if p1.len() != p2.len() {
+        return true;
+    }
+    for ((off1, key1, ty1, sz1), (off2, key2, ty2, sz2)) in p1.iter().zip(p2.iter()) {
+        if off1 != off2 || key1 != key2 || sz1 != sz2 {
+            return true;
+        }
+        let ind1 = table.is_indirect(*ty1);
+        if ind1 != table.is_indirect(*ty2) {
+            return true;
+        }
+        let differs = if !ind1 {
+            direct_reprs_differ_at(table, interns, pod_flat, *ty1, *ty2, depth + 1, visited)
+        } else {
+            has_distinct_indirect_field_shape_at(
+                table,
+                interns,
+                pod_flat,
+                *ty1,
+                *ty2,
+                depth + 1,
+                visited,
+            )
+        };
+        if differs {
+            return true;
+        }
+    }
+    unsized_tail_leaf_reprs_differ(
+        table,
+        interns,
+        pod_flat,
+        tail1.ty,
+        tail2.ty,
+        depth + 1,
+        visited,
+    )
 }
 
 fn direct_repr_pair_differs(

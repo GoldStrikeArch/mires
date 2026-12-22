@@ -35,9 +35,9 @@ pub const CORPUS: &[CorpusFile] = &[
     },
     CorpusFile {
         id: "mires_object_jir_semantic",
-        path: "mires-object/src/jir/semantic.rs",
+        path: "mires-object/src/jir/semantic/mod.rs",
         subsystem: "mires-object",
-        source: include_str!("../../../mires-object/src/jir/semantic.rs"),
+        source: include_str!("../../../mires-object/src/jir/semantic/mod.rs"),
     },
     CorpusFile {
         id: "mires_jsast_ptr",
