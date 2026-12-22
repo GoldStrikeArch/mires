@@ -176,8 +176,8 @@ impl Visit for AnyPropNameWriteCollector<'_> {
         }
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
             match lhs {
-                AssignTarget::Member(_, prop) => {
-                    self.0.insert(prop.clone());
+                AssignTarget::Member { prop, .. } => {
+                    self.0.insert(prop.as_str().to_owned());
                 }
                 AssignTarget::Index(_, key) => {
                     if let Expr::Str(prop) = key.as_ref() {

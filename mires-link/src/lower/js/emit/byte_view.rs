@@ -19,7 +19,9 @@ impl<'a> JsCx<'a> {
         let Some(result) = op.result else {
             return false;
         };
-        let name_s = self.interns.str(*name).unwrap_or("");
+        let Some(name_s) = self.interns.str(*name) else {
+            return false;
+        };
         match name_s {
             "ptr_metadata" | "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
                 args.first().is_some_and(|v| self.byte_view(*v).is_some())
@@ -350,7 +352,7 @@ impl<'a> JsCx<'a> {
         types: &[TypeId],
         args: &[ValueId],
     ) -> Res<Option<Expr>> {
-        let name_s = self.interns.str(name).unwrap_or("");
+        let name_s = self.interned_str(name, OpClass::Intrinsic, "byte-view intrinsic name")?;
         match name_s {
             "ptr_metadata" if args.first().is_some_and(|v| self.byte_view(*v).is_some()) => {
                 Ok(Some(self.byte_view_len_expr(args[0])?))
@@ -521,8 +523,8 @@ impl<'a> JsCx<'a> {
             }
             OpKind::Intrinsic { name, args, .. }
                 if matches!(
-                    self.interns.str(*name).unwrap_or(""),
-                    "transmute" | "transmute_unchecked"
+                    self.interns.str(*name),
+                    Some("transmute" | "transmute_unchecked")
                 ) && !args.is_empty() =>
             {
                 self.byte_view_cast_or_alias(args[0], res_bv, result)?
@@ -551,8 +553,8 @@ impl<'a> JsCx<'a> {
             }
             OpKind::Intrinsic { name, args, .. }
                 if matches!(
-                    self.interns.str(*name).unwrap_or(""),
-                    "offset" | "arith_offset" | "slice_get_unchecked"
+                    self.interns.str(*name),
+                    Some("offset" | "arith_offset" | "slice_get_unchecked")
                 ) && args.len() >= 2 =>
             {
                 let off = self.byte_view_off_expr(args[0])?;
@@ -663,7 +665,7 @@ impl<'a> JsCx<'a> {
             OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, .. })
                 if self.ty_of(result).ok().is_some_and(|ty| {
                     super::super::byte_view_analysis::direct_null_niche_byte_payload(self.table, ty)
-                        .is_some_and(|(none_v, _, _, _, _)| *variant == none_v)
+                        .is_some_and(|(none_v, _, _, _, _)| variant.as_u32() == none_v)
                 }) =>
             {
                 jsast::null()
@@ -709,10 +711,10 @@ impl<'a> JsCx<'a> {
                             ..
                         }
                     );
-                    if is_union && active_field.is_some_and(|a| a != inner.field) {
+                    if is_union && active_field.is_some_and(|a| a != inner.field.as_u32()) {
                         return Ok(None);
                     }
-                    let idx = if is_union { 0 } else { inner.field as usize };
+                    let idx = if is_union { 0 } else { inner.field.as_usize() };
                     let Some(&src) = fields.get(idx) else {
                         return Ok(None);
                     };
@@ -740,7 +742,7 @@ impl<'a> JsCx<'a> {
                     .ok()
                     .and_then(|bty| self.table.get(bty))
                     .and_then(|d| d.js.transparent)
-                    .is_some_and(|inner| inner.field == *field) =>
+                    .is_some_and(|inner| inner.field.as_u32() == *field) =>
             {
                 self.byte_view_cast_or_alias(*base, res_bv, result)?
             }

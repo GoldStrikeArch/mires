@@ -541,7 +541,7 @@ fn shorten_locals_len_delta_matches_clone_and_shorten() {
     );
     let raw = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2018,
     )
     .len() as isize;
@@ -551,7 +551,7 @@ fn shorten_locals_len_delta_matches_clone_and_shorten() {
     shorten_locals_for_measurement(&mut cloned);
     let exact = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&cloned),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2018,
     )
     .len() as isize;
@@ -572,7 +572,7 @@ fn shorten_locals_len_delta_matches_across_two_char_names_and_exclusions() {
     let decl = jsast::function("many$h1", vec![], vec![jsast::lets(decls), jsast::ret(sum)]);
     let raw = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Latest,
     )
     .len() as isize;
@@ -581,7 +581,7 @@ fn shorten_locals_len_delta_matches_across_two_char_names_and_exclusions() {
     shorten_locals_for_measurement(&mut cloned);
     let exact = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&cloned),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Latest,
     )
     .len() as isize;
@@ -660,7 +660,7 @@ fn uninitialized_lets_sort_canonically_while_preserving_init_order() {
     );
     let raw_len = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Latest,
     )
     .len() as isize;
@@ -669,7 +669,7 @@ fn uninitialized_lets_sort_canonically_while_preserving_init_order() {
     shorten_locals_in(&mut decl);
     let compact = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Latest,
     );
     // Contiguous uninitialized runs before and after the initializers are sorted (`b,e,h` and
@@ -704,17 +704,17 @@ fn es2020_emits_bigint_literals_and_lowers_logical_assignments() {
 
     let es2018 = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2018,
     );
     let es2020 = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2020,
     );
     let latest = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Latest,
     );
 
@@ -757,7 +757,7 @@ fn es2020_emits_bigint_literals_and_lowers_logical_assignments() {
     );
     let raw_len = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&pure_bigint),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2020,
     )
     .len() as isize;
@@ -766,7 +766,7 @@ fn es2020_emits_bigint_literals_and_lowers_logical_assignments() {
     shorten_locals_for_measurement(&mut cloned);
     let exact = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&cloned),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2020,
     )
     .len() as isize;

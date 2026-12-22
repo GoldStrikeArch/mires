@@ -1,9 +1,9 @@
-use super::cost::{CostModel, CostPolicy, SiteCostInput};
+use super::cost::{CostModel, CostPolicy, SiteCostInput, SiteFlags};
 use super::eligibility::{
     callee_always_diverges, callee_invoke_safe, cold_diverging_blocks, has_non_baseline_carrier,
-    is_const_char_arg, is_core_encode_utf8_const_link_name, is_core_slice_cmp_link_name,
-    is_core_slice_reverse_link_name, is_direct_alloc_call, is_protected_primitive_slice_cmp,
-    traces_to_str_ptr, Criterion,
+    is_const_char_arg, is_core_encode_utf8_const_link_name, is_direct_alloc_call,
+    is_protected_core_slice_standard_op, is_protected_primitive_slice_cmp, traces_to_str_ptr,
+    Criterion,
 };
 use super::*;
 use crate::jir::origin::{CallerLocation, OriginId};
@@ -155,20 +155,24 @@ fn v8_invoke_safe_accepts_three_way_compare_and_mem_copy_intrinsics() {
 )]
 fn v8_protected_core_slice_ops_and_str_derived_byte_slice_helpers() {
     use crate::jir::repr::Root;
-    use crate::jir::semantic::CastKind;
-    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
+    use crate::jir::semantic::{CastKind, StandardOperation};
+    use crate::jir::types::{
+        FieldIdx, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructMeta, TypeDescriptor,
+    };
+    use mires_object::index_vec::IndexVec;
 
     let mk_td = |id: u128, kind: TypeKind, size: u64| -> TypeDescriptor {
         let tid = TypeId(id);
-        let int = match kind {
-            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-            _ => None,
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
         };
         let is_indirect = matches!(kind, TypeKind::Array { .. });
         let byte_element = matches!(
             kind,
             TypeKind::Integer {
-                width: mires_object::jir::types::IntWidth::W8,
+                width: IntWidth::W8,
                 ..
             }
         );
@@ -178,17 +182,10 @@ fn v8_protected_core_slice_ops_and_str_derived_byte_slice_helpers() {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
-                needs_clone: false,
-                peeled: tid,
-                transparent: None,
-                crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
                 byte_element,
-                pointer_form: None,
-                fields: Vec::new(),
+                shape,
+                ..JsFacts::plain(tid)
             },
         }
     };
@@ -273,17 +270,19 @@ fn v8_protected_core_slice_ops_and_str_derived_byte_slice_helpers() {
                 local_hash: 1,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         2,
     );
     nt_d.js.peeled = t_u16;
     nt_d.js.transparent = Some(crate::jir::types::TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: t_u16,
     });
     table.insert(nt_d);
@@ -313,29 +312,51 @@ fn v8_protected_core_slice_ops_and_str_derived_byte_slice_helpers() {
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p0)));
         b.finish()
     };
-    assert!(is_protected_primitive_slice_cmp(
-        &mk_cmp(t_ref_slice_u16),
-        &table
-    ));
-    assert!(!is_protected_primitive_slice_cmp(
-        &mk_cmp(t_ref_slice_u8),
-        &table
-    ));
-    assert!(!is_protected_primitive_slice_cmp(
-        &mk_cmp(t_ref_slice_nt),
-        &table
-    ));
+    let cmp_u16 = mk_cmp(t_ref_slice_u16);
+    let cmp_u8 = mk_cmp(t_ref_slice_u8);
+    let cmp_nt = mk_cmp(t_ref_slice_nt);
+    assert!(is_protected_primitive_slice_cmp(&cmp_u16, &table));
+    assert!(!is_protected_primitive_slice_cmp(&cmp_u8, &table));
+    assert!(!is_protected_primitive_slice_cmp(&cmp_nt, &table));
 
-    // Link name helpers match real rustc manglings.
-    assert!(is_core_slice_reverse_link_name(
-        "core$slice$impl_0_reverse$h0123456789abcdef"
+    // Semantic StandardOperation tags protect core slice/ptr operations without parsing manglings.
+    for std_op in [
+        StandardOperation::SliceReverse,
+        StandardOperation::SliceRevSwap,
+        StandardOperation::PtrSwapNonOverlapping,
+    ] {
+        assert!(is_protected_core_slice_standard_op(
+            &cmp_u8,
+            &table,
+            Some(std_op)
+        ));
+    }
+    assert!(is_protected_core_slice_standard_op(
+        &cmp_u16,
+        &table,
+        Some(StandardOperation::SliceCmp)
     ));
-    assert!(is_core_slice_reverse_link_name(
-        "core$slice$impl_reverse$h0123456789abcdef"
+    assert!(is_protected_core_slice_standard_op(
+        &cmp_u16,
+        &table,
+        Some(StandardOperation::SliceCmpU16)
     ));
-    assert!(is_core_slice_cmp_link_name(
-        "core$slice$cmp$impl_0_compare$h0123456789abcdef"
+    assert!(!is_protected_core_slice_standard_op(
+        &cmp_u8,
+        &table,
+        Some(StandardOperation::SliceCmp)
     ));
+    assert!(!is_protected_core_slice_standard_op(
+        &cmp_nt,
+        &table,
+        Some(StandardOperation::SliceCmp)
+    ));
+    assert!(!is_protected_core_slice_standard_op(
+        &cmp_u16,
+        &table,
+        Some(StandardOperation::SliceAlignTo)
+    ));
+    assert!(!is_protected_core_slice_standard_op(&cmp_u16, &table, None));
     assert!(is_core_encode_utf8_const_link_name(
         "core$char$methods$impl_encode_utf8$h0123456789abcdef"
     ));
@@ -388,7 +409,10 @@ fn v8_protected_core_slice_ops_and_str_derived_byte_slice_helpers() {
     );
     let ch_const = fb.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 46, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 46,
+            width: IntWidth::W32,
+        }),
         t_char,
         OriginId(0),
     );
@@ -574,20 +598,14 @@ fn cold_diverging_callees_and_blocks_are_rejected_above_4kb_in_speed_first() {
         caller: &caller_name,
         site: &site,
         criterion: Criterion::SoleCaller,
-        is_sole: true,
-        caller_recursive: false,
-        in_loop: false,
-        conditional_in_loop: false,
+        flags: SiteFlags::default()
+            .with_if(SiteFlags::IS_SOLE, true)
+            .with_if(SiteFlags::COLD_DIVERGING, cold_diverging),
         limit: speed_cost.caller_limit(bytes),
         bytes,
         after: bytes + 100,
         callee_bytes: 120,
         removed: 120,
-        trivial_leaf: false,
-        iterator_step: false,
-        repr_sole_exempt: false,
-        cold_diverging,
-        callee_has_multi_ret: false,
         callee_func: &div_func,
     };
 
@@ -675,20 +693,12 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
         caller: &caller_name,
         site: &site,
         criterion: Criterion::SmallCallee,
-        is_sole: false,
-        caller_recursive: false,
-        in_loop: false,
-        conditional_in_loop: false,
+        flags: SiteFlags::default(),
         limit: speed_cost.caller_limit(18_000),
         bytes: 18_000,
         after: 17_950,
         callee_bytes: 200,
         removed: 0,
-        trivial_leaf: false,
-        iterator_step: false,
-        repr_sole_exempt: false,
-        cold_diverging: false,
-        callee_has_multi_ret: false,
         callee_func: &wrapper,
     };
     assert!(
@@ -706,7 +716,7 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
 
     // 3. 18 KB caller accepts a sole-caller helper whose net program delta is <= 0 up to SIZE_CALLER_CAP.
     input.criterion = Criterion::SoleCaller;
-    input.is_sole = true;
+    input.flags.set(SiteFlags::IS_SOLE, true);
     input.callee_bytes = 600;
     input.removed = 600;
     input.after = 18_080;
@@ -718,8 +728,8 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
     // 4. Monotonicity: a hot-loop leaf (`speed_budget_free`) in a 19.5 KB caller (past
     // `SPEED_HOT_LOOP_CALLER_CAP`) must also accept a shrinking inline up to `SIZE_CALLER_CAP`.
     input.criterion = Criterion::SmallCallee;
-    input.is_sole = false;
-    input.in_loop = true;
+    input.flags.set(SiteFlags::IS_SOLE, false);
+    input.flags.set(SiteFlags::IN_LOOP, true);
     input.callee_bytes = 240;
     input.removed = 0;
     input.bytes = 19_500;
@@ -732,7 +742,7 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
     );
 
     // 5. Megafunctions beyond `SIZE_CALLER_CAP` remain blocked for non-trivial shrinking sites.
-    input.in_loop = false;
+    input.flags.set(SiteFlags::IN_LOOP, false);
     input.callee_func = &wrapper;
     input.bytes = SIZE_CALLER_CAP + 4_000;
     input.limit = speed_cost.caller_limit(input.bytes);
@@ -749,7 +759,7 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
     let size_cost = CostModel::new(CostPolicy::SizeFirst, 100_000);
     input.limit = size_cost.caller_limit(input.bytes);
     input.callee_func = &leaf_helper;
-    input.trivial_leaf = true;
+    input.flags.set(SiteFlags::TRIVIAL_LEAF, true);
     input.after = input.bytes - 50;
     assert!(
         size_cost.evaluate_site(&input).is_ok(),
@@ -762,7 +772,7 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
         "SizeFirst must still reject growing trivial leaf past SIZE_CALLER_CAP"
     );
     input.after = input.bytes - 50;
-    input.trivial_leaf = false;
+    input.flags.set(SiteFlags::TRIVIAL_LEAF, false);
     assert_eq!(
         size_cost.evaluate_site(&input).err(),
         Some(InlineDecline::CostRejected),

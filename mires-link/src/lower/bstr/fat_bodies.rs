@@ -924,8 +924,8 @@ mod tests {
         LocalRole, Signature, Terminator,
     };
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, EnumTagLayout, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
-        VariantDescriptor, WireEnumRepr,
+        AdtKind, EnumMeta, EnumTagLayout, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, TypeDescriptor, TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
     };
     use mires_object::jir::OriginTable;
     use mires_object::object::ItemKind;
@@ -937,19 +937,7 @@ mod tests {
     const BAD_ORDERING: TypeId = TypeId(3);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn make_ordering_interns(include_greater: bool) -> Interns {
@@ -971,24 +959,24 @@ mod tests {
         let mut variants = vec![
             VariantDescriptor {
                 name: s_less,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: -1,
             },
             VariantDescriptor {
                 name: s_equal,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 0,
             },
         ];
         if include_greater {
             variants.push(VariantDescriptor {
                 name: s_greater,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 1,
             });
         }
         let mut ord_js = base_js(ORDERING);
-        ord_js.enum_repr = Some(WireEnumRepr::Number {
+        ord_js.shape = JsShape::Enum(WireEnumRepr::Number {
             width: mires_object::jir::types::IntWidth::W8,
             signed: true,
         });
@@ -1001,13 +989,15 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants,
+                    variants: IndexVec::from(variants),
                     tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: ord_js,

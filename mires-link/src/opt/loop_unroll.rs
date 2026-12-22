@@ -8,11 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_object::index_vec::IndexVec;
-
 use crate::analysis::graph::natural_loops;
-use crate::jir::repr::{BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueId};
+use crate::jir::repr::{
+    BlockTarget, Carrier, Defs, Func, FuncMut, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
+};
 use crate::jir::semantic::{BinaryOp, ConstTree, TypeId, UnaryOp};
+use crate::jir::types::IntWidth;
 use crate::jir::TypeTable;
 
 use crate::opt::cfg::Cfg;
@@ -167,32 +168,25 @@ fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-fn index_value_defs(func: &Func) -> IndexVec<ValueId, Option<(RBlockId, usize)>> {
-    let mut defs = IndexVec::from_elem(None, func.values.len());
-    for (bb, block) in func.blocks.iter_enumerated() {
-        for (idx, op) in block.plain_ops.iter().enumerate() {
-            if let Some(res) = op.result {
-                defs[res] = Some((bb, idx));
-            }
-        }
-    }
-    defs
+fn plain_def_op<'a>(func: &'a Func, defs: &Defs, v: ValueId) -> Option<(RBlockId, &'a Op)> {
+    let loc = defs.op_loc(v)?;
+    Some((loc.block, func.plain_op(loc)?))
 }
 
 fn peel_copies_in_block(
     func: &Func,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    defs: &Defs,
     mut v: ValueId,
     limit_blocks: Option<&BTreeSet<RBlockId>>,
 ) -> ValueId {
     for _ in 0..16 {
-        let Some((bb, idx)) = defs[v] else {
+        let Some((bb, op)) = plain_def_op(func, defs, v) else {
             break;
         };
         if limit_blocks.is_some_and(|allowed| !allowed.contains(&bb)) {
             break;
         }
-        match func.blocks[bb].plain_ops[idx].kind {
+        match op.kind {
             OpKind::Copy(src) | OpKind::Move(src) => v = src,
             _ => break,
         }
@@ -200,15 +194,11 @@ fn peel_copies_in_block(
     v
 }
 
-fn resolve_scalar_const(
-    func: &Func,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
-    mut v: ValueId,
-) -> Option<(u128, u8)> {
+fn resolve_scalar_const(func: &Func, defs: &Defs, mut v: ValueId) -> Option<(u128, IntWidth)> {
     for _ in 0..16 {
-        let (bb, idx) = defs[v]?;
-        match func.blocks[bb].plain_ops[idx].kind {
-            OpKind::Const(ConstTree::Scalar { bits, bytes }) => return Some((bits, bytes)),
+        let (_, op) = plain_def_op(func, defs, v)?;
+        match op.kind {
+            OpKind::Const(ConstTree::Scalar { bits, width }) => return Some((bits, width)),
             OpKind::Copy(src) | OpKind::Move(src) => v = src,
             _ => return None,
         }
@@ -257,7 +247,7 @@ struct UnrollPlan {
     continue_target: BlockTarget,
     exit_target: BlockTarget,
     iv_idx: usize,
-    iv_bytes: u8,
+    iv_width: IntWidth,
     rel: Rel,
     signed: bool,
     bits: u32,
@@ -320,17 +310,14 @@ fn match_header_switch(
 
 fn trace_chain_value_to_header(
     func: &Func,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    defs: &Defs,
     chain_incoming: &BTreeMap<RBlockId, Vec<ValueId>>,
     loop_blocks: &BTreeSet<RBlockId>,
     mut v: ValueId,
 ) -> ValueId {
     for _ in 0..32 {
         v = peel_copies_in_block(func, defs, v, Some(loop_blocks));
-        if let Some((bb, _)) = defs[v] {
-            if !loop_blocks.contains(&bb) {
-                return v;
-            }
+        if defs.op_loc(v).is_some_and(|loc| !loc.is_invoke()) {
             return v;
         }
         let mut stepped = false;
@@ -509,7 +496,7 @@ fn analyze_loop_for_unroll(
     func: &Func,
     table: &TypeTable,
     cfg: &Cfg,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    defs: &Defs,
     header: RBlockId,
     loop_blocks: &BTreeSet<RBlockId>,
     added_ops: usize,
@@ -529,7 +516,7 @@ fn analyze_loop_for_unroll(
     let header_only: BTreeSet<RBlockId> = [header].into_iter().collect();
     for _ in 0..8 {
         scrut = peel_copies_in_block(func, defs, scrut, Some(&header_only));
-        let Some((bb, idx)) = defs[scrut] else {
+        let Some((bb, op)) = plain_def_op(func, defs, scrut) else {
             break;
         };
         if bb != header {
@@ -539,7 +526,7 @@ fn analyze_loop_for_unroll(
             op: UnaryOp::Not,
             v,
             ..
-        } = func.blocks[bb].plain_ops[idx].kind
+        } = op.kind
         {
             scrut = v;
             continue_when_true = !continue_when_true;
@@ -547,7 +534,7 @@ fn analyze_loop_for_unroll(
             break;
         }
     }
-    let (cmp_bb, cmp_idx) = defs[scrut]?;
+    let (cmp_bb, cmp_op_node) = plain_def_op(func, defs, scrut)?;
     if cmp_bb != header {
         return None;
     }
@@ -556,7 +543,7 @@ fn analyze_loop_for_unroll(
         l: cmp_l,
         r: cmp_r,
         ty: iv_ty,
-    } = func.blocks[cmp_bb].plain_ops[cmp_idx].kind
+    } = cmp_op_node.kind
     else {
         return None;
     };
@@ -565,24 +552,24 @@ fn analyze_loop_for_unroll(
     if !(8..=64).contains(&bits) {
         return None;
     }
-    let expected_bytes = (bits / 8) as u8;
+    let expected_width = IntWidth::from_bits(bits)?;
 
     let lhs_p = peel_copies_in_block(func, defs, cmp_l, Some(&header_only));
     let rhs_p = peel_copies_in_block(func, defs, cmp_r, Some(&header_only));
 
-    let (iv_idx, iv_param, bound_bits, bound_bytes, iv_on_left) =
+    let (iv_idx, iv_param, bound_bits, bound_width, iv_on_left) =
         if let Some(idx) = func.blocks[header].params.iter().position(|&p| p == lhs_p) {
-            let (bbits, bbytes) = resolve_scalar_const(func, defs, rhs_p)?;
-            (idx, lhs_p, bbits, bbytes, true)
+            let (bbits, bwidth) = resolve_scalar_const(func, defs, rhs_p)?;
+            (idx, lhs_p, bbits, bwidth, true)
         } else {
             let idx = func.blocks[header]
                 .params
                 .iter()
                 .position(|&p| p == rhs_p)?;
-            let (bbits, bbytes) = resolve_scalar_const(func, defs, lhs_p)?;
-            (idx, rhs_p, bbits, bbytes, false)
+            let (bbits, bwidth) = resolve_scalar_const(func, defs, lhs_p)?;
+            (idx, rhs_p, bbits, bwidth, false)
         };
-    if bound_bytes != expected_bytes || func.values[iv_param].ty != iv_ty {
+    if bound_width != expected_width || func.values[iv_param].ty != iv_ty {
         return None;
     }
     if func.values[iv_param].carrier != Carrier::Baseline {
@@ -596,7 +583,7 @@ fn analyze_loop_for_unroll(
     }
 
     // All outside entry edges targeting `header` must supply the identical constant initial IV.
-    let mut init_const: Option<(u128, u8)> = None;
+    let mut init_const: Option<(u128, IntWidth)> = None;
     for &pred in &header_outside_preds {
         let mut saw_edge = false;
         for (target, args) in func.blocks[pred].term.edges() {
@@ -606,7 +593,7 @@ fn analyze_loop_for_unroll(
             saw_edge = true;
             let &arg = args.get(iv_idx)?;
             let c = resolve_scalar_const(func, defs, arg)?;
-            if c.1 != expected_bytes {
+            if c.1 != expected_width {
                 return None;
             }
             match init_const {
@@ -619,19 +606,21 @@ fn analyze_loop_for_unroll(
             return None;
         }
     }
-    let (init_bits, iv_bytes) = init_const?;
+    let (init_bits, iv_width) = init_const?;
 
-    let (step_kind, step) = resolve_iv_step(
+    let step_ctx = IvStepQuery {
         func,
         defs,
-        &chain_incoming,
+        chain_incoming: &chain_incoming,
         loop_blocks,
-        backedge_args[iv_idx],
-        iv_param,
-        iv_ty,
-        expected_bytes,
+    };
+    let iv_spec = IvSpec {
+        param: iv_param,
+        ty: iv_ty,
+        expected_width,
         bits,
-    )?;
+    };
+    let (step_kind, step) = resolve_iv_step(&step_ctx, backedge_args[iv_idx], iv_spec)?;
 
     // Exact bounded simulation of the `bits`-bit induction variable.
     let bound = mask_bits(bound_bits, bits);
@@ -668,7 +657,7 @@ fn analyze_loop_for_unroll(
         continue_target,
         exit_target,
         iv_idx,
-        iv_bytes,
+        iv_width,
         rel,
         signed,
         bits,
@@ -740,28 +729,39 @@ fn verify_unroll_witness(
     final_defs == *orig_header_op_results
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "loop induction step resolution threads SSA lookup tables and IV metadata"
-)]
-fn resolve_iv_step(
-    func: &Func,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
-    chain_incoming: &BTreeMap<RBlockId, Vec<ValueId>>,
-    loop_blocks: &BTreeSet<RBlockId>,
-    backedge_arg: ValueId,
-    iv_param: ValueId,
-    iv_ty: TypeId,
-    expected_bytes: u8,
+struct IvStepQuery<'a> {
+    func: &'a Func,
+    defs: &'a Defs,
+    chain_incoming: &'a BTreeMap<RBlockId, Vec<ValueId>>,
+    loop_blocks: &'a BTreeSet<RBlockId>,
+}
+
+#[derive(Clone, Copy)]
+struct IvSpec {
+    param: ValueId,
+    ty: TypeId,
+    expected_width: IntWidth,
     bits: u32,
+}
+
+fn resolve_iv_step(
+    ctx: &IvStepQuery<'_>,
+    backedge_arg: ValueId,
+    iv: IvSpec,
 ) -> Option<(StepKind, u128)> {
+    let IvStepQuery {
+        func,
+        defs,
+        chain_incoming,
+        loop_blocks,
+    } = *ctx;
     let step_val =
         trace_chain_value_to_header(func, defs, chain_incoming, loop_blocks, backedge_arg);
-    let (step_bb, step_idx) = defs[step_val]?;
+    let (step_bb, step_op) = plain_def_op(func, defs, step_val)?;
     if !loop_blocks.contains(&step_bb) {
         return None;
     }
-    let (step_kind, step_l, step_r, step_ty) = match func.blocks[step_bb].plain_ops[step_idx].kind {
+    let (step_kind, step_l, step_r, step_ty) = match step_op.kind {
         OpKind::Binary {
             op: BinaryOp::Add,
             l,
@@ -820,11 +820,11 @@ fn resolve_iv_step(
             field: 0,
         } => {
             let base_p = trace_chain_value_to_header(func, defs, chain_incoming, loop_blocks, base);
-            let (ob, oi) = defs[base_p]?;
+            let (ob, overflow_op) = plain_def_op(func, defs, base_p)?;
             if !loop_blocks.contains(&ob) {
                 return None;
             }
-            match func.blocks[ob].plain_ops[oi].kind {
+            match overflow_op.kind {
                 OpKind::Binary {
                     op: BinaryOp::AddWithOverflow,
                     l,
@@ -856,22 +856,22 @@ fn resolve_iv_step(
         }
         _ => return None,
     };
-    if step_ty != iv_ty {
+    if step_ty != iv.ty {
         return None;
     }
     let sl = trace_chain_value_to_header(func, defs, chain_incoming, loop_blocks, step_l);
     let sr = trace_chain_value_to_header(func, defs, chain_incoming, loop_blocks, step_r);
     let step_bits = match step_kind {
         StepKind::Add { .. } => {
-            if sl == iv_param {
-                let (sb, sbytes) = resolve_scalar_const(func, defs, sr)?;
-                if sbytes != expected_bytes {
+            if sl == iv.param {
+                let (sb, swidth) = resolve_scalar_const(func, defs, sr)?;
+                if swidth != iv.expected_width {
                     return None;
                 }
                 sb
-            } else if sr == iv_param {
-                let (sb, sbytes) = resolve_scalar_const(func, defs, sl)?;
-                if sbytes != expected_bytes {
+            } else if sr == iv.param {
+                let (sb, swidth) = resolve_scalar_const(func, defs, sl)?;
+                if swidth != iv.expected_width {
                     return None;
                 }
                 sb
@@ -880,17 +880,17 @@ fn resolve_iv_step(
             }
         }
         StepKind::Sub { .. } => {
-            if sl != iv_param {
+            if sl != iv.param {
                 return None;
             }
-            let (sb, sbytes) = resolve_scalar_const(func, defs, sr)?;
-            if sbytes != expected_bytes {
+            let (sb, swidth) = resolve_scalar_const(func, defs, sr)?;
+            if swidth != iv.expected_width {
                 return None;
             }
             sb
         }
     };
-    let step = mask_bits(step_bits, bits);
+    let step = mask_bits(step_bits, iv.bits);
     if step == 0 {
         return None;
     }
@@ -933,7 +933,7 @@ fn apply_unroll_plan(func: &mut Func, plan: &UnrollPlan) -> bool {
             result: Some(iv_const),
             kind: OpKind::Const(ConstTree::Scalar {
                 bits: iv_bits,
-                bytes: plan.iv_bytes,
+                width: plan.iv_width,
             }),
             origin: iv_def.origin,
         });
@@ -1080,9 +1080,9 @@ fn apply_unroll_plan(func: &mut Func, plan: &UnrollPlan) -> bool {
     true
 }
 
-/// Unrolls eligible small-constant-trip-count straight-line natural loops in `func`.
-/// Returns `true` iff at least one loop was unrolled.
-pub(super) fn run(func: &mut Func, table: &TypeTable) -> bool {
+/// Unrolls eligible small-constant-trip-count straight-line natural loops in `func` through a
+/// dirty-tracking [`FuncMut`] handle. Returns `true` iff at least one loop was unrolled.
+pub(super) fn run_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
     if func.blocks.len() <= 1 {
         return false;
     }
@@ -1103,7 +1103,7 @@ pub(super) fn run(func: &mut Func, table: &TypeTable) -> bool {
             .collect();
         loops.sort_by_key(|(h, blocks)| (blocks.len(), h.0));
 
-        let defs = index_value_defs(func);
+        let defs = Defs::compute(func);
         let mut selected: Option<UnrollPlan> = None;
         for (header, loop_blocks) in loops {
             if let Some(plan) =
@@ -1117,7 +1117,7 @@ pub(super) fn run(func: &mut Func, table: &TypeTable) -> bool {
             break;
         };
         let proj = plan.projected_ops;
-        if apply_unroll_plan(func, &plan) {
+        if apply_unroll_plan(func.raw_mut(), &plan) {
             unrolled_count += 1;
             added_ops = added_ops.saturating_add(proj);
             changed = true;
@@ -1126,6 +1126,14 @@ pub(super) fn run(func: &mut Func, table: &TypeTable) -> bool {
         }
     }
 
+    changed
+}
+
+/// Unrolls eligible small-constant-trip-count straight-line natural loops in `func`.
+/// Returns `true` iff at least one loop was unrolled.
+#[cfg(test)]
+pub(super) fn run(func: &mut Func, table: &TypeTable) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| run_tracked(fm, table));
     changed
 }
 
@@ -1140,7 +1148,9 @@ mod tests {
     use crate::jir::semantic::{
         AbiSignature, BinaryOp, ConstTree, DefinitionId, InlineHint, ItemId, Signature, TypeId,
     };
-    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+    };
     use crate::opts::{OptimizerConfig, Opts, Profile};
 
     use super::*;
@@ -1164,17 +1174,12 @@ mod tests {
                 kind,
                 layout: LayoutFacts::sized(size, NonZeroU64::new(size.clamp(1, 8)).unwrap()),
                 js: JsFacts {
-                    int: int.map(|(signed, width)| IntFacts { signed, width }),
                     is_indirect: is_arr,
                     needs_clone: is_arr,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: id,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
+                    shape: int.map_or(JsShape::Plain, |(signed, width)| {
+                        JsShape::Int(IntFacts { signed, width })
+                    }),
+                    ..JsFacts::plain(id)
                 },
             }
         };
@@ -1184,17 +1189,8 @@ mod tests {
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::sized(0, NonZeroU64::MIN),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: UNIT,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(UNIT)
             },
         });
         interns.intern_type(make(BOOL, TypeKind::Bool, 1, None));
@@ -1276,7 +1272,7 @@ mod tests {
         cmp: BinaryOp,
         step_op: BinaryOp,
         ty: TypeId,
-        bytes: u8,
+        width: IntWidth,
         add_assert: bool,
     }
 
@@ -1288,7 +1284,7 @@ mod tests {
             cmp,
             step_op,
             ty,
-            bytes,
+            width,
             add_assert,
         } = spec;
         let mut b = FuncBuilder::new(item(1), sig(vec![ty], ty));
@@ -1300,7 +1296,7 @@ mod tests {
 
         let c_init = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: init, bytes }),
+            OpKind::Const(ConstTree::Scalar { bits: init, width }),
             ty,
             NO_ORIGIN,
         );
@@ -1316,7 +1312,7 @@ mod tests {
         let acc = b.block_param(header, ty, NO_ORIGIN);
         let c_bound = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: bound, bytes }),
+            OpKind::Const(ConstTree::Scalar { bits: bound, width }),
             ty,
             NO_ORIGIN,
         );
@@ -1379,7 +1375,7 @@ mod tests {
         );
         let c_step = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: step, bytes }),
+            OpKind::Const(ConstTree::Scalar { bits: step, width }),
             ty,
             NO_ORIGIN,
         );
@@ -1417,7 +1413,7 @@ mod tests {
             cmp: BinaryOp::Lt,
             step_op: BinaryOp::Add,
             ty: U32,
-            bytes: 4,
+            width: IntWidth::W32,
             add_assert: false,
         };
         let mut func = build_counted_sum_loop(spec());
@@ -1434,11 +1430,9 @@ mod tests {
 
         // Run full Speed pipeline and verify constant folding reduces `acc + 0 + 1 + 2 + 3 + 4 + 5`.
         let mut pipe_func = build_counted_sum_loop(spec());
-        let speed_opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let speed_opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let mut stats = crate::opt::OptStats::default();
         crate::opt::optimize(
             &mut pipe_func,
@@ -1456,11 +1450,9 @@ mod tests {
 
         // Size profile must NOT unroll.
         let mut size_func = build_counted_sum_loop(spec());
-        let size_opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSize),
-            ..Opts::default()
-        };
+        let size_opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSize));
         let mut size_stats = crate::opt::OptStats::default();
         crate::opt::optimize(
             &mut size_func,
@@ -1487,7 +1479,7 @@ mod tests {
             cmp: BinaryOp::Lt,
             step_op: BinaryOp::Add,
             ty: I8,
-            bytes: 1,
+            width: IntWidth::W8,
             add_assert: false,
         });
         assert!(run(&mut signed_fn, &interns.types));
@@ -1504,7 +1496,7 @@ mod tests {
             cmp: BinaryOp::Gt,
             step_op: BinaryOp::Sub,
             ty: U32,
-            bytes: 4,
+            width: IntWidth::W32,
             add_assert: false,
         });
         assert!(run(&mut down_fn, &interns.types));
@@ -1521,7 +1513,7 @@ mod tests {
             cmp: BinaryOp::Le,
             step_op: BinaryOp::Add,
             ty: U32,
-            bytes: 4,
+            width: IntWidth::W32,
             add_assert: false,
         });
         assert!(run(&mut incl_fn, &interns.types));
@@ -1544,7 +1536,10 @@ mod tests {
         let exit = b.block();
         let c0 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -1558,7 +1553,10 @@ mod tests {
         let x = b.block_param(header, U32, NO_ORIGIN);
         let c6 = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 6, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 6,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -1615,7 +1613,10 @@ mod tests {
         let cur = b.op(body, OpKind::Deref(ptr_i), U32, NO_ORIGIN);
         let c2 = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -1662,7 +1663,10 @@ mod tests {
         );
         let c1 = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -1700,7 +1704,7 @@ mod tests {
             cmp: BinaryOp::Lt,
             step_op: BinaryOp::Add,
             ty: U32,
-            bytes: 4,
+            width: IntWidth::W32,
             add_assert: false,
         });
         assert!(
@@ -1716,7 +1720,7 @@ mod tests {
             cmp: BinaryOp::Lt,
             step_op: BinaryOp::Add,
             ty: U32,
-            bytes: 4,
+            width: IntWidth::W32,
             add_assert: true,
         });
         assert!(
@@ -1732,7 +1736,7 @@ mod tests {
             cmp: BinaryOp::Lt,
             step_op: BinaryOp::Add,
             ty: U32,
-            bytes: 4,
+            width: IntWidth::W32,
             add_assert: false,
         });
         assert!(

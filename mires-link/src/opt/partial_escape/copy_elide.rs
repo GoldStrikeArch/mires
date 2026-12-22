@@ -13,7 +13,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::jir::repr::{Carrier, Func, FuncBuilder, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::bitset::BitSet;
+use mires_object::index_vec::IndexVec;
+
+use crate::jir::repr::{
+    Carrier, Func, FuncBuilder, FuncMut, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+};
 use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, TypeId};
 use crate::jir::types::{TypeKind, TypeTable};
 
@@ -28,20 +33,20 @@ use super::{substitute_dense, PeaPresence};
 /// Per-`ValueId` 2-bit memoization table for [`root_has_disjoint_fields`] across `depth in 1..=4`.
 struct DisjointFieldsCache {
     /// For each `ValueId`, bits `2*(depth-1)..2*depth` store `0 = uncached`, `1 = false`, `2 = true`.
-    bits: Vec<u8>,
+    bits: IndexVec<ValueId, u8>,
 }
 
 impl DisjointFieldsCache {
     fn new(n_values: usize) -> Self {
         Self {
-            bits: vec![0u8; n_values],
+            bits: IndexVec::from_elem(0u8, n_values),
         }
     }
 
     fn get(&self, v: ValueId, depth: u8) -> Option<bool> {
         debug_assert!((1..=4).contains(&depth));
         let shift = (depth - 1) * 2;
-        match (self.bits.get(v.0 as usize).copied().unwrap_or(0) >> shift) & 0b11 {
+        match (self.bits.get(v).copied().unwrap_or(0) >> shift) & 0b11 {
             1 => Some(false),
             2 => Some(true),
             _ => None,
@@ -51,7 +56,7 @@ impl DisjointFieldsCache {
     fn insert(&mut self, v: ValueId, depth: u8, result: bool) {
         debug_assert!((1..=4).contains(&depth));
         let shift = (depth - 1) * 2;
-        if let Some(slot) = self.bits.get_mut(v.0 as usize) {
+        if let Some(slot) = self.bits.get_mut(v) {
             *slot = (*slot & !(0b11 << shift)) | ((if result { 2 } else { 1 }) << shift);
         }
     }
@@ -64,18 +69,18 @@ enum DomLoopInfo {
     Acyclic,
     /// General CFG containing at least one retreating edge.
     Cyclic {
-        dom_tin: Vec<u32>,
-        dom_tout: Vec<u32>,
-        dom_depth: Vec<u32>,
+        dom_tin: IndexVec<RBlockId, u32>,
+        dom_tout: IndexVec<RBlockId, u32>,
+        dom_depth: IndexVec<RBlockId, u32>,
         /// True when at least one retreating edge (`rpo[w] <= rpo[u]`) has both endpoints strictly
         /// dominated by this block.
-        has_sub_cycle: Vec<bool>,
+        has_sub_cycle: BitSet<RBlockId>,
         /// True when the CFG contains an irreducible retreating edge (`rpo[w] <= rpo[u]` with `w`
         /// not dominating `u`).
         has_irreducible: bool,
         /// When `!has_irreducible`, maximum `dom_depth[h]` over all natural-loop headers `h` whose
         /// natural loop contains this block (`0` if not in any natural loop).
-        max_loop_header_depth: Vec<u32>,
+        max_loop_header_depth: IndexVec<RBlockId, u32>,
     },
 }
 
@@ -99,52 +104,50 @@ impl DomLoopInfo {
         if n == 0 || cfg.doms.rpo.is_empty() || !cfg_has_retreating_edge(cfg) {
             return Self::Acyclic;
         }
-        let mut dom_tin = vec![0u32; n];
-        let mut dom_tout = vec![0u32; n];
-        let mut dom_depth = vec![0u32; n];
-        let mut has_sub_cycle = vec![false; n];
-        let mut max_loop_header_depth = vec![0u32; n];
+        let mut dom_tin: IndexVec<RBlockId, u32> = IndexVec::from_elem(0u32, n);
+        let mut dom_tout: IndexVec<RBlockId, u32> = IndexVec::from_elem(0u32, n);
+        let mut dom_depth: IndexVec<RBlockId, u32> = IndexVec::from_elem(0u32, n);
+        let mut has_sub_cycle: BitSet<RBlockId> = BitSet::with_capacity(n);
+        let mut max_loop_header_depth: IndexVec<RBlockId, u32> = IndexVec::from_elem(0u32, n);
 
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut children: IndexVec<RBlockId, Vec<RBlockId>> = IndexVec::from_elem(Vec::new(), n);
         for &b in &cfg.doms.rpo {
             if let Some(p) = cfg.doms.idom[b] {
-                children[p.0 as usize].push(b.0 as usize);
+                children[p].push(b);
             }
         }
-        let root = cfg.doms.rpo[0].0 as usize;
-        let mut postorder = Vec::with_capacity(cfg.doms.rpo.len());
+        let root = cfg.doms.rpo[0];
+        let mut postorder: Vec<RBlockId> = Vec::with_capacity(cfg.doms.rpo.len());
         let mut timer = 1u32;
         dom_tin[root] = timer;
         dom_depth[root] = 1;
-        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        let mut stack: Vec<(RBlockId, usize)> = vec![(root, 0)];
         while let Some((u, next_child)) = stack.last_mut() {
-            let u_idx = *u;
-            if *next_child < children[u_idx].len() {
-                let c = children[u_idx][*next_child];
+            let u_bb = *u;
+            if *next_child < children[u_bb].len() {
+                let c = children[u_bb][*next_child];
                 *next_child += 1;
                 timer += 1;
                 dom_tin[c] = timer;
-                dom_depth[c] = dom_depth[u_idx] + 1;
+                dom_depth[c] = dom_depth[u_bb] + 1;
                 stack.push((c, 0));
             } else {
-                dom_tout[u_idx] = timer;
-                postorder.push(u_idx);
+                dom_tout[u_bb] = timer;
+                postorder.push(u_bb);
                 stack.pop();
             }
         }
 
-        let dom_raw = |a: usize, b: usize| -> bool {
+        let dom_raw = |a: RBlockId, b: RBlockId| -> bool {
             dom_tin[a] != 0 && dom_tin[a] <= dom_tin[b] && dom_tout[b] <= dom_tout[a]
         };
 
-        let mut is_header = vec![false; n];
-        let mut any_header = false;
+        let mut is_header: BitSet<RBlockId> = BitSet::with_capacity(n);
         let mut has_irreducible = false;
         for &u in &cfg.doms.rpo {
             let Some(ord_u) = cfg.doms.order[u] else {
                 continue;
             };
-            let ui = u.0 as usize;
             for &w in &cfg.doms.succs[u] {
                 let Some(ord_w) = cfg.doms.order[w] else {
                     continue;
@@ -152,38 +155,36 @@ impl DomLoopInfo {
                 if ord_w > ord_u {
                     continue;
                 }
-                let wi = w.0 as usize;
-                if dom_raw(wi, ui) {
-                    is_header[wi] = true;
-                    any_header = true;
+                if dom_raw(w, u) {
+                    is_header.insert(w);
                     if let Some(p) = cfg.doms.idom[w] {
-                        has_sub_cycle[p.0 as usize] = true;
+                        has_sub_cycle.insert(p);
                     }
                 } else {
                     has_irreducible = true;
                     if let Some(lca) = cfg.dom_lca(u, w) {
                         if lca != u && lca != w {
-                            has_sub_cycle[lca.0 as usize] = true;
+                            has_sub_cycle.insert(lca);
                         } else if let Some(p) = cfg.doms.idom[lca] {
-                            has_sub_cycle[p.0 as usize] = true;
+                            has_sub_cycle.insert(p);
                         }
                     }
                 }
             }
         }
         for &u in &postorder {
-            if has_sub_cycle[u] {
-                if let Some(p) = cfg.doms.idom[RBlockId(u as u32)] {
-                    has_sub_cycle[p.0 as usize] = true;
+            if has_sub_cycle.contains(u) {
+                if let Some(p) = cfg.doms.idom[u] {
+                    has_sub_cycle.insert(p);
                 }
             }
         }
 
-        if !has_irreducible && any_header {
-            let mut headers: Vec<usize> = (0..n).filter(|&b| is_header[b]).collect();
+        if !has_irreducible && !is_header.is_empty() {
+            let mut headers: Vec<RBlockId> = is_header.iter().collect();
             headers.sort_unstable_by(|&a, &b| dom_depth[b].cmp(&dom_depth[a]).then(a.cmp(&b)));
-            let mut uf: Vec<usize> = (0..n).collect();
-            let find = |uf: &mut [usize], mut x: usize| -> usize {
+            let mut uf: IndexVec<RBlockId, RBlockId> = IndexVec::from_fn(n, |b| b);
+            let find = |uf: &mut IndexVec<RBlockId, RBlockId>, mut x: RBlockId| -> RBlockId {
                 let mut root = x;
                 while uf[root] != root {
                     root = uf[root];
@@ -195,10 +196,10 @@ impl DomLoopInfo {
                 }
                 root
             };
-            let mut stamps = vec![0u32; n];
+            let mut stamps: IndexVec<RBlockId, u32> = IndexVec::from_elem(0u32, n);
             let mut epoch = 0u32;
-            let mut work = Vec::new();
-            let mut body_nodes = Vec::new();
+            let mut work: Vec<RBlockId> = Vec::new();
+            let mut body_nodes: Vec<RBlockId> = Vec::new();
             for h in headers {
                 epoch += 1;
                 let dh = dom_depth[h];
@@ -206,10 +207,9 @@ impl DomLoopInfo {
                 work.clear();
                 body_nodes.clear();
                 stamps[h] = epoch;
-                let h_bb = RBlockId(h as u32);
-                for pred in cfg.reachable_preds(h_bb) {
-                    if dom_raw(h, pred.0 as usize) {
-                        let rp = find(&mut uf, pred.0 as usize);
+                for pred in cfg.reachable_preds(h) {
+                    if dom_raw(h, pred) {
+                        let rp = find(&mut uf, pred);
                         if rp != h && stamps[rp] != epoch {
                             stamps[rp] = epoch;
                             work.push(rp);
@@ -219,8 +219,8 @@ impl DomLoopInfo {
                 while let Some(w) = work.pop() {
                     body_nodes.push(w);
                     max_loop_header_depth[w] = max_loop_header_depth[w].max(dh);
-                    for pred in cfg.reachable_preds(RBlockId(w as u32)) {
-                        let rp = find(&mut uf, pred.0 as usize);
+                    for pred in cfg.reachable_preds(w) {
+                        let rp = find(&mut uf, pred);
                         if rp != h && stamps[rp] != epoch {
                             stamps[rp] = epoch;
                             work.push(rp);
@@ -275,25 +275,22 @@ impl DomLoopInfo {
                 has_irreducible,
                 max_loop_header_depth,
             } => {
-                let ri = root_bb.0 as usize;
-                let ci = consume_bb.0 as usize;
-                if ri >= dom_tin.len()
-                    || ci >= dom_tin.len()
-                    || dom_tin[ri] == 0
-                    || dom_tin[ri] > dom_tin[ci]
-                    || dom_tout[ci] > dom_tout[ri]
-                {
+                let (Some(&r_tin), Some(&c_tin)) = (dom_tin.get(root_bb), dom_tin.get(consume_bb))
+                else {
+                    return false;
+                };
+                if r_tin == 0 || r_tin > c_tin || dom_tout[consume_bb] > dom_tout[root_bb] {
                     return false;
                 }
                 // Any cycle containing `consume_bb` that avoids its dominator `root_bb` must stay
                 // strictly inside `root_bb`'s dominance subtree and therefore use a retreating edge
                 // inside it.
-                if !has_sub_cycle[ri] {
+                if !has_sub_cycle.contains(root_bb) {
                     return true;
                 }
                 // In a reducible CFG, any cycle inside `root_bb`'s strict dominance subtree lies
                 // inside some natural loop whose header has `dom_depth > dom_depth[root_bb]`.
-                !*has_irreducible && max_loop_header_depth[ci] <= dom_depth[ri]
+                !*has_irreducible && max_loop_header_depth[consume_bb] <= dom_depth[root_bb]
             }
         }
     }
@@ -303,8 +300,8 @@ impl DomLoopInfo {
 /// `func`.
 pub(super) struct CopyElideCache {
     du: Option<DefUse>,
-    sites: Option<Vec<Vec<UseLoc>>>,
-    fresh: Option<Vec<bool>>,
+    sites: Option<IndexVec<ValueId, Vec<UseLoc>>>,
+    fresh: Option<IndexVec<ValueId, bool>>,
     disjoint: Option<DisjointFieldsCache>,
     /// Derived solely from immutable `cfg`; persists across `invalidate()`.
     dom_loop: Option<DomLoopInfo>,
@@ -318,7 +315,7 @@ pub(super) struct CopyElideOutcome {
     pub(super) skipped_scalarizable: bool,
 }
 
-type IncomingEdges<'f> = [Vec<(RBlockId, &'f [ValueId])>];
+type IncomingEdges<'f> = IndexVec<RBlockId, Vec<(RBlockId, &'f [ValueId])>>;
 
 impl CopyElideCache {
     pub(super) fn new() -> Self {
@@ -342,13 +339,16 @@ impl CopyElideCache {
         self.du.get_or_insert_with(|| DefUse::of(func))
     }
 
-    fn sites(&mut self, func: &Func) -> &[Vec<UseLoc>] {
-        self.sites.get_or_insert_with(|| build_use_sites(func))
+    fn sites(&mut self, func: &Func) -> &IndexVec<ValueId, Vec<UseLoc>> {
+        self.sites
+            .get_or_insert_with(|| build_use_sites(func).into())
     }
 
-    fn du_and_sites(&mut self, func: &Func) -> (&DefUse, &[Vec<UseLoc>]) {
+    fn du_and_sites(&mut self, func: &Func) -> (&DefUse, &IndexVec<ValueId, Vec<UseLoc>>) {
         let du = self.du.get_or_insert_with(|| DefUse::of(func));
-        let sites = self.sites.get_or_insert_with(|| build_use_sites(func));
+        let sites = self
+            .sites
+            .get_or_insert_with(|| build_use_sites(func).into());
         (du, sites)
     }
 
@@ -362,34 +362,39 @@ impl CopyElideCache {
         prebuilt_incoming: Option<&IncomingEdges<'_>>,
     ) -> FreshView<'_> {
         let du = self.du.get_or_insert_with(|| DefUse::of(func));
-        let sites = self.sites.get_or_insert_with(|| build_use_sites(func));
+        let sites = self
+            .sites
+            .get_or_insert_with(|| build_use_sites(func).into());
         if self.fresh.is_none() {
             let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
-            let owned_incoming;
+            let owned_incoming: IncomingEdges<'_>;
             let incoming = match prebuilt_incoming {
                 Some(inc) => inc,
                 None => {
-                    owned_incoming = Cfg::incoming_edges(func);
+                    owned_incoming = Cfg::incoming_edges(func).into();
                     &owned_incoming
                 }
             };
-            self.fresh = Some(compute_fresh_owned(
+            let scan_ctx = FreshScanCtx {
                 func,
                 table,
                 cfg,
-                reach,
-                ref_cache,
                 du,
                 incoming,
                 sites,
-                &mut self.disjoint,
-                &mut self.dom_loop,
-            ));
+            };
+            let mut caches = OwnershipCaches {
+                reach,
+                ref_cache,
+                disjoint: &mut self.disjoint,
+                dom_loop: &mut self.dom_loop,
+            };
+            self.fresh = Some(compute_fresh_owned(&scan_ctx, &mut caches));
         }
         FreshView {
             du,
             sites,
-            fresh: self.fresh.as_deref().expect("fresh computed"),
+            fresh: self.fresh.as_ref().expect("fresh computed"),
             disjoint: &mut self.disjoint,
             dom_loop: &mut self.dom_loop,
         }
@@ -398,15 +403,15 @@ impl CopyElideCache {
 
 struct FreshView<'a> {
     du: &'a DefUse,
-    sites: &'a [Vec<UseLoc>],
-    fresh: &'a [bool],
+    sites: &'a IndexVec<ValueId, Vec<UseLoc>>,
+    fresh: &'a IndexVec<ValueId, bool>,
     disjoint: &'a mut Option<DisjointFieldsCache>,
     dom_loop: &'a mut Option<DomLoopInfo>,
 }
 
 /// Deduplicates non-mutated block parameters that receive identical incoming arguments on every
 /// edge targeting the block.
-fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) -> bool {
+fn dedup_block_params(func: &mut FuncMut<'_>, cfg: &Cfg, cache: &mut CopyElideCache) -> bool {
     if func.blocks.len() <= 1
         || !func
             .blocks
@@ -417,12 +422,12 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
     }
 
     let replace_val: Vec<(ValueId, ValueId)> = {
-        let incoming = Cfg::incoming_edges(func);
+        let incoming: IncomingEdges<'_> = Cfg::incoming_edges(func).into();
         let has_candidate = func.blocks.iter_enumerated().skip(1).any(|(bb, block)| {
             if block.params.is_empty() {
                 return false;
             }
-            let edges = &incoming[bb.0 as usize];
+            let edges = &incoming[bb];
             if edges.is_empty() {
                 return false;
             }
@@ -478,22 +483,23 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
             return false;
         }
 
-        let mut mutated = vec![false; func.values.len()];
-        let mut used_fallback: Vec<bool> = Vec::new();
+        let mut mutated: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
         let use_cached_sites = cache.sites.is_some();
-        if !use_cached_sites {
-            used_fallback.resize(func.values.len(), false);
-        }
+        let mut used_fallback: BitSet<ValueId> = if use_cached_sites {
+            BitSet::new()
+        } else {
+            BitSet::with_capacity(func.values.len())
+        };
         for block in &func.blocks {
             for op in block.all_ops() {
                 if !use_cached_sites {
                     op.kind.for_each_use(|v| {
-                        used_fallback[v.0 as usize] = true;
+                        used_fallback.insert(v);
                     });
                 }
                 match &op.kind {
                     OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                        mutated[base.0 as usize] = true;
+                        mutated.insert(*base);
                     }
                     OpKind::BorrowView {
                         root: Root::Value(v),
@@ -505,35 +511,35 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
                         mutable: true,
                         ..
                     } => {
-                        mutated[v.0 as usize] = true;
+                        mutated.insert(*v);
                     }
                     OpKind::Drop {
                         root: Root::Value(v),
                         glue,
                         ..
                     } if !matches!(glue, DropGlue::None) => {
-                        mutated[v.0 as usize] = true;
+                        mutated.insert(*v);
                     }
                     OpKind::Move(v) => {
                         // Never forward into or out of a moved value: doing so could introduce a
                         // `UseAfterMove` on another path or turn `Move(param)` into `Move(arg)`.
-                        mutated[v.0 as usize] = true;
+                        mutated.insert(*v);
                     }
                     _ => {}
                 }
             }
             if !use_cached_sites {
                 block.term.for_each_use(|v| {
-                    used_fallback[v.0 as usize] = true;
+                    used_fallback.insert(v);
                 });
             }
         }
 
         let is_used = |v: ValueId| -> bool {
             if let Some(ref sites) = cache.sites {
-                !sites[v.0 as usize].is_empty()
+                !sites[v].is_empty()
             } else {
-                used_fallback[v.0 as usize]
+                used_fallback.contains(v)
             }
         };
         let mut replace_val: Vec<(ValueId, ValueId)> = Vec::new();
@@ -542,7 +548,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
             if bb == FuncBuilder::ENTRY || block.params.is_empty() {
                 continue;
             }
-            let edges = &incoming[bb.0 as usize];
+            let edges = &incoming[bb];
             if edges.is_empty() {
                 continue;
             }
@@ -554,13 +560,13 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
             if let &[(pred, args)] = edges.as_slice() {
                 if pred != bb && cfg.doms.is_reachable(pred) && cfg.doms.dominates(pred, bb) {
                     for (pos, &param) in block.params.iter().enumerate() {
-                        if !is_used(param) || mutated[param.0 as usize] {
+                        if !is_used(param) || mutated.contains(param) {
                             continue;
                         }
                         let Some(&arg) = args.get(pos) else {
                             continue;
                         };
-                        if arg == param || mutated[arg.0 as usize] {
+                        if arg == param || mutated.contains(arg) {
                             continue;
                         }
                         let dp = func.values[param];
@@ -578,7 +584,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
             let mut keep_for_pos: Vec<Option<usize>> = vec![None; block.params.len()];
             for j in 1..block.params.len() {
                 let pj = block.params[j];
-                if !is_used(pj) || mutated[pj.0 as usize] {
+                if !is_used(pj) || mutated.contains(pj) {
                     continue;
                 }
                 let dj = func.values[pj];
@@ -587,7 +593,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
                         continue;
                     }
                     let pi = block.params[i];
-                    if mutated[pi.0 as usize] {
+                    if mutated.contains(pi) {
                         continue;
                     }
                     let di = func.values[pi];
@@ -617,27 +623,43 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
 
     // Rewrite every operand use of merged params across the function, leaving the now-unused
     // duplicate parameter definitions in place so `Func::verify` stays valid until `dce` compacts.
-    substitute_dense(func, &replace_val);
+    substitute_dense(func.raw_mut(), &replace_val);
     cache.invalidate();
     true
 }
 
+struct FreshScanCtx<'a, 'f> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    cfg: &'a Cfg,
+    du: &'a DefUse,
+    incoming: &'a IncomingEdges<'f>,
+    sites: &'a IndexVec<ValueId, Vec<UseLoc>>,
+}
+
+struct OwnershipCaches<'a, 'cfg> {
+    reach: &'a mut CfgReach<'cfg>,
+    ref_cache: &'a mut RefTypeCache,
+    disjoint: &'a mut Option<DisjointFieldsCache>,
+    dom_loop: &'a mut Option<DomLoopInfo>,
+}
+
 /// Whether `root`'s distinct fields are guaranteed disjoint (no shared mutable JS object across
 /// two different field indices), memoized per `(ValueId, depth)` in `cache`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "memoized disjoint-field check takes IR, type table, CFG, def-use, incoming edges, cache, root, and depth"
-)]
 fn root_has_disjoint_fields(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
-    du: &DefUse,
-    incoming: &[Vec<(RBlockId, &[ValueId])>],
+    ctx: &FreshScanCtx<'_, '_>,
     cache: &mut DisjointFieldsCache,
     root: ValueId,
     depth: u8,
 ) -> bool {
+    let FreshScanCtx {
+        func,
+        table,
+        cfg,
+        du,
+        incoming,
+        ..
+    } = *ctx;
     if depth == 0 {
         return false;
     }
@@ -652,7 +674,7 @@ fn root_has_disjoint_fields(
         } else if is_ptr_or_ref(table, func.values[root].ty) {
             false
         } else {
-            let edges = &incoming[bb.0 as usize];
+            let edges = &incoming[bb];
             let mut saw_other = false;
             let all_ok = edges
                 .iter()
@@ -665,7 +687,7 @@ fn root_has_disjoint_fields(
                         return true;
                     }
                     saw_other = true;
-                    root_has_disjoint_fields(func, table, cfg, du, incoming, cache, arg, depth - 1)
+                    root_has_disjoint_fields(ctx, cache, arg, depth - 1)
                 });
             saw_other && all_ok
         }
@@ -677,11 +699,9 @@ fn root_has_disjoint_fields(
     } else {
         match du.def_kind(func, root) {
             Some(OpKind::Copy(_)) => true,
-            Some(OpKind::Move(src)) => {
-                root_has_disjoint_fields(func, table, cfg, du, incoming, cache, *src, depth - 1)
-            }
+            Some(OpKind::Move(src)) => root_has_disjoint_fields(ctx, cache, *src, depth - 1),
             Some(OpKind::Field { base, .. }) => {
-                root_has_disjoint_fields(func, table, cfg, du, incoming, cache, *base, depth - 1)
+                root_has_disjoint_fields(ctx, cache, *base, depth - 1)
             }
             Some(OpKind::Call {
                 semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
@@ -752,33 +772,41 @@ fn loc_strictly_before_consume(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConsumeTarget {
+    consume_loc: UseLoc,
+    extra_after_bb: Option<RBlockId>,
+    root_bb: RBlockId,
+}
+
 /// True when `borrow_res` (an immutable `BorrowView { root: Root::Value(_), mutable: false }`)
 /// only feeds short-lived read-only uses (scalar `Deref`, `Drop(None)`, local closure `Aggregate`
 /// / `BorrowView` / `Unsize` envelopes, or direct Rust calls whose other `&mut` pointees cannot
 /// receive references and whose pointer-carrying results are dead on every path from
 /// `consume_loc`) that all execute strictly before `consume_loc`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CFG/def-use borrow-liveness check needs function, type table, reachability, ref cache, sites, and target"
-)]
 fn is_dead_readonly_borrow_before(
-    func: &Func,
-    table: &TypeTable,
-    reach: &mut CfgReach<'_>,
-    ref_cache: &mut RefTypeCache,
-    sites: &[Vec<UseLoc>],
+    ctx: &FreshScanCtx<'_, '_>,
+    caches: &mut OwnershipCaches<'_, '_>,
     borrow_res: ValueId,
-    consume_loc: UseLoc,
-    extra_after_bb: Option<RBlockId>,
-    root_bb: RBlockId,
+    target: ConsumeTarget,
 ) -> bool {
+    let func = ctx.func;
+    let table = ctx.table;
+    let sites = ctx.sites;
+    let reach = &mut *caches.reach;
+    let ref_cache = &mut *caches.ref_cache;
+    let ConsumeTarget {
+        consume_loc,
+        extra_after_bb,
+        root_bb,
+    } = target;
     let consume_bb = consume_loc.block();
     let mut visited: BTreeSet<ValueId> = BTreeSet::new();
     let mut stack: Vec<ValueId> = vec![borrow_res];
     visited.insert(borrow_res);
 
     while let Some(v) = stack.pop() {
-        for &loc in &sites[v.0 as usize] {
+        for &loc in &sites[v] {
             if !loc_strictly_before_consume(reach, loc, consume_loc, extra_after_bb, root_bb) {
                 return false;
             }
@@ -872,69 +900,63 @@ fn is_dead_readonly_borrow_before(
                         if ref_cache.contains_reference(table, func.values[res].ty) {
                             // A call returning a reference is still safe if `res` is never
                             // observed on any path reaching `consume_loc`.
-                            let res_dead_at_consume =
-                                sites[res.0 as usize].iter().all(|&rloc| match rloc {
-                                    UseLoc::Op(r_bb, r_oi) => {
-                                        let r_op = func.blocks[r_bb].op(r_oi);
-                                        let is_tag_or_nop = r_op.is_some_and(|o| {
-                                            matches!(
-                                                o.kind,
-                                                OpKind::Discriminant(_)
-                                                    | OpKind::Drop {
-                                                        glue: DropGlue::None,
-                                                        ..
-                                                    }
-                                            )
-                                        });
-                                        if is_tag_or_nop {
-                                            loc_strictly_before_consume(
-                                                reach,
-                                                rloc,
-                                                consume_loc,
-                                                extra_after_bb,
-                                                root_bb,
-                                            )
-                                        } else {
-                                            r_bb != consume_bb
-                                                && !reach
-                                                    .can_reach_without(consume_bb, r_bb, root_bb)
-                                                && !reach
-                                                    .can_reach_without(r_bb, consume_bb, root_bb)
-                                                && extra_after_bb.is_none_or(|after_bb| {
-                                                    after_bb == root_bb
-                                                        || (after_bb != r_bb
-                                                            && !reach.can_reach_without(
-                                                                after_bb, r_bb, root_bb,
-                                                            ))
-                                                })
-                                        }
+                            let res_dead_at_consume = sites[res].iter().all(|&rloc| match rloc {
+                                UseLoc::Op(r_bb, r_oi) => {
+                                    let r_op = func.blocks[r_bb].op(r_oi);
+                                    let is_tag_or_nop = r_op.is_some_and(|o| {
+                                        matches!(
+                                            o.kind,
+                                            OpKind::Discriminant(_)
+                                                | OpKind::Drop {
+                                                    glue: DropGlue::None,
+                                                    ..
+                                                }
+                                        )
+                                    });
+                                    if is_tag_or_nop {
+                                        loc_strictly_before_consume(
+                                            reach,
+                                            rloc,
+                                            consume_loc,
+                                            extra_after_bb,
+                                            root_bb,
+                                        )
+                                    } else {
+                                        r_bb != consume_bb
+                                            && !reach.can_reach_without(consume_bb, r_bb, root_bb)
+                                            && !reach.can_reach_without(r_bb, consume_bb, root_bb)
+                                            && extra_after_bb.is_none_or(|after_bb| {
+                                                after_bb == root_bb
+                                                    || (after_bb != r_bb
+                                                        && !reach.can_reach_without(
+                                                            after_bb, r_bb, root_bb,
+                                                        ))
+                                            })
                                     }
-                                    UseLoc::Term(r_bb) => {
-                                        let is_switch_only = matches!(
-                                            &func.blocks[r_bb].term,
-                                            crate::jir::repr::RTerm::Switch { scrut, .. }
-                                                if *scrut == res
-                                        );
-                                        if is_switch_only {
-                                            r_bb != consume_bb
-                                                && !reach
-                                                    .can_reach_without(consume_bb, r_bb, root_bb)
-                                        } else {
-                                            r_bb != consume_bb
-                                                && !reach
-                                                    .can_reach_without(consume_bb, r_bb, root_bb)
-                                                && !reach
-                                                    .can_reach_without(r_bb, consume_bb, root_bb)
-                                                && extra_after_bb.is_none_or(|after_bb| {
-                                                    after_bb == root_bb
-                                                        || (after_bb != r_bb
-                                                            && !reach.can_reach_without(
-                                                                after_bb, r_bb, root_bb,
-                                                            ))
-                                                })
-                                        }
+                                }
+                                UseLoc::Term(r_bb) => {
+                                    let is_switch_only = matches!(
+                                        &func.blocks[r_bb].term,
+                                        crate::jir::repr::RTerm::Switch { scrut, .. }
+                                            if *scrut == res
+                                    );
+                                    if is_switch_only {
+                                        r_bb != consume_bb
+                                            && !reach.can_reach_without(consume_bb, r_bb, root_bb)
+                                    } else {
+                                        r_bb != consume_bb
+                                            && !reach.can_reach_without(consume_bb, r_bb, root_bb)
+                                            && !reach.can_reach_without(r_bb, consume_bb, root_bb)
+                                            && extra_after_bb.is_none_or(|after_bb| {
+                                                after_bb == root_bb
+                                                    || (after_bb != r_bb
+                                                        && !reach.can_reach_without(
+                                                            after_bb, r_bb, root_bb,
+                                                        ))
+                                            })
                                     }
-                                });
+                                }
+                            });
                             if !res_dead_at_consume {
                                 return false;
                             }
@@ -960,44 +982,48 @@ fn is_dead_readonly_borrow_before(
 /// (with optional `extra_after_bb` that receives the transferred value, such as a target block
 /// for an edge transfer) has ZERO overlapping live uses of `src`'s ownership root `root` that can
 /// execute concurrently with or after `consume_loc` on the same dynamic definition of `root`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "ownership-transfer predicate needs function, type table, CFG, reachability, ref cache, def-use, incoming edges, sites, freshness, and target"
-)]
 fn is_exclusively_consumed_at(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
-    reach: &mut CfgReach<'_>,
-    ref_cache: &mut RefTypeCache,
-    du: &DefUse,
-    incoming: &[Vec<(RBlockId, &[ValueId])>],
-    sites: &[Vec<UseLoc>],
-    fresh: &[bool],
-    disjoint_cache: &mut Option<DisjointFieldsCache>,
-    dom_loop: &mut Option<DomLoopInfo>,
+    ctx: &FreshScanCtx<'_, '_>,
+    caches: &mut OwnershipCaches<'_, '_>,
+    fresh: &IndexVec<ValueId, bool>,
     src: ValueId,
     consume_loc: UseLoc,
     extra_after_bb: Option<RBlockId>,
 ) -> Option<ValueId> {
-    if !fresh[src.0 as usize] {
+    let FreshScanCtx {
+        func,
+        table,
+        cfg,
+        du,
+        sites,
+        ..
+    } = *ctx;
+    if !fresh[src] {
         return None;
     }
-    let (root, consume_tag) = trace_ownership_root(func, du, fresh, src);
+    let (root, consume_tag) = trace_ownership_root(func, du, fresh.as_slice(), src);
     let root_bb = du.def_block(root)?;
     let consume_bb = consume_loc.block();
 
     // At most one execution of `consume_bb` per dynamic definition of `root`.
     if consume_bb != root_bb {
-        let dom_loop_ref = dom_loop.get_or_insert_with(|| DomLoopInfo::build(cfg));
+        let dom_loop_ref = caches
+            .dom_loop
+            .get_or_insert_with(|| DomLoopInfo::build(cfg));
         if !dom_loop_ref.cannot_self_reach_without(cfg, consume_bb, root_bb)
-            && reach.can_reach_without(consume_bb, consume_bb, root_bb)
+            && caches
+                .reach
+                .can_reach_without(consume_bb, consume_bb, root_bb)
         {
             return None;
         }
     }
     if let Some(after_bb) = extra_after_bb {
-        if after_bb != root_bb && reach.can_reach_without(after_bb, consume_bb, root_bb) {
+        if after_bb != root_bb
+            && caches
+                .reach
+                .can_reach_without(after_bb, consume_bb, root_bb)
+        {
             return None;
         }
     }
@@ -1042,7 +1068,7 @@ fn is_exclusively_consumed_at(
                     if arg == src
                         && target_params
                             .get(pos)
-                            .is_some_and(|p| !sites[p.0 as usize].is_empty())
+                            .is_some_and(|&p| !sites[p].is_empty())
                     {
                         self_count += 1;
                     }
@@ -1055,11 +1081,17 @@ fn is_exclusively_consumed_at(
     }
 
     let disjoint_ok = consume_tag.is_some() && {
-        let cache =
-            disjoint_cache.get_or_insert_with(|| DisjointFieldsCache::new(func.values.len()));
-        root_has_disjoint_fields(func, table, cfg, du, incoming, cache, root, 4)
+        let cache = caches
+            .disjoint
+            .get_or_insert_with(|| DisjointFieldsCache::new(func.values.len()));
+        root_has_disjoint_fields(ctx, cache, root, 4)
     };
-    let family = collect_family(func, sites, root);
+    let family = collect_family(func, sites.as_slice(), root);
+    let target = ConsumeTarget {
+        consume_loc,
+        extra_after_bb,
+        root_bb,
+    };
 
     for (&member, &m_tag) in &family {
         let overlaps = if disjoint_ok {
@@ -1070,7 +1102,7 @@ fn is_exclusively_consumed_at(
         if !overlaps {
             continue;
         }
-        for &loc in &sites[member.0 as usize] {
+        for &loc in &sites[member] {
             if loc == consume_loc {
                 // Verify no *other* overlapping family member is also consumed in `consume_loc`.
                 if member != src {
@@ -1089,12 +1121,12 @@ fn is_exclusively_consumed_at(
                         let reachable_after = match consume_loc {
                             UseLoc::Op(_, c_oi) if u_bb == consume_bb => u_oi >= c_oi,
                             UseLoc::Term(_) if u_bb == consume_bb => false,
-                            _ => reach.can_reach_without(consume_bb, u_bb, root_bb),
+                            _ => caches.reach.can_reach_without(consume_bb, u_bb, root_bb),
                         };
                         let after_edge_reaches = extra_after_bb.is_some_and(|after_bb| {
                             after_bb != root_bb
                                 && (after_bb == u_bb
-                                    || reach.can_reach_without(after_bb, u_bb, root_bb))
+                                    || caches.reach.can_reach_without(after_bb, u_bb, root_bb))
                         });
                         if reachable_after || after_edge_reaches {
                             return None;
@@ -1105,7 +1137,7 @@ fn is_exclusively_consumed_at(
                             let moves_before = match consume_loc {
                                 UseLoc::Op(_, c_oi) if u_bb == consume_bb => u_oi < c_oi,
                                 UseLoc::Term(_) if u_bb == consume_bb => true,
-                                _ => reach.can_reach_without(u_bb, consume_bb, root_bb),
+                                _ => caches.reach.can_reach_without(u_bb, consume_bb, root_bb),
                             };
                             if moves_before {
                                 return None;
@@ -1138,23 +1170,13 @@ fn is_exclusively_consumed_at(
                             mutable: false,
                             ..
                         } if *r == member => u_op.result.is_some_and(|bres| {
-                            is_dead_readonly_borrow_before(
-                                func,
-                                table,
-                                reach,
-                                ref_cache,
-                                sites,
-                                bres,
-                                consume_loc,
-                                extra_after_bb,
-                                root_bb,
-                            )
+                            is_dead_readonly_borrow_before(ctx, caches, bres, target)
                         }),
                         _ => false,
                     };
                     if is_readonly {
                         if !loc_strictly_before_consume(
-                            reach,
+                            caches.reach,
                             loc,
                             consume_loc,
                             extra_after_bb,
@@ -1164,12 +1186,12 @@ fn is_exclusively_consumed_at(
                         }
                     } else {
                         let ok_excl = u_bb != consume_bb
-                            && !reach.can_reach_without(consume_bb, u_bb, root_bb)
-                            && !reach.can_reach_without(u_bb, consume_bb, root_bb);
+                            && !caches.reach.can_reach_without(consume_bb, u_bb, root_bb)
+                            && !caches.reach.can_reach_without(u_bb, consume_bb, root_bb);
                         let ok_after = extra_after_bb.is_none_or(|after_bb| {
                             after_bb == root_bb
                                 || (after_bb != u_bb
-                                    && !reach.can_reach_without(after_bb, u_bb, root_bb))
+                                    && !caches.reach.can_reach_without(after_bb, u_bb, root_bb))
                         });
                         if !ok_excl || !ok_after {
                             return None;
@@ -1178,12 +1200,12 @@ fn is_exclusively_consumed_at(
                 }
                 UseLoc::Term(u_bb) => {
                     let ok_excl = u_bb != consume_bb
-                        && !reach.can_reach_without(consume_bb, u_bb, root_bb)
-                        && !reach.can_reach_without(u_bb, consume_bb, root_bb);
+                        && !caches.reach.can_reach_without(consume_bb, u_bb, root_bb)
+                        && !caches.reach.can_reach_without(u_bb, consume_bb, root_bb);
                     let ok_after = extra_after_bb.is_none_or(|after_bb| {
                         after_bb == root_bb
                             || (after_bb != u_bb
-                                && !reach.can_reach_without(after_bb, u_bb, root_bb))
+                                && !caches.reach.can_reach_without(after_bb, u_bb, root_bb))
                     });
                     if !ok_excl || !ok_after {
                         return None;
@@ -1199,24 +1221,20 @@ fn is_exclusively_consumed_at(
 /// Computes the set of freshly-owned values (guaranteed unaliased with parameters/globals/cells/
 /// dereferenced heap pointers, and transferred with exclusive ownership across `Aggregate` and
 /// block-parameter boundaries).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fresh-owned fixpoint takes function, type table, CFG, reachability, ref cache, def-use, incoming edges, and use sites"
-)]
 fn compute_fresh_owned(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
-    reach: &mut CfgReach<'_>,
-    ref_cache: &mut RefTypeCache,
-    du: &DefUse,
-    incoming: &[Vec<(RBlockId, &[ValueId])>],
-    sites: &[Vec<UseLoc>],
-    disjoint_cache: &mut Option<DisjointFieldsCache>,
-    dom_loop: &mut Option<DomLoopInfo>,
-) -> Vec<bool> {
+    ctx: &FreshScanCtx<'_, '_>,
+    caches: &mut OwnershipCaches<'_, '_>,
+) -> IndexVec<ValueId, bool> {
+    let FreshScanCtx {
+        func,
+        table,
+        cfg,
+        du,
+        incoming,
+        ..
+    } = *ctx;
     let n = func.values.len();
-    let mut fresh = vec![false; n];
+    let mut fresh: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
     if !has_any_clone_copy(func, table) {
         return fresh;
     }
@@ -1228,17 +1246,17 @@ fn compute_fresh_owned(
             for &param in &entry_block.params {
                 let def = func.values[param];
                 if def.carrier == Carrier::Baseline && !is_ptr_or_ref(table, def.ty) {
-                    fresh[param.0 as usize] = true;
+                    fresh[param] = true;
                 }
             }
         }
     }
 
-    let mut reachable_incoming: Vec<Vec<(RBlockId, &[ValueId])>> =
-        vec![Vec::new(); func.blocks.len()];
+    let mut reachable_incoming: IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
     for &bb in &cfg.doms.rpo {
         if bb != FuncBuilder::ENTRY && !func.blocks[bb].params.is_empty() {
-            reachable_incoming[bb.0 as usize] = incoming[bb.0 as usize]
+            reachable_incoming[bb] = incoming[bb]
                 .iter()
                 .copied()
                 .filter(|(pred, _)| cfg.doms.is_reachable(*pred))
@@ -1251,12 +1269,10 @@ fn compute_fresh_owned(
         let mut changed = false;
         for &bb in &cfg.doms.rpo {
             if bb != FuncBuilder::ENTRY {
-                let edges = &reachable_incoming[bb.0 as usize];
+                let edges = &reachable_incoming[bb];
                 if !edges.is_empty() {
                     for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
-                        if fresh[param.0 as usize]
-                            || func.values[param].carrier != Carrier::Baseline
-                        {
+                        if fresh[param] || func.values[param].carrier != Carrier::Baseline {
                             continue;
                         }
                         let mut has_non_self = false;
@@ -1269,17 +1285,9 @@ fn compute_fresh_owned(
                             }
                             has_non_self = true;
                             is_exclusively_consumed_at(
-                                func,
-                                table,
-                                cfg,
-                                reach,
-                                ref_cache,
-                                du,
-                                incoming,
-                                sites,
+                                ctx,
+                                caches,
                                 &fresh,
-                                disjoint_cache,
-                                dom_loop,
                                 arg,
                                 UseLoc::Term(pred),
                                 Some(bb),
@@ -1287,7 +1295,7 @@ fn compute_fresh_owned(
                             .is_some()
                         });
                         if has_non_self && all_exclusive {
-                            fresh[param.0 as usize] = true;
+                            fresh[param] = true;
                             changed = true;
                         }
                     }
@@ -1297,8 +1305,7 @@ fn compute_fresh_owned(
                 let Some(res) = op.result else {
                     continue;
                 };
-                let ri = res.0 as usize;
-                if fresh[ri] {
+                if fresh[res] {
                     continue;
                 }
                 let def = func.values[res];
@@ -1315,9 +1322,9 @@ fn compute_fresh_owned(
                         ..
                     } => !is_ptr_or_ref(table, def.ty),
                     OpKind::Move(src) => {
-                        fresh[src.0 as usize] || is_taken_niche_move(func, table, du, bb, oi)
+                        fresh[*src] || is_taken_niche_move(func, table, du, bb, oi)
                     }
-                    OpKind::Field { base, .. } => fresh[base.0 as usize],
+                    OpKind::Field { base, .. } => fresh[*base],
                     OpKind::Aggregate { fields, .. } => {
                         !is_ptr_or_ref(table, def.ty)
                             && fields.iter().all(|&f| {
@@ -1325,17 +1332,9 @@ fn compute_fresh_owned(
                                 !table.needs_clone(f_ty)
                                     || is_ptr_or_ref(table, f_ty)
                                     || is_exclusively_consumed_at(
-                                        func,
-                                        table,
-                                        cfg,
-                                        reach,
-                                        ref_cache,
-                                        du,
-                                        incoming,
-                                        sites,
+                                        ctx,
+                                        caches,
                                         &fresh,
-                                        disjoint_cache,
-                                        dom_loop,
                                         f,
                                         UseLoc::Op(bb, oi),
                                         None,
@@ -1346,7 +1345,7 @@ fn compute_fresh_owned(
                     _ => false,
                 };
                 if is_fresh {
-                    fresh[ri] = true;
+                    fresh[res] = true;
                     changed = true;
                 }
             }
@@ -1414,7 +1413,7 @@ fn could_ever_be_fresh_src(func: &Func, table: &TypeTable, du: &DefUse, mut v: V
 /// Forwards read-only `Field`/`Discriminant` chains through `OpKind::Copy(src)` when `src`
 /// cannot be mutated before those reads.
 fn elide_readonly_copies<'cfg>(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
@@ -1436,7 +1435,7 @@ fn elide_readonly_copies<'cfg>(
         let sites = cache.sites(func);
         let mut rewrites: Vec<(ValueId, ValueId)> = Vec::new();
         let mut pending_fresh: Vec<PendingFreshCopy> = Vec::new();
-        let mut visited_stamp: Vec<u32> = Vec::new();
+        let mut visited_stamp: IndexVec<ValueId, u32> = IndexVec::new();
         let mut stamp = 0u32;
         let mut queue: VecDeque<ValueId> = VecDeque::new();
         let mut leaf_locs: Vec<UseLoc> = Vec::new();
@@ -1452,7 +1451,7 @@ fn elide_readonly_copies<'cfg>(
                 if func.values[copy_res].carrier != Carrier::Baseline
                     || func.values[*src].carrier != Carrier::Baseline
                     || func.values[copy_res].ty != func.values[*src].ty
-                    || sites[copy_res.0 as usize].is_empty()
+                    || sites[copy_res].is_empty()
                     || !table.needs_clone(func.values[copy_res].ty)
                 {
                     continue;
@@ -1463,18 +1462,18 @@ fn elide_readonly_copies<'cfg>(
                 }
                 stamp = stamp.wrapping_add(1);
                 if stamp == 0 {
-                    visited_stamp.fill(0);
+                    visited_stamp.as_mut_slice().fill(0);
                     stamp = 1;
                 }
                 queue.clear();
                 leaf_locs.clear();
                 all_op_locs.clear();
-                visited_stamp[copy_res.0 as usize] = stamp;
+                visited_stamp[copy_res] = stamp;
                 queue.push_back(copy_res);
                 let mut all_readonly = true;
 
                 while let Some(cur) = queue.pop_front() {
-                    for &loc in &sites[cur.0 as usize] {
+                    for &loc in &sites[cur] {
                         let UseLoc::Op(u_bb, u_oi) = loc else {
                             all_readonly = false;
                             break;
@@ -1495,8 +1494,8 @@ fn elide_readonly_copies<'cfg>(
                                 };
                                 if !table.needs_clone(func.values[f_res].ty) {
                                     leaf_locs.push(loc);
-                                } else if visited_stamp[f_res.0 as usize] != stamp {
-                                    visited_stamp[f_res.0 as usize] = stamp;
+                                } else if visited_stamp[f_res] != stamp {
+                                    visited_stamp[f_res] = stamp;
                                     queue.push_back(f_res);
                                 }
                             }
@@ -1508,8 +1507,8 @@ fn elide_readonly_copies<'cfg>(
                                     break;
                                 }
                                 if let Some(m_res) = u_op.result {
-                                    if visited_stamp[m_res.0 as usize] != stamp {
-                                        visited_stamp[m_res.0 as usize] = stamp;
+                                    if visited_stamp[m_res] != stamp {
+                                        visited_stamp[m_res] = stamp;
                                         queue.push_back(m_res);
                                     }
                                 } else {
@@ -1566,17 +1565,17 @@ fn elide_readonly_copies<'cfg>(
             leaf_locs,
         } in pending_fresh
         {
-            if !fresh[src.0 as usize] {
+            if !fresh[src] {
                 continue;
             }
-            let (root, _) = trace_ownership_root(func, du, fresh, src);
+            let (root, _) = trace_ownership_root(func, du, fresh.as_slice(), src);
             let Some(root_bb) = du.def_block(root) else {
                 continue;
             };
-            let family = collect_family(func, sites, root);
+            let family = collect_family(func, sites.as_slice(), root);
             let mut safe = true;
             for &member in family.keys() {
-                for &loc in &sites[member.0 as usize] {
+                for &loc in &sites[member] {
                     let is_pure_or_after_leaves = match loc {
                         UseLoc::Op(u_bb, u_oi) => {
                             if u_bb == bb && u_oi == oi {
@@ -1633,9 +1632,9 @@ fn elide_readonly_copies<'cfg>(
 
     if rewrites.len() <= 4 {
         let map: BTreeMap<ValueId, ValueId> = rewrites.into_iter().collect();
-        substitute_chained(func, &map);
+        substitute_chained(func.raw_mut(), &map);
     } else {
-        substitute_dense(func, &rewrites);
+        substitute_dense(func.raw_mut(), &rewrites);
     }
     cache.invalidate();
     true
@@ -1648,7 +1647,7 @@ fn elide_readonly_copies<'cfg>(
 /// (`candidates::shape` + `candidates::shape_survives_copy`) so pre-PEA elision never inhibits
 /// scalarization of copy-safe structs like `{ i32, i32 }`. Returns `(changed, skipped_scalarizable)`.
 fn elide_dead_copies_filtered<'cfg>(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
@@ -1692,7 +1691,7 @@ fn elide_dead_copies_filtered<'cfg>(
         return (false, skipped_scalarizable);
     }
     let to_move: Vec<(RBlockId, usize)> = {
-        let incoming = Cfg::incoming_edges(func);
+        let incoming: IncomingEdges<'_> = Cfg::incoming_edges(func).into();
         let FreshView {
             du,
             sites,
@@ -1708,30 +1707,34 @@ fn elide_dead_copies_filtered<'cfg>(
             Some(&incoming),
         );
         let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
+        let scan_ctx = FreshScanCtx {
+            func,
+            table,
+            cfg,
+            du,
+            incoming: &incoming,
+            sites,
+        };
+        let mut caches = OwnershipCaches {
+            reach,
+            ref_cache,
+            disjoint: disjoint_cache,
+            dom_loop,
+        };
 
         let mut to_move: Vec<(RBlockId, usize)> = Vec::new();
-        let mut touched_roots = vec![false; func.values.len()];
+        let mut touched_roots: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
 
         for (copy_bb, copy_oi, src) in candidates {
             if let Some(root) = is_exclusively_consumed_at(
-                func,
-                table,
-                cfg,
-                reach,
-                ref_cache,
-                du,
-                &incoming,
-                sites,
+                &scan_ctx,
+                &mut caches,
                 fresh,
-                disjoint_cache,
-                dom_loop,
                 src,
                 UseLoc::Op(copy_bb, copy_oi),
                 None,
             ) {
-                let slot = &mut touched_roots[root.0 as usize];
-                if !*slot {
-                    *slot = true;
+                if touched_roots.insert(root) {
                     to_move.push((copy_bb, copy_oi));
                 }
             }
@@ -1745,7 +1748,7 @@ fn elide_dead_copies_filtered<'cfg>(
 
     for (bb, oi) in to_move {
         if let OpKind::Copy(src) = func.blocks[bb].plain_ops[oi].kind {
-            func.blocks[bb].plain_ops[oi].kind = OpKind::Move(src);
+            func.plain_ops_mut(bb)[oi].kind = OpKind::Move(src);
         }
     }
     cache.invalidate();
@@ -1826,24 +1829,32 @@ fn resolve_place_key(func: &Func, du: &DefUse, v: ValueId, depth: u8) -> Option<
     }
 }
 
-/// Checks whether `plain[i1]` (`Deref(p1)` or `Field(b, f)`) feeding `plain[i2]` (`old` -> `res`)
-/// is followed in the same block by an overwriting `StoreThrough(p2, new_val)` /
+#[derive(Clone, Copy)]
+struct SameBlockReplaceSite {
+    bb: RBlockId,
+    load_idx: usize,
+    copy_idx: usize,
+    old: ValueId,
+    res: ValueId,
+}
+
+/// Checks whether `plain[load_idx]` (`Deref(p1)` or `Field(b, f)`) feeding `plain[copy_idx]`
+/// (`old` -> `res`) is followed in the same block by an overwriting `StoreThrough(p2, new_val)` /
 /// `SetField(b, f, new_val)` of the exact same structural place (with `new_val` independent of
 /// `old`/`res` and no intervening memory writes).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "same-block Option::take/mem::replace structural place matcher needs block coordinates and value ids"
-)]
 fn has_overwriting_same_place_store(
     func: &Func,
     table: &TypeTable,
     du: &DefUse,
-    bb: RBlockId,
-    i1: usize,
-    i2: usize,
-    old: ValueId,
-    res: ValueId,
+    site: SameBlockReplaceSite,
 ) -> bool {
+    let SameBlockReplaceSite {
+        bb,
+        load_idx: i1,
+        copy_idx: i2,
+        old,
+        res,
+    } = site;
     enum SourcePlace {
         Place(PlaceKey),
         DirectField(ValueId, Option<u32>, u32),
@@ -2004,7 +2015,18 @@ fn is_taken_niche_move(
     };
     def_bb == bb
         && i1 < i2
-        && has_overwriting_same_place_store(func, table, du, bb, i1, i2, *old, res)
+        && has_overwriting_same_place_store(
+            func,
+            table,
+            du,
+            SameBlockReplaceSite {
+                bb,
+                load_idx: i1,
+                copy_idx: i2,
+                old: *old,
+                res,
+            },
+        )
 }
 
 /// Checks whether `src` traces backward through `Copy`/`Move` hops to a fieldless
@@ -2013,7 +2035,7 @@ fn is_taken_niche_move(
 fn unmutated_fieldless_aggregate(
     func: &Func,
     du: &DefUse,
-    sites: &[Vec<UseLoc>],
+    sites: &IndexVec<ValueId, Vec<UseLoc>>,
     src: ValueId,
     ty: TypeId,
 ) -> Option<(TypeId, u32, Option<u32>)> {
@@ -2056,7 +2078,7 @@ fn unmutated_fieldless_aggregate(
         }
     }
     while let Some(w) = queue.pop_front() {
-        for &loc in &sites[w.0 as usize] {
+        for &loc in &sites[w] {
             match loc {
                 UseLoc::Op(u_bb, u_oi) => {
                     let u_op = func.blocks[u_bb].op(u_oi)?;
@@ -2104,7 +2126,7 @@ fn unmutated_fieldless_aggregate(
 ///    `Field(Deref(p_base), f)` / `SetField`) promotes `Copy(old)` -> `Move(old)` because writing
 ///    a non-indirect niche type rebinds the slot/field without mutating `old` in place.
 fn elide_replace_take_copies(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &Cfg,
     cache: &mut CopyElideCache,
@@ -2215,7 +2237,7 @@ fn elide_replace_take_copies(
                 // plain blocks (which we delete so `Func::verify` never flags `UseAfterMove`).
                 let mut old_drops: Vec<(RBlockId, usize)> = Vec::new();
                 let mut old_uses_ok = true;
-                for &loc in &sites[old.0 as usize] {
+                for &loc in &sites[old] {
                     if loc == UseLoc::Op(bb, i2) {
                         continue;
                     }
@@ -2245,7 +2267,18 @@ fn elide_replace_take_copies(
                     continue;
                 }
 
-                if has_overwriting_same_place_store(func, table, du, bb, i1, i2, old, copy_res) {
+                if has_overwriting_same_place_store(
+                    func,
+                    table,
+                    du,
+                    SameBlockReplaceSite {
+                        bb,
+                        load_idx: i1,
+                        copy_idx: i2,
+                        old,
+                        res: copy_res,
+                    },
+                ) {
                     to_move.push((bb, i2));
                     dead_drops.extend(old_drops);
                 }
@@ -2259,7 +2292,7 @@ fn elide_replace_take_copies(
     }
 
     for (bb, oi, agg_ty, variant, active_field) in materialize_none {
-        func.blocks[bb].plain_ops[oi].kind = OpKind::Aggregate {
+        func.plain_ops_mut(bb)[oi].kind = OpKind::Aggregate {
             ty: agg_ty,
             variant,
             active_field,
@@ -2268,7 +2301,7 @@ fn elide_replace_take_copies(
     }
     for (bb, oi) in to_move {
         if let OpKind::Copy(src) = func.blocks[bb].plain_ops[oi].kind {
-            func.blocks[bb].plain_ops[oi].kind = OpKind::Move(src);
+            func.plain_ops_mut(bb)[oi].kind = OpKind::Move(src);
         }
     }
     if !dead_drops.is_empty() {
@@ -2279,8 +2312,9 @@ fn elide_replace_take_copies(
         for (d_bb, mut indices) in by_block {
             indices.sort_unstable();
             indices.dedup();
+            let plain_ops = func.plain_ops_mut(d_bb);
             for d_oi in indices.into_iter().rev() {
-                func.blocks[d_bb].plain_ops.remove(d_oi);
+                plain_ops.remove(d_oi);
             }
         }
     }
@@ -2294,21 +2328,32 @@ enum CopyElideScope {
     CrossBlock,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "copy-elision fixpoint threads CFG, reachability, ref/SSA caches, scope, presence, and pre-clean flag"
-)]
+#[derive(Clone, Copy)]
+pub(super) struct CopyElideOpts {
+    pub(super) presence: Option<PeaPresence>,
+    pub(super) post_clean_only_dead_copies: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CopyElideRun {
+    scope: CopyElideScope,
+    opts: CopyElideOpts,
+}
+
 fn run_copy_elide_fixpoint<'cfg>(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
-    scope: CopyElideScope,
-    presence: Option<PeaPresence>,
-    post_clean_only_dead_copies: bool,
+    run: CopyElideRun,
 ) -> CopyElideOutcome {
+    let CopyElideRun { scope, opts } = run;
+    let CopyElideOpts {
+        presence,
+        post_clean_only_dead_copies,
+    } = opts;
     let mut changed = if !post_clean_only_dead_copies
         && presence.is_none_or(|p| p.has(PeaPresence::DEDUP_PARAM))
     {
@@ -2372,7 +2417,7 @@ fn run_copy_elide_fixpoint<'cfg>(
 /// scalarize (types containing `needs_clone` fields such as `(&[u8], &[u8])` or `Option<Token>`),
 /// so `Analysis::of` sees `Move` instead of escaping both `src` and `copy_res`.
 pub(super) fn elide_non_scalarizable_copies<'cfg>(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
@@ -2387,27 +2432,26 @@ pub(super) fn elide_non_scalarizable_copies<'cfg>(
         reach_cache,
         ref_cache,
         cache,
-        CopyElideScope::NonScalarizable,
-        presence,
-        false,
+        CopyElideRun {
+            scope: CopyElideScope::NonScalarizable,
+            opts: CopyElideOpts {
+                presence,
+                post_clean_only_dead_copies: false,
+            },
+        },
     )
 }
 
 /// Runs duplicate-parameter elimination, read-only `Copy` forwarding, `Option::take` /
 /// `mem::replace` clone elision, and cross-block dead `Copy` -> `Move` elision to a short fixpoint.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "post-PEA copy elision reuses CFG, reachability, ref/SSA caches, presence, and pre-clean flag"
-)]
 pub(super) fn elide_cross_block_copies<'cfg>(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
-    presence: Option<PeaPresence>,
-    post_clean_only_dead_copies: bool,
+    opts: CopyElideOpts,
 ) -> bool {
     run_copy_elide_fixpoint(
         func,
@@ -2416,9 +2460,10 @@ pub(super) fn elide_cross_block_copies<'cfg>(
         reach_cache,
         ref_cache,
         cache,
-        CopyElideScope::CrossBlock,
-        presence,
-        post_clean_only_dead_copies,
+        CopyElideRun {
+            scope: CopyElideScope::CrossBlock,
+            opts,
+        },
     )
     .changed
 }

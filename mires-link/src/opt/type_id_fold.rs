@@ -21,14 +21,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{
-    CellId, Func, Op, OpKind, PassResult, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
+    CellId, Func, FuncStage, Op, OpKind, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
     UnaryOp,
 };
-use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{IntWidth, TypeId, TypeKind, TypeTable};
 
 use crate::item::{JsName, LinkItem};
 use crate::opt::dce;
@@ -241,7 +241,7 @@ fn collect_immutable_single_write_cells(func: &Func) -> BTreeSet<CellId> {
 struct LocalFacts {
     val_tid: BTreeMap<ValueId, (TypeId, u128)>,
     ref_tid: BTreeMap<ValueId, (TypeId, u128)>,
-    val_int: BTreeMap<ValueId, (u128, u8)>,
+    val_int: BTreeMap<ValueId, (u128, IntWidth)>,
 }
 
 fn func_mentions_foldable(
@@ -250,7 +250,7 @@ fn func_mentions_foldable(
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
-    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+    const_int_fns: &BTreeMap<JsName, (u128, IntWidth)>,
 ) -> (bool, bool) {
     let mut mentions_tid = false;
     let mut has_switch = false;
@@ -301,15 +301,15 @@ fn collect_local_facts(
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
-    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+    const_int_fns: &BTreeMap<JsName, (u128, IntWidth)>,
 ) -> LocalFacts {
     let table = &interns.types;
     let immut_cells = collect_immutable_single_write_cells(func);
     let mut val_tid: BTreeMap<ValueId, (TypeId, u128)> = BTreeMap::new();
     let mut ref_tid: BTreeMap<ValueId, (TypeId, u128)> = BTreeMap::new();
-    let mut val_int: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
+    let mut val_int: BTreeMap<ValueId, (u128, IntWidth)> = BTreeMap::new();
     let mut cell_tid: BTreeMap<CellId, (TypeId, u128)> = BTreeMap::new();
-    let mut cell_int: BTreeMap<CellId, (u128, u8)> = BTreeMap::new();
+    let mut cell_int: BTreeMap<CellId, (u128, IntWidth)> = BTreeMap::new();
 
     // Collect incoming edges for each block so constant-valued block parameters propagate.
     let mut incoming: BTreeMap<RBlockId, Vec<Vec<ValueId>>> = BTreeMap::new();
@@ -336,7 +336,7 @@ fn collect_local_facts(
             }
             for (idx, &param) in block.params.iter().enumerate() {
                 if !val_int.contains_key(&param) {
-                    let mut agreed: Option<(u128, u8)> = None;
+                    let mut agreed: Option<(u128, IntWidth)> = None;
                     let mut all_match = true;
                     for edge in edges {
                         let Some(&arg) = edge.get(idx) else {
@@ -416,8 +416,8 @@ fn collect_local_facts(
                 };
                 match &op.kind {
                     OpKind::Const(tree) => {
-                        if let ConstTree::Scalar { bits, bytes } = tree {
-                            val_int.insert(result, (*bits, *bytes));
+                        if let ConstTree::Scalar { bits, width } = tree {
+                            val_int.insert(result, (*bits, *width));
                         } else if let Some(tid) = extract_const_type_id(tree) {
                             val_tid.insert(result, tid);
                         } else if let Some(tid) = extract_const_type_id_ref(tree) {
@@ -487,7 +487,7 @@ fn collect_local_facts(
                             if let (Some(&(_, a)), Some(&(_, b))) =
                                 (val_tid.get(&args[0]), val_tid.get(&args[1]))
                             {
-                                val_int.insert(result, (u128::from(a == b), 1));
+                                val_int.insert(result, (u128::from(a == b), IntWidth::W8));
                             }
                         }
                         _ => {}
@@ -500,7 +500,7 @@ fn collect_local_facts(
                     } => {
                         if let Some(&(_, bits)) = val_tid.get(v) {
                             if table.int_info(*to).is_some_and(|(_, b)| b == 128) {
-                                val_int.insert(result, (bits, 16));
+                                val_int.insert(result, (bits, IntWidth::W128));
                             }
                         }
                     }
@@ -511,7 +511,7 @@ fn collect_local_facts(
                     } => {
                         if matches!(table.get(*ty).map(|d| &d.kind), Some(TypeKind::Bool)) {
                             if let Some(&(bits, _)) = val_int.get(v) {
-                                val_int.insert(result, (u128::from(bits == 0), 1));
+                                val_int.insert(result, (u128::from(bits == 0), IntWidth::W8));
                             }
                         }
                     }
@@ -531,7 +531,7 @@ fn collect_local_facts(
                                 if let Some(&t) = const_type_id_fns.get(callee_name) {
                                     val_tid.insert(result, t);
                                 } else if let Some(&b) = const_bool_fns.get(callee_name) {
-                                    val_int.insert(result, (u128::from(b), 1));
+                                    val_int.insert(result, (u128::from(b), IntWidth::W8));
                                 } else if let Some(&c) = const_int_fns.get(callee_name) {
                                     val_int.insert(result, c);
                                 }
@@ -560,35 +560,28 @@ fn eval_const_binary(
     table: &TypeTable,
     op: BinaryOp,
     ty: TypeId,
-    val_int: &BTreeMap<ValueId, (u128, u8)>,
+    val_int: &BTreeMap<ValueId, (u128, IntWidth)>,
     l: ValueId,
     r: ValueId,
-) -> Option<(u128, u8)> {
-    let (&(lb, lbytes), &(rb, rbytes)) = (val_int.get(&l)?, val_int.get(&r)?);
-    let mask_bytes = |v: u128, bytes: u8| -> u128 {
-        if bytes >= 16 {
-            v
-        } else {
-            v & ((1u128 << (u32::from(bytes) * 8)) - 1)
-        }
-    };
+) -> Option<(u128, IntWidth)> {
+    let (&(lb, lwidth), &(rb, rwidth)) = (val_int.get(&l)?, val_int.get(&r)?);
     let is_bool = matches!(table.get(ty).map(|d| &d.kind), Some(TypeKind::Bool));
     let int_info = table.int_info(ty);
     if !is_bool && int_info.is_none() {
         return None;
     }
     let is_unsigned = int_info.is_some_and(|(signed, _)| !signed);
-    let lv = mask_bytes(lb, lbytes);
-    let rv = mask_bytes(rb, rbytes);
+    let lv = lwidth.truncate(lb);
+    let rv = rwidth.truncate(rb);
     match op {
-        BinaryOp::Eq => Some((u128::from(lv == rv), 1)),
-        BinaryOp::Ne => Some((u128::from(lv != rv), 1)),
-        BinaryOp::Lt if is_unsigned => Some((u128::from(lv < rv), 1)),
-        BinaryOp::Le if is_unsigned => Some((u128::from(lv <= rv), 1)),
-        BinaryOp::Gt if is_unsigned => Some((u128::from(lv > rv), 1)),
-        BinaryOp::Ge if is_unsigned => Some((u128::from(lv >= rv), 1)),
-        BinaryOp::BitAnd if is_bool => Some((u128::from((lv != 0) && (rv != 0)), 1)),
-        BinaryOp::BitOr if is_bool => Some((u128::from((lv != 0) || (rv != 0)), 1)),
+        BinaryOp::Eq => Some((u128::from(lv == rv), IntWidth::W8)),
+        BinaryOp::Ne => Some((u128::from(lv != rv), IntWidth::W8)),
+        BinaryOp::Lt if is_unsigned => Some((u128::from(lv < rv), IntWidth::W8)),
+        BinaryOp::Le if is_unsigned => Some((u128::from(lv <= rv), IntWidth::W8)),
+        BinaryOp::Gt if is_unsigned => Some((u128::from(lv > rv), IntWidth::W8)),
+        BinaryOp::Ge if is_unsigned => Some((u128::from(lv >= rv), IntWidth::W8)),
+        BinaryOp::BitAnd if is_bool => Some((u128::from((lv != 0) && (rv != 0)), IntWidth::W8)),
+        BinaryOp::BitOr if is_bool => Some((u128::from((lv != 0) || (rv != 0)), IntWidth::W8)),
         _ => None,
     }
 }
@@ -601,7 +594,7 @@ fn is_pure_summary_op(
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
-    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+    const_int_fns: &BTreeMap<JsName, (u128, IntWidth)>,
 ) -> bool {
     match &op.kind {
         OpKind::Const(_)
@@ -643,7 +636,7 @@ fn summarize_pure_zero_arg(
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
-    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+    const_int_fns: &BTreeMap<JsName, (u128, IntWidth)>,
 ) -> Option<PureSummary> {
     if !func.params().is_empty() || func.blocks.is_empty() {
         return None;
@@ -692,8 +685,8 @@ fn summarize_pure_zero_arg(
         }
     }
     if table.int_info(func.sig.result).is_some() {
-        if let Some(&(bits, bytes)) = facts.val_int.get(&ret_val) {
-            return Some(PureSummary::Int(bits, bytes));
+        if let Some(&(bits, width)) = facts.val_int.get(&ret_val) {
+            return Some(PureSummary::Int(bits, width));
         }
     }
     None
@@ -702,7 +695,7 @@ fn summarize_pure_zero_arg(
 enum PureSummary {
     TypeId((TypeId, u128)),
     Bool(bool),
-    Int(u128, u8),
+    Int(u128, IntWidth),
 }
 
 /// Evaluates whether a single op can be folded to a `ConstTree::Scalar` using `facts` and pure
@@ -728,7 +721,7 @@ fn try_fold_op(
                 if let Some(&b) = const_bool_fns.get(callee_name) {
                     return Some(ConstTree::Scalar {
                         bits: u128::from(b),
-                        bytes: 1,
+                        width: IntWidth::W8,
                     });
                 }
             }
@@ -739,7 +732,7 @@ fn try_fold_op(
                         let (_, b) = *facts.val_tid.get(&args[1])?;
                         return Some(ConstTree::Scalar {
                             bits: u128::from(a == b),
-                            bytes: 1,
+                            width: IntWidth::W8,
                         });
                     }
                     CoreTypeIdCmp::RefEq => {
@@ -747,7 +740,7 @@ fn try_fold_op(
                         let (_, b) = *facts.ref_tid.get(&args[1])?;
                         return Some(ConstTree::Scalar {
                             bits: u128::from(a == b),
-                            bytes: 1,
+                            width: IntWidth::W8,
                         });
                     }
                     CoreTypeIdCmp::RefNe => {
@@ -755,7 +748,7 @@ fn try_fold_op(
                         let (_, b) = *facts.ref_tid.get(&args[1])?;
                         return Some(ConstTree::Scalar {
                             bits: u128::from(a != b),
-                            bytes: 1,
+                            width: IntWidth::W8,
                         });
                     }
                 }
@@ -768,7 +761,7 @@ fn try_fold_op(
                 let (_, b) = *facts.val_tid.get(&args[1])?;
                 return Some(ConstTree::Scalar {
                     bits: u128::from(a == b),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 });
             }
             None
@@ -781,7 +774,10 @@ fn try_fold_op(
         } => {
             let (_, bits) = *facts.val_tid.get(v)?;
             if ty_table.int_info(*to).is_some_and(|(_, b)| b == 128) {
-                return Some(ConstTree::Scalar { bits, bytes: 16 });
+                return Some(ConstTree::Scalar {
+                    bits,
+                    width: IntWidth::W128,
+                });
             }
             None
         }
@@ -794,14 +790,14 @@ fn try_fold_op(
                 let (bits, _) = *facts.val_int.get(v)?;
                 return Some(ConstTree::Scalar {
                     bits: u128::from(bits == 0),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 });
             }
             None
         }
         OpKind::Binary { op: bin, l, r, ty } => {
-            let (bits, bytes) = eval_const_binary(ty_table, *bin, *ty, &facts.val_int, *l, *r)?;
-            Some(ConstTree::Scalar { bits, bytes })
+            let (bits, width) = eval_const_binary(ty_table, *bin, *ty, &facts.val_int, *l, *r)?;
+            Some(ConstTree::Scalar { bits, width })
         }
         _ => None,
     }
@@ -813,7 +809,7 @@ fn fold_function(
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
-    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+    const_int_fns: &BTreeMap<JsName, (u128, IntWidth)>,
     mentions_tid: bool,
 ) -> bool {
     let mut any_changed = false;
@@ -880,7 +876,7 @@ fn fold_function(
 
 /// Always-on Stage A pass folding compile-time `TypeId::of` and pure 0-arg scalar metadata
 /// (`size_of`, `align_of`, etc.) comparisons and pruning dead branches.
-pub(crate) fn fold_const_type_id_branches<S>(
+pub(crate) fn fold_const_type_id_branches<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
@@ -891,7 +887,7 @@ pub(crate) fn fold_const_type_id_branches<S>(
     let debug = crate::env::knob_enabled(crate::env::EnvKnob::TypeIdDebug);
     let mut const_type_id_fns: BTreeMap<JsName, (TypeId, u128)> = BTreeMap::new();
     let mut const_bool_fns: BTreeMap<JsName, bool> = BTreeMap::new();
-    let mut const_int_fns: BTreeMap<JsName, (u128, u8)> = BTreeMap::new();
+    let mut const_int_fns: BTreeMap<JsName, (u128, IntWidth)> = BTreeMap::new();
     let mut touched_fns: BTreeSet<JsName> = BTreeSet::new();
 
     for round in 0..MAX_WHOLE_PROGRAM_ROUNDS {
@@ -937,12 +933,15 @@ pub(crate) fn fold_const_type_id_branches<S>(
                         const_bool_fns.insert(name.clone(), b);
                     }
                     PureSummary::Bool(_) => {}
-                    PureSummary::Int(bits, bytes) => {
+                    PureSummary::Int(bits, width) => {
                         if debug {
                             let path = table.get(name).map_or("", |it| it.debug_path.as_str());
-                            eprintln!("[type_id_fold] r{round} Int fn {path} => {bits} ({bytes}B)");
+                            eprintln!(
+                                "[type_id_fold] r{round} Int fn {path} => {bits} ({}B)",
+                                width.bytes()
+                            );
                         }
-                        const_int_fns.insert(name.clone(), (bits, bytes));
+                        const_int_fns.insert(name.clone(), (bits, width));
                     }
                 }
             }
@@ -967,10 +966,10 @@ pub(crate) fn fold_const_type_id_branches<S>(
             if !foldable {
                 continue;
             }
-            if let Ok((verified, ())) = cur.clone().try_pass_with_interns(
+            if let Ok((verified, ())) = cur.clone().try_apply_checked_with_interns(
                 interns,
-                crate::opt::observed_carriers,
-                |candidate| {
+                (),
+                |candidate, ()| {
                     if fold_function(
                         candidate,
                         table,
@@ -980,9 +979,9 @@ pub(crate) fn fold_const_type_id_branches<S>(
                         &const_int_fns,
                         mentions_tid,
                     ) {
-                        PassResult::Changed(())
+                        Ok(())
                     } else {
-                        PassResult::Abort(())
+                        Err(())
                     }
                 },
                 |_| (),
@@ -1007,14 +1006,16 @@ pub(crate) fn fold_const_type_id_branches<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase, ThrowingOpKind};
+    use mires_jir_ssa::repr::{BlockTarget, CallLikeThrowingOpKind, FuncBuilder, SwitchCase};
     use mires_object::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::{CallerLocation, OriginId};
     use mires_object::jir::semantic::{
         AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
     };
-    use mires_object::jir::types::{IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
+    use mires_object::jir::types::{
+        IntFacts, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor,
+    };
     use mires_object::object::ItemMap;
 
     const NO_ORIGIN: OriginId = OriginId(0);
@@ -1025,30 +1026,18 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         }
     }
 
     fn int_desc(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-        let width = mires_object::jir::types::IntWidth::from_bits(bits).unwrap();
+        let width = IntWidth::from_bits(bits).unwrap();
         let mut d = base_desc(
             id,
             TypeKind::Integer { signed, width },
             u64::from(width.bytes()),
         );
-        d.js.int = Some(IntFacts { signed, width });
+        d.js.shape = JsShape::Int(IntFacts { signed, width });
         d
     }
 
@@ -1061,7 +1050,7 @@ mod tests {
             },
             4,
         );
-        d.js.pointer_form = Some(PointerForm::Thin);
+        d.js.shape = JsShape::Pointer(PointerForm::Thin);
         d
     }
 
@@ -1260,7 +1249,7 @@ mod tests {
         );
         let eq_res = hb.invoke_op(
             e,
-            ThrowingOpKind::Call {
+            CallLikeThrowingOpKind::Call {
                 callee: RCallee::Direct {
                     item: item_id(99),
                     link_name: s_eq,
@@ -1276,7 +1265,10 @@ mod tests {
         );
         let c_false = hb.op(
             b_after_eq,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             BOOL_TY,
             NO_ORIGIN,
         );
@@ -1291,7 +1283,10 @@ mod tests {
         );
         let c_true = hb.op(
             b_second,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
             BOOL_TY,
             NO_ORIGIN,
         );
@@ -1344,7 +1339,10 @@ mod tests {
         cb_fn.terminate(b_dead, RTerm::Unreachable);
         let seven = cb_fn.op(
             b_live,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W32,
+            }),
             I32_TY,
             NO_ORIGIN,
         );

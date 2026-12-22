@@ -1,30 +1,25 @@
 //! Candidate discovery, nested flat-aggregate extraction, and SoA layout assignment.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::byte_views::{
-    build_vtable_ref_map, collect_unsize_vtables_with, reachable_blocks,
-};
-use crate::analysis::heap::{
-    drop_targets_native_string, drop_targets_noop_native_vec_for_heap, global_vec_elem_ty,
-    is_direct_global_vec_ty, HeapPlan,
-};
+use crate::analysis::byte_views::build_vtable_ref_map;
+use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, HeapPlan};
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::type_escape::{
     audit_post_ssa_boundaries_with_repr, body_mentioned_types, descriptor_escape_flags,
     for_each_child_type, is_root_or_js_boundary_item, transparent_step, visit_reachable_types,
-    ChildTypeMode, InternsKey, PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
+    ChildTypeMode, PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
-    GlobalReference, StandardOperation, VtableMethod,
+    BinaryOp, Body, BodySemantic, CallSemantic, ConstTree, DropGlue, GlobalReference,
+    StandardOperation, VtableMethod,
 };
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth,
@@ -32,8 +27,13 @@ use crate::jir::types::{
 };
 use crate::lower::js::value;
 use crate::opts::Opts;
+use crate::plan::flat_common::{
+    collect_post_o_live_set, expand_non_fn_or_fallback_refs, expand_post_o_func_refs,
+    is_synthesized_opaque, PostOFuncRefPolicy, ReprBodyEdges,
+};
 use crate::plan::names::NamePool;
 use crate::plan::pod_flat::PodFlatPlan;
+use crate::ptr_key::InternsKey;
 
 use super::audit::{audit_const_tree_with, ConstTreeAuditCx, SoaFuncAuditor};
 use super::profitability::filter_profitable_candidates;
@@ -97,11 +97,11 @@ pub(super) fn discover_candidates_with_pod_flat<F: std::borrow::Borrow<Func>, V>
     heap: &HeapPlan,
     pod_flat: Option<&PodFlatPlan>,
 ) -> CandidateSet {
-    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str());
     let debug = soa_debug();
     let mut state = CandidateSet::default();
-    let mut universe_vecs: HashMap<InternsKey, HashMap<TypeId, TypeId>> = HashMap::new();
-    let mut checked_in_universe: HashSet<(InternsKey, TypeId)> = HashSet::new();
+    let mut universe_vecs: HashMap<InternsKey<'_>, HashMap<TypeId, TypeId>> = HashMap::new();
+    let mut checked_in_universe: HashSet<(InternsKey<'_>, TypeId)> = HashSet::new();
 
     for name in effective_live {
         let Some(item) = table.get(name) else {
@@ -396,269 +396,6 @@ fn func_may_touch_soa_candidates(func: &Func, touching_types: &HashSet<TypeId>) 
     false
 }
 
-fn collect_const_tree_symbols(root: &ConstTree, interns: &Interns, enqueue: &mut impl FnMut(&str)) {
-    let mut stack = vec![root];
-    while let Some(tree) = stack.pop() {
-        match tree {
-            ConstTree::Global { target, .. } => {
-                if let Some(s) = target.link_name().and_then(|id| interns.str(id)) {
-                    enqueue(s);
-                }
-            }
-            ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
-                if let Some(s) = interns.str(target.link_name) {
-                    enqueue(s);
-                }
-            }
-            ConstTree::Dyn { data, vtable, .. } => {
-                if let Some(s) = interns.str(*vtable) {
-                    enqueue(s);
-                }
-                stack.push(data);
-            }
-            ConstTree::Reference(inner) => stack.push(inner),
-            ConstTree::Aggregate(subs)
-            | ConstTree::Variant { fields: subs, .. }
-            | ConstTree::Slice(subs)
-            | ConstTree::ConstSlot { elements: subs, .. } => {
-                stack.extend(subs.iter());
-            }
-            ConstTree::Unit
-            | ConstTree::Scalar { .. }
-            | ConstTree::Str(_)
-            | ConstTree::Address(_)
-            | ConstTree::SliceAddress { .. } => {}
-        }
-    }
-}
-
-fn expand_soa_non_fn_refs(item: &LinkItem, enqueue: &mut impl FnMut(&str)) {
-    for r in &item.refs {
-        enqueue(r.as_str());
-    }
-    let Some(interns) = item.jir.interns() else {
-        return;
-    };
-    let Some(body) = item.jir.body() else {
-        return;
-    };
-    match body {
-        Body::Vtable(vtable) => {
-            if let Some(drop_fn) = vtable.drop_in_place {
-                if let Some(s) = interns.str(drop_fn.link_name) {
-                    enqueue(s);
-                }
-            }
-            for method in &vtable.methods {
-                match method {
-                    VtableMethod::Method(target) => {
-                        if let Some(s) = interns.str(target.link_name) {
-                            enqueue(s);
-                        }
-                    }
-                    VtableMethod::TraitVPtr(vptr) => {
-                        if let Some(s) = interns.str(*vptr) {
-                            enqueue(s);
-                        }
-                    }
-                    VtableMethod::Vacant => {}
-                }
-            }
-        }
-        Body::Static(stat) => {
-            collect_const_tree_symbols(&stat.init, interns, enqueue);
-        }
-        Body::Function(_) => {}
-    }
-}
-
-fn expand_soa_func_refs(
-    item: &LinkItem,
-    func: &Func,
-    interns: &Interns,
-    vtables: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
-    heap: &HeapPlan,
-    op_policy: InterceptedOpPolicy,
-    enqueue: &mut impl FnMut(&str),
-) {
-    let mut fallback_to_item_refs = false;
-    let mut assert_lang_fns: BTreeSet<&'static str> = BTreeSet::new();
-
-    for block_id in reachable_blocks(func, &interns.types) {
-        let Some(block) = func.blocks.get(block_id) else {
-            continue;
-        };
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::Call {
-                    callee, semantic, ..
-                } => {
-                    if let CallSemantic::Standard(std_op) = *semantic {
-                        if op_policy.skips_hook_in_reachability(std_op) {
-                            continue;
-                        }
-                    }
-                    if let CallSemantic::Host(payload) = semantic {
-                        fallback_to_item_refs = true;
-                        for (_, helper) in payload.helpers() {
-                            if let Some(s) = interns.str(helper.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                    }
-                    match callee {
-                        RCallee::Direct { link_name, .. } => {
-                            if let Some(s) = interns.str(*link_name) {
-                                enqueue(s);
-                            }
-                        }
-                        RCallee::Foreign { symbol, .. } => {
-                            if let Some(s) = interns.str(*symbol) {
-                                enqueue(s);
-                            }
-                        }
-                        RCallee::Indirect { .. }
-                        | RCallee::Virtual { .. }
-                        | RCallee::Runtime { .. }
-                        | RCallee::Nop => {}
-                    }
-                }
-                OpKind::Intrinsic {
-                    name,
-                    fallback,
-                    args,
-                    ..
-                } => {
-                    let intr_name = interns.str(*name);
-                    if intr_name == Some("const_eval_select") {
-                        if let Some(&rt_arg) = args.get(2) {
-                            if let Some(ty) = func.ty(rt_arg) {
-                                if let Some(TypeKind::FnDef {
-                                    instance: Some(d), ..
-                                }) = value::kind(&interns.types, interns.types.peeled(ty))
-                                {
-                                    if let Some(s) = interns.str(d.link_name) {
-                                        enqueue(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if intr_name != Some("typed_swap_nonoverlapping") {
-                        if let Some(d) = fallback {
-                            if let Some(s) = interns.str(d.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                    }
-                }
-                OpKind::Host { payload, .. } => {
-                    fallback_to_item_refs = true;
-                    for (_, helper) in payload.helpers() {
-                        if let Some(s) = interns.str(helper.link_name) {
-                            enqueue(s);
-                        }
-                    }
-                }
-                OpKind::Drop {
-                    root,
-                    path,
-                    glue: DropGlue::Direct(target),
-                } => {
-                    if heap.native_string_enabled
-                        && drop_targets_native_string(func, &interns.types, root, path)
-                    {
-                        continue;
-                    }
-                    if drop_targets_noop_native_vec_for_heap(
-                        func,
-                        &interns.types,
-                        interns,
-                        root,
-                        path,
-                        heap,
-                    ) {
-                        continue;
-                    }
-                    if let Some(s) = interns.str(target.link_name) {
-                        enqueue(s);
-                    }
-                }
-                OpKind::Const(tree) => {
-                    collect_const_tree_symbols(tree, interns, enqueue);
-                }
-                OpKind::VtableEq { vtable, .. } => {
-                    if let Some(s) = interns.str(*vtable) {
-                        enqueue(s);
-                    }
-                }
-                OpKind::Cast { kind, from, to, .. } => {
-                    match value::kind(&interns.types, interns.types.peeled(*from)) {
-                        Some(TypeKind::FnDef {
-                            instance: Some(d), ..
-                        }) => {
-                            if let Some(s) = interns.str(d.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                        Some(TypeKind::Closure {
-                            fn_pointer_shim: Some(shim),
-                            ..
-                        }) => {
-                            if let Some(s) = interns.str(shim.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                        Some(TypeKind::Closure {
-                            fn_pointer_shim: None,
-                            ..
-                        }) => {
-                            fallback_to_item_refs = true;
-                        }
-                        _ => {}
-                    }
-                    if *kind == CastKind::PointerCoercion {
-                        let mut unsize_vtables = BTreeSet::new();
-                        collect_unsize_vtables_with(
-                            &interns.types,
-                            *from,
-                            *to,
-                            &mut |concrete, principal| {
-                                vtables.get(&(concrete, principal)).map(|n| n.as_str())
-                            },
-                            &mut unsize_vtables,
-                            0,
-                        );
-                        for vname in unsize_vtables {
-                            enqueue(vname);
-                        }
-                    }
-                }
-                OpKind::Assert { msg, .. } => {
-                    assert_lang_fns.insert(crate::lower::js::emit::panic_function(msg));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if fallback_to_item_refs {
-        for r in &item.refs {
-            enqueue(r.as_str());
-        }
-    } else if !assert_lang_fns.is_empty() {
-        let deps = item.jir.summary().into_iter().flat_map(|s| s.deps.iter());
-        for dep in deps.chain(item.refs.iter()) {
-            if assert_lang_fns
-                .iter()
-                .any(|&lang_fn| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn))
-            {
-                enqueue(dep.as_str());
-            }
-        }
-    }
-}
-
 /// Refines `base_live` to items actually reachable from roots/exports in the **current post-SSA
 /// IR** (resolving unsize vtables via [`collect_unsize_vtables_with`], skipping intercepted
 /// `NativeVec`/`NativeStr`/typed-heap hooks, no-op `NativeVec`/`NativeStr` drops, and inert
@@ -673,86 +410,26 @@ pub(super) fn refine_live_for_soa<F: std::borrow::Borrow<Func>, V: ReprBodyAudit
     opts: &Opts,
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
-    let seeds: Vec<JsName> = reach::root_seeds(table, &opts.roots, true)
-        .into_iter()
-        .filter(|name| base_live.contains(name) && !heap.skips_hook(table.get(name)))
-        .collect();
-    if seeds.is_empty() {
-        return base_live.clone();
-    }
-
-    let skip_fast_str_hooks = heap.typed_heap_enabled && (!heap.fat_str || opts.is_optimized());
-    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str)
+    let skip_fast_str_hooks = heap.typed_heap_enabled() && (!heap.fat_str() || opts.is_optimized());
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str())
         .with_skip_fast_str_hooks(skip_fast_str_hooks);
-    let vtables = build_vtable_ref_map(table);
-    let mut visited: BTreeSet<JsName> = BTreeSet::new();
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    for seed in seeds {
-        if visited.insert(seed.clone()) {
-            queue.push_back(seed);
-        }
-    }
-
-    while let Some(name) = queue.pop_front() {
-        let mut enqueue_str = |sym: &str| {
-            if let Some(live_name) = base_live.get(sym) {
-                if !heap.skips_hook(table.get(live_name)) && visited.insert(live_name.clone()) {
-                    queue.push_back(live_name.clone());
-                }
-            }
-        };
-
-        if let Some(repr_body) = repr_bodies.get(&name) {
+    let visited = collect_post_o_live_set(
+        table,
+        funcs,
+        repr_bodies,
+        base_live,
+        opts,
+        PostOFuncRefPolicy::Soa { heap, op_policy },
+        |repr_body| {
             if repr_body.is_inert_stub() {
-                continue;
+                ReprBodyEdges::Inert
+            } else if let Some(idents) = repr_body.referenced_idents() {
+                ReprBodyEdges::Idents(idents)
+            } else {
+                ReprBodyEdges::Fallback
             }
-            if let Some(idents) = repr_body.referenced_idents() {
-                for ident in idents {
-                    enqueue_str(ident.as_str());
-                }
-                continue;
-            }
-            if let Some(item) = table.get(&name) {
-                expand_soa_non_fn_refs(item, &mut enqueue_str);
-            }
-            continue;
-        }
-        let Some(item) = table.get(&name) else {
-            continue;
-        };
-        if reach::item_standard_op(item).is_some_and(|op| op_policy.skips_hook_in_reachability(op))
-            || heap.skips_hook(Some(item))
-        {
-            continue;
-        }
-        if item.kind == ItemKind::Fn {
-            let is_replaced_boundary_stub = matches!(
-                item.jir.semantic(),
-                Some(
-                    BodySemantic::JsExportOut
-                        | BodySemantic::JsMarshalToJs
-                        | BodySemantic::JsMarshalFromJs
-                        | BodySemantic::JsCodecToJs
-                        | BodySemantic::JsCodecFromJs
-                )
-            );
-            if !is_replaced_boundary_stub {
-                if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
-                    expand_soa_func_refs(
-                        item,
-                        func.borrow(),
-                        interns,
-                        &vtables,
-                        heap,
-                        op_policy,
-                        &mut enqueue_str,
-                    );
-                    continue;
-                }
-            }
-        }
-        expand_soa_non_fn_refs(item, &mut enqueue_str);
-    }
+        },
+    );
 
     if soa_debug() && visited.len() != base_live.len() {
         eprintln!(
@@ -762,6 +439,181 @@ pub(super) fn refine_live_for_soa<F: std::borrow::Borrow<Func>, V: ReprBodyAudit
         );
     }
     visited
+}
+
+struct CollectedLiveAuditItems<'a> {
+    universes: Vec<(&'a Interns, &'a JsName)>,
+    slice_sort_fns: Vec<(&'a JsName, &'a Func, &'a TypeTable)>,
+    fn_items: Vec<(&'a JsName, &'a Func, &'a Interns, usize)>,
+}
+
+fn collect_live_audit_items<'a, F: std::borrow::Borrow<Func>, V>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    effective_live: &'a BTreeSet<JsName>,
+    opts: &Opts,
+    op_policy: InterceptedOpPolicy,
+    state: &mut CandidateSet,
+) -> CollectedLiveAuditItems<'a> {
+    let debug = soa_debug();
+    let mut universes: Vec<(&'a Interns, &'a JsName)> = Vec::new();
+    let mut universe_idx: HashMap<InternsKey<'a>, usize> = HashMap::new();
+    let mut slice_sort_fns: Vec<(&'a JsName, &'a Func, &'a TypeTable)> = Vec::new();
+    let mut fn_items: Vec<(&'a JsName, &'a Func, &'a Interns, usize)> = Vec::new();
+
+    for name in effective_live {
+        if state.candidates.is_empty() {
+            break;
+        }
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if repr_bodies.contains_key(name) {
+            continue;
+        }
+        if item.kind == ItemKind::Static {
+            audit_static_item(name, item, table, opts, op_policy, debug, state);
+            continue;
+        }
+        if item.kind != ItemKind::Fn {
+            continue;
+        }
+        let Some(Ok(func)) = funcs.get(name) else {
+            continue;
+        };
+        let func: &'a Func = func.borrow();
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let u_idx = *universe_idx
+            .entry(InternsKey::of(interns))
+            .or_insert_with(|| {
+                let idx = universes.len();
+                universes.push((interns, name));
+                idx
+            });
+        if let Some(BodySemantic::Standard(
+            StandardOperation::SliceSort | StandardOperation::SliceSortCmp,
+        )) = item.jir.semantic()
+        {
+            slice_sort_fns.push((name, func, &interns.types));
+        } else {
+            fn_items.push((name, func, interns, u_idx));
+        }
+    }
+
+    CollectedLiveAuditItems {
+        universes,
+        slice_sort_fns,
+        fn_items,
+    }
+}
+
+struct DeadDeallocInput<'a, F, V> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &'a BTreeMap<JsName, V>,
+    effective_live: &'a BTreeSet<JsName>,
+    opts: &'a Opts,
+    heap: &'a HeapPlan,
+    op_policy: InterceptedOpPolicy,
+}
+
+/// Identifies pure dealloc-only helper callees (e.g. `RawVec::deallocate`) reachable ONLY from
+/// `boxed_slice_drop_fns`, which become dead when `Box<[T]>::drop` lowers to an empty no-op.
+fn collect_dead_dealloc_helpers<'a, F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
+    input: &DeadDeallocInput<'a, F, V>,
+    fn_items: &[(&'a JsName, &'a Func, &'a Interns, usize)],
+    fn_lookup: &HashMap<&'a str, (&'a Func, &'a Interns)>,
+    boxed_slice_drop_fns: &BTreeMap<JsName, TypeId>,
+    debug: bool,
+) -> HashSet<&'a str> {
+    let mut dead_dealloc_helpers: HashSet<&'a str> = HashSet::new();
+    if boxed_slice_drop_fns.is_empty() {
+        return dead_dealloc_helpers;
+    }
+
+    let policy = PostOFuncRefPolicy::Soa {
+        heap: input.heap,
+        op_policy: input.op_policy,
+    };
+    let vtables = build_vtable_ref_map(input.table);
+    let mut called_by_non_noop: HashSet<&'a str> = HashSet::new();
+    for name in input.effective_live {
+        if boxed_slice_drop_fns.contains_key(name) {
+            continue;
+        }
+        if let Some(item) = input.table.get(name) {
+            if item.linkage.is_root()
+                || item.linkage.is_exported()
+                || input.opts.roots().iter().any(|r| r == name.as_str())
+            {
+                called_by_non_noop.insert(name.as_str());
+            }
+        }
+        if let Some(repr_body) = input.repr_bodies.get(name) {
+            if !repr_body.is_inert_stub() {
+                if let Some(idents) = repr_body.referenced_idents() {
+                    for id in idents {
+                        if let Some(k) = input.effective_live.get(id.as_str()) {
+                            called_by_non_noop.insert(k.as_str());
+                        }
+                    }
+                } else if let Some(item) = input.table.get(name) {
+                    for r in &item.refs {
+                        if let Some(k) = input.effective_live.get(r.as_str()) {
+                            called_by_non_noop.insert(k.as_str());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(item) = input.table.get(name) else {
+            continue;
+        };
+        let mut note = |sym: &str| {
+            if let Some(k) = input.effective_live.get(sym) {
+                called_by_non_noop.insert(k.as_str());
+            }
+        };
+        if item.kind == ItemKind::Fn {
+            if let (Some(Ok(func)), Some(interns)) = (input.funcs.get(name), item.jir.interns()) {
+                expand_post_o_func_refs(item, func.borrow(), interns, &vtables, policy, &mut note);
+                continue;
+            }
+        }
+        expand_non_fn_or_fallback_refs(item, &mut note);
+    }
+
+    let mut work: Vec<&'a str> = called_by_non_noop.iter().copied().collect();
+    while let Some(cur) = work.pop() {
+        if boxed_slice_drop_fns.contains_key(cur) {
+            continue;
+        }
+        if let (Some(item), Some(&(func, interns))) = (input.table.get(cur), fn_lookup.get(cur)) {
+            let mut note = |sym: &str| {
+                if let Some(k) = input.effective_live.get(sym) {
+                    if called_by_non_noop.insert(k.as_str()) {
+                        work.push(k.as_str());
+                    }
+                }
+            };
+            expand_post_o_func_refs(item, func, interns, &vtables, policy, &mut note);
+        }
+    }
+
+    let mut checker = DeallocBodyChecker::new(input.table, fn_lookup, debug);
+    for &(name, func, interns, _) in fn_items {
+        if !boxed_slice_drop_fns.contains_key(name)
+            && !called_by_non_noop.contains(name.as_str())
+            && checker.check_root(func, interns, name.as_str())
+        {
+            dead_dealloc_helpers.insert(name.as_str());
+        }
+    }
+    dead_dealloc_helpers
 }
 
 /// Phase 2: whole-program fail-closed audit across every effective-live item.
@@ -791,10 +643,6 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     clippy::too_many_arguments,
     reason = "whole-program SoA audit threads link tables, live set, heap plan, and PodFlatPlan"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "whole-program SoA boundary audit across repr bodies, boxed-slice drops, and per-function IR"
-)]
 pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -817,10 +665,7 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         repr_bodies,
         effective_live,
         opts,
-        |name, item| match item.kind {
-            ItemKind::Fn => is_known_synthesized_fn(name),
-            _ => is_known_synthesized_static(name, item),
-        },
+        is_synthesized_opaque,
         V::is_inert_stub,
     ) {
         PostSsaBoundaryAudit::Complete(audit) => audit,
@@ -854,52 +699,20 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
 
     // 2b. Audit internal `Static` initializers and collect eligible live functions + unique
     //     `Interns` universes in deterministic `effective_live` order.
-    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
-    let mut universes: Vec<(&Interns, &JsName)> = Vec::new();
-    let mut universe_idx: HashMap<InternsKey, usize> = HashMap::new();
-    let mut slice_sort_fns: Vec<(&JsName, &Func, &TypeTable)> = Vec::new();
-    let mut fn_items: Vec<(&JsName, &Func, &Interns, usize)> = Vec::new();
-
-    for name in effective_live {
-        if state.candidates.is_empty() {
-            return;
-        }
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if repr_bodies.contains_key(name) {
-            continue;
-        }
-        if item.kind == ItemKind::Static {
-            audit_static_item(name, item, table, opts, op_policy, debug, state);
-            continue;
-        }
-        if item.kind != ItemKind::Fn {
-            continue;
-        }
-        let Some(Ok(func)) = funcs.get(name) else {
-            continue;
-        };
-        let func: &Func = func.borrow();
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        let u_idx = *universe_idx
-            .entry(InternsKey::of(interns))
-            .or_insert_with(|| {
-                let idx = universes.len();
-                universes.push((interns, name));
-                idx
-            });
-        if let Some(BodySemantic::Standard(
-            StandardOperation::SliceSort | StandardOperation::SliceSortCmp,
-        )) = item.jir.semantic()
-        {
-            slice_sort_fns.push((name, func, &interns.types));
-        } else {
-            fn_items.push((name, func, interns, u_idx));
-        }
-    }
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str());
+    let CollectedLiveAuditItems {
+        universes,
+        slice_sort_fns,
+        fn_items,
+    } = collect_live_audit_items(
+        table,
+        funcs,
+        repr_bodies,
+        effective_live,
+        opts,
+        op_policy,
+        state,
+    );
     if state.candidates.is_empty() {
         return;
     }
@@ -961,109 +774,21 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         }
     }
 
-    // Pure dealloc-only helper callees (e.g. `RawVec::deallocate`) reachable ONLY from
-    // `boxed_slice_drop_fns` become dead when `Box<[T]>::drop` lowers to an empty no-op function,
-    // so exclude them from `to_audit` (while still auditing any dealloc helper called by real
-    // non-noop functions, vtables, statics, or roots).
-    let mut dead_dealloc_helpers: HashSet<&str> = HashSet::new();
-    if !boxed_slice_drop_fns.is_empty() {
-        let vtables = build_vtable_ref_map(table);
-        let mut called_by_non_noop: HashSet<&str> = HashSet::new();
-        for name in effective_live {
-            if boxed_slice_drop_fns.contains_key(name) {
-                continue;
-            }
-            if let Some(item) = table.get(name) {
-                if item.linkage.is_root()
-                    || item.linkage.is_exported()
-                    || opts.roots.iter().any(|r| r == name.as_str())
-                {
-                    called_by_non_noop.insert(name.as_str());
-                }
-            }
-            if let Some(repr_body) = repr_bodies.get(name) {
-                if !repr_body.is_inert_stub() {
-                    if let Some(idents) = repr_body.referenced_idents() {
-                        for id in idents {
-                            if let Some(k) = effective_live.get(id.as_str()) {
-                                called_by_non_noop.insert(k.as_str());
-                            }
-                        }
-                    } else if let Some(item) = table.get(name) {
-                        for r in &item.refs {
-                            if let Some(k) = effective_live.get(r.as_str()) {
-                                called_by_non_noop.insert(k.as_str());
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            let Some(item) = table.get(name) else {
-                continue;
-            };
-            if item.kind == ItemKind::Fn {
-                if let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) {
-                    let mut note = |sym: &str| {
-                        if let Some(k) = effective_live.get(sym) {
-                            called_by_non_noop.insert(k.as_str());
-                        }
-                    };
-                    expand_soa_func_refs(
-                        item,
-                        func.borrow(),
-                        interns,
-                        &vtables,
-                        heap,
-                        op_policy,
-                        &mut note,
-                    );
-                    continue;
-                }
-            }
-            let mut note = |sym: &str| {
-                if let Some(k) = effective_live.get(sym) {
-                    called_by_non_noop.insert(k.as_str());
-                }
-            };
-            expand_soa_non_fn_refs(item, &mut note);
-        }
-        let mut work: Vec<&str> = called_by_non_noop.iter().copied().collect();
-        while let Some(cur) = work.pop() {
-            if boxed_slice_drop_fns.contains_key(cur) {
-                continue;
-            }
-            if let (Some(item), Some(&(func, interns))) = (table.get(cur), fn_lookup.get(cur)) {
-                let mut note = |sym: &str| {
-                    if let Some(k) = effective_live.get(sym) {
-                        if called_by_non_noop.insert(k.as_str()) {
-                            work.push(k.as_str());
-                        }
-                    }
-                };
-                expand_soa_func_refs(item, func, interns, &vtables, heap, op_policy, &mut note);
-            }
-        }
-        for &(name, func, interns, _) in &fn_items {
-            if !boxed_slice_drop_fns.contains_key(name)
-                && !called_by_non_noop.contains(name.as_str())
-            {
-                let mut visiting = BTreeSet::new();
-                if is_pure_dealloc_only_body(
-                    func,
-                    interns,
-                    table,
-                    &fn_lookup,
-                    4,
-                    &mut visiting,
-                    debug,
-                    name.as_str(),
-                ) {
-                    dead_dealloc_helpers.insert(name.as_str());
-                }
-            }
-        }
-    }
+    let dead_dealloc_helpers = collect_dead_dealloc_helpers(
+        &DeadDeallocInput {
+            table,
+            funcs,
+            repr_bodies,
+            effective_live,
+            opts,
+            heap,
+            op_policy,
+        },
+        &fn_items,
+        &fn_lookup,
+        &boxed_slice_drop_fns,
+        debug,
+    );
 
     let to_audit: Vec<(&JsName, &Func, &Interns, usize)> = fn_items
         .iter()
@@ -1277,15 +1002,6 @@ pub(super) fn assign_soa_layouts(
     SoaPlan::with_noop_drops(layouts, noop_drop_fns)
 }
 
-pub(super) fn is_known_synthesized_fn(name: &str) -> bool {
-    crate::lower::js::i64_pair::HELPER_NAMES.contains(&name)
-}
-
-pub(super) fn is_known_synthesized_static(name: &str, item: &LinkItem) -> bool {
-    crate::lower::js::i64_pair::HELPER_NAMES.contains(&name)
-        || (item.jir.summary().is_none() && item.jir.interns().is_none())
-}
-
 #[cfg_attr(
     not(test),
     expect(
@@ -1315,20 +1031,17 @@ pub(super) fn extract_candidate_shape_with_pod_flat(
     let desc = types.get(elem_ty)?;
     let elem_size = NonZeroU64::new(desc.layout.size()?)?;
 
-    let mut fields: IndexVec<SoaColIdx, SoaField> = IndexVec::new();
-    let mut path = Vec::new();
-    let mut visiting = BTreeSet::new();
-    let root = extract_aggregate(
+    let mut extractor = AggregateExtractor {
         types,
         interns,
-        elem_ty,
-        0,
         heap,
         pod_flat,
-        &mut fields,
-        &mut path,
-        &mut visiting,
-    )?;
+        cols: IndexVec::new(),
+        path: Vec::new(),
+        visiting: BTreeSet::new(),
+    };
+    let root = extractor.extract(elem_ty, 0)?;
+    let fields = extractor.cols;
 
     if !(MIN_SOA_FIELDS..=MAX_SOA_FIELDS).contains(&fields.len()) {
         return None;
@@ -1342,160 +1055,160 @@ pub(super) fn extract_candidate_shape_with_pod_flat(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive aggregate flattener threads path, columns, cycle guard, and PodFlatPlan"
-)]
-pub(super) fn extract_aggregate(
-    types: &TypeTable,
-    interns: &Interns,
-    agg_ty: TypeId,
-    depth: usize,
-    heap: &HeapPlan,
-    pod_flat: Option<&PodFlatPlan>,
-    cols: &mut IndexVec<SoaColIdx, SoaField>,
-    path: &mut Vec<u32>,
-    visiting: &mut BTreeSet<TypeId>,
-) -> Option<SoaAggregate> {
-    if depth >= MAX_SOA_DEPTH
-        || pod_flat.is_some_and(|pf| pf.contains(types, agg_ty))
-        || !visiting.insert(agg_ty)
-    {
-        return None;
-    }
-    let desc = types.get(agg_ty)?;
-    if !desc.layout.is_sized()
-        || desc.layout.is_zst()
-        || desc.layout.needs_drop()
-        || desc.layout.has_own_drop()
-        || !desc.js.is_indirect
-        || desc.js.unsized_tail.is_some()
-        || desc.js.transparent.is_some()
-        || desc.js.crosses_transparent_union
-        || desc.candidate().is_special_repr()
-        || desc.iterator() != IteratorIdentity::None
-        || desc.boundary_kind() != BoundaryKind::None
-        || !matches!(desc.abi(), NominalAbi::Rust | NominalAbi::C)
-        || descriptor_escape_flags(desc, interns)
-            .intersects(TypeEscapeFlags::HOST_BOUNDARY | TypeEscapeFlags::UNSAFE_CELL)
-    {
-        visiting.remove(&agg_ty);
-        return None;
-    }
+struct AggregateExtractor<'a> {
+    types: &'a TypeTable,
+    interns: &'a Interns,
+    heap: &'a HeapPlan,
+    pod_flat: Option<&'a PodFlatPlan>,
+    cols: IndexVec<SoaColIdx, SoaField>,
+    path: Vec<u32>,
+    visiting: BTreeSet<TypeId>,
+}
 
-    let (agg_kind, raw_fields) = match &desc.kind {
-        TypeKind::Adt {
-            kind: AdtKind::Struct { fields, .. },
-            ..
-        } => (SoaAggregateKind::Struct, fields.as_slice()),
-        TypeKind::Tuple(elems) => (
-            SoaAggregateKind::Tuple {
-                total_fields: elems.len(),
-            },
-            desc.js.fields.as_slice(),
-        ),
-        _ => {
-            visiting.remove(&agg_ty);
-            return None;
-        }
-    };
-
-    if let SoaAggregateKind::Tuple { total_fields } = agg_kind {
-        if raw_fields.len() != total_fields {
-            visiting.remove(&agg_ty);
-            return None;
-        }
-    }
-
-    let mut children = Vec::new();
-    let mut field_to_child = BTreeMap::new();
-    for (fi, field) in raw_fields.iter().enumerate() {
-        if types.is_zst(field.ty) {
-            continue;
-        }
-        let key = match agg_kind {
-            SoaAggregateKind::Tuple { .. } => SoaFieldKey::TuplePos(fi as u32),
-            SoaAggregateKind::Struct => {
-                let key_name = match field.key {
-                    FieldKey::Name(id) => interns.str(id)?.to_owned(),
-                    FieldKey::Index(i) => format!("_{i}"),
-                    FieldKey::Transparent => {
-                        visiting.remove(&agg_ty);
-                        return None;
-                    }
-                };
-                SoaFieldKey::StructProp(key_name)
-            }
-        };
-        path.push(fi as u32);
-        let child_kind = if let Some(scalar) =
-            classify_raw_scalar(types, interns, field.ty, agg_ty, fi as u32, heap)
+impl AggregateExtractor<'_> {
+    fn extract(&mut self, agg_ty: TypeId, depth: usize) -> Option<SoaAggregate> {
+        if depth >= MAX_SOA_DEPTH
+            || self
+                .pod_flat
+                .is_some_and(|pf| pf.contains(self.types, agg_ty))
+            || !self.visiting.insert(agg_ty)
         {
-            if cols.len() >= MAX_SOA_FIELDS {
-                path.pop();
-                visiting.remove(&agg_ty);
+            return None;
+        }
+        let desc = self.types.get(agg_ty)?;
+        if !desc.layout.is_sized()
+            || desc.layout.is_zst()
+            || desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
+            || !desc.js.is_indirect
+            || desc.js.unsized_tail().is_some()
+            || desc.js.transparent.is_some()
+            || desc.js.crosses_transparent_union
+            || desc.candidate().is_special_repr()
+            || desc.iterator() != IteratorIdentity::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || !matches!(desc.abi(), NominalAbi::Rust | NominalAbi::C)
+            || descriptor_escape_flags(desc, self.interns)
+                .intersects(TypeEscapeFlags::HOST_BOUNDARY | TypeEscapeFlags::UNSAFE_CELL)
+        {
+            self.visiting.remove(&agg_ty);
+            return None;
+        }
+
+        let (agg_kind, raw_fields) = match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => (SoaAggregateKind::Struct, fields.as_slice()),
+            TypeKind::Tuple(elems) => (
+                SoaAggregateKind::Tuple {
+                    total_fields: elems.len(),
+                },
+                desc.aggregate_fields(),
+            ),
+            _ => {
+                self.visiting.remove(&agg_ty);
                 return None;
             }
-            let non_zero_zeroed =
-                match value::zero_value_for_heap(types, interns, field.ty, false, false) {
+        };
+
+        if let SoaAggregateKind::Tuple { total_fields } = agg_kind {
+            if raw_fields.len() != total_fields {
+                self.visiting.remove(&agg_ty);
+                return None;
+            }
+        }
+
+        let mut children = Vec::new();
+        let mut field_to_child = BTreeMap::new();
+        for (fi, field) in raw_fields.iter().enumerate() {
+            if self.types.is_zst(field.ty) {
+                continue;
+            }
+            let key = match agg_kind {
+                SoaAggregateKind::Tuple { .. } => SoaFieldKey::TuplePos(fi as u32),
+                SoaAggregateKind::Struct => {
+                    let key_name = match field.key {
+                        FieldKey::Name(id) => self.interns.str(id)?.to_owned(),
+                        FieldKey::Index(i) => format!("_{i}"),
+                        FieldKey::Transparent => {
+                            self.visiting.remove(&agg_ty);
+                            return None;
+                        }
+                    };
+                    SoaFieldKey::StructProp(key_name)
+                }
+            };
+            self.path.push(fi as u32);
+            let child_kind = if let Some(scalar) = classify_raw_scalar(
+                self.types,
+                self.interns,
+                field.ty,
+                agg_ty,
+                fi as u32,
+                self.heap,
+            ) {
+                if self.cols.len() >= MAX_SOA_FIELDS {
+                    self.path.pop();
+                    self.visiting.remove(&agg_ty);
+                    return None;
+                }
+                let non_zero_zeroed = match value::zero_value_for_heap(
+                    self.types,
+                    self.interns,
+                    field.ty,
+                    false,
+                    false,
+                ) {
                     Some(mires_jsast::jsast::Expr::Num(n)) if n != 0.0 && n.is_finite() => {
                         Some(n as i64)
                     }
                     _ => None,
                 };
-            let next_col = cols.next_idx();
-            let col_idx = cols.push(SoaField {
-                field_path: path.clone(),
-                col_name: format!("f{}", next_col.as_u32()),
-                ty: field.ty,
-                scalar,
-                non_zero_zeroed,
-            });
-            SoaChildKind::Leaf { col_idx }
-        } else if depth + 1 < MAX_SOA_DEPTH {
-            let Some(sub) = extract_aggregate(
-                types,
-                interns,
-                field.ty,
-                depth + 1,
-                heap,
-                pod_flat,
-                cols,
-                path,
-                visiting,
-            ) else {
-                path.pop();
-                visiting.remove(&agg_ty);
+                let next_col = self.cols.next_idx();
+                let col_idx = self.cols.push(SoaField {
+                    field_path: self.path.clone(),
+                    col_name: format!("f{}", next_col.as_u32()),
+                    ty: field.ty,
+                    scalar,
+                    non_zero_zeroed,
+                });
+                SoaChildKind::Leaf { col_idx }
+            } else if depth + 1 < MAX_SOA_DEPTH {
+                let Some(sub) = self.extract(field.ty, depth + 1) else {
+                    self.path.pop();
+                    self.visiting.remove(&agg_ty);
+                    return None;
+                };
+                SoaChildKind::Nested(Box::new(sub))
+            } else {
+                self.path.pop();
+                self.visiting.remove(&agg_ty);
                 return None;
             };
-            SoaChildKind::Nested(Box::new(sub))
-        } else {
-            path.pop();
-            visiting.remove(&agg_ty);
+            self.path.pop();
+            let child_idx = children.len();
+            field_to_child.insert(fi as u32, child_idx);
+            children.push(SoaChild {
+                field_idx: fi as u32,
+                key,
+                ty: field.ty,
+                kind: child_kind,
+            });
+        }
+
+        self.visiting.remove(&agg_ty);
+        if children.is_empty() {
             return None;
-        };
-        path.pop();
-        let child_idx = children.len();
-        field_to_child.insert(fi as u32, child_idx);
-        children.push(SoaChild {
-            field_idx: fi as u32,
-            key,
-            ty: field.ty,
-            kind: child_kind,
-        });
-    }
+        }
 
-    visiting.remove(&agg_ty);
-    if children.is_empty() {
-        return None;
+        Some(SoaAggregate {
+            ty: agg_ty,
+            kind: agg_kind,
+            children,
+            field_to_child,
+        })
     }
-
-    Some(SoaAggregate {
-        ty: agg_ty,
-        kind: agg_kind,
-        children,
-        field_to_child,
-    })
 }
 
 pub(super) fn classify_raw_scalar(
@@ -1558,7 +1271,10 @@ pub(super) fn classify_raw_scalar(
             },
             _,
         ) => {
-            if heap.smi_u32_fields.contains(&(owner_struct_ty, field_idx)) {
+            if heap
+                .smi_u32_fields()
+                .contains(&(owner_struct_ty, field_idx))
+            {
                 Some(SoaScalar::SmiU32)
             } else {
                 Some(SoaScalar::U32)
@@ -1599,7 +1315,7 @@ pub(super) fn classify_raw_scalar(
                 kind: AdtKind::Enum { .. },
                 ..
             },
-            Some(EnumRepr::Number { width, signed }),
+            Some(EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Number { width, signed })),
         ) => match (width, signed) {
             (IntWidth::W8, false) => Some(SoaScalar::U8),
             (IntWidth::W8, true) => Some(SoaScalar::I8),
@@ -1614,7 +1330,9 @@ pub(super) fn classify_raw_scalar(
                 kind: AdtKind::Enum { variants, .. },
                 ..
             },
-            Some(EnumRepr::IntTag { fieldless: true }),
+            Some(EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                fieldless: true,
+            })),
         ) => match desc.layout.size() {
             Some(1) if variants.len() <= u8::MAX as usize + 1 => Some(SoaScalar::U8),
             Some(2) if variants.len() <= u16::MAX as usize + 1 => Some(SoaScalar::U16),
@@ -1746,208 +1464,212 @@ pub(super) fn is_soa_boxed_slice_drop_fn(
             };
             let pt = value::pointee_of(types, *arg0)?;
             let elem_ty = is_soa_global_boxed_slice(types, pt, candidates)?;
-            let mut visiting = BTreeSet::new();
-            let ok = is_pure_dealloc_only_body(
-                func,
-                interns,
-                table,
-                fn_lookup,
-                4,
-                &mut visiting,
-                soa_debug(),
-                item.name.as_str(),
-            );
+            let mut checker = DeallocBodyChecker::new(table, fn_lookup, soa_debug());
+            let ok = checker.check_root(func, interns, item.name.as_str());
             ok.then_some(elem_ty)
         }
         _ => None,
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure dealloc-body check threads lookup maps, recursion depth/cycle set, and debug label"
-)]
-fn is_pure_dealloc_only_body<'a>(
-    func: &Func,
-    interns: &Interns,
+struct DeallocBodyChecker<'a, 'b> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    fn_lookup: &HashMap<&str, (&Func, &Interns)>,
-    depth: u8,
-    visiting: &mut BTreeSet<&'a str>,
+    fn_lookup: &'b HashMap<&'a str, (&'a Func, &'a Interns)>,
+    visiting: BTreeSet<&'a str>,
     debug: bool,
-    fn_label: &str,
-) -> bool {
-    if func.blocks.len() > 24 || crate::opt::cfg::Cfg::of(func).has_cycle() {
-        if debug {
-            eprintln!(
-                "[soa] box_drop reject {fn_label}: blocks={} or cycle",
-                func.blocks.len()
-            );
+}
+
+impl<'a, 'b> DeallocBodyChecker<'a, 'b> {
+    fn new(
+        table: &'a BTreeMap<JsName, LinkItem>,
+        fn_lookup: &'b HashMap<&'a str, (&'a Func, &'a Interns)>,
+        debug: bool,
+    ) -> Self {
+        Self {
+            table,
+            fn_lookup,
+            visiting: BTreeSet::new(),
+            debug,
         }
-        return false;
     }
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            let ok = match &op.kind {
-                OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Const(_)
-                | OpKind::Discriminant(_)
-                | OpKind::Field { .. }
-                | OpKind::BorrowView { .. }
-                | OpKind::RawView { .. }
-                | OpKind::SliceView { .. }
-                | OpKind::Deref(_)
-                | OpKind::CellAlloc(_)
-                | OpKind::CellLoad(_)
-                | OpKind::CellStore { .. }
-                | OpKind::Aggregate { .. }
-                | OpKind::Repeat { .. }
-                | OpKind::Cast { .. }
-                | OpKind::Unary { .. } => true,
-                OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
-                OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|m| {
-                    matches!(
-                        m,
-                        "wrapping_add"
-                            | "wrapping_sub"
-                            | "wrapping_mul"
-                            | "integer_min"
-                            | "integer_max"
-                            | "unchecked_add"
-                            | "unchecked_sub"
-                            | "unchecked_mul"
-                            | "arith_offset"
-                            | "offset"
-                            | "ptr_offset_from"
-                            | "ptr_offset_from_unsigned"
-                            | "size_of_val"
-                            | "align_of_val"
-                            | "min_align_of_val"
-                            | "ptr_metadata"
-                            | "ub_checks"
-                            | "is_val_statically_known"
-                            | "contract_checks"
-                            | "likely"
-                            | "unlikely"
-                            | "cold_path"
-                            | "assume"
-                            | "assert_inhabited"
-                            | "assert_zero_valid"
-                            | "assert_mem_uninitialized_valid"
-                    )
-                }),
-                OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
-                OpKind::Call {
-                    callee, semantic, ..
-                } => {
-                    if semantic.is_host() {
-                        false
-                    } else if matches!(
-                        semantic,
-                        CallSemantic::Standard(
-                            StandardOperation::TypedDealloc
-                                | StandardOperation::TypedDeallocRaw
-                                | StandardOperation::BoxDrop
+
+    fn check_root(&mut self, func: &Func, interns: &Interns, fn_label: &str) -> bool {
+        self.visiting.clear();
+        self.check(func, interns, 4, fn_label)
+    }
+
+    fn check(&mut self, func: &Func, interns: &Interns, depth: u8, fn_label: &str) -> bool {
+        if func.blocks.len() > 24 || crate::opt::cfg::Cfg::of(func).has_cycle() {
+            if self.debug {
+                eprintln!(
+                    "[soa] box_drop reject {fn_label}: blocks={} or cycle",
+                    func.blocks.len()
+                );
+            }
+            return false;
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let ok = match &op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Const(_)
+                    | OpKind::Discriminant(_)
+                    | OpKind::Field { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Unary { .. } => true,
+                    OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
+                    OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|m| {
+                        matches!(
+                            m,
+                            "wrapping_add"
+                                | "wrapping_sub"
+                                | "wrapping_mul"
+                                | "integer_min"
+                                | "integer_max"
+                                | "unchecked_add"
+                                | "unchecked_sub"
+                                | "unchecked_mul"
+                                | "arith_offset"
+                                | "offset"
+                                | "ptr_offset_from"
+                                | "ptr_offset_from_unsigned"
+                                | "size_of_val"
+                                | "align_of_val"
+                                | "min_align_of_val"
+                                | "ptr_metadata"
+                                | "ub_checks"
+                                | "is_val_statically_known"
+                                | "contract_checks"
+                                | "likely"
+                                | "unlikely"
+                                | "cold_path"
+                                | "assume"
+                                | "assert_inhabited"
+                                | "assert_zero_valid"
+                                | "assert_mem_uninitialized_valid"
                         )
-                    ) {
-                        true
-                    } else {
-                        match callee {
-                            RCallee::Nop => true,
-                            RCallee::Foreign { symbol, .. } => interns
-                                .str(*symbol)
-                                .is_some_and(|s| matches!(s, "__rust_dealloc" | "__rdl_dealloc")),
-                            RCallee::Runtime {
-                                member,
-                                sysroot: true,
-                            } => interns.str(*member).is_some_and(|m| {
-                                matches!(
-                                    m,
-                                    "sfp"
-                                        | "slice_from_parts"
-                                        | "offset"
-                                        | "offset_from"
-                                        | "thin"
-                                        | "addr"
-                                        | "unwindow"
-                                        | "unwindow_slice"
-                                        | "prefix"
-                                        | "unproject"
-                                        | "erase"
-                                        | "unref"
-                                        | "dealloc"
-                                        | "t_dealloc"
-                                        | "t_dealloc_maybe"
-                                )
-                            }),
-                            RCallee::Direct { link_name, .. } if depth > 0 => {
-                                interns.str(*link_name).is_some_and(|target| {
-                                    let Some((key, target_item)) = table.get_key_value(target)
-                                    else {
-                                        return false;
-                                    };
-                                    if matches!(
-                                        target_item.jir.semantic(),
-                                        Some(BodySemantic::Standard(
-                                            StandardOperation::TypedDealloc
-                                                | StandardOperation::TypedDeallocRaw
-                                                | StandardOperation::BoxDrop
-                                        ))
-                                    ) {
-                                        return true;
-                                    }
-                                    if !visiting.insert(key.as_str()) {
-                                        return false;
-                                    }
-                                    let nested_ok = fn_lookup.get(target).is_some_and(
-                                        |&(callee_func, callee_interns)| {
-                                            is_pure_dealloc_only_body(
-                                                callee_func,
-                                                callee_interns,
-                                                table,
-                                                fn_lookup,
-                                                depth - 1,
-                                                visiting,
-                                                debug,
-                                                target,
-                                            )
-                                        },
-                                    );
-                                    visiting.remove(key.as_str());
-                                    nested_ok
-                                })
-                            }
-                            _ => false,
-                        }
+                    }),
+                    OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } => self.check_call_op(callee, semantic, interns, depth),
+                    _ => false,
+                };
+                if !ok {
+                    if self.debug {
+                        eprintln!("[soa] box_drop reject {fn_label}: op={:?}", op.kind);
                     }
+                    return false;
                 }
-                _ => false,
-            };
-            if !ok {
-                if debug {
-                    eprintln!("[soa] box_drop reject {fn_label}: op={:?}", op.kind);
+            }
+            let term_ok = matches!(
+                &block.term,
+                RTerm::Return(_)
+                    | RTerm::Goto(_)
+                    | RTerm::Switch { .. }
+                    | RTerm::Invoke { .. }
+                    | RTerm::Unreachable
+                    | RTerm::Throw(None)
+            );
+            if !term_ok {
+                if self.debug {
+                    eprintln!("[soa] box_drop reject {fn_label}: term={:?}", block.term);
                 }
                 return false;
             }
         }
-        let term_ok = matches!(
-            &block.term,
-            RTerm::Return(_)
-                | RTerm::Goto(_)
-                | RTerm::Switch { .. }
-                | RTerm::Invoke { .. }
-                | RTerm::Unreachable
-                | RTerm::Throw(None)
-        );
-        if !term_ok {
-            if debug {
-                eprintln!("[soa] box_drop reject {fn_label}: term={:?}", block.term);
-            }
+        true
+    }
+
+    fn check_call_op(
+        &mut self,
+        callee: &RCallee,
+        semantic: &CallSemantic,
+        interns: &Interns,
+        depth: u8,
+    ) -> bool {
+        if semantic.is_host() {
             return false;
         }
+        if matches!(
+            semantic,
+            CallSemantic::Standard(
+                StandardOperation::TypedDealloc
+                    | StandardOperation::TypedDeallocRaw
+                    | StandardOperation::BoxDrop
+            )
+        ) {
+            return true;
+        }
+        match callee {
+            RCallee::Nop => true,
+            RCallee::Foreign { symbol, .. } => interns
+                .str(*symbol)
+                .is_some_and(|s| matches!(s, "__rust_dealloc" | "__rdl_dealloc")),
+            RCallee::Runtime {
+                member,
+                sysroot: true,
+            } => interns.str(*member).is_some_and(|m| {
+                matches!(
+                    m,
+                    "sfp"
+                        | "slice_from_parts"
+                        | "offset"
+                        | "offset_from"
+                        | "thin"
+                        | "addr"
+                        | "unwindow"
+                        | "unwindow_slice"
+                        | "prefix"
+                        | "unproject"
+                        | "erase"
+                        | "unref"
+                        | "dealloc"
+                        | "t_dealloc"
+                        | "t_dealloc_maybe"
+                )
+            }),
+            RCallee::Direct { link_name, .. } if depth > 0 => {
+                interns.str(*link_name).is_some_and(|target| {
+                    let Some((key, target_item)) = self.table.get_key_value(target) else {
+                        return false;
+                    };
+                    if matches!(
+                        target_item.jir.semantic(),
+                        Some(BodySemantic::Standard(
+                            StandardOperation::TypedDealloc
+                                | StandardOperation::TypedDeallocRaw
+                                | StandardOperation::BoxDrop
+                        ))
+                    ) {
+                        return true;
+                    }
+                    if !self.visiting.insert(key.as_str()) {
+                        return false;
+                    }
+                    let nested_ok =
+                        self.fn_lookup
+                            .get(target)
+                            .is_some_and(|&(callee_func, callee_interns)| {
+                                self.check(callee_func, callee_interns, depth - 1, target)
+                            });
+                    self.visiting.remove(key.as_str());
+                    nested_ok
+                })
+            }
+            _ => false,
+        }
     }
-    true
 }
 
 /// Collects every candidate `T` reachable anywhere in `ty` (by value, pointer, slice, or container).

@@ -14,37 +14,35 @@
 //! disqualified independently of other distinct `[u64; M]` `TypeId`s.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::decline::Decline;
 use mires_jir_ssa::repr::{
-    BlockTarget, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    BlockTarget, CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{
-    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
-    StaticRef, StaticStep, TypeId, UnaryOp, VtableMethod,
-};
+use mires_object::jir::semantic::{BinaryOp, Body, CastKind, ConstTree, DropGlue, TypeId, UnaryOp};
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, FieldDescriptor, FieldKey, IntRepr, IntWidth, IteratorIdentity,
-    PinnedBoundary, PointerForm, RepresentationCandidate, TypeDescriptor, TypeKind, TypeTable,
+    AdtKind, FieldKey, IntRepr, IntWidth, PointerForm, TypeDescriptor, TypeKind, TypeTable,
 };
 use mires_object::object::ItemKind;
 
-use crate::analysis::byte_views::{
-    build_vtable_ref_map, collect_unsize_vtables_with, intrinsic_never_uses_fallback,
-    reachable_blocks,
-};
-use crate::analysis::heap::{is_unsafe_cell_descriptor, peel_ptr_pointee};
+use crate::analysis::byte_views::reachable_blocks;
+use crate::analysis::heap::peel_ptr_pointee;
 use crate::analysis::type_escape::{
-    audit_post_ssa_boundaries, for_each_child_type, lookup_desc, peel_global,
-    visit_reachable_types, ChildTypeMode, InternsKey, PostSsaBoundaryAudit, TypeCycleGuard,
-    TypeEscapeAudit, TypeEscapeFlags,
+    audit_post_ssa_boundaries, for_each_child_type, lookup_desc, peel_global, ChildTypeMode,
+    PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
+use crate::plan::flat_common::{
+    call_crosses_host_boundary, collect_local_unsafe_cells, collect_post_o_live_set,
+    collect_unique_universes, disqualify_type_closure, is_plain_indirect_candidate_desc,
+    is_synthesized_opaque, merge_universes, walk_static_path, MergedUniverse, PointerFormAgreement,
+    PostOFuncRefPolicy, ReprBodyEdges, StaticPathEvent,
+};
 use crate::plan::native_types::NativeBody;
 
 /// Maximum element count `N` eligible for interleaved `Int32Array(2 * N)` storage.
@@ -144,7 +142,7 @@ impl FlatI64ArrayPlan {
             unsafe_cells,
             export_schema_roots,
             mut disqualified,
-        } = merge_universes(&universes);
+        } = merge_universes(&universes, PointerFormAgreement::Exact);
 
         let mut candidates = discover_candidates(&global, &unsafe_cells);
         for &bad in &disqualified {
@@ -199,17 +197,19 @@ impl FlatI64ArrayPlan {
                 boundary_audit.mark_closure(ty, TypeEscapeFlags::EXPORTED, interns, &global);
             }
         }
-        audit_live_items(
+        let audit_plan = FlatAuditPlanCx {
             table,
+            global: &global,
+            candidates: &candidates,
+            candidate_bearing: &candidate_bearing,
+            debug,
+        };
+        audit_plan.audit_live_items(
             funcs,
             repr_bodies,
             live,
-            &global,
-            &candidates,
-            &candidate_bearing,
             &mut boundary_audit,
             &mut disqualified,
-            debug,
         );
 
         let escape_mask = TypeEscapeFlags::BOUNDARY_WALK | TypeEscapeFlags::VTABLE_CONCRETE;
@@ -260,67 +260,15 @@ pub(crate) fn compute_post_o_ir_live_set<F: Borrow<Func>>(
     live: &BTreeSet<JsName>,
     opts: &Opts,
 ) -> BTreeSet<JsName> {
-    let seeds: Vec<JsName> = crate::analysis::reach::root_seeds(table, &opts.roots, true)
-        .into_iter()
-        .filter(|name| live.contains(name))
-        .collect();
-    if seeds.is_empty() {
-        return live.clone();
-    }
-
-    let vtables = build_vtable_ref_map(table);
-    let mut visited: BTreeSet<JsName> = BTreeSet::new();
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    for seed in seeds {
-        if visited.insert(seed.clone()) {
-            queue.push_back(seed);
-        }
-    }
-
-    while let Some(name) = queue.pop_front() {
-        let mut enqueue_str = |sym: &str| {
-            if let Some(live_name) = live.get(sym) {
-                if visited.insert(live_name.clone()) {
-                    queue.push_back(live_name.clone());
-                }
-            }
-        };
-
-        if let Some(body) = repr_bodies.get(&name) {
-            for ident in crate::analysis::reach::native_body_idents(body) {
-                enqueue_str(ident.as_str());
-            }
-            continue;
-        }
-        let Some(item) = table.get(&name) else {
-            continue;
-        };
-        if item.kind == ItemKind::Fn {
-            let is_replaced_boundary_stub = matches!(
-                item.jir.semantic(),
-                Some(
-                    BodySemantic::JsExportOut
-                        | BodySemantic::JsMarshalToJs
-                        | BodySemantic::JsMarshalFromJs
-                        | BodySemantic::JsCodecToJs
-                        | BodySemantic::JsCodecFromJs
-                )
-            );
-            if !is_replaced_boundary_stub {
-                if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
-                    expand_post_o_func_refs(
-                        item,
-                        func.borrow(),
-                        interns,
-                        &vtables,
-                        &mut enqueue_str,
-                    );
-                    continue;
-                }
-            }
-        }
-        expand_non_fn_or_fallback_refs(item, &mut enqueue_str);
-    }
+    let visited = collect_post_o_live_set(
+        table,
+        funcs,
+        repr_bodies,
+        live,
+        opts,
+        PostOFuncRefPolicy::Full,
+        |body| ReprBodyEdges::Idents(crate::analysis::reach::native_body_idents(body)),
+    );
 
     if flat_i64_array_debug() {
         eprintln!(
@@ -330,246 +278,6 @@ pub(crate) fn compute_post_o_ir_live_set<F: Borrow<Func>>(
         );
     }
     visited
-}
-
-fn expand_non_fn_or_fallback_refs(item: &LinkItem, enqueue: &mut impl FnMut(&str)) {
-    for r in &item.refs {
-        enqueue(r.as_str());
-    }
-    let Some(interns) = item.jir.interns() else {
-        return;
-    };
-    let Some(body) = item.jir.body() else {
-        return;
-    };
-    match body {
-        Body::Vtable(vtable) => {
-            if let Some(drop_fn) = vtable.drop_in_place {
-                if let Some(s) = interns.str(drop_fn.link_name) {
-                    enqueue(s);
-                }
-            }
-            for method in &vtable.methods {
-                match method {
-                    VtableMethod::Method(target) => {
-                        if let Some(s) = interns.str(target.link_name) {
-                            enqueue(s);
-                        }
-                    }
-                    VtableMethod::TraitVPtr(vptr) => {
-                        if let Some(s) = interns.str(*vptr) {
-                            enqueue(s);
-                        }
-                    }
-                    VtableMethod::Vacant => {}
-                }
-            }
-        }
-        Body::Static(stat) => {
-            collect_const_tree_symbols(&stat.init, interns, enqueue);
-        }
-        Body::Function(_) => {}
-    }
-}
-
-fn expand_post_o_func_refs(
-    item: &LinkItem,
-    func: &Func,
-    interns: &Interns,
-    vtables: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
-    enqueue: &mut impl FnMut(&str),
-) {
-    let mut fallback_to_item_refs = false;
-    let mut assert_lang_fns: BTreeSet<&'static str> = BTreeSet::new();
-
-    for block_id in reachable_blocks(func, &interns.types) {
-        let Some(block) = func.blocks.get(block_id) else {
-            continue;
-        };
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::Call {
-                    callee, semantic, ..
-                } => {
-                    if let CallSemantic::Host(payload) = semantic {
-                        fallback_to_item_refs = true;
-                        for (_, helper) in payload.helpers() {
-                            if let Some(s) = interns.str(helper.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                    }
-                    match callee {
-                        RCallee::Direct { link_name, .. } => {
-                            if let Some(s) = interns.str(*link_name) {
-                                enqueue(s);
-                            }
-                        }
-                        RCallee::Foreign { symbol, .. } => {
-                            if let Some(s) = interns.str(*symbol) {
-                                enqueue(s);
-                            }
-                        }
-                        RCallee::Indirect { .. }
-                        | RCallee::Virtual { .. }
-                        | RCallee::Runtime { .. }
-                        | RCallee::Nop => {}
-                    }
-                }
-                OpKind::Intrinsic {
-                    name,
-                    fallback,
-                    args,
-                    ..
-                } => {
-                    let intr_name = interns.str(*name);
-                    if intr_name == Some("const_eval_select") {
-                        if let Some(&rt_arg) = args.get(2) {
-                            if let Some(ty) = func.ty(rt_arg) {
-                                if let Some(TypeKind::FnDef {
-                                    instance: Some(d), ..
-                                }) = value::kind(&interns.types, interns.types.peeled(ty))
-                                {
-                                    if let Some(s) = interns.str(d.link_name) {
-                                        enqueue(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !intr_name.is_some_and(intrinsic_never_uses_fallback) {
-                        if let Some(d) = fallback {
-                            if let Some(s) = interns.str(d.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                    }
-                }
-                OpKind::Host { payload, .. } => {
-                    fallback_to_item_refs = true;
-                    for (_, helper) in payload.helpers() {
-                        if let Some(s) = interns.str(helper.link_name) {
-                            enqueue(s);
-                        }
-                    }
-                }
-                OpKind::Drop {
-                    glue: DropGlue::Direct(target),
-                    ..
-                } => {
-                    if let Some(s) = interns.str(target.link_name) {
-                        enqueue(s);
-                    }
-                }
-                OpKind::Const(tree) => {
-                    collect_const_tree_symbols(tree, interns, enqueue);
-                }
-                OpKind::VtableEq { vtable, .. } => {
-                    if let Some(s) = interns.str(*vtable) {
-                        enqueue(s);
-                    }
-                }
-                OpKind::Cast { kind, from, to, .. } => {
-                    match value::kind(&interns.types, interns.types.peeled(*from)) {
-                        Some(TypeKind::FnDef {
-                            instance: Some(d), ..
-                        }) => {
-                            if let Some(s) = interns.str(d.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                        Some(TypeKind::Closure {
-                            fn_pointer_shim: Some(shim),
-                            ..
-                        }) => {
-                            if let Some(s) = interns.str(shim.link_name) {
-                                enqueue(s);
-                            }
-                        }
-                        Some(TypeKind::Closure {
-                            fn_pointer_shim: None,
-                            ..
-                        }) => {
-                            fallback_to_item_refs = true;
-                        }
-                        _ => {}
-                    }
-                    if *kind == CastKind::PointerCoercion {
-                        let mut unsize_vtables = BTreeSet::new();
-                        collect_unsize_vtables_with(
-                            &interns.types,
-                            *from,
-                            *to,
-                            &mut |concrete, principal| {
-                                vtables.get(&(concrete, principal)).map(|n| n.as_str())
-                            },
-                            &mut unsize_vtables,
-                            0,
-                        );
-                        for vname in unsize_vtables {
-                            enqueue(vname);
-                        }
-                    }
-                }
-                OpKind::Assert { msg, .. } => {
-                    assert_lang_fns.insert(crate::lower::js::emit::panic_function(msg));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if fallback_to_item_refs {
-        for r in &item.refs {
-            enqueue(r.as_str());
-        }
-    } else if !assert_lang_fns.is_empty() {
-        let deps = item.jir.summary().into_iter().flat_map(|s| s.deps.iter());
-        for dep in deps.chain(item.refs.iter()) {
-            if assert_lang_fns
-                .iter()
-                .any(|&lang_fn| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn))
-            {
-                enqueue(dep.as_str());
-            }
-        }
-    }
-}
-
-fn collect_const_tree_symbols(root: &ConstTree, interns: &Interns, enqueue: &mut impl FnMut(&str)) {
-    let mut stack = vec![root];
-    while let Some(tree) = stack.pop() {
-        match tree {
-            ConstTree::Global { target, .. } => {
-                if let Some(s) = target.link_name().and_then(|id| interns.str(id)) {
-                    enqueue(s);
-                }
-            }
-            ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
-                if let Some(s) = interns.str(target.link_name) {
-                    enqueue(s);
-                }
-            }
-            ConstTree::Dyn { data, vtable, .. } => {
-                if let Some(s) = interns.str(*vtable) {
-                    enqueue(s);
-                }
-                stack.push(data);
-            }
-            ConstTree::Reference(inner) => stack.push(inner),
-            ConstTree::Aggregate(subs)
-            | ConstTree::Variant { fields: subs, .. }
-            | ConstTree::Slice(subs)
-            | ConstTree::ConstSlot { elements: subs, .. } => {
-                stack.extend(subs.iter());
-            }
-            ConstTree::Unit
-            | ConstTree::Scalar { .. }
-            | ConstTree::Str(_)
-            | ConstTree::Address(_)
-            | ConstTree::SliceAddress { .. } => {}
-        }
-    }
 }
 
 /// Returns `true` iff `from_ty` is structurally `[MaybeUninit<elem>; N]` matching `flat_info`:
@@ -652,9 +360,9 @@ fn is_maybe_uninit_array_with<'a>(
     let Some(tf) = elem_desc.js.transparent else {
         return false;
     };
-    let single_non_zst = fields.iter().enumerate().all(|(idx, f)| {
-        idx == tf.field as usize || lookup(f.ty).is_some_and(|d| d.layout.is_zst())
-    });
+    let single_non_zst = fields
+        .iter_enumerated()
+        .all(|(idx, f)| idx == tf.field || lookup(f.ty).is_some_and(|d| d.layout.is_zst()));
     single_non_zst
         && elem_desc.js.crosses_transparent_union
         && elem_desc.layout.size() == Some(8)
@@ -709,7 +417,7 @@ fn extract_const_i64_elem_bits(
                 } = &desc.kind
                 {
                     if fields.len() == sfields.len() {
-                        if let Some(sub) = fields.get(inner.field as usize) {
+                        if let Some(sub) = fields.get(inner.field.as_usize()) {
                             tree = sub;
                         }
                     }
@@ -741,22 +449,6 @@ fn extract_const_i64_elem_bits(
     }
 }
 
-fn is_synthesized_opaque(name: &str, item: &LinkItem) -> bool {
-    match item.kind {
-        ItemKind::Fn => crate::lower::js::i64_pair::HELPER_NAMES.contains(&name),
-        _ => {
-            crate::lower::js::i64_pair::HELPER_NAMES.contains(&name)
-                || (item.jir.summary().is_none() && item.jir.interns().is_none())
-        }
-    }
-}
-
-fn is_raw_alloc_symbol(name: &str) -> bool {
-    (name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler"))
-        || name.contains("__rust_dealloc")
-        || name.contains("__rust_realloc")
-}
-
 fn universes_have_any_candidate(universes: &[&Interns]) -> bool {
     for &interns in universes {
         let types = &interns.types;
@@ -764,22 +456,8 @@ fn universes_have_any_candidate(universes: &[&Interns]) -> bool {
             let TypeKind::Array { element, length } = desc.kind else {
                 continue;
             };
-            if !(1..=MAX_FLAT_I64_ARRAY_LEN as u64).contains(&length) {
-                continue;
-            }
-            if desc.js.peeled != desc.id
-                || desc.js.transparent.is_some()
-                || desc.js.crosses_transparent_union
-                || desc.js.unsized_tail.is_some()
-                || !desc.js.is_indirect
-                || !desc.layout.is_sized()
-                || desc.layout.is_zst()
-                || desc.layout.needs_drop()
-                || desc.layout.has_own_drop()
-                || desc.candidate() != RepresentationCandidate::None
-                || desc.boundary() != PinnedBoundary::None
-                || desc.boundary_kind() != BoundaryKind::None
-                || desc.iterator() != IteratorIdentity::None
+            if !(1..=MAX_FLAT_I64_ARRAY_LEN as u64).contains(&length)
+                || !is_plain_indirect_candidate_desc(desc, None)
             {
                 continue;
             }
@@ -834,149 +512,12 @@ fn compute_candidate_bearing(
     bearing
 }
 
-fn collect_unique_universes<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    live: &BTreeSet<JsName>,
-) -> Vec<&'a Interns> {
-    let mut universes = Vec::new();
-    let mut seen = BTreeSet::new();
-    for name in live {
-        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
-            continue;
-        };
-        if seen.insert(InternsKey::of(interns)) {
-            universes.push(interns);
-        }
-    }
-    universes
-}
-
-struct MergedUniverse<'a> {
-    global: BTreeMap<TypeId, TypeDescriptor>,
-    unsafe_cells: BTreeSet<TypeId>,
-    export_schema_roots: Vec<(TypeId, &'a Interns)>,
-    disqualified: BTreeSet<TypeId>,
-}
-
-fn merge_universes<'a>(universes: &[&'a Interns]) -> MergedUniverse<'a> {
-    let mut global: BTreeMap<TypeId, TypeDescriptor> = BTreeMap::new();
-    let mut unsafe_cells = BTreeSet::new();
-    let mut export_schema_roots = Vec::new();
-    let mut disqualified = BTreeSet::new();
-
-    for &interns in universes {
-        for desc in interns.types.iter() {
-            if is_unsafe_cell_descriptor(desc, interns) {
-                unsafe_cells.insert(desc.id);
-            }
-            if interns.export_schema(desc.id).is_some() {
-                export_schema_roots.push((desc.id, interns));
-            }
-            match global.get(&desc.id) {
-                Some(existing) => {
-                    if !descriptors_structurally_agree(existing, desc) {
-                        disqualified.insert(desc.id);
-                    }
-                }
-                None => {
-                    global.insert(desc.id, desc.clone());
-                }
-            }
-        }
-    }
-
-    MergedUniverse {
-        global,
-        unsafe_cells,
-        export_schema_roots,
-        disqualified,
-    }
-}
-
-fn descriptors_structurally_agree(a: &TypeDescriptor, b: &TypeDescriptor) -> bool {
-    if a.layout != b.layout
-        || a.js.is_indirect != b.js.is_indirect
-        || a.js.transparent != b.js.transparent
-        || a.js.peeled != b.js.peeled
-        || a.js.unsized_tail != b.js.unsized_tail
-        || a.js.crosses_transparent_union != b.js.crosses_transparent_union
-        || a.js.pointer_form != b.js.pointer_form
-        || a.candidate() != b.candidate()
-        || a.boundary() != b.boundary()
-        || a.boundary_kind() != b.boundary_kind()
-        || a.iterator() != b.iterator()
-        || a.abi() != b.abi()
-    {
-        return false;
-    }
-    let fields_agree = |fa: &[FieldDescriptor], fb: &[FieldDescriptor]| {
-        fa.len() == fb.len()
-            && fa
-                .iter()
-                .zip(fb.iter())
-                .all(|(x, y)| x.ty == y.ty && x.offset == y.offset)
-    };
-    match (&a.kind, &b.kind) {
-        (
-            TypeKind::Adt {
-                def: da,
-                kind: AdtKind::Struct { fields: fa, .. },
-                ..
-            },
-            TypeKind::Adt {
-                def: db,
-                kind: AdtKind::Struct { fields: fb, .. },
-                ..
-            },
-        ) => da == db && fields_agree(fa, fb),
-        (TypeKind::Tuple(ea), TypeKind::Tuple(eb)) => {
-            ea == eb && fields_agree(&a.js.fields, &b.js.fields)
-        }
-        (
-            TypeKind::Array {
-                element: ea,
-                length: la,
-            },
-            TypeKind::Array {
-                element: eb,
-                length: lb,
-            },
-        ) => ea == eb && la == lb,
-        (
-            TypeKind::Integer {
-                signed: sa,
-                width: wa,
-            },
-            TypeKind::Integer {
-                signed: sb,
-                width: wb,
-            },
-        ) => sa == sb && wa == wb,
-        (TypeKind::Pattern(pa), TypeKind::Pattern(pb)) => pa == pb,
-        (ka, kb) => std::mem::discriminant(ka) == std::mem::discriminant(kb),
-    }
-}
-
 fn classify_flat_i64_array<'a>(
     desc: &'a TypeDescriptor,
     lookup: &impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
     unsafe_cells: &BTreeSet<TypeId>,
 ) -> Option<FlatI64ArrayInfo> {
-    if desc.js.peeled != desc.id
-        || desc.js.transparent.is_some()
-        || desc.js.crosses_transparent_union
-        || desc.js.unsized_tail.is_some()
-        || !desc.js.is_indirect
-        || !desc.layout.is_sized()
-        || desc.layout.is_zst()
-        || desc.layout.needs_drop()
-        || desc.layout.has_own_drop()
-        || desc.candidate() != RepresentationCandidate::None
-        || desc.boundary() != PinnedBoundary::None
-        || desc.boundary_kind() != BoundaryKind::None
-        || desc.iterator() != IteratorIdentity::None
-        || unsafe_cells.contains(&desc.id)
-    {
+    if !is_plain_indirect_candidate_desc(desc, Some(unsafe_cells)) {
         return None;
     }
     let TypeKind::Array { element, length } = desc.kind else {
@@ -1036,11 +577,7 @@ fn check_universe_consistency(
 ) {
     for &interns in universes {
         let types = &interns.types;
-        let local_cells: BTreeSet<TypeId> = types
-            .iter()
-            .filter(|d| is_unsafe_cell_descriptor(d, interns))
-            .map(|d| d.id)
-            .collect();
+        let local_cells = collect_local_unsafe_cells(interns);
         for (&ty, &expected) in candidates {
             if disqualified.contains(&ty) {
                 continue;
@@ -1096,7 +633,7 @@ fn disqualify_inline_contained(
         if let Some(inner) = desc.js.transparent {
             stack.push(inner.ty);
         }
-        if let Some(tail) = desc.js.unsized_tail {
+        if let Some(tail) = desc.js.unsized_tail() {
             stack.push(tail.ty);
         }
         match &desc.kind {
@@ -1225,7 +762,7 @@ fn audit_descriptor_disqualifiers(
                 );
             }
             TypeKind::Reference { pointee, .. }
-                if desc.js.pointer_form == Some(PointerForm::Slot) =>
+                if desc.js.pointer_form() == Some(PointerForm::Slot) =>
             {
                 disqualify_direct_or_array_elem(
                     pointee,
@@ -1362,648 +899,734 @@ fn const_tree_has_static_or_dyn(root: &ConstTree) -> bool {
     false
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "whole-program item audit threads immutable plan tables and mutable audit accumulators explicitly"
-)]
-fn audit_live_items<F: Borrow<Func>, V>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    repr_bodies: &BTreeMap<JsName, V>,
-    live: &BTreeSet<JsName>,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    boundary_audit: &mut TypeEscapeAudit,
-    disqualified: &mut BTreeSet<TypeId>,
+struct FlatAuditPlanCx<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    global: &'a BTreeMap<TypeId, TypeDescriptor>,
+    candidates: &'a BTreeMap<TypeId, FlatI64ArrayInfo>,
+    candidate_bearing: &'a BTreeSet<TypeId>,
     debug: bool,
-) {
-    let mut fn_items: Vec<(&JsName, &Func, &Interns)> = Vec::new();
-    for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if repr_bodies.contains_key(name) {
-            continue;
-        }
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        match item.kind {
-            ItemKind::Static => {
-                if let Some(static_body) = item.jir.body().and_then(Body::as_static) {
-                    let before_static = debug.then(|| disqualified.clone());
-                    if static_body.mutable {
-                        disqualify_inline_contained(
-                            static_body.ty,
-                            Some(&interns.types),
-                            global,
-                            candidates,
-                            candidate_bearing,
-                            disqualified,
-                        );
-                    }
-                    let mut static_escapes = Vec::new();
-                    audit_const_tree(
-                        &static_body.init,
-                        static_body.ty,
-                        interns,
-                        table,
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        &mut static_escapes,
-                        disqualified,
-                    );
-                    if let Some(before) = before_static {
-                        for &ty in disqualified.difference(&before) {
-                            if candidates.contains_key(&ty) {
-                                eprintln!(
-                                    "[flat_i64_array] REJECT {ty:?}: static {} (mutable={})",
-                                    name.as_str(),
-                                    static_body.mutable,
-                                );
-                            }
-                        }
-                    }
-                    for (ty, flags) in static_escapes {
-                        boundary_audit.mark_closure(ty, flags, interns, global);
-                    }
-                }
-            }
-            ItemKind::Fn => {
-                let Some(Ok(func)) = funcs.get(name) else {
-                    continue;
-                };
-                fn_items.push((name, func.borrow(), interns));
-            }
-            _ => {}
-        }
-    }
-
-    let deltas = crate::par::map(&fn_items, |&(_, func, interns)| {
-        audit_live_func(
-            func,
-            interns,
-            table,
-            global,
-            candidates,
-            candidate_bearing,
-            debug,
-        )
-    });
-    for ((name, _, interns), delta) in fn_items.iter().zip(deltas) {
-        if debug {
-            for (ty, reason) in &delta.debug_reasons {
-                if candidates.contains_key(ty) && !disqualified.contains(ty) {
-                    eprintln!(
-                        "[flat_i64_array] REJECT {ty:?}: {reason} in {}",
-                        name.as_str(),
-                    );
-                }
-            }
-        }
-        disqualified.extend(delta.disqualified);
-        for (ty, flags) in delta.escape_roots {
-            boundary_audit.mark_closure(ty, flags, interns, global);
-        }
-    }
 }
 
-fn audit_live_func(
-    func: &Func,
-    interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    debug: bool,
-) -> FuncAuditDelta {
-    let mut delta = FuncAuditDelta::default();
-    let types = &interns.types;
-    let mut touches_candidate = false;
-
-    // Check function signature, values, and cells for raw pointers / Slot refs to candidates,
-    // while determining whether the function references any candidate-bearing type at all.
-    for &ty in func
-        .sig
-        .arguments
-        .iter()
-        .chain(std::iter::once(&func.sig.result))
-        .chain(func.values.iter().map(|v| &v.ty))
-        .chain(func.cells.iter().map(|c| &c.ty))
-    {
-        if !candidate_bearing.contains(&ty) {
-            continue;
-        }
-        touches_candidate = true;
-        let peeled = types.peeled(ty);
-        if let Some(desc) = lookup_desc(peeled, types, global) {
-            let before = debug.then(|| delta.disqualified.clone());
-            match desc.kind {
-                TypeKind::RawPointer { pointee, .. } => {
-                    disqualify_direct_or_array_elem(
-                        pointee,
-                        Some(types),
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        &mut delta.disqualified,
-                    );
-                    if let Some(b) = before {
-                        record_debug_rejects(
-                            &b,
-                            &delta.disqualified,
-                            "raw pointer type in fn",
-                            &mut delta.debug_reasons,
+impl<'a> FlatAuditPlanCx<'a> {
+    fn audit_live_items<F: Borrow<Func>, V>(
+        &self,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, V>,
+        live: &BTreeSet<JsName>,
+        boundary_audit: &mut TypeEscapeAudit,
+        disqualified: &mut BTreeSet<TypeId>,
+    ) {
+        let mut fn_items: Vec<(&JsName, &Func, &Interns)> = Vec::new();
+        for name in live {
+            let Some(item) = self.table.get(name) else {
+                continue;
+            };
+            if repr_bodies.contains_key(name) {
+                continue;
+            }
+            let Some(interns) = item.jir.interns() else {
+                continue;
+            };
+            match item.kind {
+                ItemKind::Static => {
+                    if let Some(static_body) = item.jir.body().and_then(Body::as_static) {
+                        let before_static = self.debug.then(|| disqualified.clone());
+                        if static_body.mutable {
+                            disqualify_inline_contained(
+                                static_body.ty,
+                                Some(&interns.types),
+                                self.global,
+                                self.candidates,
+                                self.candidate_bearing,
+                                disqualified,
+                            );
+                        }
+                        let mut static_escapes = Vec::new();
+                        self.audit_const_tree(
+                            &static_body.init,
+                            static_body.ty,
+                            interns,
+                            &mut static_escapes,
+                            disqualified,
                         );
+                        if let Some(before) = before_static {
+                            for &ty in disqualified.difference(&before) {
+                                if self.candidates.contains_key(&ty) {
+                                    eprintln!(
+                                        "[flat_i64_array] REJECT {ty:?}: static {} (mutable={})",
+                                        name.as_str(),
+                                        static_body.mutable,
+                                    );
+                                }
+                            }
+                        }
+                        for (ty, flags) in static_escapes {
+                            boundary_audit.mark_closure(ty, flags, interns, self.global);
+                        }
                     }
                 }
-                TypeKind::Reference { pointee, .. }
-                    if desc.js.pointer_form == Some(PointerForm::Slot) =>
-                {
-                    disqualify_direct_or_array_elem(
-                        pointee,
-                        Some(types),
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        &mut delta.disqualified,
-                    );
-                    if let Some(b) = before {
-                        record_debug_rejects(
-                            &b,
-                            &delta.disqualified,
-                            "PointerForm::Slot reference type in fn",
-                            &mut delta.debug_reasons,
-                        );
-                    }
+                ItemKind::Fn => {
+                    let Some(Ok(func)) = funcs.get(name) else {
+                        continue;
+                    };
+                    fn_items.push((name, func.borrow(), interns));
                 }
                 _ => {}
             }
         }
-    }
 
-    if !touches_candidate {
-        let needs_cfg_scan = func.blocks.iter().any(|block| {
-            block.all_ops().any(|op| match &op.kind {
-                OpKind::Const(tree) => const_tree_has_static_or_dyn(tree),
-                OpKind::Intrinsic {
-                    name,
-                    types: itypes,
-                    ..
-                } => {
-                    !interns.str(*name).is_some_and(is_safe_non_memory_intrinsic)
-                        && itypes.iter().any(|t| candidate_bearing.contains(t))
-                }
-                _ => false,
-            })
-        });
-        if !needs_cfg_scan {
-            return delta;
-        }
-    }
-
-    let mut uses: Option<FuncUseInfo> = None;
-    for block_id in reachable_blocks(func, types) {
-        let Some(block) = func.blocks.get(block_id) else {
-            continue;
-        };
-        for op in block.all_ops() {
-            let before = debug.then(|| delta.disqualified.clone());
-            audit_func_op(
+        let deltas = crate::par::map(&fn_items, |&(_, func, interns)| {
+            FlatFuncAuditor {
+                plan: self,
                 func,
-                block_id,
-                op,
-                &mut uses,
                 interns,
-                table,
-                global,
-                candidates,
-                candidate_bearing,
-                &mut delta,
-            );
-            if let Some(b) = before {
-                if delta.disqualified.len() > b.len() {
-                    let reason = match &op.kind {
-                        OpKind::Const(_) => "ConstTree op",
-                        OpKind::Cast {
-                            kind: CastKind::PointerCoercion,
-                            ..
-                        } => "Cast(PointerCoercion)",
-                        OpKind::Cast {
-                            kind: CastKind::Transmute,
-                            ..
-                        } => "Cast(Transmute)",
-                        OpKind::Cast { .. } => "Cast op",
-                        OpKind::BorrowView { .. } => "BorrowView op",
-                        OpKind::RawView { .. } => "RawView op",
-                        OpKind::SliceView { .. } => "SliceView op",
-                        OpKind::Binary {
-                            op: BinaryOp::Offset,
-                            ..
-                        } => "Binary(Offset)",
-                        OpKind::Field { .. } => "Field op",
-                        OpKind::SetField { .. } => "SetField op",
-                        OpKind::Drop { .. } => "Drop op",
-                        OpKind::Intrinsic { .. } => "Intrinsic op",
-                        _ => "op",
-                    };
-                    record_debug_rejects(&b, &delta.disqualified, reason, &mut delta.debug_reasons);
+                uses: None,
+                delta: FuncAuditDelta::default(),
+            }
+            .audit()
+        });
+        for ((name, _, interns), delta) in fn_items.iter().zip(deltas) {
+            if self.debug {
+                for (ty, reason) in &delta.debug_reasons {
+                    if self.candidates.contains_key(ty) && !disqualified.contains(ty) {
+                        eprintln!(
+                            "[flat_i64_array] REJECT {ty:?}: {reason} in {}",
+                            name.as_str(),
+                        );
+                    }
                 }
+            }
+            disqualified.extend(delta.disqualified);
+            for (ty, flags) in delta.escape_roots {
+                boundary_audit.mark_closure(ty, flags, interns, self.global);
             }
         }
     }
-    delta
+
+    fn audit_const_tree(
+        &self,
+        root: &ConstTree,
+        root_ty: TypeId,
+        interns: &Interns,
+        escape_roots: &mut Vec<(TypeId, TypeEscapeFlags)>,
+        disqualified: &mut BTreeSet<TypeId>,
+    ) {
+        let types = &interns.types;
+        let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, Some(root_ty))];
+        while let Some((tree, ty_opt)) = stack.pop() {
+            if let Some(ty) = ty_opt {
+                let peeled = types.peeled(ty);
+                if let Some(&info) = self.candidates.get(&peeled) {
+                    if extract_const_i64_array_bits(info, tree, types).is_none() {
+                        disqualified.insert(peeled);
+                    }
+                }
+            }
+            match tree {
+                ConstTree::StaticField { target, path } => {
+                    walk_static_path(
+                        target,
+                        path.iter(),
+                        interns,
+                        self.table,
+                        self.global,
+                        disqualified,
+                        |event, disqualified| {
+                            if let StaticPathEvent::BeforeIndex { peeled, .. } = event {
+                                if self.candidates.contains_key(&peeled) {
+                                    disqualified.insert(peeled);
+                                }
+                            }
+                        },
+                    );
+                }
+                ConstTree::StaticSlice { target, path, .. } => {
+                    walk_static_path(
+                        target,
+                        path.iter(),
+                        interns,
+                        self.table,
+                        self.global,
+                        disqualified,
+                        |event, disqualified| match event {
+                            StaticPathEvent::BeforeIndex { peeled, .. }
+                            | StaticPathEvent::Final { peeled, .. } => {
+                                if self.candidates.contains_key(&peeled) {
+                                    disqualified.insert(peeled);
+                                }
+                            }
+                            StaticPathEvent::Field { .. } | StaticPathEvent::TupleIndex { .. } => {}
+                        },
+                    );
+                }
+                ConstTree::Global { target, offset } => {
+                    if *offset != 0 {
+                        if let mires_object::jir::semantic::GlobalReference::Static(stat) = target {
+                            if let Some(s_item) =
+                                interns.str(stat.link_name).and_then(|n| self.table.get(n))
+                            {
+                                if let (Some(s_body), Some(s_interns)) = (
+                                    s_item.jir.body().and_then(Body::as_static),
+                                    s_item.jir.interns(),
+                                ) {
+                                    disqualify_type_closure(
+                                        s_body.ty,
+                                        s_interns,
+                                        self.global,
+                                        disqualified,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                ConstTree::Dyn { data, concrete, .. } => {
+                    if self.candidate_bearing.contains(concrete) {
+                        escape_roots.push((*concrete, TypeEscapeFlags::VTABLE_CONCRETE));
+                    }
+                    stack.push((data, Some(*concrete)));
+                }
+                ConstTree::Reference(inner) => {
+                    let inner_ty = ty_opt.and_then(|t| value::pointee_of(types, t));
+                    stack.push((inner, inner_ty));
+                }
+                ConstTree::Aggregate(subs) => {
+                    let sub_tys = ty_opt.and_then(|t| {
+                        let desc = lookup_desc(types.peeled(t), types, self.global)?;
+                        match &desc.kind {
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+                                ..
+                            } => Some(fields.iter().map(|f| f.ty).collect::<Vec<_>>()),
+                            TypeKind::Tuple(elems)
+                            | TypeKind::Closure { upvars: elems, .. }
+                            | TypeKind::CoroutineClosure { upvars: elems, .. } => {
+                                Some(elems.clone())
+                            }
+                            TypeKind::Array { element, .. } => Some(vec![*element; subs.len()]),
+                            _ => None,
+                        }
+                    });
+                    match sub_tys {
+                        Some(ts) if ts.len() == subs.len() => {
+                            for (sub, st) in subs.iter().zip(ts) {
+                                stack.push((sub, Some(st)));
+                            }
+                        }
+                        _ => {
+                            for sub in subs {
+                                stack.push((sub, None));
+                            }
+                        }
+                    }
+                }
+                ConstTree::Variant { variant, fields } => {
+                    let field_tys = ty_opt.and_then(|t| {
+                        let desc = lookup_desc(types.peeled(t), types, self.global)?;
+                        if let TypeKind::Adt {
+                            kind: AdtKind::Enum { variants, .. },
+                            ..
+                        } = &desc.kind
+                        {
+                            variants
+                                .get(*variant)
+                                .map(|v| v.fields.iter().map(|f| f.ty).collect::<Vec<_>>())
+                        } else {
+                            None
+                        }
+                    });
+                    match field_tys {
+                        Some(ts) if ts.len() == fields.len() => {
+                            for (sub, st) in fields.iter().zip(ts) {
+                                stack.push((sub, Some(st)));
+                            }
+                        }
+                        _ => {
+                            for sub in fields {
+                                stack.push((sub, None));
+                            }
+                        }
+                    }
+                }
+                ConstTree::Slice(subs) | ConstTree::ConstSlot { elements: subs, .. } => {
+                    let elem_ty = ty_opt.map(|t| {
+                        let pt = value::pointee_of(types, t).unwrap_or(t);
+                        match lookup_desc(types.peeled(pt), types, self.global).map(|d| &d.kind) {
+                            Some(TypeKind::Slice(el) | TypeKind::Array { element: el, .. }) => *el,
+                            _ => pt,
+                        }
+                    });
+                    for sub in subs {
+                        stack.push((sub, elem_ty));
+                    }
+                }
+                ConstTree::Unit
+                | ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Address(_)
+                | ConstTree::SliceAddress { .. } => {}
+            }
+        }
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-op audit helper takes immutable function/plan context and mutable audit accumulators"
-)]
-fn audit_func_op(
-    func: &Func,
-    block_id: RBlockId,
-    op: &Op,
-    uses: &mut Option<FuncUseInfo>,
-    interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    delta: &mut FuncAuditDelta,
-) {
-    let types = &interns.types;
-    let disqualified = &mut delta.disqualified;
-    match &op.kind {
-        OpKind::Const(tree) => {
-            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-                if candidate_bearing.contains(&res_ty) || const_tree_has_static_or_dyn(tree) {
-                    audit_const_tree(
-                        tree,
-                        res_ty,
-                        interns,
-                        table,
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        &mut delta.escape_roots,
-                        disqualified,
-                    );
+struct FlatFuncAuditor<'a, 'p> {
+    plan: &'p FlatAuditPlanCx<'a>,
+    func: &'a Func,
+    interns: &'a Interns,
+    uses: Option<FuncUseInfo>,
+    delta: FuncAuditDelta,
+}
+
+impl FlatFuncAuditor<'_, '_> {
+    fn audit(mut self) -> FuncAuditDelta {
+        let types = &self.interns.types;
+        let mut touches_candidate = false;
+
+        // Check function signature, values, and cells for raw pointers / Slot refs to candidates,
+        // while determining whether the function references any candidate-bearing type at all.
+        for &ty in self
+            .func
+            .sig
+            .arguments
+            .iter()
+            .chain(std::iter::once(&self.func.sig.result))
+            .chain(self.func.values.iter().map(|v| &v.ty))
+            .chain(self.func.cells.iter().map(|c| &c.ty))
+        {
+            if !self.plan.candidate_bearing.contains(&ty) {
+                continue;
+            }
+            touches_candidate = true;
+            let peeled = types.peeled(ty);
+            if let Some(desc) = lookup_desc(peeled, types, self.plan.global) {
+                let before = self.plan.debug.then(|| self.delta.disqualified.clone());
+                match desc.kind {
+                    TypeKind::RawPointer { pointee, .. } => {
+                        disqualify_direct_or_array_elem(
+                            pointee,
+                            Some(types),
+                            self.plan.global,
+                            self.plan.candidates,
+                            self.plan.candidate_bearing,
+                            &mut self.delta.disqualified,
+                        );
+                        if let Some(b) = before {
+                            record_debug_rejects(
+                                &b,
+                                &self.delta.disqualified,
+                                "raw pointer type in fn",
+                                &mut self.delta.debug_reasons,
+                            );
+                        }
+                    }
+                    TypeKind::Reference { pointee, .. }
+                        if desc.js.pointer_form() == Some(PointerForm::Slot) =>
+                    {
+                        disqualify_direct_or_array_elem(
+                            pointee,
+                            Some(types),
+                            self.plan.global,
+                            self.plan.candidates,
+                            self.plan.candidate_bearing,
+                            &mut self.delta.disqualified,
+                        );
+                        if let Some(b) = before {
+                            record_debug_rejects(
+                                &b,
+                                &self.delta.disqualified,
+                                "PointerForm::Slot reference type in fn",
+                                &mut self.delta.debug_reasons,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        OpKind::Cast { kind, from, to, .. } => {
-            if candidate_bearing.contains(from) || candidate_bearing.contains(to) {
-                audit_cast_op(
-                    func,
-                    op,
-                    *kind,
-                    *from,
-                    *to,
-                    uses,
-                    interns,
-                    global,
-                    candidates,
-                    candidate_bearing,
-                    disqualified,
-                );
+
+        if !touches_candidate {
+            let needs_cfg_scan = self.func.blocks.iter().any(|block| {
+                block.all_ops().any(|op| match &op.kind {
+                    OpKind::Const(tree) => const_tree_has_static_or_dyn(tree),
+                    OpKind::Intrinsic {
+                        name,
+                        types: itypes,
+                        ..
+                    } => {
+                        !self
+                            .interns
+                            .str(*name)
+                            .is_some_and(is_safe_non_memory_intrinsic)
+                            && itypes
+                                .iter()
+                                .any(|t| self.plan.candidate_bearing.contains(t))
+                    }
+                    _ => false,
+                })
+            });
+            if !needs_cfg_scan {
+                return self.delta;
             }
         }
-        OpKind::BorrowView { root, path, .. } => {
-            if func
-                .root_ty(*root)
-                .is_some_and(|rt| candidate_bearing.contains(&rt))
-            {
-                audit_borrow_view_op(
-                    func,
-                    block_id,
-                    op,
-                    *root,
-                    path,
-                    uses,
-                    interns,
-                    global,
-                    candidates,
-                    disqualified,
-                );
+
+        for block_id in reachable_blocks(self.func, types) {
+            let Some(block) = self.func.blocks.get(block_id) else {
+                continue;
+            };
+            for op in block.all_ops() {
+                let before = self.plan.debug.then(|| self.delta.disqualified.clone());
+                self.audit_func_op(block_id, op);
+                if let Some(b) = before {
+                    if self.delta.disqualified.len() > b.len() {
+                        let reason = match &op.kind {
+                            OpKind::Const(_) => "ConstTree op",
+                            OpKind::Cast {
+                                kind: CastKind::PointerCoercion,
+                                ..
+                            } => "Cast(PointerCoercion)",
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                ..
+                            } => "Cast(Transmute)",
+                            OpKind::Cast { .. } => "Cast op",
+                            OpKind::BorrowView { .. } => "BorrowView op",
+                            OpKind::RawView { .. } => "RawView op",
+                            OpKind::SliceView { .. } => "SliceView op",
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                ..
+                            } => "Binary(Offset)",
+                            OpKind::Field { .. } => "Field op",
+                            OpKind::SetField { .. } => "SetField op",
+                            OpKind::Drop { .. } => "Drop op",
+                            OpKind::Intrinsic { .. } => "Intrinsic op",
+                            _ => "op",
+                        };
+                        record_debug_rejects(
+                            &b,
+                            &self.delta.disqualified,
+                            reason,
+                            &mut self.delta.debug_reasons,
+                        );
+                    }
+                }
             }
         }
-        OpKind::RawView { root, path, .. } => {
-            let touches = op
-                .result
-                .and_then(|r| func.ty(r))
-                .is_some_and(|rt| candidate_bearing.contains(&rt))
-                || func
+        self.delta
+    }
+
+    fn audit_func_op(&mut self, block_id: RBlockId, op: &Op) {
+        let types = &self.interns.types;
+        match &op.kind {
+            OpKind::Const(tree) => {
+                if let Some(res_ty) = op.result.and_then(|r| self.func.ty(r)) {
+                    if self.plan.candidate_bearing.contains(&res_ty)
+                        || const_tree_has_static_or_dyn(tree)
+                    {
+                        self.plan.audit_const_tree(
+                            tree,
+                            res_ty,
+                            self.interns,
+                            &mut self.delta.escape_roots,
+                            &mut self.delta.disqualified,
+                        );
+                    }
+                }
+            }
+            OpKind::Cast { kind, from, to, .. } => {
+                if self.plan.candidate_bearing.contains(from)
+                    || self.plan.candidate_bearing.contains(to)
+                {
+                    self.audit_cast_op(op, *kind, *from, *to);
+                }
+            }
+            OpKind::BorrowView { root, path, .. } => {
+                if self
+                    .func
                     .root_ty(*root)
-                    .is_some_and(|rt| candidate_bearing.contains(&rt));
-            if touches {
-                audit_raw_view_op(
-                    func,
-                    op,
-                    *root,
-                    path,
-                    types,
-                    global,
-                    candidates,
-                    candidate_bearing,
-                    disqualified,
-                );
-            }
-        }
-        OpKind::SliceView { ptr, .. } => {
-            if let Some(ptr_ty) = func.ty(*ptr) {
-                if candidate_bearing.contains(&ptr_ty) {
-                    let p = value::pointee_of(types, ptr_ty).unwrap_or(ptr_ty);
-                    disqualify_inline_contained(
-                        p,
-                        Some(types),
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        disqualified,
-                    );
+                    .is_some_and(|rt| self.plan.candidate_bearing.contains(&rt))
+                {
+                    self.audit_borrow_view_op(block_id, op, *root, path);
                 }
             }
-            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-                if candidate_bearing.contains(&res_ty) {
-                    let p = value::pointee_of(types, res_ty).unwrap_or(res_ty);
-                    disqualify_inline_contained(
-                        p,
-                        Some(types),
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        disqualified,
-                    );
+            OpKind::RawView { root, path, .. } => {
+                let touches = op
+                    .result
+                    .and_then(|r| self.func.ty(r))
+                    .is_some_and(|rt| self.plan.candidate_bearing.contains(&rt))
+                    || self
+                        .func
+                        .root_ty(*root)
+                        .is_some_and(|rt| self.plan.candidate_bearing.contains(&rt));
+                if touches {
+                    self.audit_raw_view_op(op, *root, path);
                 }
             }
-        }
-        OpKind::Binary {
-            op: BinaryOp::Offset,
-            l,
-            ty,
-            ..
-        } => {
-            for t in [Some(*ty), func.ty(*l), op.result.and_then(|r| func.ty(r))]
+            OpKind::SliceView { ptr, .. } => {
+                if let Some(ptr_ty) = self.func.ty(*ptr) {
+                    if self.plan.candidate_bearing.contains(&ptr_ty) {
+                        let p = value::pointee_of(types, ptr_ty).unwrap_or(ptr_ty);
+                        disqualify_inline_contained(
+                            p,
+                            Some(types),
+                            self.plan.global,
+                            self.plan.candidates,
+                            self.plan.candidate_bearing,
+                            &mut self.delta.disqualified,
+                        );
+                    }
+                }
+                if let Some(res_ty) = op.result.and_then(|r| self.func.ty(r)) {
+                    if self.plan.candidate_bearing.contains(&res_ty) {
+                        let p = value::pointee_of(types, res_ty).unwrap_or(res_ty);
+                        disqualify_inline_contained(
+                            p,
+                            Some(types),
+                            self.plan.global,
+                            self.plan.candidates,
+                            self.plan.candidate_bearing,
+                            &mut self.delta.disqualified,
+                        );
+                    }
+                }
+            }
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ty,
+                ..
+            } => {
+                for t in [
+                    Some(*ty),
+                    self.func.ty(*l),
+                    op.result.and_then(|r| self.func.ty(r)),
+                ]
                 .into_iter()
                 .flatten()
-            {
-                if candidate_bearing.contains(&t) {
-                    let p = value::pointee_of(types, t).unwrap_or(t);
-                    disqualify_direct_or_array_elem(
-                        p,
-                        Some(types),
-                        global,
-                        candidates,
-                        candidate_bearing,
-                        disqualified,
-                    );
-                }
-            }
-        }
-        OpKind::Field { base, field, .. } => {
-            if let Some(base_ty) = func.ty(*base) {
-                let peeled = types.peeled(base_ty);
-                if candidates.contains_key(&peeled)
-                    && !types
-                        .field(base_ty, None, *field)
-                        .is_some_and(|f| f.key == FieldKey::Transparent)
                 {
-                    disqualified.insert(peeled);
+                    if self.plan.candidate_bearing.contains(&t) {
+                        let p = value::pointee_of(types, t).unwrap_or(t);
+                        disqualify_direct_or_array_elem(
+                            p,
+                            Some(types),
+                            self.plan.global,
+                            self.plan.candidates,
+                            self.plan.candidate_bearing,
+                            &mut self.delta.disqualified,
+                        );
+                    }
                 }
             }
-        }
-        OpKind::SetField { base, .. } => {
-            if let Some(base_ty) = func.ty(*base) {
-                let peeled = types.peeled(base_ty);
-                if candidates.contains_key(&peeled) {
-                    disqualified.insert(peeled);
+            OpKind::Field { base, field, .. } => {
+                if let Some(base_ty) = self.func.ty(*base) {
+                    let peeled = types.peeled(base_ty);
+                    if self.plan.candidates.contains_key(&peeled)
+                        && !types
+                            .field(base_ty, None, mires_object::jir::types::FieldIdx(*field))
+                            .is_some_and(|f| f.key == FieldKey::Transparent)
+                    {
+                        self.delta.disqualified.insert(peeled);
+                    }
                 }
             }
-        }
-        OpKind::Drop { root, path, glue } => {
-            if !matches!(glue, DropGlue::None)
-                && func
-                    .root_ty(*root)
-                    .is_some_and(|rt| candidate_bearing.contains(&rt))
-            {
-                audit_drop_op(func, *root, path, types, global, candidates, disqualified);
+            OpKind::SetField { base, .. } => {
+                if let Some(base_ty) = self.func.ty(*base) {
+                    let peeled = types.peeled(base_ty);
+                    if self.plan.candidates.contains_key(&peeled) {
+                        self.delta.disqualified.insert(peeled);
+                    }
+                }
             }
-        }
-        OpKind::Intrinsic {
-            name,
-            types: itypes,
-            args,
-            ..
-        } => {
-            audit_intrinsic_op(
-                func,
-                op,
-                interns.str(*name),
-                itypes,
+            OpKind::Drop { root, path, glue } => {
+                if !matches!(glue, DropGlue::None)
+                    && self
+                        .func
+                        .root_ty(*root)
+                        .is_some_and(|rt| self.plan.candidate_bearing.contains(&rt))
+                {
+                    self.audit_drop_op(*root, path);
+                }
+            }
+            OpKind::Intrinsic {
+                name,
+                types: itypes,
                 args,
-                types,
-                global,
-                candidates,
-                candidate_bearing,
-                disqualified,
-            );
-        }
-        OpKind::Call {
-            callee,
-            args,
-            semantic,
-            ..
-        } => {
-            let crosses_host = semantic.is_host()
-                || matches!(callee, RCallee::Runtime { .. })
-                || matches!(
-                    callee,
-                    RCallee::Foreign { symbol, .. }
-                        if !interns.str(*symbol).is_some_and(is_raw_alloc_symbol)
-                );
-            if crosses_host {
+                ..
+            } => {
+                self.audit_intrinsic_op(op, self.interns.str(*name), itypes, args);
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                if call_crosses_host_boundary(callee, semantic, self.interns) {
+                    for &arg in args {
+                        if let Some(ty) = self.func.ty(arg) {
+                            if self.plan.candidate_bearing.contains(&ty) {
+                                self.delta
+                                    .escape_roots
+                                    .push((ty, TypeEscapeFlags::HOST_BOUNDARY));
+                            }
+                        }
+                    }
+                    if let Some(res_ty) = op.result.and_then(|r| self.func.ty(r)) {
+                        if self.plan.candidate_bearing.contains(&res_ty) {
+                            self.delta
+                                .escape_roots
+                                .push((res_ty, TypeEscapeFlags::HOST_BOUNDARY));
+                        }
+                    }
+                }
+            }
+            OpKind::Host { args, .. } => {
                 for &arg in args {
-                    if let Some(ty) = func.ty(arg) {
-                        if candidate_bearing.contains(&ty) {
-                            delta
+                    if let Some(ty) = self.func.ty(arg) {
+                        if self.plan.candidate_bearing.contains(&ty) {
+                            self.delta
                                 .escape_roots
                                 .push((ty, TypeEscapeFlags::HOST_BOUNDARY));
                         }
                     }
                 }
-                if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-                    if candidate_bearing.contains(&res_ty) {
-                        delta
+                if let Some(res_ty) = op.result.and_then(|r| self.func.ty(r)) {
+                    if self.plan.candidate_bearing.contains(&res_ty) {
+                        self.delta
                             .escape_roots
                             .push((res_ty, TypeEscapeFlags::HOST_BOUNDARY));
                     }
                 }
             }
+            _ => {}
         }
-        OpKind::Host { args, .. } => {
-            for &arg in args {
-                if let Some(ty) = func.ty(arg) {
-                    if candidate_bearing.contains(&ty) {
-                        delta
-                            .escape_roots
-                            .push((ty, TypeEscapeFlags::HOST_BOUNDARY));
-                    }
-                }
-            }
-            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-                if candidate_bearing.contains(&res_ty) {
-                    delta
-                        .escape_roots
-                        .push((res_ty, TypeEscapeFlags::HOST_BOUNDARY));
-                }
-            }
-        }
-        _ => {}
     }
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cast audit helper checks PointerCoercion local read-only slice exception and reinterpreting casts"
-)]
-fn audit_cast_op(
-    func: &Func,
-    op: &Op,
-    kind: CastKind,
-    from: TypeId,
-    to: TypeId,
-    uses: &mut Option<FuncUseInfo>,
-    interns: &Interns,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let types = &interns.types;
-    match kind {
-        CastKind::Subtype
-        | CastKind::IntToInt
-        | CastKind::FloatToInt
-        | CastKind::FloatToFloat
-        | CastKind::IntToFloat
-        | CastKind::FnPtrToPtr
-        | CastKind::DynUpcast { .. } => {}
-        CastKind::PointerCoercion => {
-            let from_p = types.peeled(from);
-            let to_p = types.peeled(to);
-            let (Some(from_desc), Some(to_desc)) = (
-                lookup_desc(from_p, types, global),
-                lookup_desc(to_p, types, global),
-            ) else {
-                disqualify_inline_contained(
-                    from,
-                    Some(types),
-                    global,
-                    candidates,
-                    candidate_bearing,
-                    disqualified,
-                );
-                disqualify_inline_contained(
-                    to,
-                    Some(types),
-                    global,
-                    candidates,
-                    candidate_bearing,
-                    disqualified,
-                );
-                return;
-            };
-            if let (
-                TypeKind::Reference { pointee: fp, .. },
-                TypeKind::Reference {
-                    pointee: tp,
-                    mutable: to_mut,
-                },
-            ) = (&from_desc.kind, &to_desc.kind)
-            {
-                let fp_p = types.peeled(*fp);
-                let tp_p = types.peeled(*tp);
-                // Safe `&mut T -> &T` mutability coercion on identical pointee.
-                if fp_p == tp_p {
-                    return;
-                }
-                // Safe `&[u64; N] -> &[u64]` coercion when consumed strictly by local read-only
-                // slice operations (or `PtrMetadata`-only when mutable).
-                if let Some(&info) = candidates.get(&fp_p) {
-                    let is_matching_slice = matches!(
-                        lookup_desc(tp_p, types, global).map(|d| &d.kind),
-                        Some(TypeKind::Slice(el)) if types.peeled(*el) == info.elem_ty
+    fn audit_cast_op(&mut self, op: &Op, kind: CastKind, from: TypeId, to: TypeId) {
+        let types = &self.interns.types;
+        let global = self.plan.global;
+        let candidates = self.plan.candidates;
+        let candidate_bearing = self.plan.candidate_bearing;
+        let disqualified = &mut self.delta.disqualified;
+        match kind {
+            CastKind::Subtype
+            | CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat
+            | CastKind::FnPtrToPtr
+            | CastKind::DynUpcast { .. } => {}
+            CastKind::PointerCoercion => {
+                let from_p = types.peeled(from);
+                let to_p = types.peeled(to);
+                let (Some(from_desc), Some(to_desc)) = (
+                    lookup_desc(from_p, types, global),
+                    lookup_desc(to_p, types, global),
+                ) else {
+                    disqualify_inline_contained(
+                        from,
+                        Some(types),
+                        global,
+                        candidates,
+                        candidate_bearing,
+                        disqualified,
                     );
-                    if is_matching_slice {
-                        let uses_info = uses.get_or_insert_with(|| FuncUseInfo::build(func));
-                        let ok = if *to_mut {
-                            op.result.is_some_and(|r| {
-                                value_used_only_by_ptr_metadata(func, uses_info, interns, r)
-                            })
-                        } else {
-                            let src_v = match op.kind {
-                                OpKind::Cast { v, .. } => Some(v),
-                                _ => None,
+                    disqualify_inline_contained(
+                        to,
+                        Some(types),
+                        global,
+                        candidates,
+                        candidate_bearing,
+                        disqualified,
+                    );
+                    return;
+                };
+                if let (
+                    TypeKind::Reference { pointee: fp, .. },
+                    TypeKind::Reference {
+                        pointee: tp,
+                        mutable: to_mut,
+                    },
+                ) = (&from_desc.kind, &to_desc.kind)
+                {
+                    let fp_p = types.peeled(*fp);
+                    let tp_p = types.peeled(*tp);
+                    // Safe `&mut T -> &T` mutability coercion on identical pointee.
+                    if fp_p == tp_p {
+                        return;
+                    }
+                    // Safe `&[u64; N] -> &[u64]` coercion when consumed strictly by local read-only
+                    // slice operations (or `PtrMetadata`-only when mutable).
+                    if let Some(&info) = candidates.get(&fp_p) {
+                        let is_matching_slice = matches!(
+                            lookup_desc(tp_p, types, global).map(|d| &d.kind),
+                            Some(TypeKind::Slice(el)) if types.peeled(*el) == info.elem_ty
+                        );
+                        if is_matching_slice {
+                            let uses_info = self
+                                .uses
+                                .get_or_insert_with(|| FuncUseInfo::build(self.func));
+                            let ok = if *to_mut {
+                                op.result.is_some_and(|r| {
+                                    value_used_only_by_ptr_metadata(
+                                        self.func,
+                                        uses_info,
+                                        self.interns,
+                                        r,
+                                    )
+                                })
+                            } else {
+                                let src_v = match op.kind {
+                                    OpKind::Cast { v, .. } => Some(v),
+                                    _ => None,
+                                };
+                                op.result.zip(src_v).is_some_and(|(r, src)| {
+                                    value_used_only_by_local_readonly_slice_ops(
+                                        self.func,
+                                        uses_info,
+                                        self.interns,
+                                        global,
+                                        src,
+                                        r,
+                                        info,
+                                    )
+                                })
                             };
-                            op.result.zip(src_v).is_some_and(|(r, src)| {
-                                value_used_only_by_local_readonly_slice_ops(
-                                    func, uses_info, types, interns, global, src, r, info,
-                                )
-                            })
-                        };
-                        if ok {
-                            return;
+                            if ok {
+                                return;
+                            }
+                        }
+                        disqualified.insert(fp_p);
+                        return;
+                    }
+                    // Unsizing to `dyn Trait` or unsized-tail DST struct: disqualify inline candidates.
+                    if let Some(tp_desc) = lookup_desc(tp_p, types, global) {
+                        if matches!(tp_desc.kind, TypeKind::Dynamic { .. })
+                            || !tp_desc.layout.is_sized()
+                            || tp_desc.js.unsized_tail().is_some()
+                        {
+                            disqualify_inline_contained(
+                                fp_p,
+                                Some(types),
+                                global,
+                                candidates,
+                                candidate_bearing,
+                                disqualified,
+                            );
                         }
                     }
-                    disqualified.insert(fp_p);
                     return;
                 }
-                // Unsizing to `dyn Trait` or unsized-tail DST struct: disqualify inline candidates.
-                if let Some(tp_desc) = lookup_desc(tp_p, types, global) {
-                    if matches!(tp_desc.kind, TypeKind::Dynamic { .. })
-                        || !tp_desc.layout.is_sized()
-                        || tp_desc.js.unsized_tail.is_some()
-                    {
-                        disqualify_inline_contained(
-                            fp_p,
-                            Some(types),
-                            global,
-                            candidates,
-                            candidate_bearing,
-                            disqualified,
-                        );
-                    }
-                }
-                return;
-            }
-            // Any other pointer coercion (e.g. ref-to-raw, raw array-to-slice, closure-to-fn):
-            for t in [
-                from,
-                to,
-                value::pointee_of(types, from).unwrap_or(from),
-                value::pointee_of(types, to).unwrap_or(to),
-            ] {
-                disqualify_inline_contained(
-                    t,
-                    Some(types),
-                    global,
-                    candidates,
-                    candidate_bearing,
-                    disqualified,
-                );
-            }
-        }
-        CastKind::PtrToPtr => {
-            let fp = value::pointee_of(types, from).or_else(|| peel_ptr_pointee(types, from));
-            let tp = value::pointee_of(types, to).or_else(|| peel_ptr_pointee(types, to));
-            match (fp, tp) {
-                (Some(a), Some(b)) if types.peeled(a) == types.peeled(b) => {
-                    // Same-pointee mutability cast (e.g. `*mut S -> *const S`): only disqualify
-                    // if the pointee itself is a candidate array.
-                    disqualify_direct_or_array_elem(
-                        a,
+                // Any other pointer coercion (e.g. ref-to-raw, raw array-to-slice, closure-to-fn):
+                for t in [
+                    from,
+                    to,
+                    value::pointee_of(types, from).unwrap_or(from),
+                    value::pointee_of(types, to).unwrap_or(to),
+                ] {
+                    disqualify_inline_contained(
+                        t,
                         Some(types),
                         global,
                         candidates,
@@ -2011,10 +1634,16 @@ fn audit_cast_op(
                         disqualified,
                     );
                 }
-                _ => {
-                    for t in [from, to].into_iter().chain(fp).chain(tp) {
-                        disqualify_inline_contained(
-                            t,
+            }
+            CastKind::PtrToPtr => {
+                let fp = value::pointee_of(types, from).or_else(|| peel_ptr_pointee(types, from));
+                let tp = value::pointee_of(types, to).or_else(|| peel_ptr_pointee(types, to));
+                match (fp, tp) {
+                    (Some(a), Some(b)) if types.peeled(a) == types.peeled(b) => {
+                        // Same-pointee mutability cast (e.g. `*mut S -> *const S`): only disqualify
+                        // if the pointee itself is a candidate array.
+                        disqualify_direct_or_array_elem(
+                            a,
                             Some(types),
                             global,
                             candidates,
@@ -2022,23 +1651,173 @@ fn audit_cast_op(
                             disqualified,
                         );
                     }
-                }
-            }
-        }
-        CastKind::Transmute => {
-            let to_peeled = types.peeled(to);
-            if !types.crosses_transparent_union(to) {
-                if let Some(&info) = candidates.get(&to_peeled) {
-                    if is_maybe_uninit_array_of_global(types, global, from, info) {
-                        return;
+                    _ => {
+                        for t in [from, to].into_iter().chain(fp).chain(tp) {
+                            disqualify_inline_contained(
+                                t,
+                                Some(types),
+                                global,
+                                candidates,
+                                candidate_bearing,
+                                disqualified,
+                            );
+                        }
                     }
                 }
             }
-            let fp = value::pointee_of(types, from).or_else(|| peel_ptr_pointee(types, from));
-            let tp = value::pointee_of(types, to).or_else(|| peel_ptr_pointee(types, to));
-            for t in [from, to].into_iter().chain(fp).chain(tp) {
-                disqualify_inline_contained(
-                    t,
+            CastKind::Transmute => {
+                let to_peeled = types.peeled(to);
+                if !types.crosses_transparent_union(to) {
+                    if let Some(&info) = candidates.get(&to_peeled) {
+                        if is_maybe_uninit_array_of_global(types, global, from, info) {
+                            return;
+                        }
+                    }
+                }
+                let fp = value::pointee_of(types, from).or_else(|| peel_ptr_pointee(types, from));
+                let tp = value::pointee_of(types, to).or_else(|| peel_ptr_pointee(types, to));
+                for t in [from, to].into_iter().chain(fp).chain(tp) {
+                    disqualify_inline_contained(
+                        t,
+                        Some(types),
+                        global,
+                        candidates,
+                        candidate_bearing,
+                        disqualified,
+                    );
+                }
+            }
+            CastKind::PointerExposeProvenance | CastKind::PointerWithExposedProvenance => {
+                let fp = value::pointee_of(types, from).or_else(|| peel_ptr_pointee(types, from));
+                let tp = value::pointee_of(types, to).or_else(|| peel_ptr_pointee(types, to));
+                for t in [from, to].into_iter().chain(fp).chain(tp) {
+                    disqualify_inline_contained(
+                        t,
+                        Some(types),
+                        global,
+                        candidates,
+                        candidate_bearing,
+                        disqualified,
+                    );
+                }
+            }
+        }
+    }
+
+    fn audit_borrow_view_op(&mut self, def_block: RBlockId, op: &Op, root: Root, path: &[Proj]) {
+        let types = &self.interns.types;
+        let global = self.plan.global;
+        let candidates = self.plan.candidates;
+        let disqualified = &mut self.delta.disqualified;
+        let Some(mut cur_ty) = self.func.root_ty(root) else {
+            return;
+        };
+        let mut prefix_has_raw_deref = false;
+        let mut prefix_has_subslice = false;
+        let mut prefix_has_dyn_index = false;
+
+        for (step_idx, step) in path.iter().enumerate() {
+            let peeled = types.peeled(cur_ty);
+            match *step {
+                Proj::Deref => {
+                    if let Some(desc) = lookup_desc(peeled, types, global) {
+                        match desc.kind {
+                            TypeKind::Reference { pointee, .. } => {
+                                if desc.js.pointer_form() == Some(PointerForm::Slot)
+                                    && candidates.contains_key(&types.peeled(pointee))
+                                {
+                                    disqualified.insert(types.peeled(pointee));
+                                }
+                                cur_ty = pointee;
+                            }
+                            TypeKind::RawPointer { pointee, .. } => {
+                                prefix_has_raw_deref = true;
+                                if candidates.contains_key(&types.peeled(pointee)) {
+                                    disqualified.insert(types.peeled(pointee));
+                                }
+                                cur_ty = pointee;
+                            }
+                            _ => return,
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                Proj::Field { ty, .. } => {
+                    cur_ty = ty;
+                }
+                Proj::Downcast { .. } => {}
+                Proj::Subslice { .. } => {
+                    if candidates.contains_key(&peeled) {
+                        disqualified.insert(peeled);
+                    }
+                    prefix_has_subslice = true;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    if let Some(&info) = candidates.get(&peeled) {
+                        let uses_info = self
+                            .uses
+                            .get_or_insert_with(|| FuncUseInfo::build(self.func));
+                        let tail_empty = step_idx + 1 == path.len();
+                        let prefix_ok = !prefix_has_raw_deref
+                            && !prefix_has_subslice
+                            && (!prefix_has_dyn_index
+                                || op.result.is_some_and(|ep| {
+                                    elem_ptr_stays_in_block(self.func, uses_info, ep, def_block)
+                                }));
+                        let access_count = if tail_empty && prefix_ok {
+                            op.result.and_then(|ep| {
+                                elem_ptr_is_local_only(
+                                    self.func,
+                                    uses_info,
+                                    types,
+                                    self.interns,
+                                    global,
+                                    ep,
+                                    info.elem_ty,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let elem_ok = access_count.is_some_and(|count| {
+                            count <= 1
+                                || !matches!(root, Root::Value(rv) if !is_pure_flat_ref_source(self.func, rv))
+                        });
+                        if !elem_ok {
+                            disqualified.insert(peeled);
+                        }
+                        return;
+                    }
+                    if matches!(*step, Proj::Index(_)) {
+                        prefix_has_dyn_index = true;
+                    }
+                    let Some(elem) =
+                        lookup_desc(peeled, types, global).and_then(|d| match d.kind {
+                            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                                Some(element)
+                            }
+                            _ => None,
+                        })
+                    else {
+                        return;
+                    };
+                    cur_ty = elem;
+                }
+            }
+        }
+    }
+
+    fn audit_raw_view_op(&mut self, op: &Op, root: Root, path: &[Proj]) {
+        let types = &self.interns.types;
+        let global = self.plan.global;
+        let candidates = self.plan.candidates;
+        let candidate_bearing = self.plan.candidate_bearing;
+        let disqualified = &mut self.delta.disqualified;
+        if let Some(res_ty) = op.result.and_then(|r| self.func.ty(r)) {
+            if let Some(pt) = value::pointee_of(types, res_ty) {
+                disqualify_direct_or_array_elem(
+                    pt,
                     Some(types),
                     global,
                     candidates,
@@ -2047,12 +1826,111 @@ fn audit_cast_op(
                 );
             }
         }
-        CastKind::PointerExposeProvenance | CastKind::PointerWithExposedProvenance => {
-            let fp = value::pointee_of(types, from).or_else(|| peel_ptr_pointee(types, from));
-            let tp = value::pointee_of(types, to).or_else(|| peel_ptr_pointee(types, to));
-            for t in [from, to].into_iter().chain(fp).chain(tp) {
+        self.audit_drop_op(root, path);
+    }
+
+    fn audit_drop_op(&mut self, root: Root, path: &[Proj]) {
+        let types = &self.interns.types;
+        let global = self.plan.global;
+        let candidates = self.plan.candidates;
+        let disqualified = &mut self.delta.disqualified;
+        let Some(mut cur_ty) = self.func.root_ty(root) else {
+            return;
+        };
+        for step in path {
+            let peeled = types.peeled(cur_ty);
+            if candidates.contains_key(&peeled) {
+                disqualified.insert(peeled);
+            }
+            match *step {
+                Proj::Deref => {
+                    let Some(pt) = value::pointee_of(types, cur_ty) else {
+                        return;
+                    };
+                    cur_ty = pt;
+                }
+                Proj::Field { ty, .. } => cur_ty = ty,
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Some(elem) =
+                        lookup_desc(peeled, types, global).and_then(|d| match d.kind {
+                            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                                Some(element)
+                            }
+                            _ => None,
+                        })
+                    else {
+                        return;
+                    };
+                    cur_ty = elem;
+                }
+            }
+        }
+        let final_peeled = types.peeled(cur_ty);
+        if candidates.contains_key(&final_peeled) {
+            disqualified.insert(final_peeled);
+        }
+    }
+
+    fn audit_intrinsic_op(
+        &mut self,
+        op: &Op,
+        name: Option<&str>,
+        itypes: &[TypeId],
+        args: &[ValueId],
+    ) {
+        let types = &self.interns.types;
+        let global = self.plan.global;
+        let candidates = self.plan.candidates;
+        let candidate_bearing = self.plan.candidate_bearing;
+        let disqualified = &mut self.delta.disqualified;
+        if name.is_some_and(is_safe_non_memory_intrinsic) {
+            return;
+        }
+        if matches!(name, Some("transmute" | "transmute_unchecked")) && args.len() == 1 {
+            if let (Some(from_ty), Some(to_ty)) = (
+                self.func.ty(args[0]),
+                op.result.and_then(|r| self.func.ty(r)),
+            ) {
+                let to_peeled = types.peeled(to_ty);
+                if !types.crosses_transparent_union(to_ty) {
+                    if let Some(&info) = candidates.get(&to_peeled) {
+                        if is_maybe_uninit_array_of_global(types, global, from_ty, info)
+                            && itypes.iter().all(|&it| {
+                                !candidate_bearing.contains(&it)
+                                    || types.peeled(it) == to_peeled
+                                    || is_maybe_uninit_array_of_global(types, global, it, info)
+                            })
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // Fail-closed: any raw-memory, volatile, atomic, transmute, copy, swap, comparison, offset,
+        // or unknown intrinsic disqualifies all candidates structurally reachable from its type
+        // arguments, operand types, pointee types, and result type.
+        let all_tys = itypes
+            .iter()
+            .copied()
+            .chain(args.iter().filter_map(|&a| self.func.ty(a)))
+            .chain(op.result.and_then(|r| self.func.ty(r)));
+        for ty in all_tys {
+            if !candidate_bearing.contains(&ty) {
+                continue;
+            }
+            disqualify_inline_contained(
+                ty,
+                Some(types),
+                global,
+                candidates,
+                candidate_bearing,
+                disqualified,
+            );
+            if let Some(pt) = value::pointee_of(types, ty).or_else(|| peel_ptr_pointee(types, ty)) {
                 disqualify_inline_contained(
-                    t,
+                    pt,
                     Some(types),
                     global,
                     candidates,
@@ -2320,7 +2198,7 @@ fn is_transparent_wrap(
     let Some(tf) = types.transparent_field(ty) else {
         return false;
     };
-    let tf_idx = tf.field as usize;
+    let tf_idx = tf.field.as_usize();
     fields.get(tf_idx) == Some(&v)
         && fields
             .iter()
@@ -2342,14 +2220,14 @@ fn is_transparent_extract(
     !types.crosses_transparent_union(base_ty)
         && types
             .transparent_field(base_ty)
-            .is_some_and(|tf| tf.field == field)
+            .is_some_and(|tf| tf.field == mires_object::jir::types::FieldIdx(field))
 }
 
 fn is_transparent_field_on_ty(types: &TypeTable, ty: TypeId, field: u32) -> bool {
     !types.crosses_transparent_union(ty)
         && types
             .transparent_field(ty)
-            .is_some_and(|tf| tf.field == field)
+            .is_some_and(|tf| tf.field == mires_object::jir::types::FieldIdx(field))
 }
 
 fn is_pure_flat_ref_source(func: &Func, mut v: ValueId) -> bool {
@@ -2411,6 +2289,14 @@ struct LocalReadOnlySliceAudit<'a> {
     pending_cell_stores: Vec<(CellId, ValueId)>,
     pending_phis: Vec<(RBlockId, usize, ValueId)>,
     has_elem_access: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BorrowOrigin {
+    root_v: Option<ValueId>,
+    start_ty: TypeId,
+    is_ref: bool,
+    mutable: bool,
 }
 
 impl<'a> LocalReadOnlySliceAudit<'a> {
@@ -2855,34 +2741,27 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared projection-path walk for BorrowView on Wrapper, WrapperRef, and tracked Cells"
-    )]
     fn step_borrow_from_role(
         &mut self,
-        root_v: Option<ValueId>,
-        start_ty: TypeId,
+        origin: BorrowOrigin,
         start_role: &LocalReadOnlySliceRole,
-        is_ref: bool,
         path: &[Proj],
-        mutable: bool,
         uop: &Op,
     ) -> bool {
         let Some(res) = uop.result else {
             return false;
         };
         let res_ty = self.func.values[res].ty;
-        let (mut cur_ty, mut rest) = if is_ref {
+        let (mut cur_ty, mut rest) = if origin.is_ref {
             let Some((Proj::Deref, tail)) = path.split_first() else {
                 return false;
             };
-            let Some(pt) = ptr_pointee_peeled(self.types, self.global, start_ty) else {
+            let Some(pt) = ptr_pointee_peeled(self.types, self.global, origin.start_ty) else {
                 return false;
             };
             (pt, tail)
         } else {
-            (start_ty, path)
+            (origin.start_ty, path)
         };
         let mut cur_role = start_role.clone();
         while let Some((step, tail)) = rest.split_first() {
@@ -2900,7 +2779,7 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
                         // (e.g. `zip.index`, `zip.len`, or `zip.b`) cannot observe this slice.
                         return !path
                             .iter()
-                            .any(|p| matches!(p, Proj::Index(iv) if Some(*iv) == root_v));
+                            .any(|p| matches!(p, Proj::Index(iv) if Some(*iv) == origin.root_v));
                     }
                 }
                 LocalReadOnlySliceRole::BaseElemPtr | LocalReadOnlySliceRole::OffsetElemPtr => {
@@ -2921,7 +2800,8 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
                             continue;
                         }
                     }
-                    return !mutable && self.step_slice_borrow_path(root_v, rest, uop);
+                    return !origin.mutable
+                        && self.step_slice_borrow_path(origin.root_v, rest, uop);
                 }
                 _ => return false,
             }
@@ -2980,12 +2860,14 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
                 path,
                 mutable,
             } if *r == v => self.step_borrow_from_role(
-                Some(v),
-                self.func.values[v].ty,
+                BorrowOrigin {
+                    root_v: Some(v),
+                    start_ty: self.func.values[v].ty,
+                    is_ref: false,
+                    mutable: *mutable,
+                },
                 &LocalReadOnlySliceRole::Wrapper(fields.clone()),
-                false,
                 path,
-                *mutable,
                 uop,
             ),
             _ => false,
@@ -3028,12 +2910,14 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
                 path,
                 mutable,
             } if *r == v => self.step_borrow_from_role(
-                Some(v),
-                self.func.values[v].ty,
+                BorrowOrigin {
+                    root_v: Some(v),
+                    start_ty: self.func.values[v].ty,
+                    is_ref: true,
+                    mutable: *mutable,
+                },
                 &LocalReadOnlySliceRole::Wrapper(fields.clone()),
-                true,
                 path,
-                *mutable,
                 uop,
             ),
             _ => false,
@@ -3139,8 +3023,17 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
                     path,
                     mutable,
                 } if *c == cell => {
-                    if !self.step_borrow_from_role(None, cell_ty, &role, false, path, *mutable, uop)
-                    {
+                    if !self.step_borrow_from_role(
+                        BorrowOrigin {
+                            root_v: None,
+                            start_ty: cell_ty,
+                            is_ref: false,
+                            mutable: *mutable,
+                        },
+                        &role,
+                        path,
+                        uop,
+                    ) {
                         return false;
                     }
                 }
@@ -3397,14 +3290,9 @@ impl<'a> LocalReadOnlySliceAudit<'a> {
 /// Fail-closed check matching `i64_pair::arrays::collect_flat_readonly_slice_closure` 1:1:
 /// returns `true` iff an immutable `&[u64; N] -> &[u64]` coercion `root` stays strictly within
 /// local non-escaping read-only slice/iterator operations that lower directly to `Int32Array(2 * N)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fail-closed local read-only slice audit mirrors i64_pair::arrays lowering requirements"
-)]
 fn value_used_only_by_local_readonly_slice_ops(
     func: &Func,
     uses: &FuncUseInfo,
-    types: &TypeTable,
     interns: &Interns,
     global: &BTreeMap<TypeId, TypeDescriptor>,
     src_arr_ref: ValueId,
@@ -3416,7 +3304,7 @@ fn value_used_only_by_local_readonly_slice_ops(
     let mut audit = LocalReadOnlySliceAudit {
         func,
         uses,
-        types,
+        types: &interns.types,
         interns,
         global,
         info,
@@ -3433,116 +3321,6 @@ fn value_used_only_by_local_readonly_slice_ops(
         has_elem_access: false,
     };
     audit.run(src_arr_ref)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "BorrowView audit walks projection path and checks element-pointer non-escape"
-)]
-fn audit_borrow_view_op(
-    func: &Func,
-    def_block: RBlockId,
-    op: &Op,
-    root: Root,
-    path: &[Proj],
-    uses: &mut Option<FuncUseInfo>,
-    interns: &Interns,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let types = &interns.types;
-    let Some(mut cur_ty) = func.root_ty(root) else {
-        return;
-    };
-    let mut prefix_has_raw_deref = false;
-    let mut prefix_has_subslice = false;
-    let mut prefix_has_dyn_index = false;
-
-    for (step_idx, step) in path.iter().enumerate() {
-        let peeled = types.peeled(cur_ty);
-        match *step {
-            Proj::Deref => {
-                if let Some(desc) = lookup_desc(peeled, types, global) {
-                    match desc.kind {
-                        TypeKind::Reference { pointee, .. } => {
-                            if desc.js.pointer_form == Some(PointerForm::Slot)
-                                && candidates.contains_key(&types.peeled(pointee))
-                            {
-                                disqualified.insert(types.peeled(pointee));
-                            }
-                            cur_ty = pointee;
-                        }
-                        TypeKind::RawPointer { pointee, .. } => {
-                            prefix_has_raw_deref = true;
-                            if candidates.contains_key(&types.peeled(pointee)) {
-                                disqualified.insert(types.peeled(pointee));
-                            }
-                            cur_ty = pointee;
-                        }
-                        _ => return,
-                    }
-                } else {
-                    return;
-                }
-            }
-            Proj::Field { ty, .. } => {
-                cur_ty = ty;
-            }
-            Proj::Downcast { .. } => {}
-            Proj::Subslice { .. } => {
-                if candidates.contains_key(&peeled) {
-                    disqualified.insert(peeled);
-                }
-                prefix_has_subslice = true;
-            }
-            Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                if let Some(&info) = candidates.get(&peeled) {
-                    let uses_info = uses.get_or_insert_with(|| FuncUseInfo::build(func));
-                    let tail_empty = step_idx + 1 == path.len();
-                    let prefix_ok = !prefix_has_raw_deref
-                        && !prefix_has_subslice
-                        && (!prefix_has_dyn_index
-                            || op.result.is_some_and(|ep| {
-                                elem_ptr_stays_in_block(func, uses_info, ep, def_block)
-                            }));
-                    let access_count = if tail_empty && prefix_ok {
-                        op.result.and_then(|ep| {
-                            elem_ptr_is_local_only(
-                                func,
-                                uses_info,
-                                types,
-                                interns,
-                                global,
-                                ep,
-                                info.elem_ty,
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    let elem_ok = access_count.is_some_and(|count| {
-                        count <= 1
-                            || !matches!(root, Root::Value(rv) if !is_pure_flat_ref_source(func, rv))
-                    });
-                    if !elem_ok {
-                        disqualified.insert(peeled);
-                    }
-                    return;
-                }
-                if matches!(*step, Proj::Index(_)) {
-                    prefix_has_dyn_index = true;
-                }
-                let Some(elem) = lookup_desc(peeled, types, global).and_then(|d| match d.kind {
-                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => Some(element),
-                    _ => None,
-                }) else {
-                    return;
-                };
-                cur_ty = elem;
-            }
-        }
-    }
 }
 
 fn elem_ptr_stays_in_block(
@@ -3709,112 +3487,6 @@ fn elem_ptr_is_local_only(
     Some(access_count)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "RawView audit walks path and disqualifies any touched candidate array"
-)]
-fn audit_raw_view_op(
-    func: &Func,
-    op: &Op,
-    root: Root,
-    path: &[Proj],
-    types: &TypeTable,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
-        if let Some(pt) = value::pointee_of(types, res_ty) {
-            disqualify_direct_or_array_elem(
-                pt,
-                Some(types),
-                global,
-                candidates,
-                candidate_bearing,
-                disqualified,
-            );
-        }
-    }
-    let Some(mut cur_ty) = func.root_ty(root) else {
-        return;
-    };
-    for step in path {
-        let peeled = types.peeled(cur_ty);
-        if candidates.contains_key(&peeled) {
-            disqualified.insert(peeled);
-        }
-        match *step {
-            Proj::Deref => {
-                let Some(pt) = value::pointee_of(types, cur_ty) else {
-                    return;
-                };
-                cur_ty = pt;
-            }
-            Proj::Field { ty, .. } => {
-                cur_ty = ty;
-            }
-            Proj::Downcast { .. } | Proj::Subslice { .. } => {}
-            Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                let Some(elem) = lookup_desc(peeled, types, global).and_then(|d| match d.kind {
-                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => Some(element),
-                    _ => None,
-                }) else {
-                    return;
-                };
-                cur_ty = elem;
-            }
-        }
-    }
-    let final_peeled = types.peeled(cur_ty);
-    if candidates.contains_key(&final_peeled) {
-        disqualified.insert(final_peeled);
-    }
-}
-
-fn audit_drop_op(
-    func: &Func,
-    root: Root,
-    path: &[Proj],
-    types: &TypeTable,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let Some(mut cur_ty) = func.root_ty(root) else {
-        return;
-    };
-    for step in path {
-        let peeled = types.peeled(cur_ty);
-        if candidates.contains_key(&peeled) {
-            disqualified.insert(peeled);
-        }
-        match *step {
-            Proj::Deref => {
-                let Some(pt) = value::pointee_of(types, cur_ty) else {
-                    return;
-                };
-                cur_ty = pt;
-            }
-            Proj::Field { ty, .. } => cur_ty = ty,
-            Proj::Downcast { .. } | Proj::Subslice { .. } => {}
-            Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                let Some(elem) = lookup_desc(peeled, types, global).and_then(|d| match d.kind {
-                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => Some(element),
-                    _ => None,
-                }) else {
-                    return;
-                };
-                cur_ty = elem;
-            }
-        }
-    }
-    let final_peeled = types.peeled(cur_ty);
-    if candidates.contains_key(&final_peeled) {
-        disqualified.insert(final_peeled);
-    }
-}
-
 fn is_safe_non_memory_intrinsic(name: &str) -> bool {
     matches!(
         name,
@@ -3846,360 +3518,25 @@ fn is_safe_non_memory_intrinsic(name: &str) -> bool {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "intrinsic audit checks memory/volatile/atomic/transmute/raw-eq intrinsics fail-closed"
-)]
-fn audit_intrinsic_op(
-    func: &Func,
-    op: &Op,
-    name: Option<&str>,
-    itypes: &[TypeId],
-    args: &[ValueId],
-    types: &TypeTable,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    if name.is_some_and(is_safe_non_memory_intrinsic) {
-        return;
-    }
-    if matches!(name, Some("transmute" | "transmute_unchecked")) && args.len() == 1 {
-        if let (Some(from_ty), Some(to_ty)) = (func.ty(args[0]), op.result.and_then(|r| func.ty(r)))
-        {
-            let to_peeled = types.peeled(to_ty);
-            if !types.crosses_transparent_union(to_ty) {
-                if let Some(&info) = candidates.get(&to_peeled) {
-                    if is_maybe_uninit_array_of_global(types, global, from_ty, info)
-                        && itypes.iter().all(|&it| {
-                            !candidate_bearing.contains(&it)
-                                || types.peeled(it) == to_peeled
-                                || is_maybe_uninit_array_of_global(types, global, it, info)
-                        })
-                    {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    // Fail-closed: any raw-memory, volatile, atomic, transmute, copy, swap, comparison, offset,
-    // or unknown intrinsic disqualifies all candidates structurally reachable from its type
-    // arguments, operand types, pointee types, and result type.
-    let all_tys = itypes
-        .iter()
-        .copied()
-        .chain(args.iter().filter_map(|&a| func.ty(a)))
-        .chain(op.result.and_then(|r| func.ty(r)));
-    for ty in all_tys {
-        if !candidate_bearing.contains(&ty) {
-            continue;
-        }
-        disqualify_inline_contained(
-            ty,
-            Some(types),
-            global,
-            candidates,
-            candidate_bearing,
-            disqualified,
-        );
-        if let Some(pt) = value::pointee_of(types, ty).or_else(|| peel_ptr_pointee(types, ty)) {
-            disqualify_inline_contained(
-                pt,
-                Some(types),
-                global,
-                candidates,
-                candidate_bearing,
-                disqualified,
-            );
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "ConstTree audit verifies static paths, Dyn vtables, and scalar constant representability"
-)]
-fn audit_const_tree(
-    root: &ConstTree,
-    root_ty: TypeId,
-    interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    candidate_bearing: &BTreeSet<TypeId>,
-    escape_roots: &mut Vec<(TypeId, TypeEscapeFlags)>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let types = &interns.types;
-    let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, Some(root_ty))];
-    while let Some((tree, ty_opt)) = stack.pop() {
-        if let Some(ty) = ty_opt {
-            let peeled = types.peeled(ty);
-            if let Some(&info) = candidates.get(&peeled) {
-                if extract_const_i64_array_bits(info, tree, types).is_none() {
-                    disqualified.insert(peeled);
-                }
-            }
-        }
-        match tree {
-            ConstTree::StaticField { target, path } => {
-                audit_static_path(
-                    target,
-                    path.iter(),
-                    false,
-                    interns,
-                    table,
-                    global,
-                    candidates,
-                    disqualified,
-                );
-            }
-            ConstTree::StaticSlice { target, path, .. } => {
-                audit_static_path(
-                    target,
-                    path.iter(),
-                    true,
-                    interns,
-                    table,
-                    global,
-                    candidates,
-                    disqualified,
-                );
-            }
-            ConstTree::Global { target, offset } => {
-                if *offset != 0 {
-                    if let mires_object::jir::semantic::GlobalReference::Static(stat) = target {
-                        if let Some(s_item) = interns.str(stat.link_name).and_then(|n| table.get(n))
-                        {
-                            if let (Some(s_body), Some(s_interns)) = (
-                                s_item.jir.body().and_then(Body::as_static),
-                                s_item.jir.interns(),
-                            ) {
-                                disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                            }
-                        }
-                    }
-                }
-            }
-            ConstTree::Dyn { data, concrete, .. } => {
-                if candidate_bearing.contains(concrete) {
-                    escape_roots.push((*concrete, TypeEscapeFlags::VTABLE_CONCRETE));
-                }
-                stack.push((data, Some(*concrete)));
-            }
-            ConstTree::Reference(inner) => {
-                let inner_ty = ty_opt.and_then(|t| value::pointee_of(types, t));
-                stack.push((inner, inner_ty));
-            }
-            ConstTree::Aggregate(subs) => {
-                let sub_tys = ty_opt.and_then(|t| {
-                    let desc = lookup_desc(types.peeled(t), types, global)?;
-                    match &desc.kind {
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
-                            ..
-                        } => Some(fields.iter().map(|f| f.ty).collect::<Vec<_>>()),
-                        TypeKind::Tuple(elems)
-                        | TypeKind::Closure { upvars: elems, .. }
-                        | TypeKind::CoroutineClosure { upvars: elems, .. } => Some(elems.clone()),
-                        TypeKind::Array { element, .. } => Some(vec![*element; subs.len()]),
-                        _ => None,
-                    }
-                });
-                match sub_tys {
-                    Some(ts) if ts.len() == subs.len() => {
-                        for (sub, st) in subs.iter().zip(ts) {
-                            stack.push((sub, Some(st)));
-                        }
-                    }
-                    _ => {
-                        for sub in subs {
-                            stack.push((sub, None));
-                        }
-                    }
-                }
-            }
-            ConstTree::Variant { variant, fields } => {
-                let field_tys = ty_opt.and_then(|t| {
-                    let desc = lookup_desc(types.peeled(t), types, global)?;
-                    if let TypeKind::Adt {
-                        kind: AdtKind::Enum { variants, .. },
-                        ..
-                    } = &desc.kind
-                    {
-                        variants
-                            .get(*variant as usize)
-                            .map(|v| v.fields.iter().map(|f| f.ty).collect::<Vec<_>>())
-                    } else {
-                        None
-                    }
-                });
-                match field_tys {
-                    Some(ts) if ts.len() == fields.len() => {
-                        for (sub, st) in fields.iter().zip(ts) {
-                            stack.push((sub, Some(st)));
-                        }
-                    }
-                    _ => {
-                        for sub in fields {
-                            stack.push((sub, None));
-                        }
-                    }
-                }
-            }
-            ConstTree::Slice(subs) | ConstTree::ConstSlot { elements: subs, .. } => {
-                let elem_ty = ty_opt.map(|t| {
-                    let pt = value::pointee_of(types, t).unwrap_or(t);
-                    match lookup_desc(types.peeled(pt), types, global).map(|d| &d.kind) {
-                        Some(TypeKind::Slice(el) | TypeKind::Array { element: el, .. }) => *el,
-                        _ => pt,
-                    }
-                });
-                for sub in subs {
-                    stack.push((sub, elem_ty));
-                }
-            }
-            ConstTree::Unit
-            | ConstTree::Scalar { .. }
-            | ConstTree::Str(_)
-            | ConstTree::Address(_)
-            | ConstTree::SliceAddress { .. } => {}
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "static path audit checks StaticField/StaticSlice traversals through candidate arrays"
-)]
-fn audit_static_path<'p>(
-    target: &StaticRef,
-    path: impl IntoIterator<Item = &'p StaticStep>,
-    is_slice: bool,
-    interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    candidates: &BTreeMap<TypeId, FlatI64ArrayInfo>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let Some(static_name) = interns.str(target.link_name) else {
-        return;
-    };
-    let Some(static_item) = table.get(static_name) else {
-        return;
-    };
-    let (Some(s_body), Some(s_interns)) = (
-        static_item.jir.body().and_then(Body::as_static),
-        static_item.jir.interns(),
-    ) else {
-        return;
-    };
-    let mut cur = s_body.ty;
-    for step in path {
-        let peeled = peel_global(cur, global);
-        match step {
-            StaticStep::Field(field_name) => {
-                let wanted = interns.str(*field_name);
-                let next = lookup_desc(peeled, &s_interns.types, global).and_then(|desc| {
-                    let fields = match &desc.kind {
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
-                            ..
-                        } => fields.as_slice(),
-                        TypeKind::Adt {
-                            kind: AdtKind::Enum { variants, .. },
-                            ..
-                        } => variants.first()?.fields.as_slice(),
-                        _ => return None,
-                    };
-                    fields.iter().find_map(|f| {
-                        let fname = match f.key {
-                            FieldKey::Name(id) => s_interns.str(id).map(str::to_owned),
-                            FieldKey::Index(i) => Some(format!("_{i}")),
-                            FieldKey::Transparent => None,
-                        };
-                        (fname.as_deref() == wanted).then_some(f.ty)
-                    })
-                });
-                let Some(next_ty) = next else {
-                    disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                    return;
-                };
-                cur = next_ty;
-            }
-            StaticStep::Index(idx) => {
-                // Indexing into a candidate `[u64; N]` via a `ConstTree::StaticField`/`StaticSlice`
-                // emits direct `STATIC[idx]` expecting `BigInt[]`; disqualify the array.
-                if candidates.contains_key(&peeled) {
-                    disqualified.insert(peeled);
-                }
-                let Some(desc) = lookup_desc(peeled, &s_interns.types, global) else {
-                    disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                    return;
-                };
-                match &desc.kind {
-                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-                        cur = *element;
-                    }
-                    TypeKind::Tuple(elems) => {
-                        let Some(&next_ty) = elems.get(*idx as usize) else {
-                            disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                            return;
-                        };
-                        cur = next_ty;
-                    }
-                    _ => {
-                        disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    if is_slice {
-        let final_peeled = peel_global(cur, global);
-        if candidates.contains_key(&final_peeled) {
-            disqualified.insert(final_peeled);
-        }
-    }
-}
-
-fn disqualify_type_closure(
-    root: TypeId,
-    interns: &Interns,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let mut visited = BTreeSet::new();
-    visit_reachable_types(
-        [root],
-        |ty| lookup_desc(ty, &interns.types, global),
-        Some(interns),
-        ChildTypeMode::Full,
-        &mut visited,
-        |ty, _| {
-            disqualified.insert(ty);
-            true
-        },
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
-    use mires_jir_ssa::repr::{Carrier, CellDef, CellId, Op, RBlock, RTerm, ValueDef, ValueId};
+    use mires_jir_ssa::repr::{
+        Carrier, CellDef, CellId, Op, RBlock, RCallee, RTerm, ValueDef, ValueId,
+    };
     use mires_object::index_vec::IndexVec;
     use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
     use mires_object::jir::semantic::{
         AbiSignature, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId, Signature,
-        VtableBody,
+        VtableBody, VtableMethod,
     };
     use mires_object::jir::summary::ItemSummary;
-    use mires_object::jir::types::{AdtMeta, IntFacts, JsFacts, LayoutFacts};
+    use mires_object::jir::types::{
+        FieldDescriptor, FieldIdx, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta,
+    };
 
     use super::*;
     use crate::item::{ItemMap, LinkJir, Linkage};
@@ -4231,23 +3568,15 @@ mod tests {
 
     fn base_js(id: TypeId, is_indirect: bool) -> JsFacts {
         JsFacts {
-            int: None,
             is_indirect,
             needs_clone: is_indirect,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(id)
         }
     }
 
     fn mk_int(id: TypeId, width: IntWidth, signed: bool) -> TypeDescriptor {
         let mut js = base_js(id, false);
-        js.int = Some(IntFacts { width, signed });
+        js.shape = JsShape::Int(IntFacts { width, signed });
         let sz = u64::from(width.bytes());
         TypeDescriptor {
             id,
@@ -4260,11 +3589,11 @@ mod tests {
 
     fn mk_arr(id: TypeId, element: TypeId, length: u64) -> TypeDescriptor {
         let mut js = base_js(id, true);
-        js.fields = vec![FieldDescriptor {
+        js.shape = JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Index(0),
             ty: element,
             offset: 0,
-        }];
+        }]));
         TypeDescriptor {
             id,
             name: None,
@@ -4276,7 +3605,7 @@ mod tests {
 
     fn mk_ref(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
         let mut js = base_js(id, false);
-        js.pointer_form = Some(form);
+        js.shape = JsShape::Pointer(form);
         TypeDescriptor {
             id,
             name: None,
@@ -4288,7 +3617,7 @@ mod tests {
 
     fn mk_raw(id: TypeId, pointee: TypeId, mutable: bool) -> TypeDescriptor {
         let mut js = base_js(id, false);
-        js.pointer_form = Some(PointerForm::Thin);
+        js.shape = JsShape::Pointer(PointerForm::Thin);
         TypeDescriptor {
             id,
             name: None,
@@ -4345,8 +3674,7 @@ mod tests {
             ty: ARR_U64_8,
             offset: 0,
         }];
-        let mut st_js = base_js(STATE_STRUCT, true);
-        st_js.fields = fields.clone();
+        let st_js = base_js(STATE_STRUCT, true);
         interns.intern_type(TypeDescriptor {
             id: STATE_STRUCT,
             name: Some(s_name),
@@ -4356,11 +3684,13 @@ mod tests {
                     local_hash: 100,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_name,
-                    fields,
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(64, NonZeroU64::new(8).unwrap()),
             js: st_js,
@@ -4865,8 +4195,7 @@ mod tests {
                 ty: ARR_U64_8,
                 offset: 0,
             }];
-            let mut u_js = base_js(UNION_WITH_ARR8, true);
-            u_js.fields = u_fields.clone();
+            let u_js = base_js(UNION_WITH_ARR8, true);
             interns_raw.intern_type(TypeDescriptor {
                 id: UNION_WITH_ARR8,
                 name: Some(u_name),
@@ -4876,11 +4205,13 @@ mod tests {
                         local_hash: 200,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Union {
                         name: u_name,
-                        fields: u_fields,
+                        fields: IndexVec::from(u_fields),
+                        opaque: false,
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(64, NonZeroU64::new(8).unwrap()),
                 js: u_js,
@@ -4996,11 +4327,10 @@ mod tests {
             }];
             let mut nn_js = base_js(NONNULL_U64, false);
             nn_js.transparent = Some(mires_object::jir::types::TransparentField {
-                field: 0,
+                field: FieldIdx(0),
                 ty: RAW_U64,
             });
             nn_js.peeled = RAW_U64;
-            nn_js.fields = nn_fields.clone();
             interns.intern_type(TypeDescriptor {
                 id: NONNULL_U64,
                 name: Some(nn_name),
@@ -5010,11 +4340,13 @@ mod tests {
                         local_hash: 200,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: nn_name,
-                        fields: nn_fields,
+                        fields: IndexVec::from(nn_fields),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
                 js: nn_js,
@@ -5397,11 +4729,10 @@ mod tests {
             }];
             let mut nn_js = base_js(NONNULL_U64, false);
             nn_js.transparent = Some(mires_object::jir::types::TransparentField {
-                field: 0,
+                field: FieldIdx(0),
                 ty: RAW_U64,
             });
             nn_js.peeled = RAW_U64;
-            nn_js.fields = nn_fields.clone();
             interns.intern_type(TypeDescriptor {
                 id: NONNULL_U64,
                 name: Some(nn_name),
@@ -5411,11 +4742,13 @@ mod tests {
                         local_hash: 300,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: nn_name,
-                        fields: nn_fields,
+                        fields: IndexVec::from(nn_fields),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
                 js: nn_js,
@@ -5433,8 +4766,7 @@ mod tests {
                     offset: 4,
                 },
             ];
-            let mut iter_js = base_js(ITER_U64, true);
-            iter_js.fields = iter_fields.clone();
+            let iter_js = base_js(ITER_U64, true);
             interns.intern_type(TypeDescriptor {
                 id: ITER_U64,
                 name: Some(iter_name),
@@ -5444,11 +4776,13 @@ mod tests {
                         local_hash: 301,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: iter_name,
-                        fields: iter_fields,
+                        fields: IndexVec::from(iter_fields),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
                 js: iter_js,
@@ -5483,8 +4817,7 @@ mod tests {
                     offset: 20,
                 },
             ];
-            let mut zip_js = base_js(ZIP_U64, true);
-            zip_js.fields = zip_fields.clone();
+            let zip_js = base_js(ZIP_U64, true);
             interns.intern_type(TypeDescriptor {
                 id: ZIP_U64,
                 name: Some(zip_name),
@@ -5494,11 +4827,13 @@ mod tests {
                         local_hash: 302,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: zip_name,
-                        fields: zip_fields,
+                        fields: IndexVec::from(zip_fields),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(24, NonZeroU64::new(4).unwrap()),
                 js: zip_js,
@@ -5515,8 +4850,7 @@ mod tests {
                 ty: REF_MUT_STATE,
                 offset: 0,
             }];
-            let mut env_js = base_js(CLOSURE_ENV, true);
-            env_js.fields = env_fields.clone();
+            let env_js = base_js(CLOSURE_ENV, true);
             interns.intern_type(TypeDescriptor {
                 id: CLOSURE_ENV,
                 name: Some(env_name),
@@ -5526,11 +4860,13 @@ mod tests {
                         local_hash: 303,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: env_name,
-                        fields: env_fields,
+                        fields: IndexVec::from(env_fields),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
                 js: env_js,
@@ -6383,10 +5719,11 @@ mod tests {
                 offset: 0,
             }];
             let mut md_js = base_js(MANUALLY_DROP_U64, false);
-            md_js.transparent =
-                Some(mires_object::jir::types::TransparentField { field: 0, ty: U64 });
+            md_js.transparent = Some(mires_object::jir::types::TransparentField {
+                field: FieldIdx(0),
+                ty: U64,
+            });
             md_js.peeled = U64;
-            md_js.fields = md_fields.clone();
             interns.intern_type(TypeDescriptor {
                 id: MANUALLY_DROP_U64,
                 name: Some(md_name),
@@ -6396,11 +5733,13 @@ mod tests {
                         local_hash: 500,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: md_name,
-                        fields: md_fields,
+                        fields: IndexVec::from(md_fields),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
                 js: md_js,
@@ -6420,12 +5759,11 @@ mod tests {
             ];
             let mut mu_js = base_js(MAYBE_UNINIT_U64, false);
             mu_js.transparent = Some(mires_object::jir::types::TransparentField {
-                field: 1,
+                field: FieldIdx(1),
                 ty: MANUALLY_DROP_U64,
             });
             mu_js.crosses_transparent_union = true;
             mu_js.peeled = U64;
-            mu_js.fields = mu_fields.clone();
             interns.intern_type(TypeDescriptor {
                 id: MAYBE_UNINIT_U64,
                 name: Some(mu_name),
@@ -6435,11 +5773,13 @@ mod tests {
                         local_hash: 501,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Union {
                         name: mu_name,
-                        fields: mu_fields,
+                        fields: IndexVec::from(mu_fields),
+                        opaque: false,
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
                 js: mu_js,

@@ -27,6 +27,7 @@
 pub(crate) mod addr_free;
 pub(crate) mod array_identity;
 mod boxes;
+pub(crate) mod chunk_shape;
 mod containers;
 mod isolation;
 pub(crate) mod partition_facts;
@@ -45,6 +46,7 @@ use std::sync::{Arc, OnceLock};
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root};
 use mires_object::item::AllocatorProvider;
+use mires_object::jir::hash::Hasher128;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
@@ -61,12 +63,12 @@ use crate::analysis::ptr_world::{
     PtrWorldSolveConfig,
 };
 use crate::analysis::reach::{self, InterceptedOpPolicy, ReachPolicy};
-use crate::analysis::type_escape::{TrackedSet, TypeTableKey};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
+use crate::ptr_key::TypeTableKey;
 
 pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
 pub use containers::{
@@ -87,7 +89,7 @@ pub(crate) use array_identity::{
 };
 use boxes::{
     compute_safe_field_ref_params, scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx,
-    BoxScanAcc,
+    BoxScanAcc, BoxScanEnv,
 };
 use containers::{
     collect_embedded_arr_vecs, collect_unowned_vec_consumers, collect_vec_internals_uses,
@@ -114,6 +116,142 @@ pub(super) fn debug_verbose() -> bool {
             .map(str::trim)
             == Some("2")
     })
+}
+
+/// Canonical finite-or-all set replacing correlated `(bool, BTreeSet<T>)` pairs where
+/// [`Self::All`] absorbs every element and makes saturated-with-stale-items states unrepresentable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackedSet<T> {
+    Exact(BTreeSet<T>),
+    All,
+}
+
+impl<T> Default for TrackedSet<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::Exact(BTreeSet::new())
+    }
+}
+
+impl<T> TrackedSet<T> {
+    /// Constructs an empty exact set.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::Exact(BTreeSet::new())
+    }
+
+    /// Constructs the saturated all-elements set.
+    #[inline]
+    pub const fn all() -> Self {
+        Self::All
+    }
+
+    /// Returns `true` iff this set is saturated to [`Self::All`].
+    #[inline]
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Returns `true` iff this set is [`Self::Exact`] with zero elements.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Exact(set) if set.is_empty())
+    }
+
+    /// Saturates this set to [`Self::All`], releasing any finite backing storage.
+    #[inline]
+    pub fn mark_all(&mut self) {
+        *self = Self::All;
+    }
+
+    /// Returns the finite element set when [`Self::Exact`], or `None` when [`Self::All`].
+    #[inline]
+    pub fn exact(&self) -> Option<&BTreeSet<T>> {
+        match self {
+            Self::Exact(set) => Some(set),
+            Self::All => None,
+        }
+    }
+
+    /// Returns a mutable reference to the finite element set when [`Self::Exact`], or `None` when
+    /// [`Self::All`].
+    #[inline]
+    pub fn exact_mut(&mut self) -> Option<&mut BTreeSet<T>> {
+        match self {
+            Self::Exact(set) => Some(set),
+            Self::All => None,
+        }
+    }
+
+    /// Number of tracked exact elements (`0` when [`Self::All`]), useful for debug summaries.
+    #[inline]
+    pub fn exact_len(&self) -> usize {
+        match self {
+            Self::Exact(set) => set.len(),
+            Self::All => 0,
+        }
+    }
+}
+
+impl<T: Ord> TrackedSet<T> {
+    /// Builds a [`TrackedSet`] from a legacy `(all, exact)` pair.
+    #[inline]
+    pub fn from_parts(all: bool, exact: BTreeSet<T>) -> Self {
+        if all {
+            Self::All
+        } else {
+            Self::Exact(exact)
+        }
+    }
+
+    /// Returns `true` iff `self` is [`Self::All`] or contains `v`.
+    #[inline]
+    pub fn contains(&self, v: &T) -> bool {
+        match self {
+            Self::All => true,
+            Self::Exact(set) => set.contains(v),
+        }
+    }
+
+    /// Inserts `v` when still finite; no-op returning `false` once saturated to [`Self::All`].
+    #[inline]
+    pub fn insert(&mut self, v: T) -> bool {
+        match self {
+            Self::All => false,
+            Self::Exact(set) => set.insert(v),
+        }
+    }
+
+    /// Extends this set with an iterator of elements when still finite.
+    #[inline]
+    pub fn extend_exact<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        if let Self::Exact(set) = self {
+            set.extend(iter);
+        }
+    }
+
+    /// Consuming union of `other` into `self`, saturating to [`Self::All`] if either side is `All`.
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::All, _) => {}
+            (_, Self::All) => *self = Self::All,
+            (Self::Exact(dst), Self::Exact(src)) => dst.extend(src),
+        }
+    }
+
+    /// Unions `other` into `self`, saturating to [`Self::All`] if either side is `All`.
+    #[inline]
+    pub fn union_with(&mut self, other: &Self)
+    where
+        T: Clone,
+    {
+        match (&mut *self, other) {
+            (Self::All, _) => {}
+            (_, Self::All) => *self = Self::All,
+            (Self::Exact(dst), Self::Exact(src)) => dst.extend(src.iter().cloned()),
+        }
+    }
 }
 
 /// Shallow, lifetime-independent structural key for elements of non-ADT indirect aggregates
@@ -206,6 +344,16 @@ impl RawAllocReach {
             *self = Self::RcSyncOnly;
         }
     }
+
+    /// Joins two raw-allocator reachability states (`None < RcSyncOnly < General`).
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::General, _) | (_, Self::General) => Self::General,
+            (Self::RcSyncOnly, _) | (_, Self::RcSyncOnly) => Self::RcSyncOnly,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -223,19 +371,6 @@ pub enum TypedHeapMode {
 }
 
 impl TypedHeapMode {
-    /// Derives [`TypedHeapMode`] from the legacy `(typed_heap_enabled, non_rc_raw_alloc_reachable)`
-    /// flags on [`HeapPlan`].
-    #[inline]
-    pub const fn from_flags(typed_heap_enabled: bool, non_rc_raw_alloc_reachable: bool) -> Self {
-        if !typed_heap_enabled {
-            Self::Off
-        } else if non_rc_raw_alloc_reachable {
-            Self::BlkRegistered
-        } else {
-            Self::Unregistered
-        }
-    }
-
     /// Returns `true` iff any Tier-A typed-heap lowering mode (`BlkRegistered | Unregistered`) is active.
     #[inline]
     pub const fn is_enabled(self) -> bool {
@@ -255,12 +390,93 @@ impl TypedHeapMode {
     }
 }
 
+/// Compact whole-program / partition heap reachability flag summary shared by monolithic
+/// [`HeapReachState`] / [`ReachOutcome`] and dense partition reachability in `partition_facts`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct HeapReachFlags {
+    pub(super) raw_alloc_reach: RawAllocReach,
+    bits: u16,
+}
+
+impl HeapReachFlags {
+    pub(super) const STRING_INTERNALLY_ACCESSED: u16 = 1 << 0;
+    pub(super) const VEC_INTERNALLY_ACCESSED: u16 = 1 << 1;
+    pub(super) const NATIVE_VEC_FROM_RAW_PARTS: u16 = 1 << 2;
+    pub(super) const NATIVE_STR_INTO_BYTES: u16 = 1 << 3;
+    pub(super) const NATIVE_STR_FROM_VEC: u16 = 1 << 4;
+    pub(super) const NATIVE_STR_CAPACITY: u16 = 1 << 5;
+    pub(super) const RC_RETYPE_REACHABLE: u16 = 1 << 6;
+    pub(super) const HAS_FALLBACK_FN: u16 = 1 << 7;
+    pub(super) const HAS_FALLBACK_BYTE_RETYPE: u16 = 1 << 8;
+    pub(super) const HAS_NON_RC_FALLBACK_RAW_ALLOC: u16 = 1 << 9;
+    pub(super) const HAS_FALLBACK_BOXES: u16 = 1 << 10;
+    pub(super) const HAS_INT_TO_PTR: u16 = 1 << 11;
+    pub(super) const W2_PTR_MASK_OR_BITOP: u16 = 1 << 12;
+    pub(super) const W2_OVER_ALIGNED: u16 = 1 << 13;
+    pub(super) const W2_MIXED_SCALAR_RETYPE: u16 = 1 << 14;
+    pub(super) const ANY_BYTE_RETYPE_CANDIDATE: u16 = 1 << 15;
+
+    #[inline]
+    pub(super) const fn has(self, mask: u16) -> bool {
+        (self.bits & mask) != 0
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, mask: u16) {
+        self.bits |= mask;
+    }
+
+    #[inline]
+    pub(super) fn set_if(&mut self, mask: u16, cond: bool) {
+        if cond {
+            self.bits |= mask;
+        }
+    }
+
+    #[inline]
+    pub(super) fn merge(&mut self, other: Self) {
+        self.raw_alloc_reach = self.raw_alloc_reach.join(other.raw_alloc_reach);
+        self.bits |= other.bits;
+    }
+
+    #[inline]
+    pub(super) fn merge_world2(&mut self, w2: World2FuncFlags) {
+        self.set_if(Self::W2_PTR_MASK_OR_BITOP, w2.has_ptr_mask_or_bitop);
+        self.set_if(Self::W2_OVER_ALIGNED, w2.has_over_aligned);
+        self.set_if(Self::W2_MIXED_SCALAR_RETYPE, w2.has_mixed_scalar_retype);
+    }
+
+    #[inline]
+    pub(super) const fn string_capacity_observed(self) -> bool {
+        self.has(Self::NATIVE_STR_CAPACITY | Self::NATIVE_STR_INTO_BYTES | Self::HAS_FALLBACK_FN)
+    }
+
+    #[inline]
+    pub(super) const fn effective_has_int_to_ptr(self) -> bool {
+        self.has(Self::HAS_INT_TO_PTR | Self::HAS_FALLBACK_FN)
+    }
+
+    #[inline]
+    pub(super) const fn world2_demand(self, default_allocator: bool) -> World2Demand {
+        World2Demand {
+            default_allocator,
+            raw_alloc_non_rc: self.raw_alloc_reach.non_rc(),
+            has_int_to_ptr: self.effective_has_int_to_ptr(),
+            func_flags: World2FuncFlags {
+                has_ptr_mask_or_bitop: self.has(Self::W2_PTR_MASK_OR_BITOP),
+                has_over_aligned: self.has(Self::W2_OVER_ALIGNED),
+                has_mixed_scalar_retype: self.has(Self::W2_MIXED_SCALAR_RETYPE),
+            },
+        }
+    }
+}
+
 /// Per-function MIR/JIR semantic flags for World-2 mixed-region / raw-memory auto-routing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct World2FuncFlags {
-    pub(super) has_ptr_mask_or_bitop: bool,
-    pub(super) has_over_aligned: bool,
-    pub(super) has_mixed_scalar_retype: bool,
+pub(crate) struct World2FuncFlags {
+    pub(crate) has_ptr_mask_or_bitop: bool,
+    pub(crate) has_over_aligned: bool,
+    pub(crate) has_mixed_scalar_retype: bool,
 }
 
 impl World2FuncFlags {
@@ -283,9 +499,7 @@ pub(crate) struct World2Demand {
     pub(crate) default_allocator: bool,
     pub(crate) raw_alloc_non_rc: bool,
     pub(crate) has_int_to_ptr: bool,
-    pub(crate) has_ptr_mask_or_bitop: bool,
-    pub(crate) has_over_aligned: bool,
-    pub(crate) has_mixed_scalar_retype: bool,
+    pub(crate) func_flags: World2FuncFlags,
 }
 
 /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
@@ -317,8 +531,10 @@ impl World2Mode {
             return Self::Off;
         }
         let raw_alloc_hazard = demand.raw_alloc_non_rc
-            && (demand.has_int_to_ptr || demand.has_over_aligned || demand.has_mixed_scalar_retype);
-        if raw_alloc_hazard || demand.has_ptr_mask_or_bitop {
+            && (demand.has_int_to_ptr
+                || demand.func_flags.has_over_aligned
+                || demand.func_flags.has_mixed_scalar_retype);
+        if raw_alloc_hazard || demand.func_flags.has_ptr_mask_or_bitop {
             Self::Active { all_raw: false }
         } else {
             Self::Off
@@ -340,114 +556,240 @@ impl World2Mode {
     }
 }
 
+/// Compact bitflags for boolean mode gates on [`HeapPlan`] and [`HeapFacadeKey`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HeapPlanFlags(u8);
+
+impl HeapPlanFlags {
+    /// Universal native `{ s, cap }` `String` lowering active.
+    pub(in crate::analysis::heap) const NATIVE_STRING: u8 = 1 << 0;
+    /// Any reachable code can observe `String::capacity()`.
+    pub(in crate::analysis::heap) const STRING_CAPACITY_OBSERVED: u8 = 1 << 1;
+    /// Universal flat `Vec<T, Global>` lowering enabled (subject to per-type disqualification).
+    pub(in crate::analysis::heap) const NATIVE_VEC: u8 = 1 << 2;
+    /// Whole-program lossless UTF-16 JS-string carrier active.
+    pub(in crate::analysis::heap) const UTF16_STR: u8 = 1 << 3;
+    /// Reachable non-hook code emits `__rt.retype_rc`.
+    pub(in crate::analysis::heap) const RC_RETYPE_REACHABLE: u8 = 1 << 4;
+    /// Whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat slices.
+    pub(in crate::analysis::heap) const FAT_STR: u8 = 1 << 5;
+
+    #[inline]
+    pub(in crate::analysis::heap) const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub(in crate::analysis::heap) const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub(in crate::analysis::heap) const fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub(in crate::analysis::heap) const fn with(mut self, mask: u8, enabled: bool) -> Self {
+        if enabled {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+        self
+    }
+
+    #[inline]
+    pub(in crate::analysis::heap) fn set_to(&mut self, mask: u8, enabled: bool) {
+        if enabled {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+}
+
 /// Whole-program heap and `_boxes` tracking plan passed into JIR-to-JS lowering.
+///
+/// Fields are sealed to `analysis::heap` so external consumers read derived queries and apply
+/// explicit typed transitions instead of mutating raw fields independently.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapPlan {
-    /// Mirrors `typed_heap_mode.is_unregistered()`.
-    pub typed_heap_enabled: bool,
-    pub typed_heap_mode: TypedHeapMode,
-    pub world2_mode: World2Mode,
-    /// Native strings require that no reachable code depend on the internal Vec layout.
-    pub native_string_enabled: bool,
-    /// Whether any reachable code can observe `String::capacity()` (directly or via `into_bytes` /
-    /// fallback functions), requiring `NativeString` mutating ops to maintain `RawVec` amortized
-    /// growth capacity on `s.cap`.
-    pub string_capacity_observed: bool,
-    /// Whether universal flat `Vec<T, Global>` (`{ buf, len }` / `{ buf, len, cap }`)
-    /// is active (proven zero direct `.buf` / `Aggregate` / `Transmute` access to `Vec<T, Global>`
-    /// internals and `!non_rc_raw_alloc_reachable`).
-    pub native_vec_enabled: bool,
-    /// Whether whole-program lossless UTF-16 JS-string carrier (`Vec<u16>`, `Box<[u16]>`,
-    /// `Rc<[u16]>`, `&[u16]`) is active (proven zero raw-pointer/capacity/mutation escapes and
-    /// profitable UTF-16 text bridging).
-    pub utf16_str_enabled: bool,
-    /// Whether any reachable non-hook code emits `__rt.retype_rc` (`Rc::from_raw`, `Arc::from_raw`,
-    /// `Rc::<CStr>::from`, etc.), requiring `Rc`/`Arc` slice allocations to use contiguous
-    /// `[hdr, ...]` `retype_rc` blocks rather than unregistered `{ strong, weak, value }` records.
-    pub rc_retype_reachable: bool,
-    /// Whether any reachable non-hook item reaches raw `__rust_alloc` / `__rust_alloc_zeroed` /
-    /// `__rust_realloc` / `__rust_dealloc` (including `alloc::rc` / `alloc::sync` unsized allocs).
-    pub raw_alloc_reachable: bool,
-    /// Whether any reachable non-hook item outside `alloc::rc` / `alloc::sync` reaches raw
-    /// `__rust_alloc` / `__rust_alloc_zeroed` / `__rust_realloc` / `__rust_dealloc`.
-    pub non_rc_raw_alloc_reachable: bool,
-    /// Whether ANY indirect type in the program can be looked up in `_boxes`.
-    pub any_boxed: bool,
-    /// Specific ADT `DefinitionId`s whose bare JS objects can be looked up in `_boxes`.
-    pub boxed_defs: BTreeSet<DefinitionId>,
-    /// Specific non-ADT structural shapes (tuples, closures, coroutines) tracked in `_boxes`.
-    pub boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
-    /// Conservative fallback when opaque/declined items may box arbitrary non-ADTs.
-    pub all_non_adt_boxed: bool,
-    /// Conservative fallback when opaque/declined items may box arbitrary ADTs.
-    pub all_adts_boxed: bool,
+    pub(in crate::analysis::heap) typed_heap_mode: TypedHeapMode,
+    pub(in crate::analysis::heap) world2_mode: World2Mode,
+    /// Native container, UTF-16 string, `retype_rc`, and `fat_str` mode flags.
+    pub(in crate::analysis::heap) flags: HeapPlanFlags,
+    /// Canonical raw-allocator (`__rust_alloc*`/`__rust_realloc`/`__rust_dealloc`) reachability.
+    pub(in crate::analysis::heap) raw_alloc_reach: RawAllocReach,
+    /// ADT `DefinitionId`s whose bare JS objects can be looked up in `_boxes` (or `All` when
+    /// opaque/declined items may box arbitrary ADTs).
+    pub(in crate::analysis::heap) boxed_defs: TrackedSet<DefinitionId>,
+    /// Non-ADT structural shapes (tuples, closures, coroutines) tracked in `_boxes` (or `All` when
+    /// opaque/declined items may box arbitrary non-ADTs).
+    pub(in crate::analysis::heap) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
     /// ADT `DefinitionId`s whose non-transparent fields have raw pointers taken (`&raw const (*p).f`),
     /// requiring whole-element slot writes to overwrite in place via `_put` without needing `_boxes`
     /// tracking on `Vec::push`.
-    pub raw_field_projected_defs: BTreeSet<DefinitionId>,
+    pub(in crate::analysis::heap) raw_field_projected_defs: BTreeSet<DefinitionId>,
     /// Non-ADT structural shapes (tuples, closures, coroutines) whose fields/elements have raw
     /// pointers taken, requiring in-place overwrite via `_put` without `_boxes` tracking.
-    pub raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    pub(in crate::analysis::heap) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     /// Internal multi-field struct `(peeled_struct_ty, field_idx)` `u32` fields stored as
     /// signed `Int32` (V8 Smi) under `ReleaseSpeed`.
-    pub smi_u32_fields: BTreeSet<(TypeId, u32)>,
+    pub(in crate::analysis::heap) smi_u32_fields: BTreeSet<(TypeId, u32)>,
     /// Internal struct `(peeled_struct_ty, field_idx)` `i64`/`u64` fields split into `(f$lo, f$hi)`
     /// signed-`Int32` properties on the JS struct object.
-    pub split_i64_fields: BTreeSet<(TypeId, u32)>,
+    pub(in crate::analysis::heap) split_i64_fields: BTreeSet<(TypeId, u32)>,
     /// Global non-ZST, non-TypedArray `Vec<T, Global>` types (`table.peeled(vec_ty)`) whose
     /// `v.buf` is proven to stay a dense `PACKED_ELEMENTS` JS `Array` with `v.buf.length === v.len`
     /// everywhere (never observes `.capacity()`, raw pointers `as_ptr`/`as_mut_ptr`,
     /// `from_raw_parts`, `grow_one`, direct `.len` mutation, or `Const`/`Static` frozen `_nv_ea`).
-    pub packed_arr_vec_types: BTreeSet<TypeId>,
-    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
-    /// slices (when `string_provenance_observed` is false, `native_string_enabled` and fast
-    /// fat-slice `str` hooks remain decoupled and active).
-    pub fat_str: bool,
+    pub(in crate::analysis::heap) packed_arr_vec_types: BTreeSet<TypeId>,
     /// Per-function bitmask (bits `0..64`) of parameters proven never to observe pointer identity
     /// (`===`, `ptr_eq`, `addr`, `offset_from`, `unwindow`, `dealloc`, `transmute`, or escape via
     /// return/global/opaque call). Used by `ptr.rs::all_array_refs_identity_free` so `&[E; N]`
     /// chunk views passed into pure leaf helpers (e.g. `#[inline(never)]` SIMD/ASCII kernels)
     /// can use zero-Proxy `TypedArray.prototype.subarray` instead of `__rt.array_ref`.
-    pub identity_free_array_params: BTreeMap<JsName, u64>,
+    pub(in crate::analysis::heap) identity_free_array_params: BTreeMap<JsName, u64>,
     /// Inter-procedural reference/pointer parameters proven never to observe pointer address,
     /// identity, ordering, arithmetic offset, or parent `_boxes` metadata.
-    pub addr_free_ref_params: AddrFreeRefParams,
+    pub(in crate::analysis::heap) addr_free_ref_params: AddrFreeRefParams,
+    /// Solved concrete unsize-vtable address-free bitmasks keyed by `(concrete_ty, principal)`.
+    pub(in crate::analysis::heap) unsize_vtables: BTreeMap<(TypeId, Option<DefinitionId>), u8>,
+    /// Discovered stdlib (`core`/`alloc`/`std`) crate IDs for `core::fmt::rt::ArgumentType`.
+    pub(in crate::analysis::heap) std_crate_ids: BTreeSet<u64>,
     /// ZST field types (`ZstKey`) that both cross a `&Z -> *const Z` / `&raw` boundary and have
     /// their pointer address/provenance observed, requiring `place.rs::step_field` to preserve
-    /// their enclosing container's byte-offset address via `__rt.box` + `__rt.scale`.
-    pub observed_zst_fields: BTreeSet<ZstKey>,
-    /// Conservative fallback (e.g. `dev` / declined items) preserving container addresses for all
-    /// ZST field projections.
-    pub all_zst_fields_observed: bool,
+    /// their enclosing container's byte-offset address via `__rt.box` + `__rt.scale` (or `All`
+    /// under conservative fallbacks).
+    pub(in crate::analysis::heap) observed_zst_fields: TrackedSet<ZstKey>,
+    /// Optional extended per-type container, box-tracking, raw-alloc isolation, and per-component
+    /// pointer-world plan data. Queries fail closed when absent (`None`).
+    pub(in crate::analysis::heap) ext: Option<Arc<HeapPlanExt>>,
+}
+
+/// Summary-only Stage 1 inputs for constructing a conservative [`HeapPlan`] without body decoding.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Stage 1 summary input carrying independent mode flags across link/analysis boundary"
+)]
+pub(crate) struct ThinSummaryHeapInput {
+    pub(crate) typed_heap_mode: TypedHeapMode,
+    pub(crate) native_vec_enabled: bool,
+    pub(crate) native_string_enabled: bool,
+    pub(crate) raw_alloc_reach: RawAllocReach,
+    pub(crate) any_boxed: bool,
+    pub(crate) fat_str: bool,
+}
+
+/// Single-source-of-truth cache-observable projection of [`HeapPlan`].
+///
+/// Built exclusively by [`HeapPlan::cache_observable`] using exhaustive struct destructuring
+/// (no `..` wildcard), so adding any field to [`HeapPlan`] is a compile error until it is
+/// classified here or explicitly ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapFacadeKey<'a> {
+    pub typed_heap_mode: TypedHeapMode,
+    pub world2_mode: World2Mode,
+    pub flags: HeapPlanFlags,
+    pub raw_alloc_reach: RawAllocReach,
+    pub any_boxed: bool,
+    pub boxed_defs: &'a TrackedSet<DefinitionId>,
+    pub boxed_non_adt_keys: &'a TrackedSet<NonAdtBoxKey>,
+    pub raw_field_projected_defs: &'a BTreeSet<DefinitionId>,
+    pub raw_field_projected_non_adt_keys: &'a BTreeSet<NonAdtBoxKey>,
+    pub observed_zst_fields: &'a TrackedSet<ZstKey>,
+    pub packed_arr_vec_types: &'a BTreeSet<TypeId>,
+    pub smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
+    pub split_i64_fields: &'a BTreeSet<(TypeId, u32)>,
+    pub addr_free_ref_params: &'a AddrFreeRefParams,
+    pub unsize_vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), u8>,
+    pub std_crate_ids: &'a BTreeSet<u64>,
+    pub(crate) ext: Option<&'a HeapPlanExt>,
+}
+
+impl HeapFacadeKey<'_> {
+    /// Returns a copy ignoring [`HeapPlanExt`] (`ptr_world`, per-type `Vec`/`Rc`/array sets),
+    /// used under all-or-nothing `whole_program_b1_active` caching (`program_b1_key`) where
+    /// Stage 2 recomputes whole-program `ptr_world` over post-O functions and `repr.bodies`.
+    #[inline]
+    pub const fn without_ext(mut self) -> Self {
+        self.ext = None;
+        self
+    }
+
+    /// Hashes the global scalar/mode facade fields into `h` for Stage 1 partition cache keys.
+    ///
+    /// Narrow per-partition slices of the collection fields (`boxed_defs`, `packed_arr_vec_types`,
+    /// `smi_u32_fields`, `addr_free_ref_params`, `unsize_vtables`, `std_crate_ids`, `ext`, etc.)
+    /// are hashed separately by [`partition_facts::hash_partition_heap_slice`] so unrelated crates
+    /// never bust narrow partition keys.
+    pub fn hash_into(&self, h: &mut Hasher128) {
+        let Self {
+            typed_heap_mode,
+            world2_mode,
+            flags,
+            raw_alloc_reach,
+            any_boxed,
+            boxed_defs,
+            boxed_non_adt_keys,
+            observed_zst_fields,
+            raw_field_projected_defs: _,
+            raw_field_projected_non_adt_keys: _,
+            packed_arr_vec_types: _,
+            smi_u32_fields: _,
+            split_i64_fields: _,
+            addr_free_ref_params: _,
+            unsize_vtables: _,
+            std_crate_ids: _,
+            ext: _,
+        } = self;
+        let typed_mode_tag = match typed_heap_mode {
+            TypedHeapMode::Off => 0u8,
+            TypedHeapMode::BlkRegistered => 1u8,
+            TypedHeapMode::Unregistered => 2u8,
+        };
+        h.write(&[
+            typed_mode_tag,
+            world2_mode.tag(),
+            u8::from(typed_heap_mode.is_unregistered()),
+            u8::from(flags.has(HeapPlanFlags::NATIVE_VEC)),
+            u8::from(flags.has(HeapPlanFlags::NATIVE_STRING)),
+            u8::from(flags.has(HeapPlanFlags::STRING_CAPACITY_OBSERVED)),
+            u8::from(flags.has(HeapPlanFlags::UTF16_STR)),
+            u8::from(flags.has(HeapPlanFlags::RC_RETYPE_REACHABLE)),
+            u8::from(raw_alloc_reach.any()),
+            u8::from(raw_alloc_reach.non_rc()),
+            u8::from(*any_boxed),
+            u8::from(boxed_defs.is_all()),
+            u8::from(boxed_non_adt_keys.is_all()),
+            u8::from(observed_zst_fields.is_all()),
+            u8::from(flags.has(HeapPlanFlags::FAT_STR)),
+        ]);
+    }
 }
 
 /// Extended per-type container, box-tracking, raw-alloc isolation, and per-component pointer-world
-/// plan data attached to [`HeapPlan`] without changing its public struct layout.
+/// plan data owned directly by [`HeapPlan`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct HeapPlanExt {
-    pub(crate) vec_internally_accessed_types: BTreeSet<TypeId>,
-    pub(crate) all_vecs_internally_accessed: bool,
-    pub(crate) vec_from_raw_disqualified_types: BTreeSet<TypeId>,
-    pub(crate) all_vecs_from_raw_disqualified: bool,
-    pub(crate) rc_retyped_types: BTreeSet<TypeId>,
-    pub(crate) all_rc_retyped: bool,
-    pub(crate) boxed_array_elems: BTreeSet<NonAdtElemKey>,
-    pub(crate) all_arrays_boxed: bool,
+    pub(crate) vec_internally_accessed: TrackedSet<TypeId>,
+    pub(crate) vec_from_raw_disqualified: TrackedSet<TypeId>,
+    pub(crate) rc_retyped: TrackedSet<TypeId>,
+    pub(crate) boxed_array_elems: TrackedSet<NonAdtElemKey>,
     pub(crate) isolated_raw_alloc_needs_byte_slice_ref: bool,
     pub(crate) ptr_world: Option<PtrWorldPlan>,
 }
 
 /// Whole-program inter-procedural summary of reference/pointer parameters (`0..64`) proven never
 /// to observe their pointer address, identity, ordering, arithmetic offset, or parent `_boxes`
-/// metadata. Also carries optional extended [`HeapPlanExt`] metadata on [`HeapPlan`].
+/// metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddrFreeRefParams {
     inner: addr_free::AddrFreeRefParams,
-    pub(crate) unsize_vtables: BTreeMap<(TypeId, Option<DefinitionId>), u8>,
     pub(crate) offset0_only_read: BTreeMap<JsName, u64>,
     pub(crate) offset0_only_rw: BTreeMap<JsName, u64>,
-    pub(crate) std_crate_ids: BTreeSet<u64>,
-    pub(crate) ext: Option<Arc<HeapPlanExt>>,
 }
 
 impl std::ops::Deref for AddrFreeRefParams {
@@ -474,21 +816,16 @@ impl AddrFreeRefParams {
                 no_addr_no_ret: BTreeMap::new(),
                 no_addr_may_ret: BTreeMap::new(),
             },
-            unsize_vtables: BTreeMap::new(),
             offset0_only_read: BTreeMap::new(),
             offset0_only_rw: BTreeMap::new(),
-            std_crate_ids: BTreeSet::new(),
-            ext: None,
         }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
-            && self.unsize_vtables.is_empty()
             && self.offset0_only_read.is_empty()
             && self.offset0_only_rw.is_empty()
-            && self.std_crate_ids.is_empty()
     }
 
     #[inline]
@@ -514,35 +851,16 @@ impl AddrFreeRefParams {
     }
 
     #[inline]
-    pub(crate) fn std_crate_ids(&self) -> &BTreeSet<u64> {
-        &self.std_crate_ids
-    }
-
-    /// True iff every method in the concrete vtable for `(concrete | peeled, Some(principal))`
-    /// is proven `NoAddrNoRet` on `param 0` (`is_deep == false`) or `DEEP_PARAM0_SLOT`
-    /// (`is_deep == true`).
-    #[inline]
-    pub(crate) fn lookup_unsize(
-        &self,
-        concrete: TypeId,
-        peeled: TypeId,
-        principal: DefinitionId,
-        is_deep: bool,
-    ) -> bool {
-        let bit = if is_deep {
-            addr_free::UNSIZE_VTABLE_DEEP_BIT
-        } else {
-            addr_free::UNSIZE_VTABLE_DIRECT_BIT
-        };
-        if let Some(&mask) = self.unsize_vtables.get(&(concrete, Some(principal))) {
-            return (mask & bit) != 0;
+    pub(super) fn from_parts(
+        inner: addr_free::AddrFreeRefParams,
+        offset0_only_read: BTreeMap<JsName, u64>,
+        offset0_only_rw: BTreeMap<JsName, u64>,
+    ) -> Self {
+        Self {
+            inner,
+            offset0_only_read,
+            offset0_only_rw,
         }
-        if peeled != concrete {
-            if let Some(&mask) = self.unsize_vtables.get(&(peeled, Some(principal))) {
-                return (mask & bit) != 0;
-            }
-        }
-        false
     }
 }
 
@@ -550,55 +868,32 @@ impl From<addr_free::AddrFreeRefParams> for AddrFreeRefParams {
     fn from(raw: addr_free::AddrFreeRefParams) -> Self {
         Self {
             inner: raw,
-            unsize_vtables: BTreeMap::new(),
             offset0_only_read: BTreeMap::new(),
             offset0_only_rw: BTreeMap::new(),
-            std_crate_ids: BTreeSet::new(),
-            ext: None,
         }
     }
 }
 
-impl From<addr_free::SolvedAddrFreeRefParams> for AddrFreeRefParams {
-    fn from(solved: addr_free::SolvedAddrFreeRefParams) -> Self {
-        Self {
-            inner: solved.params,
-            unsize_vtables: solved.unsize_vtables,
-            offset0_only_read: solved.offset0_only_read,
-            offset0_only_rw: solved.offset0_only_rw,
-            std_crate_ids: solved.std_crate_ids,
-            ext: None,
-        }
-    }
-}
-
-/// Conservative default heap plan (Tier A off, all indirect writes keep `_put` / `_boxes`).
+/// Conservative default heap plan (Tier A off, all indirect writes keep `_put` / `_boxes`,
+/// extended per-type facts absent so every `ext()` query fails closed).
 pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
-    typed_heap_enabled: false,
     typed_heap_mode: TypedHeapMode::Off,
     world2_mode: World2Mode::Off,
-    native_string_enabled: false,
-    string_capacity_observed: true,
-    native_vec_enabled: false,
-    utf16_str_enabled: false,
-    rc_retype_reachable: false,
-    raw_alloc_reachable: true,
-    non_rc_raw_alloc_reachable: true,
-    any_boxed: true,
-    boxed_defs: BTreeSet::new(),
-    boxed_non_adt_keys: BTreeSet::new(),
-    all_non_adt_boxed: true,
-    all_adts_boxed: true,
+    flags: HeapPlanFlags::from_bits(HeapPlanFlags::STRING_CAPACITY_OBSERVED),
+    raw_alloc_reach: RawAllocReach::General,
+    boxed_defs: TrackedSet::all(),
+    boxed_non_adt_keys: TrackedSet::all(),
     raw_field_projected_defs: BTreeSet::new(),
     raw_field_projected_non_adt_keys: BTreeSet::new(),
     smi_u32_fields: BTreeSet::new(),
     split_i64_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
-    fat_str: false,
     identity_free_array_params: BTreeMap::new(),
     addr_free_ref_params: AddrFreeRefParams::empty(),
-    observed_zst_fields: BTreeSet::new(),
-    all_zst_fields_observed: true,
+    unsize_vtables: BTreeMap::new(),
+    std_crate_ids: BTreeSet::new(),
+    observed_zst_fields: TrackedSet::all(),
+    ext: None,
 };
 
 impl Default for HeapPlan {
@@ -643,40 +938,182 @@ pub(super) fn non_adt_box_key(table: &TypeTable, peeled: TypeId) -> Option<NonAd
 }
 
 impl HeapPlan {
-    /// Canonical [`RawAllocReach`] summary for this plan.
+    /// Conservative plan with explicit `fat_str` (used by unoptimized `dev` builds).
     #[inline]
-    pub const fn raw_alloc_reach(&self) -> RawAllocReach {
-        RawAllocReach::from_flags(self.raw_alloc_reachable, self.non_rc_raw_alloc_reachable)
+    pub fn conservative_with_fat_str(fat_str: bool) -> Self {
+        let mut plan = Self::default();
+        plan.flags.set_to(HeapPlanFlags::FAT_STR, fat_str);
+        plan
     }
 
-    /// Canonical [`TypedHeapMode`] for this plan, falling back to legacy `(typed_heap_enabled,
-    /// non_rc_raw_alloc_reachable)` flags when unit-test literals set only `typed_heap_enabled`.
+    /// Constructs a conservative [`HeapPlan`] from Stage 1 S2 thin summaries without body decoding.
+    pub(crate) fn from_thin_summary(input: ThinSummaryHeapInput) -> Self {
+        let boxed_defs = if input.any_boxed {
+            TrackedSet::all()
+        } else {
+            TrackedSet::empty()
+        };
+        let boxed_non_adt_keys = if input.any_boxed {
+            TrackedSet::all()
+        } else {
+            TrackedSet::empty()
+        };
+        let ext = input.typed_heap_mode.is_enabled().then(|| {
+            Arc::new(HeapPlanExt {
+                vec_internally_accessed: if input.native_vec_enabled {
+                    TrackedSet::empty()
+                } else {
+                    TrackedSet::all()
+                },
+                vec_from_raw_disqualified: TrackedSet::empty(),
+                rc_retyped: TrackedSet::empty(),
+                boxed_array_elems: if input.any_boxed {
+                    TrackedSet::all()
+                } else {
+                    TrackedSet::empty()
+                },
+                isolated_raw_alloc_needs_byte_slice_ref: false,
+                ptr_world: None,
+            })
+        });
+        let flags = HeapPlanFlags::from_bits(HeapPlanFlags::STRING_CAPACITY_OBSERVED)
+            .with(HeapPlanFlags::NATIVE_VEC, input.native_vec_enabled)
+            .with(HeapPlanFlags::NATIVE_STRING, input.native_string_enabled)
+            .with(HeapPlanFlags::FAT_STR, input.fat_str);
+        Self {
+            typed_heap_mode: input.typed_heap_mode,
+            flags,
+            raw_alloc_reach: input.raw_alloc_reach,
+            boxed_defs,
+            boxed_non_adt_keys,
+            ext,
+            ..Self::default()
+        }
+    }
+
+    /// Single-source-of-truth cache-observable facade projection of this [`HeapPlan`].
+    ///
+    /// Uses exhaustive struct destructuring (no `..`) so adding any new field to [`HeapPlan`] is a
+    /// compile error until classified as cache-observable or explicitly ignored.
+    pub fn cache_observable(&self) -> HeapFacadeKey<'_> {
+        let Self {
+            typed_heap_mode,
+            world2_mode,
+            flags,
+            raw_alloc_reach,
+            boxed_defs,
+            boxed_non_adt_keys,
+            raw_field_projected_defs,
+            raw_field_projected_non_adt_keys,
+            smi_u32_fields,
+            split_i64_fields,
+            packed_arr_vec_types,
+            // Recomputed deterministically per partition (or whole-program under `program_b1_key`)
+            // in Stage 2 after Phase O; never populated in Stage 1's `plan.heap`.
+            identity_free_array_params: _,
+            addr_free_ref_params,
+            unsize_vtables,
+            std_crate_ids,
+            observed_zst_fields,
+            ext,
+        } = self;
+        HeapFacadeKey {
+            typed_heap_mode: *typed_heap_mode,
+            world2_mode: *world2_mode,
+            flags: *flags,
+            raw_alloc_reach: *raw_alloc_reach,
+            any_boxed: self.any_boxed(),
+            boxed_defs,
+            boxed_non_adt_keys,
+            raw_field_projected_defs,
+            raw_field_projected_non_adt_keys,
+            observed_zst_fields,
+            packed_arr_vec_types,
+            smi_u32_fields,
+            split_i64_fields,
+            addr_free_ref_params,
+            unsize_vtables,
+            std_crate_ids,
+            ext: ext.as_deref(),
+        }
+    }
+
+    /// Whether any reachable non-hook item reaches raw `__rust_alloc*`/`__rust_realloc`/`__rust_dealloc`.
+    #[inline]
+    pub const fn raw_alloc_reachable(&self) -> bool {
+        self.raw_alloc_reach.any()
+    }
+
+    /// Whether any reachable non-hook item outside `alloc::rc`/`alloc::sync` reaches raw allocators.
+    #[inline]
+    pub const fn non_rc_raw_alloc_reachable(&self) -> bool {
+        self.raw_alloc_reach.non_rc()
+    }
+
+    /// Canonical [`TypedHeapMode`] for this plan.
     #[inline]
     pub const fn typed_heap_mode(&self) -> TypedHeapMode {
-        match self.typed_heap_mode {
-            TypedHeapMode::Off if self.typed_heap_enabled => {
-                TypedHeapMode::from_flags(self.typed_heap_enabled, self.non_rc_raw_alloc_reachable)
-            }
-            mode => mode,
-        }
+        self.typed_heap_mode
+    }
+
+    /// Derived Tier-A unregistered typed-heap gate (`self.typed_heap_mode.is_unregistered()`).
+    #[inline]
+    pub const fn typed_heap_enabled(&self) -> bool {
+        self.typed_heap_mode.is_unregistered()
     }
 
     /// Whether any Tier-A typed-heap mode (`BlkRegistered` or `Unregistered`) is active on this plan.
     #[inline]
     pub const fn has_typed_heap(&self) -> bool {
-        self.typed_heap_mode().is_enabled()
+        self.typed_heap_mode.is_enabled()
     }
 
     /// Whether full unregistered Tier-A typed heap is active on this plan.
     #[inline]
     pub const fn is_unregistered_typed_heap(&self) -> bool {
-        self.typed_heap_mode().is_unregistered()
+        self.typed_heap_mode.is_unregistered()
     }
 
     /// Whether `_blk`-registered Tier-A typed heap is active on this plan.
     #[inline]
     pub const fn is_blk_registered_typed_heap(&self) -> bool {
-        self.typed_heap_mode().is_blk_registered()
+        self.typed_heap_mode.is_blk_registered()
+    }
+
+    /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
+    #[inline]
+    pub const fn world2_mode(&self) -> World2Mode {
+        self.world2_mode
+    }
+
+    /// Whether universal native `{ s, cap }` `String` lowering is active.
+    #[inline]
+    pub const fn native_string_enabled(&self) -> bool {
+        self.flags.has(HeapPlanFlags::NATIVE_STRING)
+    }
+
+    /// Whether any reachable code can observe `String::capacity()`.
+    #[inline]
+    pub const fn string_capacity_observed(&self) -> bool {
+        self.flags.has(HeapPlanFlags::STRING_CAPACITY_OBSERVED)
+    }
+
+    /// Whether universal flat `Vec<T, Global>` lowering is enabled (subject to per-type [`Self::is_native_vec_ty`]).
+    #[inline]
+    pub const fn native_vec_enabled(&self) -> bool {
+        self.flags.has(HeapPlanFlags::NATIVE_VEC)
+    }
+
+    /// Whether lossless UTF-16 JS-string carrier lowering is active.
+    #[inline]
+    pub const fn utf16_str_enabled(&self) -> bool {
+        self.flags.has(HeapPlanFlags::UTF16_STR)
+    }
+
+    /// Whether any reachable non-hook code emits `__rt.retype_rc`.
+    #[inline]
+    pub const fn rc_retype_reachable(&self) -> bool {
+        self.flags.has(HeapPlanFlags::RC_RETYPE_REACHABLE)
     }
 
     /// Whether `StandardOperation::RcAllocSlice` / `ArcAllocSlice` may lower to unregistered
@@ -684,13 +1121,173 @@ impl HeapPlan {
     /// reachable `retype_rc` / `Rc::from_raw` recovery casts).
     #[inline]
     pub const fn rc_alloc_slice_enabled(&self) -> bool {
-        self.typed_heap_enabled && !self.rc_retype_reachable
+        self.typed_heap_enabled() && !self.rc_retype_reachable()
     }
 
-    /// Whether any reachable non-hook item outside `alloc::rc`/`alloc::sync` reaches raw allocators.
+    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat slices.
     #[inline]
-    pub const fn non_rc_raw_alloc_reachable(&self) -> bool {
-        self.raw_alloc_reach().non_rc()
+    pub const fn fat_str(&self) -> bool {
+        self.flags.has(HeapPlanFlags::FAT_STR)
+    }
+
+    /// Whether ANY indirect ADT or non-ADT aggregate type in the program can be looked up in `_boxes`.
+    #[inline]
+    pub fn any_boxed(&self) -> bool {
+        !self.boxed_defs.is_empty() || !self.boxed_non_adt_keys.is_empty()
+    }
+
+    /// Tracked set of ADT `DefinitionId`s whose bare JS objects can be looked up in `_boxes`.
+    #[inline]
+    pub fn boxed_defs(&self) -> &TrackedSet<DefinitionId> {
+        &self.boxed_defs
+    }
+
+    /// Tracked set of non-ADT structural shapes tracked in `_boxes`.
+    #[cfg(test)]
+    #[inline]
+    pub fn boxed_non_adt_keys(&self) -> &TrackedSet<NonAdtBoxKey> {
+        &self.boxed_non_adt_keys
+    }
+
+    /// Tracked set of observed ZST field keys requiring container byte-offset preservation.
+    #[cfg(test)]
+    #[inline]
+    pub fn observed_zst_fields(&self) -> &TrackedSet<ZstKey> {
+        &self.observed_zst_fields
+    }
+
+    /// Internal multi-field struct `(peeled_struct_ty, field_idx)` `u32` Smi fields.
+    #[inline]
+    pub fn smi_u32_fields(&self) -> &BTreeSet<(TypeId, u32)> {
+        &self.smi_u32_fields
+    }
+
+    /// Internal struct `(peeled_struct_ty, field_idx)` split `i64`/`u64` fields.
+    #[inline]
+    pub fn split_i64_fields(&self) -> &BTreeSet<(TypeId, u32)> {
+        &self.split_i64_fields
+    }
+
+    /// Global non-ZST, non-TypedArray `Vec<T, Global>` types using dense `PACKED_ELEMENTS` JS Arrays.
+    #[inline]
+    pub fn packed_arr_vec_types(&self) -> &BTreeSet<TypeId> {
+        &self.packed_arr_vec_types
+    }
+
+    /// Per-function bitmask (bits `0..64`) of identity-free array parameters.
+    #[inline]
+    pub fn identity_free_array_params(&self) -> &BTreeMap<JsName, u64> {
+        &self.identity_free_array_params
+    }
+
+    /// Inter-procedural address-free and offset-0-only reference/pointer parameter summaries.
+    #[inline]
+    pub fn addr_free_ref_params(&self) -> &AddrFreeRefParams {
+        &self.addr_free_ref_params
+    }
+
+    /// Discovered stdlib (`core`/`alloc`/`std`) crate IDs for `core::fmt::rt::ArgumentType`.
+    #[inline]
+    pub fn std_crate_ids(&self) -> &BTreeSet<u64> {
+        &self.std_crate_ids
+    }
+
+    /// True iff every method in the concrete vtable for `(concrete | peeled, Some(principal))`
+    /// is proven `NoAddrNoRet` on `param 0` (`is_deep == false`) or `DEEP_PARAM0_SLOT`
+    /// (`is_deep == true`).
+    #[inline]
+    pub(crate) fn lookup_unsize(
+        &self,
+        concrete: TypeId,
+        peeled: TypeId,
+        principal: DefinitionId,
+        is_deep: bool,
+    ) -> bool {
+        let bit = if is_deep {
+            addr_free::UNSIZE_VTABLE_DEEP_BIT
+        } else {
+            addr_free::UNSIZE_VTABLE_DIRECT_BIT
+        };
+        if let Some(&mask) = self.unsize_vtables.get(&(concrete, Some(principal))) {
+            return (mask & bit) != 0;
+        }
+        if peeled != concrete {
+            if let Some(&mask) = self.unsize_vtables.get(&(peeled, Some(principal))) {
+                return (mask & bit) != 0;
+            }
+        }
+        false
+    }
+
+    /// Enables or disables lossless UTF-16 JS-string carrier lowering.
+    #[inline]
+    pub fn set_utf16_str_enabled(&mut self, enabled: bool) {
+        self.flags.set_to(HeapPlanFlags::UTF16_STR, enabled);
+    }
+
+    /// Disables lossless UTF-16 JS-string carrier lowering.
+    #[inline]
+    pub fn disable_utf16_str(&mut self) {
+        self.flags.set_to(HeapPlanFlags::UTF16_STR, false);
+    }
+
+    /// Clamps `(native_string_enabled, native_vec_enabled)` to pre-`repr.bodies` locked modes.
+    #[inline]
+    pub fn clamp_native_container_modes(&mut self, allow_string: bool, allow_vec: bool) {
+        if !allow_string {
+            self.flags.set_to(HeapPlanFlags::NATIVE_STRING, false);
+        }
+        if !allow_vec {
+            self.flags.set_to(HeapPlanFlags::NATIVE_VEC, false);
+        }
+    }
+
+    /// Disables universal native `String` lowering (e.g. when a fat-str bridge fails closed).
+    #[inline]
+    pub fn disable_native_string(&mut self) {
+        self.flags.set_to(HeapPlanFlags::NATIVE_STRING, false);
+    }
+
+    /// Returns a copy with `native_vec_enabled` disabled (for non-RC raw-alloc drop queries).
+    #[inline]
+    pub fn without_native_vec(&self) -> Self {
+        let mut copy = self.clone();
+        copy.flags.set_to(HeapPlanFlags::NATIVE_VEC, false);
+        copy
+    }
+
+    /// Returns a copy with both Tier-A typed heap and native `Vec` disabled (used when Stage 1
+    /// exact isolation defers drop pruning to whole-program post-O refresh).
+    #[inline]
+    pub fn without_typed_heap_or_native_vec(&self) -> Self {
+        let mut copy = self.clone();
+        copy.flags.set_to(HeapPlanFlags::NATIVE_VEC, false);
+        copy.typed_heap_mode = TypedHeapMode::Off;
+        copy
+    }
+
+    /// Updates the whole-program `fat_str` mode flag.
+    #[inline]
+    pub fn set_fat_str(&mut self, fat_str: bool) {
+        self.flags.set_to(HeapPlanFlags::FAT_STR, fat_str);
+    }
+
+    /// Replaces the post-SSA filtered `smi_u32_fields` set.
+    #[inline]
+    pub fn set_smi_u32_fields(&mut self, fields: BTreeSet<(TypeId, u32)>) {
+        self.smi_u32_fields = fields;
+    }
+
+    /// Replaces the post-SSA filtered `split_i64_fields` set.
+    #[inline]
+    pub fn set_split_i64_fields(&mut self, fields: BTreeSet<(TypeId, u32)>) {
+        self.split_i64_fields = fields;
+    }
+
+    /// Replaces the per-function `identity_free_array_params` map.
+    #[inline]
+    pub fn set_identity_free_array_params(&mut self, params: BTreeMap<JsName, u64>) {
+        self.identity_free_array_params = params;
     }
 
     /// Whether taking `&` or `&raw` of a zero-sized field of type `ty` inside a bare indirect
@@ -702,23 +1299,20 @@ impl HeapPlan {
         ) {
             return true;
         }
-        self.all_zst_fields_observed || self.observed_zst_fields.contains(&zst_key_of(table, ty))
+        self.observed_zst_fields.contains(&zst_key_of(table, ty))
     }
 
     /// Whether storing a value of indirect type `ty` into a slot must register it in `_boxes`.
     pub fn needs_box_tracking(&self, table: &TypeTable, ty: TypeId) -> bool {
-        if !self.any_boxed {
+        if !self.any_boxed() {
             return false;
         }
         let peeled = table.peeled(ty);
         match table.get(peeled).map(|d| &d.kind) {
-            Some(TypeKind::Adt { def, .. }) => self.all_adts_boxed || self.boxed_defs.contains(def),
+            Some(TypeKind::Adt { def, .. }) => self.boxed_defs.contains(def),
             Some(TypeKind::Array { .. }) => false,
-            _ => {
-                self.all_non_adt_boxed
-                    || non_adt_box_key(table, peeled)
-                        .is_none_or(|key| self.boxed_non_adt_keys.contains(&key))
-            }
+            _ => non_adt_box_key(table, peeled)
+                .is_none_or(|key| self.boxed_non_adt_keys.contains(&key)),
         }
     }
 
@@ -726,10 +1320,10 @@ impl HeapPlan {
     /// in `_boxes` (`__rt._track_field` / `__rt._track_elem`). Returns `false` only when neither
     /// `ty` nor any by-value sub-object inside `ty` can ever have its `_boxes` entry consulted.
     pub fn ty_needs_field_box_tracking(&self, table: &TypeTable, ty: TypeId) -> bool {
-        if !self.any_boxed {
+        if !self.any_boxed() {
             return false;
         }
-        if self.all_adts_boxed || self.all_non_adt_boxed {
+        if self.boxed_defs.is_all() || self.boxed_non_adt_keys.is_all() {
             return true;
         }
         let mut needed = false;
@@ -812,95 +1406,93 @@ impl HeapPlan {
 
     #[inline]
     pub(crate) fn ext(&self) -> Option<&HeapPlanExt> {
-        self.addr_free_ref_params.ext.as_deref()
+        self.ext.as_deref()
     }
 
     pub(crate) fn set_ext(&mut self, ext: HeapPlanExt) {
-        self.addr_free_ref_params.ext = Some(Arc::new(ext));
+        self.ext = Some(Arc::new(ext));
     }
 
     pub(crate) fn set_ptr_world(&mut self, plan: PtrWorldPlan) {
-        let mut ext = self
-            .addr_free_ref_params
-            .ext
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let mut ext = self.ext.as_deref().cloned().unwrap_or_default();
         ext.ptr_world = Some(plan);
-        self.addr_free_ref_params.ext = Some(Arc::new(ext));
+        self.ext = Some(Arc::new(ext));
     }
 
     /// Copies the solved address-free, unsize-vtable, offset-0-only, and std-crate maps from
     /// `other` without clobbering `self`'s attached [`HeapPlanExt`].
     pub fn copy_addr_free_maps_from(&mut self, other: &HeapPlan) {
-        self.addr_free_ref_params.no_addr_no_ret =
-            other.addr_free_ref_params.no_addr_no_ret.clone();
-        self.addr_free_ref_params.no_addr_may_ret =
-            other.addr_free_ref_params.no_addr_may_ret.clone();
-        self.addr_free_ref_params.unsize_vtables =
-            other.addr_free_ref_params.unsize_vtables.clone();
-        self.addr_free_ref_params.offset0_only_read =
-            other.addr_free_ref_params.offset0_only_read.clone();
-        self.addr_free_ref_params.offset0_only_rw =
-            other.addr_free_ref_params.offset0_only_rw.clone();
-        self.addr_free_ref_params.std_crate_ids = other.addr_free_ref_params.std_crate_ids.clone();
+        self.addr_free_ref_params = other.addr_free_ref_params.clone();
+        self.unsize_vtables = other.unsize_vtables.clone();
+        self.std_crate_ids = other.std_crate_ids.clone();
     }
 
-    /// Per-`TypeId` `NativeVec` gate: `true` when `native_vec_enabled` is active and `vec_ty`
-    /// (peeled `Vec<T, Global>`) is neither internally accessed nor disqualified by a raw-alloc
-    /// `Vec::from_raw_parts` call.
+    /// Combined tracked set of disqualified `Vec<T, Global>` types (`vec_internally_accessed` ∪
+    /// `vec_from_raw_disqualified`), failing closed to [`TrackedSet::All`] when [`HeapPlanExt`]
+    /// is absent.
+    pub(crate) fn disqualified_vecs(&self) -> TrackedSet<TypeId> {
+        let Some(ext) = self.ext() else {
+            return TrackedSet::All;
+        };
+        let mut combined = ext.vec_internally_accessed.clone();
+        combined.union_with(&ext.vec_from_raw_disqualified);
+        combined
+    }
+
+    /// Per-`TypeId` `NativeVec` gate: `true` only when `native_vec_enabled` is active, extended
+    /// per-type facts are present, and `vec_ty` (peeled `Vec<T, Global>`) is neither internally
+    /// accessed nor disqualified by a raw-alloc `Vec::from_raw_parts` call.
+    ///
+    /// Fails closed (`false`) whenever [`HeapPlanExt`] is absent.
     pub fn is_native_vec_ty(&self, table: &TypeTable, vec_ty: TypeId) -> bool {
-        if !self.native_vec_enabled {
+        if !self.native_vec_enabled() {
             return false;
         }
         let Some(ext) = self.ext() else {
-            return true;
-        };
-        if ext.all_vecs_internally_accessed || ext.all_vecs_from_raw_disqualified {
             return false;
-        }
+        };
         let peeled = table.peeled(vec_ty);
-        !ext.vec_internally_accessed_types.contains(&peeled)
-            && !ext.vec_from_raw_disqualified_types.contains(&peeled)
+        !ext.vec_internally_accessed.contains(&peeled)
+            && !ext.vec_from_raw_disqualified.contains(&peeled)
     }
 
-    /// Whether any specific `Vec<T, Global>` type is disqualified while `native_vec_enabled` stays
-    /// active for other `Vec` types.
+    /// Whether any specific `Vec<T, Global>` type may be disqualified while `native_vec_enabled`
+    /// stays active for other `Vec` types. Fails closed (`true`) when [`HeapPlanExt`] is absent.
     #[inline]
     pub fn has_disqualified_vecs(&self) -> bool {
-        self.ext().is_some_and(|e| {
-            e.all_vecs_internally_accessed
-                || e.all_vecs_from_raw_disqualified
-                || !e.vec_internally_accessed_types.is_empty()
-                || !e.vec_from_raw_disqualified_types.is_empty()
+        self.ext().is_none_or(|e| {
+            !e.vec_internally_accessed.is_empty() || !e.vec_from_raw_disqualified.is_empty()
         })
     }
 
     /// Whether any `Vec<T, Global>` failed Tier-A-only `from_raw_parts` verification (requiring
-    /// `TypedDealloc`/`TypedRealloc` to check `_blk` ownership dynamically).
+    /// `TypedDealloc`/`TypedRealloc` to check `_blk` ownership dynamically). Fails closed (`true`)
+    /// when [`HeapPlanExt`] is absent.
     #[inline]
     pub fn has_vec_from_raw_disqualified(&self) -> bool {
-        self.ext().is_some_and(|e| {
-            e.all_vecs_from_raw_disqualified || !e.vec_from_raw_disqualified_types.is_empty()
-        })
+        self.ext()
+            .is_none_or(|e| !e.vec_from_raw_disqualified.is_empty())
     }
 
     /// Per-`TypeId` `Rc<[T]>`/`Arc<[T]>` retype gate (`pointee_ty` is peeled `RcInner<[T]>` or
-    /// leaf `[T]`/`str`).
+    /// leaf `[T]`/`str`). Fails closed (`true`) when [`HeapPlanExt`] is absent.
     #[inline]
     pub fn is_rc_retyped(&self, pointee_ty: TypeId) -> bool {
-        let Some(ext) = self.ext() else {
-            return self.rc_retype_reachable;
-        };
-        ext.all_rc_retyped || ext.rc_retyped_types.contains(&pointee_ty)
+        self.ext()
+            .is_none_or(|e| e.rc_retyped.contains(&pointee_ty))
     }
 
     /// Whether non-RC raw allocations were isolated under `!byte_views.raw_byte_derefs()`,
     /// requiring `byte_slice_ref` / `read_array` guards on raw-allocating components.
+    ///
+    /// Fails closed to `self.typed_heap_enabled()` when [`HeapPlanExt`] is absent (so unregistered
+    /// Tier-A plans without extended facts keep raw-alloc guards while `Off`/`DEFAULT_HEAP_PLAN`
+    /// does not falsely claim isolated raw allocations).
     #[inline]
     pub fn isolated_raw_alloc_needs_byte_slice_ref(&self) -> bool {
-        self.ext()
-            .is_some_and(|e| e.isolated_raw_alloc_needs_byte_slice_ref)
+        self.ext().map_or(self.typed_heap_enabled(), |e| {
+            e.isolated_raw_alloc_needs_byte_slice_ref
+        })
     }
 
     /// Whole-program solved per-component pointer-world plan, if computed.
@@ -910,47 +1502,37 @@ impl HeapPlan {
     }
 
     /// Per-type `_boxes` tracking predicate covering ADTs, non-ADT aggregates, arrays, and
-    /// `PodFlat` structs/tuples (replacing coarse `self.any_boxed` on array element stores).
+    /// `PodFlat` structs/tuples. Fails closed (`true`) on indirect types when [`HeapPlanExt`] is
+    /// absent.
     pub fn ty_needs_box_tracking(&self, table: &TypeTable, ty: TypeId) -> bool {
         let peeled = table.peeled(ty);
         if !table.is_indirect(peeled) {
             return false;
         }
-        if !self.any_boxed {
+        if !self.any_boxed() {
             let Some(ext) = self.ext() else {
-                return false;
+                return true;
             };
-            if !ext.all_arrays_boxed && ext.boxed_array_elems.is_empty() {
+            if ext.boxed_array_elems.is_empty() {
                 return false;
             }
         }
         match table.get(peeled).map(|d| &d.kind) {
             Some(TypeKind::Array { element, .. }) => {
-                let arr_boxed = match self.ext() {
-                    Some(ext) => {
-                        ext.all_arrays_boxed
-                            || ext
-                                .boxed_array_elems
-                                .contains(&non_adt_elem_key(table, *element))
-                    }
-                    None => self.all_non_adt_boxed || self.all_adts_boxed,
-                };
+                let arr_boxed = self.ext().is_none_or(|ext| {
+                    ext.boxed_array_elems
+                        .contains(&non_adt_elem_key(table, *element))
+                });
                 arr_boxed || self.ty_needs_box_tracking(table, *element)
             }
             _ => {
                 if self.needs_box_tracking(table, peeled) {
                     return true;
                 }
-                if let Some(ext) = self.ext() {
-                    if ext.all_arrays_boxed
-                        || ext
-                            .boxed_array_elems
-                            .contains(&non_adt_elem_key(table, peeled))
-                    {
-                        return true;
-                    }
-                }
-                false
+                self.ext().is_none_or(|ext| {
+                    ext.boxed_array_elems
+                        .contains(&non_adt_elem_key(table, peeled))
+                })
             }
         }
     }
@@ -965,15 +1547,15 @@ impl HeapPlan {
 
     /// Whether any Tier-A native heap/string/vec lowering mode is enabled.
     fn any_native_enabled(&self) -> bool {
-        self.has_typed_heap() || self.native_string_enabled || self.native_vec_enabled
+        self.has_typed_heap() || self.native_string_enabled() || self.native_vec_enabled()
     }
 
     /// Whether `item` is a no-op `String` or `Vec<T, Global>` drop glue bypassed under this plan.
     fn skips_drop_glue(&self, item: Option<&LinkItem>) -> bool {
-        if self.native_string_enabled && is_string_drop_glue(item) {
+        if self.native_string_enabled() && is_string_drop_glue(item) {
             return true;
         }
-        if self.native_vec_enabled {
+        if self.native_vec_enabled() {
             if let Some(item) = item {
                 if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
                     if let Some(interns) = item.jir.interns() {
@@ -995,7 +1577,7 @@ impl HeapPlan {
 
     /// Whether `item` is a hook or no-op drop glue bypassed under this plan's enabled modes.
     pub(crate) fn skips_hook(&self, item: Option<&LinkItem>) -> bool {
-        let policy = InterceptedOpPolicy::from_heap(self, self.fat_str);
+        let policy = InterceptedOpPolicy::from_heap(self, self.fat_str());
         if let Some(op) = item_std_op(item) {
             if policy.is_dead_hook_item(op) {
                 if crate::analysis::ptr_world::is_vec_op_for_heap(op) {
@@ -1014,12 +1596,170 @@ impl HeapPlan {
                         return !self.is_rc_retyped(rc_inner)
                             && tail_leaf.is_none_or(|t| !self.is_rc_retyped(t));
                     }
-                    return !self.rc_retype_reachable;
+                    return !self.rc_retype_reachable();
                 }
                 return true;
             }
         }
         self.skips_drop_glue(item)
+    }
+}
+
+#[cfg(test)]
+impl HeapPlan {
+    /// Clean Tier-A `Unregistered` test plan with native `String`/`Vec`, zero raw allocs, zero
+    /// `_boxes` tracking, and empty extended disqualifications (`Some(HeapPlanExt::default())`).
+    pub fn test_unregistered() -> Self {
+        Self {
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            world2_mode: World2Mode::Off,
+            flags: HeapPlanFlags::from_bits(
+                HeapPlanFlags::NATIVE_STRING | HeapPlanFlags::NATIVE_VEC,
+            ),
+            raw_alloc_reach: RawAllocReach::None,
+            boxed_defs: TrackedSet::empty(),
+            boxed_non_adt_keys: TrackedSet::empty(),
+            raw_field_projected_defs: BTreeSet::new(),
+            raw_field_projected_non_adt_keys: BTreeSet::new(),
+            smi_u32_fields: BTreeSet::new(),
+            split_i64_fields: BTreeSet::new(),
+            packed_arr_vec_types: BTreeSet::new(),
+            identity_free_array_params: BTreeMap::new(),
+            addr_free_ref_params: AddrFreeRefParams::empty(),
+            unsize_vtables: BTreeMap::new(),
+            std_crate_ids: BTreeSet::new(),
+            observed_zst_fields: TrackedSet::empty(),
+            ext: Some(Arc::new(HeapPlanExt::default())),
+        }
+    }
+
+    fn ensure_test_ext(&mut self) -> &mut HeapPlanExt {
+        let default_arrays_boxed = self.boxed_defs.is_all() || self.boxed_non_adt_keys.is_all();
+        let rc_retyped = if self.rc_retype_reachable() {
+            TrackedSet::all()
+        } else {
+            TrackedSet::empty()
+        };
+        let arc = self.ext.get_or_insert_with(|| {
+            Arc::new(HeapPlanExt {
+                boxed_array_elems: if default_arrays_boxed {
+                    TrackedSet::all()
+                } else {
+                    TrackedSet::empty()
+                },
+                rc_retyped,
+                ..HeapPlanExt::default()
+            })
+        });
+        Arc::make_mut(arc)
+    }
+
+    pub fn with_typed_heap_mode(mut self, mode: TypedHeapMode) -> Self {
+        self.typed_heap_mode = mode;
+        if mode.is_enabled() {
+            self.ensure_test_ext();
+        }
+        self
+    }
+
+    pub fn with_world2_mode(mut self, mode: World2Mode) -> Self {
+        self.world2_mode = mode;
+        self
+    }
+
+    pub fn with_native_string(mut self, enabled: bool) -> Self {
+        self.flags.set_to(HeapPlanFlags::NATIVE_STRING, enabled);
+        self
+    }
+
+    pub fn with_string_capacity_observed(mut self, observed: bool) -> Self {
+        self.flags
+            .set_to(HeapPlanFlags::STRING_CAPACITY_OBSERVED, observed);
+        self
+    }
+
+    pub fn with_native_vec(mut self, enabled: bool) -> Self {
+        self.flags.set_to(HeapPlanFlags::NATIVE_VEC, enabled);
+        if enabled {
+            self.ensure_test_ext();
+        }
+        self
+    }
+
+    pub fn with_rc_retype_reachable(mut self, reachable: bool) -> Self {
+        self.flags
+            .set_to(HeapPlanFlags::RC_RETYPE_REACHABLE, reachable);
+        if let Some(arc) = self.ext.as_mut() {
+            let ext = Arc::make_mut(arc);
+            if reachable {
+                ext.rc_retyped.mark_all();
+            } else {
+                ext.rc_retyped = TrackedSet::empty();
+            }
+        }
+        self
+    }
+
+    pub fn with_raw_alloc_reach(mut self, reach: RawAllocReach) -> Self {
+        self.raw_alloc_reach = reach;
+        self
+    }
+
+    pub fn with_fat_str(mut self, fat_str: bool) -> Self {
+        self.flags.set_to(HeapPlanFlags::FAT_STR, fat_str);
+        self
+    }
+
+    pub fn with_no_boxes(mut self) -> Self {
+        self.boxed_defs = TrackedSet::empty();
+        self.boxed_non_adt_keys = TrackedSet::empty();
+        self.ensure_test_ext().boxed_array_elems = TrackedSet::empty();
+        self
+    }
+
+    pub fn with_boxed_defs(mut self, defs: TrackedSet<DefinitionId>) -> Self {
+        self.boxed_defs = defs;
+        self
+    }
+
+    pub fn with_boxed_non_adt_keys(mut self, keys: TrackedSet<NonAdtBoxKey>) -> Self {
+        self.boxed_non_adt_keys = keys;
+        self
+    }
+
+    pub fn with_raw_field_projected_defs(mut self, defs: BTreeSet<DefinitionId>) -> Self {
+        self.raw_field_projected_defs = defs;
+        self
+    }
+
+    pub fn with_observed_zst_fields(mut self, zsts: TrackedSet<ZstKey>) -> Self {
+        self.observed_zst_fields = zsts;
+        self
+    }
+
+    pub fn with_packed_arr_vec_types(mut self, types: BTreeSet<TypeId>) -> Self {
+        self.packed_arr_vec_types = types;
+        self
+    }
+
+    pub fn with_smi_u32_fields(mut self, fields: BTreeSet<(TypeId, u32)>) -> Self {
+        self.smi_u32_fields = fields;
+        self
+    }
+
+    pub fn with_split_i64_fields(mut self, fields: BTreeSet<(TypeId, u32)>) -> Self {
+        self.split_i64_fields = fields;
+        self
+    }
+
+    pub fn with_addr_free_ref_params(mut self, params: AddrFreeRefParams) -> Self {
+        self.addr_free_ref_params = params;
+        self
+    }
+
+    pub fn with_clean_ext(mut self) -> Self {
+        self.ext = Some(Arc::new(HeapPlanExt::default()));
+        self
     }
 }
 
@@ -1048,7 +1788,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
             .map(std::borrow::Borrow::borrow);
         if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
             let dead_fallbacks = dead_inline_intrinsic_fallbacks(func, interns);
-            let vec_drop_is_native = self.op_policy.native_vec
+            let vec_drop_is_native = self.op_policy.native_vec()
                 && is_global_vec_drop_glue(Some(item))
                 && containers::vec_item_ty(Some(item))
                     .is_some_and(|vt| self.heap.is_native_vec_ty(&interns.types, vt));
@@ -1073,7 +1813,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
                 if vec_drop_is_native && is_raw_vec_drop_glue(self.table.get(r)) {
                     continue;
                 }
-                if self.op_policy.typed_heap
+                if self.op_policy.typed_heap()
                     && (is_global_alloc_impl_item_opt(self.table.get(r))
                         || is_raw_alloc_shim_name(r.as_str()))
                     && !is_rc_or_sync_item(item)
@@ -1115,7 +1855,7 @@ pub fn filter_live_for_repr<F: std::borrow::Borrow<Func>>(
             };
             (item.linkage.is_root()
                 || item.linkage.is_exported()
-                || opts.roots.iter().any(|r| r == name.as_str()))
+                || opts.roots().iter().any(|r| r == name.as_str()))
                 && !heap.skips_hook(Some(item))
         })
         .cloned()
@@ -1129,8 +1869,8 @@ pub fn filter_live_for_repr<F: std::borrow::Borrow<Func>>(
             .collect();
     }
 
-    let skip_fast_str_hooks = heap.typed_heap_enabled && (!heap.fat_str || opts.is_optimized());
-    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str)
+    let skip_fast_str_hooks = heap.typed_heap_enabled() && (!heap.fat_str() || opts.is_optimized());
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str())
         .with_skip_fast_str_hooks(skip_fast_str_hooks);
     let mut policy = FilterReprPolicy {
         table,
@@ -1290,25 +2030,27 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
 
     loop {
         let skip_fast_str_hooks = typed_heap_enabled;
-        let policy = InterceptedOpPolicy {
-            typed_heap: typed_heap_enabled,
-            rc_alloc_slice: skip_rc_alloc_slice,
-            native_string: skip_native_string,
-            native_vec: skip_native_vec,
-            fat_str,
-            skip_fast_str_hooks,
-        };
-        let reach = run_reachability(
+        let policy = InterceptedOpPolicy::baseline()
+            .with_flag(InterceptedOpPolicy::TYPED_HEAP, typed_heap_enabled)
+            .with_flag(InterceptedOpPolicy::RC_ALLOC_SLICE, skip_rc_alloc_slice)
+            .with_flag(InterceptedOpPolicy::NATIVE_STRING, skip_native_string)
+            .with_flag(InterceptedOpPolicy::NATIVE_VEC, skip_native_vec)
+            .with_flag(InterceptedOpPolicy::FAT_STR, fat_str)
+            .with_flag(
+                InterceptedOpPolicy::SKIP_FAST_STR_HOOKS,
+                skip_fast_str_hooks,
+            );
+        let reach = run_reachability(ReachInputs {
             table,
             funcs,
             native_bodies,
             opts,
             byte_views,
-            policy,
+            op_policy: policy,
             pod_flat,
-            &disqualified_vecs,
-            &retyped_rc_types,
-        );
+            disqualified_vecs: &disqualified_vecs,
+            retyped_rc_types: &retyped_rc_types,
+        });
         let isolation = if typed_heap_enabled {
             let iso =
                 verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach, pod_flat);
@@ -1316,36 +2058,43 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
             iso
         } else {
             TierAIsolation {
-                non_rc_raw_alloc_reachable: reach.raw_alloc_reach.non_rc(),
+                non_rc_raw_alloc_reachable: reach.flags.raw_alloc_reach.non_rc(),
                 byte_buf_retyped_on_tier_a: observed_tier_a_byte_retype
-                    || reach.has_fallback_byte_retype,
+                    || reach.flags.has(HeapReachFlags::HAS_FALLBACK_BYTE_RETYPE),
                 isolated_raw_alloc_needs_byte_slice_ref: false,
-                vec_from_raw_disqualified_types: BTreeSet::new(),
-                all_vecs_from_raw_disqualified: false,
+                vec_from_raw_disqualified: TrackedSet::empty(),
                 debug_reason: None,
             }
         };
         let eff_non_rc_raw_alloc = isolation.non_rc_raw_alloc_reachable;
         let mut next_disqualified_vecs = disqualified_vecs.clone();
-        next_disqualified_vecs.extend(reach.vec_internally_accessed_types.iter().copied());
-        next_disqualified_vecs.extend(isolation.vec_from_raw_disqualified_types.iter().copied());
+        if let Some(exact) = reach.vec_internally_accessed.exact() {
+            next_disqualified_vecs.extend(exact.iter().copied());
+        }
+        if let Some(exact) = isolation.vec_from_raw_disqualified.exact() {
+            next_disqualified_vecs.extend(exact.iter().copied());
+        }
         let unowned_vec_conflict = next_disqualified_vecs
             .iter()
             .any(|v| reach.unowned_vec_consumers.contains(v));
-        let all_vecs_disqualified = reach.all_vecs_internally_accessed
-            || isolation.all_vecs_from_raw_disqualified
+        let all_vecs_disqualified = reach.vec_internally_accessed.is_all()
+            || isolation.vec_from_raw_disqualified.is_all()
             || unowned_vec_conflict;
 
         let mut next_retyped_rc = retyped_rc_types.clone();
-        next_retyped_rc.extend(reach.rc_retyped_types.iter().copied());
-        let all_rc_retyped = reach.all_rc_retyped || reach.has_fallback_fn;
+        if let Some(exact) = reach.rc_retyped.exact() {
+            next_retyped_rc.extend(exact.iter().copied());
+        }
+        let all_rc_retyped =
+            reach.rc_retyped.is_all() || reach.flags.has(HeapReachFlags::HAS_FALLBACK_FN);
 
         let next_typed =
             typed_heap_enabled && !eff_non_rc_raw_alloc && !isolation.byte_buf_retyped_on_tier_a;
         let next_rc_alloc_slice = next_typed && skip_rc_alloc_slice && !all_rc_retyped;
         let next_vec =
             next_typed && skip_native_vec && !all_vecs_disqualified && !eff_non_rc_raw_alloc;
-        let next_string = skip_native_string && !reach.string_internally_accessed;
+        let next_string =
+            skip_native_string && !reach.flags.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
 
         if next_typed == typed_heap_enabled
             && next_rc_alloc_slice == skip_rc_alloc_slice
@@ -1372,18 +2121,18 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                     typed_heap_mode,
                     next_vec,
                     next_string,
-                    reach.raw_alloc_reach.any(),
+                    reach.flags.raw_alloc_reach.any(),
                     eff_non_rc_raw_alloc,
-                    reach.raw_alloc_reach.non_rc(),
+                    reach.flags.raw_alloc_reach.non_rc(),
                     isolation.byte_buf_retyped_on_tier_a,
-                    reach.string_internally_accessed,
+                    reach.flags.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED),
                     all_vecs_disqualified,
-                    reach.vec_internally_accessed_types.len(),
-                    isolation.vec_from_raw_disqualified_types.len(),
+                    reach.vec_internally_accessed.exact_len(),
+                    isolation.vec_from_raw_disqualified.exact_len(),
                     next_retyped_rc.len(),
-                    reach.native_str_into_bytes_reachable,
-                    reach.native_str_from_vec_reachable,
-                    reach.native_vec_from_raw_parts_reachable,
+                    reach.flags.has(HeapReachFlags::NATIVE_STR_INTO_BYTES),
+                    reach.flags.has(HeapReachFlags::NATIVE_STR_FROM_VEC),
+                    reach.flags.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS),
                     byte_views.raw_byte_derefs(),
                     byte_views.elide_scale_scalar(),
                     fat_str,
@@ -1412,19 +2161,27 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 };
             let reachable_all = reach.reachable_all.clone();
             let mut analysis = reach.finalize_plan(FinalizePlanInput {
-                default_allocator,
-                eff_non_rc_raw_alloc,
-                native_string_enabled: next_string,
-                native_vec_enabled: next_vec,
+                flags: FinalizePlanFlags::empty()
+                    .with(FinalizePlanFlags::DEFAULT_ALLOCATOR, default_allocator)
+                    .with(
+                        FinalizePlanFlags::EFF_NON_RC_RAW_ALLOC,
+                        eff_non_rc_raw_alloc,
+                    )
+                    .with(FinalizePlanFlags::NATIVE_STRING, next_string)
+                    .with(FinalizePlanFlags::NATIVE_VEC, next_vec)
+                    .with(
+                        FinalizePlanFlags::ALL_VECS_INTERNALLY_ACCESSED,
+                        all_vecs_disqualified,
+                    )
+                    .with(FinalizePlanFlags::ALL_RC_RETYPED, all_rc_retyped)
+                    .with(
+                        FinalizePlanFlags::ISOLATED_RAW_ALLOC_NEEDS_BYTE_SLICE_REF,
+                        isolation.isolated_raw_alloc_needs_byte_slice_ref,
+                    ),
                 typed_heap_mode,
-                all_vecs_internally_accessed: all_vecs_disqualified,
-                vec_from_raw_disqualified_types: isolation.vec_from_raw_disqualified_types,
-                all_vecs_from_raw_disqualified: isolation.all_vecs_from_raw_disqualified,
-                all_rc_retyped,
-                isolated_raw_alloc_needs_byte_slice_ref: isolation
-                    .isolated_raw_alloc_needs_byte_slice_ref,
+                vec_from_raw_disqualified: isolation.vec_from_raw_disqualified,
             });
-            let root_set: BTreeSet<JsName> = reach::root_seeds(table, &opts.roots, false)
+            let root_set: BTreeSet<JsName> = reach::root_seeds(table, opts.roots(), false)
                 .into_iter()
                 .collect();
             let ptr_config = PtrWorldSolveConfig::from_modes(
@@ -1432,7 +2189,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 opts.is_optimized(),
                 analysis.plan.world2_mode,
                 byte_views.mode(),
-                analysis.plan.raw_alloc_reachable,
+                analysis.plan.raw_alloc_reachable(),
                 analysis.has_int_to_ptr,
             );
             let ptr_world = analyze_ptr_world(
@@ -1472,10 +2229,10 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
                 next_vec,
                 skip_native_string,
                 next_string,
-                reach.raw_alloc_reach.non_rc(),
+                reach.flags.raw_alloc_reach.non_rc(),
                 eff_non_rc_raw_alloc,
                 isolation.byte_buf_retyped_on_tier_a,
-                reach.string_internally_accessed,
+                reach.flags.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED),
                 all_vecs_disqualified,
                 isolation.debug_reason,
             );
@@ -1513,43 +2270,50 @@ pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
     let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
     let mut retyped_rc_types: BTreeSet<TypeId> = BTreeSet::new();
     loop {
-        let policy = InterceptedOpPolicy {
-            typed_heap: true,
-            rc_alloc_slice: skip_rc_alloc_slice,
-            native_string: skip_native_string,
-            native_vec: skip_native_vec,
-            fat_str,
-            skip_fast_str_hooks: true,
-        };
-        let reach = run_reachability(
+        let policy = InterceptedOpPolicy::baseline()
+            .with_flag(InterceptedOpPolicy::TYPED_HEAP, true)
+            .with_flag(InterceptedOpPolicy::RC_ALLOC_SLICE, skip_rc_alloc_slice)
+            .with_flag(InterceptedOpPolicy::NATIVE_STRING, skip_native_string)
+            .with_flag(InterceptedOpPolicy::NATIVE_VEC, skip_native_vec)
+            .with_flag(InterceptedOpPolicy::FAT_STR, fat_str)
+            .with_flag(InterceptedOpPolicy::SKIP_FAST_STR_HOOKS, true);
+        let reach = run_reachability(ReachInputs {
             table,
             funcs,
             native_bodies,
             opts,
             byte_views,
-            policy,
+            op_policy: policy,
             pod_flat,
-            &disqualified_vecs,
-            &retyped_rc_types,
-        );
+            disqualified_vecs: &disqualified_vecs,
+            retyped_rc_types: &retyped_rc_types,
+        });
         let iso = verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach, pod_flat);
         let mut next_disq_vecs = disqualified_vecs.clone();
-        next_disq_vecs.extend(reach.vec_internally_accessed_types.iter().copied());
-        next_disq_vecs.extend(iso.vec_from_raw_disqualified_types.iter().copied());
-        let all_vecs_disq = reach.all_vecs_internally_accessed
-            || iso.all_vecs_from_raw_disqualified
+        if let Some(exact) = reach.vec_internally_accessed.exact() {
+            next_disq_vecs.extend(exact.iter().copied());
+        }
+        if let Some(exact) = iso.vec_from_raw_disqualified.exact() {
+            next_disq_vecs.extend(exact.iter().copied());
+        }
+        let all_vecs_disq = reach.vec_internally_accessed.is_all()
+            || iso.vec_from_raw_disqualified.is_all()
             || next_disq_vecs
                 .iter()
                 .any(|v| reach.unowned_vec_consumers.contains(v));
         let mut next_rc = retyped_rc_types.clone();
-        next_rc.extend(reach.rc_retyped_types.iter().copied());
-        let all_rc_retyped = reach.all_rc_retyped || reach.has_fallback_fn;
+        if let Some(exact) = reach.rc_retyped.exact() {
+            next_rc.extend(exact.iter().copied());
+        }
+        let all_rc_retyped =
+            reach.rc_retyped.is_all() || reach.flags.has(HeapReachFlags::HAS_FALLBACK_FN);
 
         let next_typed = !iso.non_rc_raw_alloc_reachable && !iso.byte_buf_retyped_on_tier_a;
         let next_rc_alloc_slice = next_typed && skip_rc_alloc_slice && !all_rc_retyped;
         let next_vec =
             next_typed && skip_native_vec && !all_vecs_disq && !iso.non_rc_raw_alloc_reachable;
-        let next_string = skip_native_string && !reach.string_internally_accessed;
+        let next_string =
+            skip_native_string && !reach.flags.has(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
         if !next_typed
             || (next_rc_alloc_slice == skip_rc_alloc_slice
                 && next_vec == skip_native_vec
@@ -1617,30 +2381,18 @@ struct HeapReachState<'a, F> {
     disqualified_vecs: &'a BTreeSet<TypeId>,
     retyped_rc_types: &'a BTreeSet<TypeId>,
     bfs: TwoColorBfs,
-    raw_alloc_reach: RawAllocReach,
+    flags: HeapReachFlags,
     box_acc: BoxScanAcc,
-    string_internally_accessed: bool,
-    vec_internally_accessed_types: BTreeSet<TypeId>,
-    all_vecs_internally_accessed: bool,
+    vec_internally_accessed: TrackedSet<TypeId>,
     unowned_vec_consumers: BTreeSet<TypeId>,
-    native_vec_from_raw_parts_reachable: bool,
-    native_str_into_bytes_reachable: bool,
-    native_str_from_vec_reachable: bool,
-    native_str_capacity_reachable: bool,
-    rc_retyped_types: BTreeSet<TypeId>,
-    all_rc_retyped: bool,
-    has_fallback_fn: bool,
-    has_fallback_byte_retype: bool,
-    has_non_rc_fallback_raw_alloc: bool,
-    has_int_to_ptr: bool,
-    world2_flags: World2FuncFlags,
+    rc_retyped: TrackedSet<TypeId>,
     reachable_all: BTreeSet<JsName>,
     reachable_jir: BTreeSet<JsName>,
     reachable_non_rc_jir: BTreeSet<JsName>,
     addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
-    addr_free_ref_params: AddrFreeRefParams,
+    solved_addr_free: addr_free::SolvedAddrFreeRefParams,
     scanned_funcs: BTreeSet<JsName>,
 }
 
@@ -1648,133 +2400,143 @@ pub(super) struct ReachOutcome {
     byte_views: ByteViewPlan,
     typed_heap_enabled: bool,
     fat_str: bool,
-    pub(super) raw_alloc_reach: RawAllocReach,
+    pub(super) flags: HeapReachFlags,
     box_acc: BoxScanAcc,
-    string_internally_accessed: bool,
-    vec_internally_accessed_types: BTreeSet<TypeId>,
-    all_vecs_internally_accessed: bool,
+    vec_internally_accessed: TrackedSet<TypeId>,
     unowned_vec_consumers: BTreeSet<TypeId>,
-    pub(super) native_vec_from_raw_parts_reachable: bool,
-    native_str_into_bytes_reachable: bool,
-    native_str_from_vec_reachable: bool,
-    native_str_capacity_reachable: bool,
-    rc_retyped_types: BTreeSet<TypeId>,
-    all_rc_retyped: bool,
-    pub(super) has_fallback_fn: bool,
-    pub(super) has_fallback_byte_retype: bool,
-    pub(super) has_non_rc_fallback_raw_alloc: bool,
-    has_int_to_ptr: bool,
-    world2_flags: World2FuncFlags,
+    rc_retyped: TrackedSet<TypeId>,
     reachable_all: BTreeSet<JsName>,
     pub(super) reachable_jir: BTreeSet<JsName>,
     pub(super) reachable_non_rc_jir: BTreeSet<JsName>,
     pub(super) addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
-    addr_free_ref_params: AddrFreeRefParams,
+    solved_addr_free: addr_free::SolvedAddrFreeRefParams,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FinalizePlanFlags(u8);
+
+impl FinalizePlanFlags {
+    const DEFAULT_ALLOCATOR: u8 = 1 << 0;
+    const EFF_NON_RC_RAW_ALLOC: u8 = 1 << 1;
+    const NATIVE_STRING: u8 = 1 << 2;
+    const NATIVE_VEC: u8 = 1 << 3;
+    const ALL_VECS_INTERNALLY_ACCESSED: u8 = 1 << 4;
+    const ALL_RC_RETYPED: u8 = 1 << 5;
+    const ISOLATED_RAW_ALLOC_NEEDS_BYTE_SLICE_REF: u8 = 1 << 6;
+
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    const fn with(mut self, mask: u8, enabled: bool) -> Self {
+        if enabled {
+            self.0 |= mask;
+        }
+        self
+    }
+
+    const fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
 }
 
 struct FinalizePlanInput {
-    default_allocator: bool,
-    eff_non_rc_raw_alloc: bool,
-    native_string_enabled: bool,
-    native_vec_enabled: bool,
+    flags: FinalizePlanFlags,
     typed_heap_mode: TypedHeapMode,
-    all_vecs_internally_accessed: bool,
-    vec_from_raw_disqualified_types: BTreeSet<TypeId>,
-    all_vecs_from_raw_disqualified: bool,
-    all_rc_retyped: bool,
-    isolated_raw_alloc_needs_byte_slice_ref: bool,
+    vec_from_raw_disqualified: TrackedSet<TypeId>,
 }
 
 impl ReachOutcome {
-    fn finalize_plan(self, input: FinalizePlanInput) -> HeapAnalysis {
+    fn finalize_plan(mut self, input: FinalizePlanInput) -> HeapAnalysis {
         let FinalizePlanInput {
-            default_allocator,
-            eff_non_rc_raw_alloc,
-            native_string_enabled,
-            native_vec_enabled,
+            flags,
             typed_heap_mode,
-            all_vecs_internally_accessed,
-            vec_from_raw_disqualified_types,
-            all_vecs_from_raw_disqualified,
-            all_rc_retyped,
-            isolated_raw_alloc_needs_byte_slice_ref,
+            vec_from_raw_disqualified,
         } = input;
+        let default_allocator = flags.has(FinalizePlanFlags::DEFAULT_ALLOCATOR);
+        let eff_non_rc_raw_alloc = flags.has(FinalizePlanFlags::EFF_NON_RC_RAW_ALLOC);
+        let native_string_enabled = flags.has(FinalizePlanFlags::NATIVE_STRING);
+        let native_vec_enabled = flags.has(FinalizePlanFlags::NATIVE_VEC);
+        let all_vecs_internally_accessed =
+            flags.has(FinalizePlanFlags::ALL_VECS_INTERNALLY_ACCESSED);
+        let all_rc_retyped = flags.has(FinalizePlanFlags::ALL_RC_RETYPED);
+        let isolated_raw_alloc_needs_byte_slice_ref =
+            flags.has(FinalizePlanFlags::ISOLATED_RAW_ALLOC_NEEDS_BYTE_SLICE_REF);
+        let has_fallback_fn = self.flags.has(HeapReachFlags::HAS_FALLBACK_FN);
         let effective_raw_alloc =
-            RawAllocReach::from_flags(self.raw_alloc_reach.any(), eff_non_rc_raw_alloc);
+            RawAllocReach::from_flags(self.flags.raw_alloc_reach.any(), eff_non_rc_raw_alloc);
         let boxes = self.box_acc.finalize(BoxFinalizeCtx {
             typed_heap_enabled: self.typed_heap_enabled,
             raw_alloc_reach: effective_raw_alloc,
             byte_views: self.byte_views,
-            has_fallback_fn: self.has_fallback_fn,
+            has_fallback_fn,
         });
+        if all_vecs_internally_accessed {
+            self.vec_internally_accessed.mark_all();
+        }
+        if all_rc_retyped || has_fallback_fn {
+            self.rc_retyped.mark_all();
+        }
         let packed_arr_vec_types = if native_vec_enabled && !self.packed_arr_disqualified.is_all() {
             self.packed_arr_candidates
                 .into_iter()
                 .filter(|ty| {
                     !self.packed_arr_disqualified.contains(ty)
-                        && !self.vec_internally_accessed_types.contains(ty)
-                        && !vec_from_raw_disqualified_types.contains(ty)
+                        && !self.vec_internally_accessed.contains(ty)
+                        && !vec_from_raw_disqualified.contains(ty)
                 })
                 .collect()
         } else {
             BTreeSet::new()
         };
-        let (all_adts_boxed, boxed_defs) = boxes.boxed_defs.into_parts();
-        let (all_non_adt_boxed, boxed_non_adt_keys) = boxes.boxed_non_adt_keys.into_parts();
-        let (all_arrays_boxed, boxed_array_elems) = boxes.boxed_array_elems.into_parts();
-        let (all_zst_fields_observed, observed_zst_fields) = boxes.observed_zst_fields.into_parts();
-        let has_int_to_ptr = self.has_int_to_ptr || self.has_fallback_fn;
-        let world2_mode = World2Mode::compute(World2Demand {
-            default_allocator,
-            raw_alloc_non_rc: self.raw_alloc_reach.non_rc(),
-            has_int_to_ptr,
-            has_ptr_mask_or_bitop: self.world2_flags.has_ptr_mask_or_bitop,
-            has_over_aligned: self.world2_flags.has_over_aligned,
-            has_mixed_scalar_retype: self.world2_flags.has_mixed_scalar_retype,
-        });
+        let has_int_to_ptr = self.flags.effective_has_int_to_ptr();
+        let world2_mode = World2Mode::compute(self.flags.world2_demand(default_allocator));
         debug_assert_eq!(self.typed_heap_enabled, typed_heap_mode.is_unregistered());
-        let rc_retype_reachable =
-            all_rc_retyped || !self.rc_retyped_types.is_empty() || self.has_fallback_fn;
+        let rc_retype_reachable = !self.rc_retyped.is_empty();
+        let addr_free::SolvedAddrFreeRefParams {
+            params,
+            unsize_vtables,
+            offset0_only_read,
+            offset0_only_rw,
+            std_crate_ids,
+        } = self.solved_addr_free;
+        let addr_free_ref_params =
+            AddrFreeRefParams::from_parts(params, offset0_only_read, offset0_only_rw);
+        let plan_flags = HeapPlanFlags::empty()
+            .with(HeapPlanFlags::NATIVE_STRING, native_string_enabled)
+            .with(
+                HeapPlanFlags::STRING_CAPACITY_OBSERVED,
+                self.flags.string_capacity_observed(),
+            )
+            .with(HeapPlanFlags::NATIVE_VEC, native_vec_enabled)
+            .with(HeapPlanFlags::RC_RETYPE_REACHABLE, rc_retype_reachable)
+            .with(HeapPlanFlags::FAT_STR, self.fat_str);
         let mut plan = HeapPlan {
-            typed_heap_enabled: typed_heap_mode.is_unregistered(),
             typed_heap_mode,
             world2_mode,
-            native_string_enabled,
-            string_capacity_observed: self.native_str_capacity_reachable
-                || self.native_str_into_bytes_reachable
-                || self.has_fallback_fn,
-            native_vec_enabled,
-            utf16_str_enabled: false,
-            rc_retype_reachable,
-            raw_alloc_reachable: effective_raw_alloc.any(),
-            non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),
-            any_boxed: boxes.any_boxed,
-            boxed_defs,
-            boxed_non_adt_keys,
-            all_non_adt_boxed,
-            all_adts_boxed,
+            flags: plan_flags,
+            raw_alloc_reach: effective_raw_alloc,
+            boxed_defs: boxes.boxed_defs,
+            boxed_non_adt_keys: boxes.boxed_non_adt_keys,
             raw_field_projected_defs: boxes.raw_field_projected_defs,
             raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
             smi_u32_fields: BTreeSet::new(),
             split_i64_fields: BTreeSet::new(),
             packed_arr_vec_types,
-            fat_str: self.fat_str,
             identity_free_array_params: BTreeMap::new(),
-            addr_free_ref_params: self.addr_free_ref_params,
-            observed_zst_fields,
-            all_zst_fields_observed,
+            addr_free_ref_params,
+            unsize_vtables,
+            std_crate_ids,
+            observed_zst_fields: boxes.observed_zst_fields,
+            ext: None,
         };
         plan.set_ext(HeapPlanExt {
-            vec_internally_accessed_types: self.vec_internally_accessed_types,
-            all_vecs_internally_accessed,
-            vec_from_raw_disqualified_types,
-            all_vecs_from_raw_disqualified,
-            rc_retyped_types: self.rc_retyped_types,
-            all_rc_retyped: all_rc_retyped || self.has_fallback_fn,
-            boxed_array_elems,
-            all_arrays_boxed,
+            vec_internally_accessed: self.vec_internally_accessed,
+            vec_from_raw_disqualified,
+            rc_retyped: self.rc_retyped,
+            boxed_array_elems: boxes.boxed_array_elems,
             isolated_raw_alloc_needs_byte_slice_ref,
             ptr_world: None,
         });
@@ -1795,7 +2557,7 @@ struct ItemReachRole {
     in_alloc_global_impl: bool,
 }
 
-impl<'a, F> HeapReachState<'a, F> {
+impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
     fn item_vec_disqualified(&self, item: Option<&LinkItem>) -> bool {
         !self.disqualified_vecs.is_empty()
             && vec_item_ty(item).is_some_and(|vt| self.disqualified_vecs.contains(&vt))
@@ -1830,11 +2592,11 @@ impl<'a, F> HeapReachState<'a, F> {
     }
 
     fn skips_vec_drop(&self, item: Option<&LinkItem>) -> bool {
-        self.op_policy.native_vec
+        self.op_policy.native_vec()
             && is_noop_global_vec_drop_glue(
                 item,
-                self.op_policy.native_string,
-                self.op_policy.native_vec,
+                self.op_policy.native_string(),
+                self.op_policy.native_vec(),
             )
             && !self.item_vec_disqualified(item)
     }
@@ -1842,10 +2604,10 @@ impl<'a, F> HeapReachState<'a, F> {
     fn visit_native_body(&mut self, body: &NativeBody, from_non_rc: bool) {
         for ident in reach::native_body_idents(body) {
             if ident == "resolve_addr" {
-                self.has_int_to_ptr = true;
+                self.flags.set(HeapReachFlags::HAS_INT_TO_PTR);
             }
             if ident == "ptr_mask" || ident == "ptr_bitop" {
-                self.world2_flags.has_ptr_mask_or_bitop = true;
+                self.flags.set(HeapReachFlags::W2_PTR_MASK_OR_BITOP);
             }
             if let Some((key, _)) = self.table.get_key_value(ident.as_str()) {
                 self.addr_taken_items.insert(key.clone());
@@ -1876,14 +2638,14 @@ impl<'a, F> HeapReachState<'a, F> {
         for callee in jir_callees(func, interns, self.op_policy) {
             let target_entry = self.table.get_key_value(callee);
             let target_item = target_entry.map(|(_, v)| v);
-            if self.op_policy.native_string && is_string_drop_glue(target_item) {
+            if self.op_policy.native_string() && is_string_drop_glue(target_item) {
                 continue;
             }
             if self.skips_vec_drop(target_item) {
                 continue;
             }
             if is_raw_alloc_shim_name(callee) {
-                self.raw_alloc_reach.record(next_non_rc);
+                self.flags.raw_alloc_reach.record(next_non_rc);
             }
             if let Some((key, _)) = target_entry {
                 self.bfs.enqueue(key, next_non_rc);
@@ -1971,7 +2733,7 @@ impl<'a, F> HeapReachState<'a, F> {
                 if self.skips_hook_item(Some(ref_item), self.op_policy) {
                     continue;
                 }
-                if self.op_policy.native_string && is_string_drop_glue(Some(ref_item)) {
+                if self.op_policy.native_string() && is_string_drop_glue(Some(ref_item)) {
                     continue;
                 }
                 if self.skips_vec_drop(Some(ref_item)) {
@@ -1994,18 +2756,18 @@ impl<'a, F> HeapReachState<'a, F> {
             if self.skips_hook_item(Some(ref_item), self.op_policy) {
                 continue;
             }
-            if self.op_policy.native_string && is_string_drop_glue(Some(ref_item)) {
+            if self.op_policy.native_string() && is_string_drop_glue(Some(ref_item)) {
                 continue;
             }
             if self.skips_vec_drop(Some(ref_item))
-                || (self.op_policy.native_vec
+                || (self.op_policy.native_vec()
                     && is_global_vec_drop_glue(Some(item))
                     && !self.item_vec_disqualified(Some(item))
                     && is_raw_vec_drop_glue(Some(ref_item)))
             {
                 continue;
             }
-            if self.op_policy.typed_heap
+            if self.op_policy.typed_heap()
                 && is_global_alloc_impl_item(ref_item)
                 && !in_rc_or_sync
                 && !in_alloc_global_impl
@@ -2014,7 +2776,7 @@ impl<'a, F> HeapReachState<'a, F> {
                 // actually referenced in the JIR body (already covered by `jir_callees`).
                 continue;
             }
-            if self.op_policy.typed_heap && is_raw_alloc_shim_name(r.as_str()) {
+            if self.op_policy.typed_heap() && is_raw_alloc_shim_name(r.as_str()) {
                 // Only count raw alloc shims that actually appear in `jir_callees` (avoid
                 // stale item.refs from dead branches / pruned hooks).
                 continue;
@@ -2027,14 +2789,14 @@ impl<'a, F> HeapReachState<'a, F> {
         // Non-JIR or declined item: scan JS conservatively.
         if self.scanned_funcs.insert(name.clone()) {
             if item.kind == ItemKind::Fn {
-                self.has_fallback_fn = true;
+                self.flags.set(HeapReachFlags::HAS_FALLBACK_FN);
                 if item.js.contains("__rt.unscale(")
                     || item.js.contains("__rt.unscale_uninit(")
                     || item.js.contains("__rt.unscale_1_ind(")
                     || item.js.contains("__rt.pod_unbyte_view(")
                     || item.js.contains("__rt.retype(")
                 {
-                    self.has_fallback_byte_retype = true;
+                    self.flags.set(HeapReachFlags::HAS_FALLBACK_BYTE_RETYPE);
                 }
                 if item.js.contains("__rt.nstr_into_vec(")
                     || item.js.contains("mires_str_into_bytes")
@@ -2043,7 +2805,7 @@ impl<'a, F> HeapReachState<'a, F> {
                         .iter()
                         .any(|r| r.as_str().contains("mires_str_into_bytes"))
                 {
-                    self.native_str_into_bytes_reachable = true;
+                    self.flags.set(HeapReachFlags::NATIVE_STR_INTO_BYTES);
                 }
                 if item.js.contains("mires_str_from_vec_unchecked")
                     || item
@@ -2051,7 +2813,7 @@ impl<'a, F> HeapReachState<'a, F> {
                         .iter()
                         .any(|r| r.as_str().contains("mires_str_from_vec_unchecked"))
                 {
-                    self.native_str_from_vec_reachable = true;
+                    self.flags.set(HeapReachFlags::NATIVE_STR_FROM_VEC);
                 }
                 if item.js.contains("mires_str_capacity")
                     || item
@@ -2059,7 +2821,7 @@ impl<'a, F> HeapReachState<'a, F> {
                         .iter()
                         .any(|r| r.as_str().contains("mires_str_capacity"))
                 {
-                    self.native_str_capacity_reachable = true;
+                    self.flags.set(HeapReachFlags::NATIVE_STR_CAPACITY);
                 }
                 if item.js.contains("__rt.nv_from_raw_parts(")
                     || item.js.contains("mires_vec_from_raw_parts")
@@ -2068,26 +2830,27 @@ impl<'a, F> HeapReachState<'a, F> {
                         .iter()
                         .any(|r| r.as_str().contains("mires_vec_from_raw_parts"))
                 {
-                    self.native_vec_from_raw_parts_reachable = true;
+                    self.flags.set(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS);
                 }
                 if item.js.contains("__rt.retype_rc(") {
-                    self.all_rc_retyped = true;
+                    self.rc_retyped.mark_all();
                 }
             }
             if item.js.contains("__rt.resolve_addr(") {
-                self.has_int_to_ptr = true;
+                self.flags.set(HeapReachFlags::HAS_INT_TO_PTR);
             }
             if item.js.contains("__rt.ptr_mask(") || item.js.contains("__rt.ptr_bitop(") {
-                self.world2_flags.has_ptr_mask_or_bitop = true;
+                self.flags.set(HeapReachFlags::W2_PTR_MASK_OR_BITOP);
             }
             if item.js.contains("__rt.alloc(")
                 || item.js.contains("__rt.alloc_zeroed(")
                 || item.js.contains("__rt.realloc(")
                 || item.js.contains("__rt.dealloc(")
             {
-                self.raw_alloc_reach.record(next_non_rc);
+                self.flags.raw_alloc_reach.record(next_non_rc);
                 if next_non_rc {
-                    self.has_non_rc_fallback_raw_alloc = true;
+                    self.flags
+                        .set(HeapReachFlags::HAS_NON_RC_FALLBACK_RAW_ALLOC);
                 }
             }
             if item.js.contains("__rt.box(")
@@ -2097,7 +2860,7 @@ impl<'a, F> HeapReachState<'a, F> {
             {
                 self.box_acc.mark_all_boxed();
             }
-            if self.op_policy.native_string
+            if self.op_policy.native_string()
                 && item.kind == ItemKind::Fn
                 && (item.debug_path.contains("alloc::string")
                     || item.name.as_str().contains("alloc$string$")
@@ -2110,11 +2873,11 @@ impl<'a, F> HeapReachState<'a, F> {
                         item.debug_path
                     );
                 }
-                self.string_internally_accessed = true;
+                self.flags.set(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
             }
-            if self.op_policy.native_vec {
+            if self.op_policy.native_vec() {
                 if item.kind == ItemKind::Fn {
-                    self.packed_arr_disqualified.saturate();
+                    self.packed_arr_disqualified.mark_all();
                     if item.debug_path.contains("alloc::vec")
                         || item.name.as_str().contains("alloc$vec$")
                         || item.js.contains(".buf")
@@ -2126,18 +2889,18 @@ impl<'a, F> HeapReachState<'a, F> {
                                 item.debug_path
                             );
                         }
-                        self.all_vecs_internally_accessed = true;
+                        self.vec_internally_accessed.mark_all();
                     }
                 } else if item.kind == ItemKind::Static {
                     if let (Some(static_body), Some(interns)) = (
                         item.jir.body().and_then(|b| b.as_static()),
                         item.jir.interns(),
                     ) {
-                        if let TrackedSet::Specific(ref mut set) = self.packed_arr_disqualified {
+                        if let Some(set) = self.packed_arr_disqualified.exact_mut() {
                             collect_embedded_arr_vecs(&interns.types, interns, static_body.ty, set);
                         }
                     } else if item.js.contains("_nv_ea") || item.js.contains(".buf") {
-                        self.packed_arr_disqualified.saturate();
+                        self.packed_arr_disqualified.mark_all();
                     }
                 }
             }
@@ -2151,7 +2914,7 @@ impl<'a, F> HeapReachState<'a, F> {
             if self.skips_hook_item(Some(ref_item), fallback_policy) {
                 continue;
             }
-            if self.op_policy.native_string && is_string_drop_glue(Some(ref_item)) {
+            if self.op_policy.native_string() && is_string_drop_glue(Some(ref_item)) {
                 continue;
             }
             if self.skips_vec_drop(Some(ref_item)) {
@@ -2161,92 +2924,310 @@ impl<'a, F> HeapReachState<'a, F> {
         }
     }
 
+    fn scan_reachable_jir_items(&mut self, pod_flat: Option<&PodFlatPlan>) {
+        if self.reachable_jir.is_empty() {
+            return;
+        }
+        let jir_items: Vec<(&JsName, &LinkItem, &Func, &Interns)> = self
+            .reachable_jir
+            .iter()
+            .filter_map(|name| {
+                let item = self.table.get(name)?;
+                let func: &Func = std::borrow::Borrow::borrow(self.funcs.get(name)?.as_ref().ok()?);
+                let interns = item.jir.interns()?;
+                Some((name, item, func, interns))
+            })
+            .collect();
+        let mut tail_ptr_maps: HashMap<TypeTableKey<'_>, HashMap<TypeId, TypeId>> = HashMap::new();
+        for &(_, _, _, interns) in &jir_items {
+            let key = TypeTableKey::of(&interns.types);
+            tail_ptr_maps.entry(key).or_insert_with(|| {
+                let ty_table = &interns.types;
+                let mut map = HashMap::new();
+                for desc in ty_table.iter() {
+                    if let Some(pt) = value::pointee_of(ty_table, desc.id) {
+                        if ty_table.unsized_tail(pt).is_some() {
+                            map.insert(desc.id, pt);
+                        }
+                    }
+                }
+                map
+            });
+        }
+        let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
+        let reachable_vtables: Vec<((TypeId, Option<DefinitionId>), &LinkItem)> = self
+            .vtables
+            .iter()
+            .filter_map(|(&key, &vname)| {
+                if self.bfs.visited_rc.contains(vname) || self.bfs.visited_non_rc.contains(vname) {
+                    self.table.get(vname).map(|item| (key, item))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let std_crate_ids = collect_std_crate_ids(self.table);
+        self.solved_addr_free = addr_free::compute_addr_free_ref_params_with_vtables(
+            &jir_items,
+            &reachable_vtables,
+            &std_crate_ids,
+        );
+        let skip_native_string = self.op_policy.native_string();
+        let skip_native_vec = self.op_policy.native_vec();
+        let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
+        let chunk_size = jir_items.len().div_ceil(n_chunks);
+        let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(jir_items.len()))
+            .collect();
+        let table = self.table;
+        let jir_ref = &jir_items;
+        let tail_ref = &tail_ptr_maps;
+        let safe_refs = &safe_field_ref_params;
+        let partials: Vec<JirScanChunk> = crate::par::map(&chunks, |range| {
+            let mut local = JirScanChunk::default();
+            for &(_, item, func, interns) in &jir_ref[range.clone()] {
+                let is_drop_glue =
+                    matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
+                let tail_key = TypeTableKey::of(&interns.types);
+                scan_func_for_boxes_with_tails(
+                    BoxScanEnv {
+                        func,
+                        table: &interns.types,
+                        interns,
+                        is_drop_glue,
+                        tail_ptrs: tail_ref.get(&tail_key),
+                        pod_flat,
+                    },
+                    Some(safe_refs),
+                    &mut local.box_acc,
+                );
+                scan_jir_item_into_chunk(
+                    JirItemScanCtx {
+                        item,
+                        func,
+                        interns,
+                        table,
+                        skip_native_string,
+                        skip_native_vec,
+                    },
+                    &mut local,
+                );
+            }
+            local
+        });
+        for partial in partials {
+            self.merge_jir_scan_chunk(partial);
+        }
+    }
+
+    fn merge_jir_scan_chunk(&mut self, partial: JirScanChunk) {
+        self.box_acc.merge(partial.box_acc);
+        self.flags.merge(partial.flags);
+        self.flags.merge_world2(partial.world2_flags);
+        self.flags.set_if(
+            HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS,
+            partial
+                .hooks
+                .has(ConversionHookFlags::NATIVE_VEC_FROM_RAW_PARTS),
+        );
+        self.flags.set_if(
+            HeapReachFlags::NATIVE_STR_INTO_BYTES,
+            partial
+                .hooks
+                .has(ConversionHookFlags::NATIVE_STR_INTO_BYTES),
+        );
+        self.flags.set_if(
+            HeapReachFlags::NATIVE_STR_FROM_VEC,
+            partial.hooks.has(ConversionHookFlags::NATIVE_STR_FROM_VEC),
+        );
+        self.flags.set_if(
+            HeapReachFlags::NATIVE_STR_CAPACITY,
+            partial.hooks.has(ConversionHookFlags::NATIVE_STR_CAPACITY),
+        );
+        self.vec_internally_accessed
+            .merge(partial.vec_internally_accessed);
+        self.unowned_vec_consumers
+            .extend(partial.unowned_vec_consumers);
+        self.rc_retyped.extend_exact(partial.hooks.rc_retyped_types);
+        self.addr_taken_items.extend(partial.addr_taken_items);
+        self.packed_arr_candidates
+            .extend(partial.packed_arr_candidates);
+        self.packed_arr_disqualified
+            .extend_exact(partial.packed_arr_disqualified);
+    }
+
     fn into_outcome(self) -> ReachOutcome {
         ReachOutcome {
             byte_views: self.byte_views,
-            typed_heap_enabled: self.op_policy.typed_heap,
-            fat_str: self.op_policy.fat_str,
-            raw_alloc_reach: self.raw_alloc_reach,
+            typed_heap_enabled: self.op_policy.typed_heap(),
+            fat_str: self.op_policy.fat_str(),
+            flags: self.flags,
             box_acc: self.box_acc,
-            string_internally_accessed: self.string_internally_accessed,
-            vec_internally_accessed_types: self.vec_internally_accessed_types,
-            all_vecs_internally_accessed: self.all_vecs_internally_accessed,
+            vec_internally_accessed: self.vec_internally_accessed,
             unowned_vec_consumers: self.unowned_vec_consumers,
-            native_vec_from_raw_parts_reachable: self.native_vec_from_raw_parts_reachable,
-            native_str_into_bytes_reachable: self.native_str_into_bytes_reachable,
-            native_str_from_vec_reachable: self.native_str_from_vec_reachable,
-            native_str_capacity_reachable: self.native_str_capacity_reachable,
-            rc_retyped_types: self.rc_retyped_types,
-            all_rc_retyped: self.all_rc_retyped,
-            has_fallback_fn: self.has_fallback_fn,
-            has_fallback_byte_retype: self.has_fallback_byte_retype,
-            has_non_rc_fallback_raw_alloc: self.has_non_rc_fallback_raw_alloc,
-            has_int_to_ptr: self.has_int_to_ptr,
-            world2_flags: self.world2_flags,
+            rc_retyped: self.rc_retyped,
             reachable_all: self.reachable_all,
             reachable_jir: self.reachable_jir,
             reachable_non_rc_jir: self.reachable_non_rc_jir,
             addr_taken_items: self.addr_taken_items,
             packed_arr_candidates: self.packed_arr_candidates,
             packed_arr_disqualified: self.packed_arr_disqualified,
-            addr_free_ref_params: self.addr_free_ref_params,
+            solved_addr_free: self.solved_addr_free,
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reachability walk threads per-type Vec/Rc disqualification sets"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass reachability walk combining alloc/string/vec/ref-escape facts"
-)]
-fn run_reachability<F: std::borrow::Borrow<Func>>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    native_bodies: &BTreeMap<JsName, NativeBody>,
-    opts: &Opts,
+#[derive(Default)]
+struct JirScanChunk {
+    box_acc: BoxScanAcc,
+    flags: HeapReachFlags,
+    vec_internally_accessed: TrackedSet<TypeId>,
+    unowned_vec_consumers: BTreeSet<TypeId>,
+    hooks: ConversionHookFlags,
+    world2_flags: World2FuncFlags,
+    addr_taken_items: BTreeSet<JsName>,
+    packed_arr_candidates: BTreeSet<TypeId>,
+    packed_arr_disqualified: BTreeSet<TypeId>,
+    embedded_arr_vec_cache: EmbeddedArrVecCache,
+}
+
+struct JirItemScanCtx<'a> {
+    item: &'a LinkItem,
+    func: &'a Func,
+    interns: &'a Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    skip_native_string: bool,
+    skip_native_vec: bool,
+}
+
+fn scan_jir_item_into_chunk(ctx: JirItemScanCtx<'_>, local: &mut JirScanChunk) {
+    scan_func_for_conversion_hooks_and_addr_taken(
+        ctx.func,
+        ctx.interns,
+        ctx.table,
+        &mut local.hooks,
+        &mut local.addr_taken_items,
+    );
+    if !local.flags.has(HeapReachFlags::HAS_INT_TO_PTR)
+        && scan_func_for_int_to_ptr(ctx.func, &ctx.interns.types, ctx.interns)
+    {
+        local.flags.set(HeapReachFlags::HAS_INT_TO_PTR);
+    }
+    if !local.flags.has(HeapReachFlags::HAS_FALLBACK_BYTE_RETYPE)
+        && func_has_unsized_dyn_byte_access(ctx.func, &ctx.interns.types, ctx.interns)
+    {
+        local.flags.set(HeapReachFlags::HAS_FALLBACK_BYTE_RETYPE);
+    }
+    if !local.world2_flags.is_all() {
+        local.world2_flags.merge(scan_func_for_world2_flags(
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+        ));
+    }
+    if ctx.skip_native_string
+        && !matches!(
+            item_std_op(Some(ctx.item)),
+            Some(
+                StandardOperation::BoxNew
+                    | StandardOperation::TypedAlloc
+                    | StandardOperation::TypedRealloc
+                    | StandardOperation::TypedDealloc
+            )
+        )
+    {
+        if debug_verbose() {
+            if let Some(reason) =
+                containers::describe_string_internals_use(ctx.func, &ctx.interns.types, ctx.interns)
+            {
+                eprintln!(
+                    "[heap.str_int.jir] name={} path={} reason={reason}",
+                    ctx.item.name.as_str(),
+                    ctx.item.debug_path
+                );
+                local.flags.set(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
+            }
+        } else if func_uses_string_internals(ctx.func, &ctx.interns.types, ctx.interns) {
+            local.flags.set(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
+        }
+    }
+    if ctx.skip_native_vec {
+        let before_len = local.vec_internally_accessed.exact_len();
+        let before_all = local.vec_internally_accessed.is_all();
+        collect_vec_internals_uses(
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            &mut local.vec_internally_accessed,
+        );
+        if debug_verbose()
+            && (local.vec_internally_accessed.exact_len() > before_len
+                || local.vec_internally_accessed.is_all() != before_all)
+        {
+            if let Some(reason) =
+                containers::describe_vec_internals_use(ctx.func, &ctx.interns.types, ctx.interns)
+            {
+                eprintln!(
+                    "[heap.vec_int.jir] name={} path={} reason={reason}",
+                    ctx.item.name.as_str(),
+                    ctx.item.debug_path
+                );
+            }
+        }
+        collect_unowned_vec_consumers(
+            ctx.item,
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            &mut local.unowned_vec_consumers,
+        );
+        scan_func_for_packed_arr_vecs_cached(
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            &mut local.packed_arr_candidates,
+            &mut local.packed_arr_disqualified,
+            &mut local.embedded_arr_vec_cache,
+        );
+    }
+}
+
+struct ReachInputs<'a, F> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    opts: &'a Opts,
     byte_views: ByteViewPlan,
     op_policy: InterceptedOpPolicy,
-    pod_flat: Option<&PodFlatPlan>,
-    disqualified_vecs: &BTreeSet<TypeId>,
-    retyped_rc_types: &BTreeSet<TypeId>,
-) -> ReachOutcome {
+    pod_flat: Option<&'a PodFlatPlan>,
+    disqualified_vecs: &'a BTreeSet<TypeId>,
+    retyped_rc_types: &'a BTreeSet<TypeId>,
+}
+
+fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) -> ReachOutcome {
     let mut state = HeapReachState {
-        table,
-        funcs,
-        native_bodies,
-        vtables: build_vtable_ref_map(table),
-        byte_views,
-        op_policy,
-        disqualified_vecs,
-        retyped_rc_types,
-        bfs: TwoColorBfs::new(reach::root_seeds(table, &opts.roots, false)),
-        raw_alloc_reach: RawAllocReach::None,
+        table: inputs.table,
+        funcs: inputs.funcs,
+        native_bodies: inputs.native_bodies,
+        vtables: build_vtable_ref_map(inputs.table),
+        byte_views: inputs.byte_views,
+        op_policy: inputs.op_policy,
+        disqualified_vecs: inputs.disqualified_vecs,
+        retyped_rc_types: inputs.retyped_rc_types,
+        bfs: TwoColorBfs::new(reach::root_seeds(inputs.table, inputs.opts.roots(), false)),
+        flags: HeapReachFlags::default(),
         box_acc: BoxScanAcc::default(),
-        string_internally_accessed: false,
-        vec_internally_accessed_types: BTreeSet::new(),
-        all_vecs_internally_accessed: false,
+        vec_internally_accessed: TrackedSet::empty(),
         unowned_vec_consumers: BTreeSet::new(),
-        native_vec_from_raw_parts_reachable: false,
-        native_str_into_bytes_reachable: false,
-        native_str_from_vec_reachable: false,
-        native_str_capacity_reachable: false,
-        rc_retyped_types: BTreeSet::new(),
-        all_rc_retyped: false,
-        has_fallback_fn: false,
-        has_fallback_byte_retype: false,
-        has_non_rc_fallback_raw_alloc: false,
-        has_int_to_ptr: false,
-        world2_flags: World2FuncFlags::default(),
+        rc_retyped: TrackedSet::empty(),
         reachable_all: BTreeSet::new(),
         reachable_jir: BTreeSet::new(),
         reachable_non_rc_jir: BTreeSet::new(),
         addr_taken_items: BTreeSet::new(),
         packed_arr_candidates: BTreeSet::new(),
-        packed_arr_disqualified: TrackedSet::default(),
-        addr_free_ref_params: AddrFreeRefParams::default(),
+        packed_arr_disqualified: TrackedSet::empty(),
+        solved_addr_free: addr_free::SolvedAddrFreeRefParams::default(),
         scanned_funcs: BTreeSet::new(),
     };
 
@@ -2260,13 +3241,13 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         };
         if item.kind == ItemKind::Alloc {
             if is_raw_alloc_shim_name(name.as_str()) {
-                state.raw_alloc_reach.record(from_non_rc);
+                state.flags.raw_alloc_reach.record(from_non_rc);
             }
             continue;
         }
         let pop_policy = state.op_policy.with_typed_heap(false);
         if state.skips_hook_item(Some(item), pop_policy)
-            || (state.op_policy.native_string && is_string_drop_glue(Some(item)))
+            || (state.op_policy.native_string() && is_string_drop_glue(Some(item)))
             || state.skips_vec_drop(Some(item))
         {
             continue;
@@ -2309,218 +3290,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
     // Per-function box / conversion-hook / internal-access / packed-array scans are completely
     // independent of BFS reachability; run them in parallel chunks over `reachable_jir` with a
     // per-`TypeTable` unsized-tail pointer index built once per unique `TypeTable`.
-    if !state.reachable_jir.is_empty() {
-        let jir_items: Vec<(&JsName, &LinkItem, &Func, &Interns)> = state
-            .reachable_jir
-            .iter()
-            .filter_map(|name| {
-                let item = table.get(name)?;
-                let func: &Func = funcs.get(name)?.as_ref().ok()?.borrow();
-                let interns = item.jir.interns()?;
-                Some((name, item, func, interns))
-            })
-            .collect();
-        let mut tail_ptr_maps: HashMap<TypeTableKey, HashMap<TypeId, TypeId>> = HashMap::new();
-        for &(_, _, _, interns) in &jir_items {
-            let key = TypeTableKey::of(&interns.types);
-            tail_ptr_maps.entry(key).or_insert_with(|| {
-                let ty_table = &interns.types;
-                let mut map = HashMap::new();
-                for desc in ty_table.iter() {
-                    if let Some(pt) = value::pointee_of(ty_table, desc.id) {
-                        if ty_table.unsized_tail(pt).is_some() {
-                            map.insert(desc.id, pt);
-                        }
-                    }
-                }
-                map
-            });
-        }
-        #[derive(Default)]
-        struct JirScanChunk {
-            box_acc: BoxScanAcc,
-            string_internally_accessed: bool,
-            vec_internally_accessed_types: BTreeSet<TypeId>,
-            all_vecs_internally_accessed: bool,
-            unowned_vec_consumers: BTreeSet<TypeId>,
-            hooks: ConversionHookFlags,
-            has_int_to_ptr: bool,
-            has_unsized_dyn_byte_access: bool,
-            world2_flags: World2FuncFlags,
-            addr_taken_items: BTreeSet<JsName>,
-            packed_arr_candidates: BTreeSet<TypeId>,
-            packed_arr_disqualified: BTreeSet<TypeId>,
-            embedded_arr_vec_cache: EmbeddedArrVecCache,
-        }
-        let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
-        let reachable_vtables: Vec<((TypeId, Option<DefinitionId>), &LinkItem)> = state
-            .vtables
-            .iter()
-            .filter_map(|(&key, &vname)| {
-                if state.bfs.visited_rc.contains(vname) || state.bfs.visited_non_rc.contains(vname)
-                {
-                    table.get(vname).map(|item| (key, item))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let std_crate_ids = collect_std_crate_ids(table);
-        state.addr_free_ref_params =
-            AddrFreeRefParams::from(addr_free::compute_addr_free_ref_params_with_vtables(
-                &jir_items,
-                &reachable_vtables,
-                &std_crate_ids,
-            ));
-        let skip_native_string = state.op_policy.native_string;
-        let skip_native_vec = state.op_policy.native_vec;
-        let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
-        let chunk_size = jir_items.len().div_ceil(n_chunks);
-        let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
-            .step_by(chunk_size)
-            .map(|start| start..(start + chunk_size).min(jir_items.len()))
-            .collect();
-        let jir_ref = &jir_items;
-        let tail_ref = &tail_ptr_maps;
-        let safe_refs = &safe_field_ref_params;
-        let partials: Vec<JirScanChunk> = crate::par::map(&chunks, |range| {
-            let mut local = JirScanChunk::default();
-            for &(_, item, func, interns) in &jir_ref[range.clone()] {
-                let is_drop_glue =
-                    matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
-                let tail_key = TypeTableKey::of(&interns.types);
-                let tail_map = tail_ref.get(&tail_key);
-                scan_func_for_boxes_with_tails(
-                    func,
-                    &interns.types,
-                    interns,
-                    is_drop_glue,
-                    tail_map,
-                    Some(safe_refs),
-                    pod_flat,
-                    &mut local.box_acc,
-                );
-                scan_func_for_conversion_hooks_and_addr_taken(
-                    func,
-                    interns,
-                    table,
-                    &mut local.hooks,
-                    &mut local.addr_taken_items,
-                );
-                if !local.has_int_to_ptr && scan_func_for_int_to_ptr(func, &interns.types, interns)
-                {
-                    local.has_int_to_ptr = true;
-                }
-                if !local.has_unsized_dyn_byte_access
-                    && func_has_unsized_dyn_byte_access(func, &interns.types, interns)
-                {
-                    local.has_unsized_dyn_byte_access = true;
-                }
-                if !local.world2_flags.is_all() {
-                    local.world2_flags.merge(scan_func_for_world2_flags(
-                        func,
-                        &interns.types,
-                        interns,
-                    ));
-                }
-                if skip_native_string
-                    && !matches!(
-                        item_std_op(Some(item)),
-                        Some(
-                            StandardOperation::BoxNew
-                                | StandardOperation::TypedAlloc
-                                | StandardOperation::TypedRealloc
-                                | StandardOperation::TypedDealloc
-                        )
-                    )
-                {
-                    if debug_verbose() {
-                        if let Some(reason) =
-                            containers::describe_string_internals_use(func, &interns.types, interns)
-                        {
-                            eprintln!(
-                                "[heap.str_int.jir] name={} path={} reason={reason}",
-                                item.name.as_str(),
-                                item.debug_path
-                            );
-                            local.string_internally_accessed = true;
-                        }
-                    } else if func_uses_string_internals(func, &interns.types, interns) {
-                        local.string_internally_accessed = true;
-                    }
-                }
-                if skip_native_vec {
-                    let before = local.vec_internally_accessed_types.len();
-                    let before_all = local.all_vecs_internally_accessed;
-                    collect_vec_internals_uses(
-                        func,
-                        &interns.types,
-                        interns,
-                        &mut local.vec_internally_accessed_types,
-                        &mut local.all_vecs_internally_accessed,
-                    );
-                    if debug_verbose()
-                        && (local.vec_internally_accessed_types.len() > before
-                            || local.all_vecs_internally_accessed != before_all)
-                    {
-                        if let Some(reason) =
-                            containers::describe_vec_internals_use(func, &interns.types, interns)
-                        {
-                            eprintln!(
-                                "[heap.vec_int.jir] name={} path={} reason={reason}",
-                                item.name.as_str(),
-                                item.debug_path
-                            );
-                        }
-                    }
-                    collect_unowned_vec_consumers(
-                        item,
-                        func,
-                        &interns.types,
-                        interns,
-                        &mut local.unowned_vec_consumers,
-                    );
-                    scan_func_for_packed_arr_vecs_cached(
-                        func,
-                        &interns.types,
-                        interns,
-                        &mut local.packed_arr_candidates,
-                        &mut local.packed_arr_disqualified,
-                        &mut local.embedded_arr_vec_cache,
-                    );
-                }
-            }
-            local
-        });
-        for partial in partials {
-            state.box_acc.merge(partial.box_acc);
-            state.string_internally_accessed |= partial.string_internally_accessed;
-            state
-                .vec_internally_accessed_types
-                .extend(partial.vec_internally_accessed_types);
-            state.all_vecs_internally_accessed |= partial.all_vecs_internally_accessed;
-            state
-                .unowned_vec_consumers
-                .extend(partial.unowned_vec_consumers);
-            state.native_vec_from_raw_parts_reachable |= partial.hooks.native_vec_from_raw_parts;
-            state.native_str_into_bytes_reachable |= partial.hooks.native_str_into_bytes;
-            state.native_str_from_vec_reachable |= partial.hooks.native_str_from_vec;
-            state.native_str_capacity_reachable |= partial.hooks.native_str_capacity;
-            state
-                .rc_retyped_types
-                .extend(partial.hooks.rc_retyped_types);
-            state.has_int_to_ptr |= partial.has_int_to_ptr;
-            state.has_fallback_byte_retype |= partial.has_unsized_dyn_byte_access;
-            state.world2_flags.merge(partial.world2_flags);
-            state.addr_taken_items.extend(partial.addr_taken_items);
-            state
-                .packed_arr_candidates
-                .extend(partial.packed_arr_candidates);
-            state
-                .packed_arr_disqualified
-                .extend(partial.packed_arr_disqualified);
-        }
-    }
+    state.scan_reachable_jir_items(inputs.pod_flat);
 
     state.into_outcome()
 }
@@ -2635,9 +3405,10 @@ pub(crate) fn peel_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<Type
                     AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
                         fields.as_slice()
                     }
-                    AdtKind::Enum { variants, .. } if variants.len() == 1 => {
-                        variants[0].fields.as_slice()
-                    }
+                    AdtKind::Enum { variants, .. } if variants.len() == 1 => variants
+                        [mires_object::jir::types::VariantIdx(0)]
+                    .fields
+                    .as_slice(),
                     AdtKind::Enum { .. } | AdtKind::Opaque => return None,
                 };
                 let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
@@ -2675,7 +3446,7 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
                 } => {
                     if let CallSemantic::Standard(std_op) = *semantic {
                         if policy.skips_hook_in_reachability(std_op)
-                            || (policy.native_vec
+                            || (policy.native_vec()
                                 && std_op == StandardOperation::VecResize
                                 && vec_resize_is_ta(func, &interns.types, interns, args))
                         {
@@ -2702,20 +3473,20 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
                     glue: DropGlue::Direct(target),
                 } => {
                     let link_name = &target.link_name;
-                    if policy.native_string
+                    if policy.native_string()
                         && drop_targets_native_string(func, &interns.types, root, path)
                     {
                         continue;
                     }
-                    if policy.native_vec
+                    if policy.native_vec()
                         && drop_targets_noop_native_vec(
                             func,
                             &interns.types,
                             interns,
                             root,
                             path,
-                            policy.native_string,
-                            policy.native_vec,
+                            policy.native_string(),
+                            policy.native_vec(),
                         )
                     {
                         continue;
@@ -2894,9 +3665,9 @@ fn collect_guaranteed_ptr_offsets(
         TypeKind::Tuple(elems)
         | TypeKind::Closure { upvars: elems, .. }
         | TypeKind::CoroutineClosure { upvars: elems, .. }
-            if desc.js.fields.len() == elems.len() =>
+            if desc.aggregate_fields().len() == elems.len() =>
         {
-            for f in &desc.js.fields {
+            for f in desc.aggregate_fields() {
                 if !table.is_zst(f.ty) {
                     if let Some(off) = base_off.checked_add(f.offset) {
                         collect_guaranteed_ptr_offsets(table, f.ty, off, out, depth + 1);
@@ -3010,10 +3781,10 @@ fn collect_needed_ptr_offsets(
         TypeKind::Tuple(elems)
         | TypeKind::Closure { upvars: elems, .. }
         | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-            if desc.js.fields.len() != elems.len() {
+            if desc.aggregate_fields().len() != elems.len() {
                 return false;
             }
-            for f in &desc.js.fields {
+            for f in desc.aggregate_fields() {
                 if !table.is_zst(f.ty) {
                     let Some(off) = base_off.checked_add(f.offset) else {
                         return false;

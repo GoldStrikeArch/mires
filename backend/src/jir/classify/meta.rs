@@ -1,90 +1,199 @@
-//! Nominal ADT metadata (`AdtMeta`), structural-eq/hash detection, host-boundary handle detection,
-//! allocator identity, and iterator identity classification.
+//! Nominal ADT metadata ([`StructMeta`], [`EnumMeta`]), structural-eq/hash detection,
+//! host-boundary handle detection, allocator identity, well-known ADT detection, and iterator
+//! identity classification.
 
 use rustc_attr_ir::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_hir::Mutability;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{sym, Symbol};
 
 use mires_object::jir::types::{
-    AdtMeta, AllocatorIdentity, BoundaryKind, IteratorIdentity, NominalAbi, PinnedBoundary,
-    RepresentationCandidate,
+    BoundaryKind, EnumBoundaryKind, EnumMeta, HeapAllocator, IteratorIdentity, NominalAbi,
+    PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta, WellKnownAdt,
 };
 
 use crate::value::typing_env;
 
+use super::enclosing_mods_eq;
 use super::known::{classify_boundary_cached, classify_known_type, KnownType};
 
-pub(crate) fn adt_meta<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    definition: ty::AdtDef<'tcx>,
-    arguments: ty::GenericArgs<'tcx>,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
-) -> AdtMeta {
-    let did = definition.did();
-    let candidate = classify_representation_candidate(tcx, ty, definition, arguments);
-    let abi = if definition.repr().transparent() {
+pub(crate) fn nominal_abi(definition: ty::AdtDef<'_>) -> NominalAbi {
+    if definition.repr().transparent() {
         NominalAbi::Transparent
     } else if definition.repr().c() {
         NominalAbi::C
     } else {
         NominalAbi::Rust
-    };
-    let boundary = if is_host_boundary_ty(tcx, ty) {
+    }
+}
+
+pub(crate) fn pinned_boundary<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> PinnedBoundary {
+    if is_host_boundary_ty(tcx, ty) {
         PinnedBoundary::Host
     } else {
         PinnedBoundary::None
-    };
-    let matches_default = match candidate {
-        RepresentationCandidate::Box
-        | RepresentationCandidate::Vec
-        | RepresentationCandidate::Rc
-        | RepresentationCandidate::Arc => allocator_matches_global(tcx, arguments, 1),
-        RepresentationCandidate::BTreeMap => allocator_matches_global(tcx, arguments, 2),
-        _ => None,
-    };
-    let allocator = allocator_identity(candidate, matches_default);
-    let boundary_kind = classify_boundary_cached(tcx, did, boundary_cache);
-    AdtMeta {
+    }
+}
+
+pub(crate) fn struct_meta<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    definition: ty::AdtDef<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+) -> StructMeta {
+    let did = definition.did();
+    let candidate = classify_struct_candidate(tcx, did, arguments);
+    let boundary_kind = struct_boundary_kind(
+        classify_boundary_cached(tcx, did, boundary_cache),
+        tcx,
+        arguments,
+    );
+    StructMeta {
         candidate,
-        abi,
-        boundary,
-        allocator,
         iterator: iterator_identity(tcx, ty),
+        boundary_kind,
+        well_known: well_known_adt(tcx, did),
+    }
+}
+
+pub(crate) fn enum_meta<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    definition: ty::AdtDef<'tcx>,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+) -> EnumMeta {
+    let boundary_kind = enum_boundary_kind(classify_boundary_cached(
+        tcx,
+        definition.did(),
+        boundary_cache,
+    ));
+    EnumMeta {
+        structural_eq: is_structural_eq_enum(tcx, ty, definition),
         boundary_kind,
     }
 }
 
-fn classify_representation_candidate<'tcx>(
+pub(crate) fn union_is_opaque(
+    tcx: TyCtxt<'_>,
+    definition: ty::AdtDef<'_>,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+) -> bool {
+    classify_boundary_cached(tcx, definition.did(), boundary_cache) == BoundaryKind::Opaque
+}
+
+fn heap_allocator<'tcx>(
     tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-    definition: ty::AdtDef<'tcx>,
-    _arguments: ty::GenericArgs<'tcx>,
-) -> RepresentationCandidate {
-    match classify_known_type(tcx, definition.did()) {
-        Some(KnownType::Box) => return RepresentationCandidate::Box,
-        Some(KnownType::String) => return RepresentationCandidate::String,
-        Some(KnownType::Vec) => return RepresentationCandidate::Vec,
-        Some(KnownType::BTreeMap) => return RepresentationCandidate::BTreeMap,
-        Some(KnownType::Rc) => return RepresentationCandidate::Rc,
-        Some(KnownType::Arc) => return RepresentationCandidate::Arc,
-        Some(KnownType::RefCell) => return RepresentationCandidate::RefCell,
-        Some(KnownType::RefCellRef) => return RepresentationCandidate::RefCellRef,
-        Some(KnownType::RefCellRefMut) => return RepresentationCandidate::RefCellRefMut,
-        Some(KnownType::Mutex) => return RepresentationCandidate::Mutex,
-        Some(KnownType::MutexGuard) => return RepresentationCandidate::MutexGuard,
-        Some(KnownType::RwLock) => return RepresentationCandidate::RwLock,
-        Some(KnownType::RwLockReadGuard) => return RepresentationCandidate::RwLockReadGuard,
-        Some(KnownType::RwLockWriteGuard) => return RepresentationCandidate::RwLockWriteGuard,
-        _ => {}
+    arguments: ty::GenericArgs<'tcx>,
+    arg_index: usize,
+) -> HeapAllocator {
+    match allocator_matches_global(tcx, arguments, arg_index) {
+        Some(true) => HeapAllocator::Global,
+        Some(false) => HeapAllocator::Custom,
+        None => HeapAllocator::Unknown,
     }
-    if definition.is_enum() && is_structural_eq_enum(tcx, ty, definition) {
-        return RepresentationCandidate::StructuralEqEnum;
+}
+
+fn classify_struct_candidate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: DefId,
+    arguments: ty::GenericArgs<'tcx>,
+) -> StructCandidate {
+    match classify_known_type(tcx, did) {
+        Some(KnownType::Box) => StructCandidate::Box(heap_allocator(tcx, arguments, 1)),
+        Some(KnownType::String) => StructCandidate::String,
+        Some(KnownType::Vec) => StructCandidate::Vec(heap_allocator(tcx, arguments, 1)),
+        Some(KnownType::BTreeMap) => StructCandidate::BTreeMap(heap_allocator(tcx, arguments, 2)),
+        Some(KnownType::Rc) => StructCandidate::Rc(heap_allocator(tcx, arguments, 1)),
+        Some(KnownType::Arc) => StructCandidate::Arc(heap_allocator(tcx, arguments, 1)),
+        Some(KnownType::RefCell) => StructCandidate::RefCell,
+        Some(KnownType::RefCellRef) => StructCandidate::RefCellRef,
+        Some(KnownType::RefCellRefMut) => StructCandidate::RefCellRefMut,
+        Some(KnownType::Mutex) => StructCandidate::Mutex,
+        Some(KnownType::MutexGuard) => StructCandidate::MutexGuard,
+        Some(KnownType::RwLock) => StructCandidate::RwLock,
+        Some(KnownType::RwLockReadGuard) => StructCandidate::RwLockReadGuard,
+        Some(KnownType::RwLockWriteGuard) => StructCandidate::RwLockWriteGuard,
+        _ => StructCandidate::None,
     }
-    RepresentationCandidate::None
+}
+
+fn struct_boundary_kind<'tcx>(
+    kind: BoundaryKind,
+    tcx: TyCtxt<'tcx>,
+    arguments: ty::GenericArgs<'tcx>,
+) -> StructBoundaryKind {
+    match kind {
+        BoundaryKind::None | BoundaryKind::Option | BoundaryKind::Result => {
+            StructBoundaryKind::None
+        }
+        BoundaryKind::String => StructBoundaryKind::String,
+        BoundaryKind::Vec => StructBoundaryKind::Vec(heap_allocator(tcx, arguments, 1)),
+        BoundaryKind::Box => StructBoundaryKind::Box(heap_allocator(tcx, arguments, 1)),
+        BoundaryKind::StdHashMap => StructBoundaryKind::StdHashMap,
+        BoundaryKind::HostHashMap => StructBoundaryKind::HostHashMap,
+        BoundaryKind::BTreeMap => StructBoundaryKind::BTreeMap(heap_allocator(tcx, arguments, 2)),
+        BoundaryKind::StdHashSet => StructBoundaryKind::StdHashSet,
+        BoundaryKind::HostHashSet => StructBoundaryKind::HostHashSet,
+        BoundaryKind::BTreeSet => StructBoundaryKind::BTreeSet,
+        BoundaryKind::JsMapEntries => StructBoundaryKind::JsMapEntries,
+        BoundaryKind::JsBTreeMapEntries => StructBoundaryKind::JsBTreeMapEntries,
+        BoundaryKind::JsSetEntries => StructBoundaryKind::JsSetEntries,
+        BoundaryKind::JsBTreeSetEntries => StructBoundaryKind::JsBTreeSetEntries,
+        BoundaryKind::HostAny => StructBoundaryKind::HostAny,
+        BoundaryKind::JsString => StructBoundaryKind::JsString,
+        BoundaryKind::JsArray => StructBoundaryKind::JsArray,
+        BoundaryKind::JsUint8Array => StructBoundaryKind::JsUint8Array,
+        BoundaryKind::JsFn => StructBoundaryKind::JsFn,
+        BoundaryKind::Promise => StructBoundaryKind::Promise,
+        BoundaryKind::TypedPromise => StructBoundaryKind::TypedPromise,
+        BoundaryKind::Opaque => StructBoundaryKind::Opaque,
+        BoundaryKind::JsObject => StructBoundaryKind::JsObject,
+        BoundaryKind::HostBox => StructBoundaryKind::HostBox,
+        BoundaryKind::DisposableCallback => StructBoundaryKind::DisposableCallback,
+        BoundaryKind::JsCallback => StructBoundaryKind::JsCallback,
+    }
+}
+
+fn enum_boundary_kind(kind: BoundaryKind) -> EnumBoundaryKind {
+    match kind {
+        BoundaryKind::Option => EnumBoundaryKind::Option,
+        BoundaryKind::Result => EnumBoundaryKind::Result,
+        BoundaryKind::Opaque => EnumBoundaryKind::Opaque,
+        _ => EnumBoundaryKind::None,
+    }
+}
+
+fn well_known_adt(tcx: TyCtxt<'_>, did: DefId) -> Option<WellKnownAdt> {
+    if tcx.lang_items().get(LangItem::PanicInfo) == Some(did) {
+        return Some(WellKnownAdt::PanicInfo);
+    }
+    if tcx.crate_name(did.krate).as_str() != "core" {
+        return None;
+    }
+    let item_sym = tcx.item_name(did);
+    match item_sym.as_str() {
+        "PanicInfo" => {
+            let is_direct_mod_item = tcx
+                .opt_parent(did)
+                .is_some_and(|parent| matches!(tcx.def_kind(parent), DefKind::Mod));
+            let in_panic_mod = is_direct_mod_item
+                && (enclosing_mods_eq(tcx, did, &["panic", "panic_info"])
+                    || enclosing_mods_eq(tcx, did, &["panic"]));
+            in_panic_mod.then_some(WellKnownAdt::PanicInfo)
+        }
+        "TwoWaySearcher" => {
+            let is_direct_mod_item = tcx
+                .opt_parent(did)
+                .is_some_and(|parent| matches!(tcx.def_kind(parent), DefKind::Mod));
+            (is_direct_mod_item && enclosing_mods_eq(tcx, did, &["str", "pattern"]))
+                .then_some(WellKnownAdt::TwoWaySearcher)
+        }
+        _ => None,
+    }
 }
 
 fn impl_is_automatically_derived<'tcx>(
@@ -265,34 +374,6 @@ pub(crate) fn allocator_matches_global<'tcx>(
         ty::Adt(definition, arguments)
             if definition.did() == global && arguments.is_empty()
     ))
-}
-
-fn allocator_identity(
-    candidate: RepresentationCandidate,
-    matches_global: Option<bool>,
-) -> AllocatorIdentity {
-    match candidate {
-        RepresentationCandidate::None
-        | RepresentationCandidate::StructuralEqEnum
-        | RepresentationCandidate::RefCell
-        | RepresentationCandidate::RefCellRef
-        | RepresentationCandidate::RefCellRefMut
-        | RepresentationCandidate::Mutex
-        | RepresentationCandidate::MutexGuard
-        | RepresentationCandidate::RwLock
-        | RepresentationCandidate::RwLockReadGuard
-        | RepresentationCandidate::RwLockWriteGuard => AllocatorIdentity::NotApplicable,
-        RepresentationCandidate::String => AllocatorIdentity::Global,
-        RepresentationCandidate::Box
-        | RepresentationCandidate::Vec
-        | RepresentationCandidate::BTreeMap
-        | RepresentationCandidate::Rc
-        | RepresentationCandidate::Arc => match matches_global {
-            Some(true) => AllocatorIdentity::Global,
-            Some(false) => AllocatorIdentity::Custom,
-            None => AllocatorIdentity::Unknown,
-        },
-    }
 }
 
 fn iterator_identity(tcx: TyCtxt<'_>, ty: Ty<'_>) -> IteratorIdentity {

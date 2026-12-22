@@ -6,13 +6,14 @@ use std::ops::{Deref, DerefMut};
 
 use mires_object::jir::semantic::{BinaryOp, TypeId};
 use mires_object::jir::types::{
-    AdtKind, SigAbi, SigTable, TransparentField, TypeDescriptor, TypeKind, TypeTable,
+    AdtKind, FieldIdx, SigAbi, SigTable, TransparentField, TypeDescriptor, TypeKind, TypeTable,
+    VariantIdx,
 };
 use mires_object::jir::verify::{VerifyError, VerifyErrorKind};
 
 use super::{
-    Carrier, CarrierPolicy, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee,
-    RTerm, Root, ValueDef, ValueId,
+    Carrier, CarrierPolicy, CellDef, CellId, Func, NativeMapAction, Op, OpKind, Proj, RBlock,
+    RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
 };
 
 const TY_CACHE_LEN: usize = 64;
@@ -38,10 +39,7 @@ pub(super) fn verify_func(
         defs: Defs::empty(),
         doms: VerifyDom::Single,
         ty_cache: [None; TY_CACHE_LEN],
-        has_invoke: false,
-        has_reachable_rethrow: false,
-        has_reachable_move: false,
-        has_reachable_cell_use: false,
+        observed: VerifyObserved::default(),
     };
     verifier.collect_defs()?;
     if func.blocks.len() > 1 {
@@ -80,13 +78,13 @@ pub(super) fn verify_func(
         }
         verifier.check_term(block_id, block)?;
     }
-    if verifier.has_invoke && verifier.has_reachable_rethrow {
+    if verifier.observed.needs_exception_flow() {
         verifier.check_exception_flow()?;
     }
-    if verifier.has_reachable_move {
+    if verifier.observed.has(VerifyObserved::REACHABLE_MOVE) {
         verifier.check_moves()?;
     }
-    if verifier.has_reachable_cell_use {
+    if verifier.observed.has(VerifyObserved::REACHABLE_CELL_USE) {
         verifier.check_cells()?;
     }
     Ok(())
@@ -458,6 +456,33 @@ fn intersect_rpo(idom: &[u32], mut a: u32, mut b: u32) -> u32 {
     a
 }
 
+/// Compact bitset of function features observed during structural verification that trigger
+/// deferred whole-function dataflow checks.
+#[derive(Clone, Copy, Default)]
+struct VerifyObserved(u8);
+
+impl VerifyObserved {
+    const INVOKE: u8 = 1 << 0;
+    const REACHABLE_RETHROW: u8 = 1 << 1;
+    const REACHABLE_MOVE: u8 = 1 << 2;
+    const REACHABLE_CELL_USE: u8 = 1 << 3;
+
+    #[inline]
+    fn mark(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    const fn needs_exception_flow(self) -> bool {
+        self.has(Self::INVOKE) && self.has(Self::REACHABLE_RETHROW)
+    }
+}
+
 struct Verifier<'a> {
     func: &'a Func,
     table: &'a TypeTable,
@@ -467,10 +492,7 @@ struct Verifier<'a> {
     defs: Defs,
     doms: VerifyDom,
     ty_cache: [Option<&'a TypeDescriptor>; TY_CACHE_LEN],
-    has_invoke: bool,
-    has_reachable_rethrow: bool,
-    has_reachable_move: bool,
-    has_reachable_cell_use: bool,
+    observed: VerifyObserved,
 }
 
 impl<'a> Verifier<'a> {
@@ -553,7 +575,7 @@ impl<'a> Verifier<'a> {
 
     #[inline]
     fn unsized_tail(&mut self, ty: TypeId) -> Option<TransparentField> {
-        self.get_type(ty).and_then(|desc| desc.js.unsized_tail)
+        self.get_type(ty).and_then(|desc| desc.js.unsized_tail())
     }
 
     #[inline]
@@ -623,7 +645,7 @@ impl<'a> Verifier<'a> {
     fn is_int_or_opaque(&mut self, ty: TypeId) -> bool {
         let peeled = self.peeled(ty);
         self.get_type(peeled).is_some_and(|d| {
-            d.js.int.is_some()
+            d.js.int().is_some()
                 || matches!(
                     d.kind,
                     TypeKind::Integer { .. }
@@ -644,23 +666,31 @@ impl<'a> Verifier<'a> {
         match &descriptor.kind {
             TypeKind::Adt { kind, .. } => match kind {
                 AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                    fields.get(field as usize).map(|f| f.ty)
+                    fields.get(FieldIdx(field)).map(|f| f.ty)
                 }
                 AdtKind::Enum { variants, .. } => variants
-                    .get(variant.unwrap_or(0) as usize)?
+                    .get(VariantIdx(variant.unwrap_or(0)))?
                     .fields
-                    .get(field as usize)
+                    .get(FieldIdx(field))
                     .map(|f| f.ty),
                 AdtKind::Opaque => None,
             },
             TypeKind::Coroutine(coro) => match variant {
-                None => descriptor.js.fields.get(field as usize).map(|f| f.ty),
+                None => descriptor
+                    .js
+                    .positional_fields()
+                    .get(field as usize)
+                    .map(|f| f.ty),
                 Some(state) => {
                     let saved_id = *coro.states.get(state as usize)?.get(field as usize)?;
                     coro.saved_locals.get(saved_id).map(|saved| saved.ty)
                 }
             },
-            _ => descriptor.js.fields.get(field as usize).map(|f| f.ty),
+            _ => descriptor
+                .js
+                .positional_fields()
+                .get(field as usize)
+                .map(|f| f.ty),
         }
     }
 
@@ -677,17 +707,21 @@ impl<'a> Verifier<'a> {
         match &descriptor.kind {
             TypeKind::Adt { kind, .. } => match kind {
                 AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                    fields.get(field as usize).map(|f| f.ty)
+                    fields.get(FieldIdx(field)).map(|f| f.ty)
                 }
                 AdtKind::Enum { variants, .. } => variants
-                    .get(variant.unwrap_or(0) as usize)?
+                    .get(VariantIdx(variant.unwrap_or(0)))?
                     .fields
-                    .get(field as usize)
+                    .get(FieldIdx(field))
                     .map(|f| f.ty),
                 AdtKind::Opaque => None,
             },
             TypeKind::Coroutine(coro) => match variant {
-                None => descriptor.js.fields.get(field as usize).map(|f| f.ty),
+                None => descriptor
+                    .js
+                    .positional_fields()
+                    .get(field as usize)
+                    .map(|f| f.ty),
                 Some(state) => {
                     let saved_id = *coro.states.get(state as usize)?.get(field as usize)?;
                     coro.saved_locals.get(saved_id).map(|saved| saved.ty)
@@ -696,7 +730,11 @@ impl<'a> Verifier<'a> {
             TypeKind::Tuple(_)
             | TypeKind::Closure { .. }
             | TypeKind::CoroutineClosure { .. }
-            | TypeKind::Array { .. } => descriptor.js.fields.get(field as usize).map(|f| f.ty),
+            | TypeKind::Array { .. } => descriptor
+                .js
+                .positional_fields()
+                .get(field as usize)
+                .map(|f| f.ty),
             _ => None,
         }
     }
@@ -1223,7 +1261,7 @@ impl<'a> Verifier<'a> {
                 }
             }
             if let RTerm::Invoke { op, normal, unwind } = &block.term {
-                self.has_invoke = true;
+                self.observed.mark(VerifyObserved::INVOKE);
                 self.block(normal.block)?;
                 self.block(unwind.block)?;
                 if normal.block == RBlockId(0)
@@ -1322,7 +1360,7 @@ impl<'a> Verifier<'a> {
             }
             Root::Cell(c) => {
                 self.cell_def(*c)?;
-                self.has_reachable_cell_use = true;
+                self.observed.mark(VerifyObserved::REACHABLE_CELL_USE);
             }
         }
         for proj in path {
@@ -1412,9 +1450,12 @@ impl<'a> Verifier<'a> {
                 }
                 Ok(())
             }
-            // Hand-built test descriptors may omit `js.fields` while still populating the element
-            // or upvar lists in `TypeKind`; resolve and validate against those directly.
-            TypeKind::Tuple(elements) if variant.is_none() && descriptor.js.fields.is_empty() => {
+            // Hand-built test descriptors may omit `JsShape::PositionalFields` while still
+            // populating the element or upvar lists in `TypeKind`; resolve and validate against
+            // those directly.
+            TypeKind::Tuple(elements)
+                if variant.is_none() && descriptor.js.positional_fields().is_empty() =>
+            {
                 if let Some(&elem_ty) = elements.get(field as usize) {
                     if let Some(v) = value {
                         self.expect_type(v, elem_ty, what)?;
@@ -1428,7 +1469,7 @@ impl<'a> Verifier<'a> {
                 }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. }
-                if variant.is_none() && descriptor.js.fields.is_empty() =>
+                if variant.is_none() && descriptor.js.positional_fields().is_empty() =>
             {
                 if let Some(&upvar_ty) = upvars.get(field as usize) {
                     if let Some(v) = value {
@@ -1442,7 +1483,9 @@ impl<'a> Verifier<'a> {
                     )))
                 }
             }
-            TypeKind::Coroutine(coro) if variant.is_none() && descriptor.js.fields.is_empty() => {
+            TypeKind::Coroutine(coro)
+                if variant.is_none() && descriptor.js.positional_fields().is_empty() =>
+            {
                 if let Some(&upvar_ty) = coro.upvars.get(field as usize) {
                     if let Some(v) = value {
                         self.expect_type(v, upvar_ty, what)?;
@@ -1543,7 +1586,7 @@ impl<'a> Verifier<'a> {
         match &op.kind {
             OpKind::Copy(v) | OpKind::Move(v) => {
                 if matches!(op.kind, OpKind::Move(_)) {
-                    self.has_reachable_move = true;
+                    self.observed.mark(VerifyObserved::REACHABLE_MOVE);
                 }
                 if let Some(result) = result {
                     let from_def = self.func.values[*v];
@@ -1593,7 +1636,7 @@ impl<'a> Verifier<'a> {
             }
             OpKind::CellLoad(cell) => {
                 let def = self.cell_def(*cell)?;
-                self.has_reachable_cell_use = true;
+                self.observed.mark(VerifyObserved::REACHABLE_CELL_USE);
                 if let Some(result) = result {
                     if self.func.values[result].ty != def.ty {
                         return self.expect_type(result, def.ty, "cell load");
@@ -1602,7 +1645,7 @@ impl<'a> Verifier<'a> {
             }
             OpKind::CellStore { cell, v } => {
                 let def = self.cell_def(*cell)?;
-                self.has_reachable_cell_use = true;
+                self.observed.mark(VerifyObserved::REACHABLE_CELL_USE);
                 if self.func.values[*v].ty != def.ty {
                     return self.expect_type(*v, def.ty, "cell store");
                 }
@@ -1701,10 +1744,40 @@ impl<'a> Verifier<'a> {
                     )));
                 }
             }
-            OpKind::Const(_)
-            | OpKind::Host { .. }
-            | OpKind::Assert { .. }
-            | OpKind::NativeMap(_) => {}
+            OpKind::NativeMap(nm) => {
+                self.ty(nm.meta.map_ty, "native map type")?;
+                self.ty(nm.meta.key_ty, "native map key type")?;
+                if let Some(val_ty) = nm.meta.val_ty() {
+                    self.ty(val_ty, "native map value type")?;
+                }
+                match &nm.action {
+                    NativeMapAction::Tier1Field { .. } if !nm.meta.is_tier1() => {
+                        return Err(Self::err(format!(
+                            "NativeMap::Tier1Field requires Tier-1 storage, got {:?}",
+                            nm.meta.kind()
+                        )));
+                    }
+                    NativeMapAction::SetInsert { .. } if !nm.meta.is_set() => {
+                        return Err(Self::err(format!(
+                            "NativeMap::SetInsert requires set storage, got {:?}",
+                            nm.meta.kind()
+                        )));
+                    }
+                    NativeMapAction::Insert { .. }
+                    | NativeMapAction::SlotReadVal { .. }
+                    | NativeMapAction::SlotReadRef { .. }
+                    | NativeMapAction::SlotWriteVal { .. }
+                        if nm.meta.is_set() =>
+                    {
+                        return Err(Self::err(format!(
+                            "NativeMap value action requires map storage, got {:?}",
+                            nm.meta.kind()
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            OpKind::Const(_) | OpKind::Host { .. } | OpKind::Assert { .. } => {}
         }
         Ok(())
     }
@@ -1795,7 +1868,7 @@ impl<'a> Verifier<'a> {
                 }
             },
             RTerm::Throw(None) => {
-                self.has_reachable_rethrow = true;
+                self.observed.mark(VerifyObserved::REACHABLE_RETHROW);
             }
             RTerm::Unreachable | RTerm::Throw(Some(_)) => {}
         }

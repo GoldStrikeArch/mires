@@ -24,6 +24,7 @@
 
 mod arena_origins;
 mod bounds;
+mod domain;
 mod facts;
 mod gvn;
 mod intervals;
@@ -42,8 +43,8 @@ use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    BlockTarget, CellId, Dominators, Func, NativeMapAction, OpKind, RAssertMessage, RBlockId,
-    RTerm, SwitchCase, ValueId,
+    BlockTarget, CellId, Dominators, Func, FuncMut, NativeMapAction, OpKind, RAssertMessage,
+    RBlockId, RTerm, SwitchCase, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DefinitionId, ItemId, TypeId, UnaryOp};
 use crate::jir::types::{IntRepr, TypeDescriptor, TypeKind};
@@ -65,7 +66,9 @@ use super::witness::{
     AnchoredWitness, ArenaIndexSource, BoundsFact, ChainStep, ClosedWitness, CmpOp, GuardSite,
     IntBytes, LocalVecRoot, MinBridge, SentinelGuard, SubOffset, SumBaseRel, WitnessBatch,
 };
+use domain::{HasSite, OrderFactView};
 use gvn::LenOrigin;
+use intervals::{Phase2Ctx, SwitchSpec};
 use iv::{width_max, Iv};
 use metadata::is_vec_len_preserving_call;
 pub(super) use metadata::{is_slice_pointer, same_slice_or_str_pointer};
@@ -92,7 +95,10 @@ impl RangeStats {
 /// serves the unit and corpus tests, whose functions carry no intern table.
 #[cfg(test)]
 pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut WitnessBatch) -> RangeStats {
-    run_impl(func, table, None, None, None, witnesses, None)
+    let (stats, _) = FuncMut::track(func, |fm| {
+        run_impl(fm, table, None, None, None, witnesses, None)
+    });
+    stats
 }
 
 /// Test helper running the pass with explicit [`ProgramBoundsFacts`].
@@ -103,7 +109,10 @@ pub fn run_with_facts(
     arena_facts: &ProgramBoundsFacts,
     witnesses: &mut WitnessBatch,
 ) -> RangeStats {
-    run_impl(func, table, None, Some(arena_facts), None, witnesses, None)
+    let (stats, _) = FuncMut::track(func, |fm| {
+        run_impl(fm, table, None, Some(arena_facts), None, witnesses, None)
+    });
+    stats
 }
 
 /// Runs the pass over `func` in place with `interns` and optional whole-program
@@ -119,19 +128,15 @@ pub fn run_with_interns_and_facts(
     arena_facts: Option<&ProgramBoundsFacts>,
     witnesses: &mut WitnessBatch,
 ) -> RangeStats {
-    run_impl(
-        func,
-        table,
-        Some(interns),
-        arena_facts,
-        None,
-        witnesses,
-        None,
-    )
+    let (stats, _) = FuncMut::track(func, |fm| {
+        run_impl(fm, table, Some(interns), arena_facts, None, witnesses, None)
+    });
+    stats
 }
 
 /// Runs the pass over `func` in place with `interns`, optional whole-program
 /// [`ProgramBoundsFacts`], and optional interprocedural [`EffectsSummaries`].
+#[cfg(test)]
 pub fn run_with_interns_facts_and_effects(
     func: &mut Func,
     table: &TypeTable,
@@ -140,21 +145,55 @@ pub fn run_with_interns_facts_and_effects(
     effects: Option<&EffectsSummaries>,
     witnesses: &mut WitnessBatch,
 ) -> RangeStats {
-    run_impl(
-        func,
-        table,
-        Some(interns),
-        arena_facts,
-        effects,
-        witnesses,
-        None,
-    )
+    let (stats, _) = FuncMut::track(func, |fm| {
+        run_impl(
+            fm,
+            table,
+            Some(interns),
+            arena_facts,
+            effects,
+            witnesses,
+            None,
+        )
+    });
+    stats
 }
 
 /// Runs the range pass, optionally recording eliminated `BoundsCheck` sites for post-witness
 /// dynamic shadow check materialization (`MIRES_DYNAMIC_WITNESS=1`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "raw &mut Func range wrapper used by unit tests and ssa_fuzz"
+    )
+)]
 pub(crate) fn run_with_dynamic_witnesses(
     func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut WitnessBatch,
+    bce_shadows: Option<&mut Vec<BceShadowSite>>,
+) -> RangeStats {
+    let (stats, _) = FuncMut::track(func, |fm| {
+        run_impl(
+            fm,
+            table,
+            Some(interns),
+            arena_facts,
+            effects,
+            witnesses,
+            bce_shadows,
+        )
+    });
+    stats
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for the range pass.
+pub(crate) fn run_tracked_with_dynamic_witnesses(
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: &Interns,
     arena_facts: Option<&ProgramBoundsFacts>,
@@ -275,24 +314,36 @@ struct RangeInputs<'a> {
     effects: Option<&'a EffectsSummaries>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "two-phase range driver: bounds-check proof, comparison/switch folding, and hash-capacity check elision"
-)]
-fn run_impl(
-    func: &mut Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    effects: Option<&EffectsSummaries>,
-    witnesses: &mut WitnessBatch,
-    bce_shadows: Option<&mut Vec<BceShadowSite>>,
-) -> RangeStats {
-    let mut any_bounds_assert = false;
-    let mut any_int_cmp = false;
-    let mut any_int_switch = false;
-    let mut any_native_map_with_cap = false;
-    let mut has_signed_cmp_or_switch = false;
+#[derive(Clone, Copy, Default)]
+struct RangeCandidates(u8);
+
+impl RangeCandidates {
+    const BOUNDS_ASSERT: u8 = 1 << 0;
+    const INT_CMP: u8 = 1 << 1;
+    const INT_SWITCH: u8 = 1 << 2;
+    const NATIVE_MAP_WITH_CAP: u8 = 1 << 3;
+    const SIGNED_CMP_OR_SWITCH: u8 = 1 << 4;
+    const ANY_CANDIDATE: u8 =
+        Self::BOUNDS_ASSERT | Self::INT_CMP | Self::INT_SWITCH | Self::NATIVE_MAP_WITH_CAP;
+
+    #[inline]
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        (self.0 & Self::ANY_CANDIDATE) == 0
+    }
+}
+
+fn scan_range_candidates(func: &Func, table: &TypeTable) -> RangeCandidates {
+    let mut c = RangeCandidates::default();
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
@@ -300,26 +351,29 @@ fn run_impl(
                     expected: true,
                     msg: RAssertMessage::BoundsCheck { .. },
                     ..
-                } => any_bounds_assert = true,
+                } => c.set(RangeCandidates::BOUNDS_ASSERT),
                 OpKind::NativeMap(m)
                     if m.meta.checks_hash_capacity
                         && matches!(m.action, NativeMapAction::WithCapacity { .. }) =>
                 {
-                    any_native_map_with_cap = true;
+                    c.set(RangeCandidates::NATIVE_MAP_WITH_CAP);
                 }
                 OpKind::Binary { op, ty, .. }
-                    if (!any_int_cmp || !has_signed_cmp_or_switch)
+                    if (!c.has(RangeCandidates::INT_CMP)
+                        || !c.has(RangeCandidates::SIGNED_CMP_OR_SWITCH))
                         && CmpOp::from_binary(*op).is_some() =>
                 {
                     if let Some((signed, _)) = table.int_info(*ty) {
-                        any_int_cmp = true;
-                        has_signed_cmp_or_switch |= signed;
+                        c.set(RangeCandidates::INT_CMP);
+                        if signed {
+                            c.set(RangeCandidates::SIGNED_CMP_OR_SWITCH);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if (!any_int_switch || !has_signed_cmp_or_switch)
+        if (!c.has(RangeCandidates::INT_SWITCH) || !c.has(RangeCandidates::SIGNED_CMP_OR_SWITCH))
             && matches!(block.term, RTerm::Switch { .. })
         {
             if let RTerm::Switch {
@@ -328,30 +382,283 @@ fn run_impl(
             {
                 if !cases.is_empty() {
                     if let Some((signed, _)) = table.int_info(*scrut_ty) {
-                        any_int_switch = true;
-                        has_signed_cmp_or_switch |= signed;
+                        c.set(RangeCandidates::INT_SWITCH);
+                        if signed {
+                            c.set(RangeCandidates::SIGNED_CMP_OR_SWITCH);
+                        }
                     }
                 }
             }
         }
     }
-    if !any_bounds_assert && !any_int_cmp && !any_int_switch && !any_native_map_with_cap {
+    c
+}
+
+#[derive(Default)]
+struct Phase2Plan {
+    folded_ops: Vec<(RBlockId, usize, bool)>,
+    op_closed_witnesses: Vec<ClosedWitness>,
+    op_anchored_witnesses: Vec<AnchoredWitness>,
+    folded_switches: Vec<(RBlockId, BlockTarget, ClosedWitness, bool)>,
+    elided_hash_caps: Vec<(RBlockId, usize, ValueId, u128)>,
+}
+
+struct Phase2Guards<'a> {
+    protected: &'a ProtectedBoundsInfo,
+    deleted_only_assert_conds: &'a BTreeSet<ValueId>,
+    shadow_protected: Option<&'a dynamic_witness::ShadowProtected>,
+}
+
+fn plan_phase2_rewrites(
+    analysis: &Analysis,
+    eval: Phase2Ctx<'_>,
+    candidates: RangeCandidates,
+    guards: &Phase2Guards<'_>,
+) -> Phase2Plan {
+    let mut plan = Phase2Plan::default();
+    let mut folded_bools: BTreeMap<ValueId, bool> = BTreeMap::new();
+
+    for &block_id in &analysis.doms.rpo {
+        let block = &eval.func.blocks[block_id];
+        if candidates.has(RangeCandidates::INT_CMP) {
+            for (index, op) in block.plain_ops.iter().enumerate() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let is_cmp = matches!(&op.kind, OpKind::Binary { op, .. } if CmpOp::from_binary(*op).is_some());
+                let is_not = !is_cmp
+                    && !folded_bools.is_empty()
+                    && matches!(
+                        &op.kind,
+                        OpKind::Unary {
+                            op: UnaryOp::Not,
+                            ..
+                        }
+                    );
+                if !is_cmp && !is_not {
+                    continue;
+                }
+                if guards
+                    .protected
+                    .is_value_protected(result, analysis.canon(result))
+                    || (!guards.deleted_only_assert_conds.is_empty()
+                        && guards.deleted_only_assert_conds.contains(&result))
+                    || guards
+                        .shadow_protected
+                        .is_some_and(|sp| sp.values.contains(&result))
+                {
+                    continue;
+                }
+                if is_cmp {
+                    if let Some((left, right, cmp_op, value)) =
+                        analysis.aligned_prefix_comparison(eval.func, eval.table, &op.kind)
+                    {
+                        plan.folded_ops.push((block_id, index, value));
+                        folded_bools.insert(result, value);
+                        plan.op_anchored_witnesses
+                            .push(AnchoredWitness::AlignedPrefix {
+                                left,
+                                right,
+                                op: cmp_op,
+                                result: value,
+                            });
+                        continue;
+                    }
+                    if let Some((value, maybe_witness)) = analysis.interval_comparison(
+                        eval,
+                        OpSite {
+                            block: block_id,
+                            index,
+                        },
+                        &op.kind,
+                    ) {
+                        plan.folded_ops.push((block_id, index, value));
+                        folded_bools.insert(result, value);
+                        if let Some(w) = maybe_witness {
+                            plan.op_closed_witnesses.push(w);
+                        }
+                    }
+                } else if let OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v,
+                    ty,
+                } = &op.kind
+                {
+                    if is_bool_ty(eval.table, *ty) {
+                        if let Some(inner) =
+                            resolve_folded_bool(eval.func, analysis, &folded_bools, *v)
+                        {
+                            let value = !inner;
+                            plan.folded_ops.push((block_id, index, value));
+                            folded_bools.insert(result, value);
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.has(RangeCandidates::NATIVE_MAP_WITH_CAP) {
+            const HASH_MAX_ITEMS_32: u128 = 0x2fff_ffff;
+            for (index, op) in block.plain_ops.iter().enumerate() {
+                let OpKind::NativeMap(m) = &op.kind else {
+                    continue;
+                };
+                if !m.meta.checks_hash_capacity {
+                    continue;
+                }
+                let NativeMapAction::WithCapacity { cap } = m.action else {
+                    continue;
+                };
+                let (active_facts, active_ne) =
+                    analysis.active_facts_at(block_id, index, eval.deleted);
+                let bound_hi = analysis
+                    .interval_under_in(cap, block_id, &active_facts, &active_ne)
+                    .map(Iv::hi)
+                    .filter(|&hi| hi <= HASH_MAX_ITEMS_32)
+                    .or_else(|| {
+                        analysis
+                            .container_len_upper_bound(eval.func, eval.table, eval.interns, cap)
+                            .filter(|&hi| hi <= HASH_MAX_ITEMS_32)
+                    });
+                if let Some(cap_hi) = bound_hi {
+                    plan.elided_hash_caps.push((block_id, index, cap, cap_hi));
+                }
+            }
+        }
+
+        if let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        {
+            if (candidates.has(RangeCandidates::INT_SWITCH)
+                || !folded_bools.is_empty()
+                || cases.is_empty())
+                && !guards.protected.switch_touches_guard(cases, default)
+                && !guards
+                    .shadow_protected
+                    .is_some_and(|sp| sp.blocks.contains(&block_id))
+            {
+                if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
+                    eval,
+                    block_id,
+                    &folded_bools,
+                    SwitchSpec {
+                        scrut: *scrut,
+                        scrut_ty: *scrut_ty,
+                        cases,
+                        default,
+                    },
+                ) {
+                    plan.folded_switches
+                        .push((block_id, taken, witness, from_folded_bool));
+                }
+            }
+        }
+    }
+    plan
+}
+
+fn apply_phase2_rewrites(
+    func: &mut FuncMut<'_>,
+    plan: Phase2Plan,
+    has_bounds_witnesses: bool,
+    protected: &ProtectedBoundsInfo,
+    witnesses: &mut WitnessBatch,
+    stats: &mut RangeStats,
+) {
+    for &(block, index, value) in &plan.folded_ops {
+        func.plain_ops_mut(block)[index].kind = OpKind::Const(ConstTree::Scalar {
+            bits: u128::from(value),
+            width: crate::jir::types::IntWidth::W8,
+        });
+        stats.comparisons_folded += 1;
+    }
+    witnesses.extend_closed(plan.op_closed_witnesses);
+    witnesses.extend_anchored(plan.op_anchored_witnesses);
+
+    if !plan.folded_switches.is_empty() {
+        if !has_bounds_witnesses {
+            for (block, taken, witness, from_folded_bool) in plan.folded_switches {
+                *func.term_mut(block) = RTerm::Goto(taken);
+                witnesses.record_closed(witness);
+                if !from_folded_bool {
+                    stats.comparisons_folded += 1;
+                }
+            }
+        } else {
+            let mut saved_terms: Vec<(RBlockId, RTerm)> =
+                Vec::with_capacity(plan.folded_switches.len());
+            for (block, taken, _, _) in &plan.folded_switches {
+                let prev = std::mem::replace(func.term_mut(*block), RTerm::Goto(taken.clone()));
+                saved_terms.push((*block, prev));
+            }
+            if protected.cfg_still_valid(func) {
+                for (_, _, witness, from_folded_bool) in plan.folded_switches {
+                    witnesses.record_closed(witness);
+                    if !from_folded_bool {
+                        stats.comparisons_folded += 1;
+                    }
+                }
+            } else {
+                for (block, prev) in saved_terms {
+                    *func.term_mut(block) = prev;
+                }
+            }
+        }
+    }
+
+    for &(block, index, cap, cap_hi) in &plan.elided_hash_caps {
+        if matches!(
+            func.blocks[block].plain_ops[index].kind,
+            OpKind::NativeMap(_)
+        ) {
+            if let OpKind::NativeMap(m) = &mut func.plain_ops_mut(block)[index].kind {
+                m.meta.checks_hash_capacity = false;
+                if !m.meta.kind().is_tier1() {
+                    m.action = NativeMapAction::New;
+                }
+                witnesses.record_anchored(AnchoredWitness::HashCapacityCheckElided {
+                    block,
+                    cap,
+                    cap_hi,
+                });
+                stats.comparisons_folded += 1;
+            }
+        }
+    }
+}
+
+fn run_impl(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    witnesses: &mut WitnessBatch,
+    bce_shadows: Option<&mut Vec<BceShadowSite>>,
+) -> RangeStats {
+    let candidates = scan_range_candidates(func, table);
+    if candidates.is_empty() {
         return RangeStats::default();
     }
+    let has_bounds_assert = candidates.has(RangeCandidates::BOUNDS_ASSERT);
     let mut analysis = Analysis::of(
         func,
         table,
         interns,
         arena_facts,
         effects,
-        any_bounds_assert,
+        has_bounds_assert,
     );
     let mut stats = RangeStats::default();
 
     // Phase 1: Prove and schedule `BoundsCheck` assert deletions first, before folding comparisons
     // or switches, so bounds witnesses observe the exact pre-fold `Lt(idx, len)` assert conditions
     // and survive re-verification strictly from non-deleted asserts and branch edges.
-    let (deleted, verified_witnesses) = if any_bounds_assert {
+    let (deleted, verified_witnesses) = if has_bounds_assert {
         let ctx = RangeInputs {
             func,
             table,
@@ -374,211 +681,37 @@ fn run_impl(
     // Phase 2: Fold aligned-prefix comparisons, interval/peel-decided integer comparisons,
     // boolean `Not` over folded comparisons, and statically-decided `RTerm::Switch` terminators
     // using facts strictly from surviving (non-deleted) asserts and branch edges.
-    let signed =
-        has_signed_cmp_or_switch.then(|| SignedAnalysis::of(func, table, &analysis, &deleted));
-    let mut folded_ops: Vec<(RBlockId, usize, bool)> = Vec::new();
-    let mut op_closed_witnesses: Vec<ClosedWitness> = Vec::new();
-    let mut op_anchored_witnesses: Vec<AnchoredWitness> = Vec::new();
-    let mut folded_bools: BTreeMap<ValueId, bool> = BTreeMap::new();
-    let mut folded_switches: Vec<(RBlockId, BlockTarget, ClosedWitness, bool)> = Vec::new();
-    let mut elided_hash_caps: Vec<(RBlockId, usize, ValueId, u128)> = Vec::new();
-
-    for &block_id in &analysis.doms.rpo {
-        let block = &func.blocks[block_id];
-        if any_int_cmp {
-            for (index, op) in block.plain_ops.iter().enumerate() {
-                let Some(result) = op.result else {
-                    continue;
-                };
-                let is_cmp = matches!(&op.kind, OpKind::Binary { op, .. } if CmpOp::from_binary(*op).is_some());
-                let is_not = !is_cmp
-                    && !folded_bools.is_empty()
-                    && matches!(
-                        &op.kind,
-                        OpKind::Unary {
-                            op: UnaryOp::Not,
-                            ..
-                        }
-                    );
-                if !is_cmp && !is_not {
-                    continue;
-                }
-                if protected.is_value_protected(result, analysis.canon(result))
-                    || (!deleted_only_assert_conds.is_empty()
-                        && deleted_only_assert_conds.contains(&result))
-                    || shadow_protected
-                        .as_ref()
-                        .is_some_and(|sp| sp.values.contains(&result))
-                {
-                    continue;
-                }
-                if is_cmp {
-                    if let Some((left, right, cmp_op, value)) =
-                        analysis.aligned_prefix_comparison(func, table, &op.kind)
-                    {
-                        folded_ops.push((block_id, index, value));
-                        folded_bools.insert(result, value);
-                        op_anchored_witnesses.push(AnchoredWitness::AlignedPrefix {
-                            left,
-                            right,
-                            op: cmp_op,
-                            result: value,
-                        });
-                        continue;
-                    }
-                    if let Some((value, maybe_witness)) = analysis.interval_comparison(
-                        func,
-                        table,
-                        interns,
-                        signed.as_ref(),
-                        block_id,
-                        index,
-                        &deleted,
-                        &op.kind,
-                    ) {
-                        folded_ops.push((block_id, index, value));
-                        folded_bools.insert(result, value);
-                        if let Some(w) = maybe_witness {
-                            op_closed_witnesses.push(w);
-                        }
-                    }
-                } else if let OpKind::Unary {
-                    op: UnaryOp::Not,
-                    v,
-                    ty,
-                } = &op.kind
-                {
-                    if is_bool_ty(table, *ty) {
-                        if let Some(inner) = resolve_folded_bool(func, &analysis, &folded_bools, *v)
-                        {
-                            let value = !inner;
-                            folded_ops.push((block_id, index, value));
-                            folded_bools.insert(result, value);
-                        }
-                    }
-                }
-            }
-        }
-
-        if any_native_map_with_cap {
-            const HASH_MAX_ITEMS_32: u128 = 0x2fff_ffff;
-            for (index, op) in block.plain_ops.iter().enumerate() {
-                let OpKind::NativeMap(m) = &op.kind else {
-                    continue;
-                };
-                if !m.meta.checks_hash_capacity {
-                    continue;
-                }
-                let NativeMapAction::WithCapacity { cap } = m.action else {
-                    continue;
-                };
-                let (active_facts, active_ne) = analysis.active_facts_at(block_id, index, &deleted);
-                let bound_hi = analysis
-                    .interval_under_in(cap, block_id, &active_facts, &active_ne)
-                    .map(Iv::hi)
-                    .filter(|&hi| hi <= HASH_MAX_ITEMS_32)
-                    .or_else(|| {
-                        analysis
-                            .container_len_upper_bound(func, table, interns, cap)
-                            .filter(|&hi| hi <= HASH_MAX_ITEMS_32)
-                    });
-                if let Some(cap_hi) = bound_hi {
-                    elided_hash_caps.push((block_id, index, cap, cap_hi));
-                }
-            }
-        }
-
-        if let RTerm::Switch {
-            scrut,
-            scrut_ty,
-            cases,
-            default,
-        } = &block.term
-        {
-            if (any_int_switch || !folded_bools.is_empty() || cases.is_empty())
-                && !protected.switch_touches_guard(cases, default)
-                && !shadow_protected
-                    .as_ref()
-                    .is_some_and(|sp| sp.blocks.contains(&block_id))
-            {
-                if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
-                    func,
-                    table,
-                    interns,
-                    signed.as_ref(),
-                    block_id,
-                    &deleted,
-                    &folded_bools,
-                    *scrut,
-                    *scrut_ty,
-                    cases,
-                    default,
-                ) {
-                    folded_switches.push((block_id, taken, witness, from_folded_bool));
-                }
-            }
-        }
-    }
-
-    for &(block, index, value) in &folded_ops {
-        func.blocks[block].plain_ops[index].kind = OpKind::Const(ConstTree::Scalar {
-            bits: u128::from(value),
-            bytes: 1,
-        });
-        stats.comparisons_folded += 1;
-    }
-    witnesses.extend_closed(op_closed_witnesses);
-    witnesses.extend_anchored(op_anchored_witnesses);
-
-    if !folded_switches.is_empty() {
-        if verified_witnesses.is_empty() {
-            for (block, taken, witness, from_folded_bool) in folded_switches {
-                func.blocks[block].term = RTerm::Goto(taken);
-                witnesses.record_closed(witness);
-                if !from_folded_bool {
-                    stats.comparisons_folded += 1;
-                }
-            }
-        } else {
-            let mut saved_terms: Vec<(RBlockId, RTerm)> = Vec::with_capacity(folded_switches.len());
-            for (block, taken, _, _) in &folded_switches {
-                let prev =
-                    std::mem::replace(&mut func.blocks[*block].term, RTerm::Goto(taken.clone()));
-                saved_terms.push((*block, prev));
-            }
-            if protected.cfg_still_valid(func) {
-                for (_, _, witness, from_folded_bool) in folded_switches {
-                    witnesses.record_closed(witness);
-                    if !from_folded_bool {
-                        stats.comparisons_folded += 1;
-                    }
-                }
-            } else {
-                for (block, prev) in saved_terms {
-                    func.blocks[block].term = prev;
-                }
-            }
-        }
-    }
-
-    for &(block, index, cap, cap_hi) in &elided_hash_caps {
-        if let OpKind::NativeMap(m) = &mut func.blocks[block].plain_ops[index].kind {
-            m.meta.checks_hash_capacity = false;
-            if !m.meta.kind.is_tier1() {
-                m.action = NativeMapAction::New;
-            }
-            witnesses.record_anchored(AnchoredWitness::HashCapacityCheckElided {
-                block,
-                cap,
-                cap_hi,
-            });
-            stats.comparisons_folded += 1;
-        }
-    }
+    let signed = candidates
+        .has(RangeCandidates::SIGNED_CMP_OR_SWITCH)
+        .then(|| SignedAnalysis::of(func, table, &analysis, &deleted));
+    let plan = plan_phase2_rewrites(
+        &analysis,
+        Phase2Ctx {
+            func,
+            table,
+            interns,
+            signed: signed.as_ref(),
+            deleted: &deleted,
+        },
+        candidates,
+        &Phase2Guards {
+            protected: &protected,
+            deleted_only_assert_conds: &deleted_only_assert_conds,
+            shadow_protected: shadow_protected.as_ref(),
+        },
+    );
+    apply_phase2_rewrites(
+        func,
+        plan,
+        !verified_witnesses.is_empty(),
+        &protected,
+        witnesses,
+        &mut stats,
+    );
 
     if !deleted.is_empty() {
         witnesses.extend_anchored(verified_witnesses);
-        apply_bounds_deletions(func, &deleted, bce_shadows);
+        apply_bounds_deletions(func.raw_mut(), &deleted, bce_shadows);
         stats.asserts_removed = deleted.len() as u32;
     }
     stats
@@ -1139,11 +1272,7 @@ enum Site {
 }
 
 /// One side of a recorded fact: either a dynamic SSA value or a switch-matched integer constant.
-#[derive(Clone, Copy, Debug)]
-enum Bound {
-    Value(ValueId),
-    Const(u128),
-}
+type Bound = domain::Bound<u128>;
 
 /// One known-true comparison: `x rel y`.
 #[derive(Clone, Copy, Debug)]
@@ -1156,6 +1285,30 @@ struct Fact {
     /// `min(a, b)` merge-param bounds) that refine intervals and chains but must not be emitted
     /// directly as single-guard `BoundsFact::Dominating` witnesses.
     synthetic_interval_only: bool,
+}
+
+impl HasSite for Fact {
+    #[inline]
+    fn site(&self) -> Site {
+        self.site
+    }
+}
+
+impl OrderFactView<u128> for Fact {
+    #[inline]
+    fn x(&self) -> domain::Bound<u128> {
+        self.x
+    }
+
+    #[inline]
+    fn rel(&self) -> Rel {
+        self.rel
+    }
+
+    #[inline]
+    fn y(&self) -> domain::Bound<u128> {
+        self.y
+    }
 }
 
 /// Certified `min(a, b)` merge block parameter fact `param <= rhs` backed by `other_guard`.
@@ -1183,12 +1336,7 @@ enum Direction {
 }
 
 /// One known-true disequality: `v != c`, established at `site`.
-#[derive(Clone, Copy, Debug)]
-struct NeFact {
-    v: ValueId,
-    c: u128,
-    site: Site,
-}
+type NeFact = domain::NeFactEntry<u128>;
 
 /// Evidence justifying a downward-monotone loop parameter bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1318,7 +1466,7 @@ mod guard_tests {
     use crate::jir::origin::{CallerLocation, OriginId};
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, InlineHint, Signature};
-    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm};
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm};
 
     const O: OriginId = OriginId(0);
     const U32: TypeId = TypeId(1);
@@ -1329,19 +1477,7 @@ mod guard_tests {
     const REF_SLICE_U8: TypeId = TypeId(6);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn make_table() -> TypeTable {
@@ -1353,7 +1489,7 @@ mod guard_tests {
             (U8, false, IntWidth::W8),
         ] {
             let mut js = base_js(id);
-            js.int = Some(IntFacts { signed, width });
+            js.shape = JsShape::Int(IntFacts { signed, width });
             t.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -1377,7 +1513,7 @@ mod guard_tests {
             js: base_js(SLICE_U8),
         });
         let mut ref_js = base_js(REF_SLICE_U8);
-        ref_js.pointer_form = Some(PointerForm::FatSlice);
+        ref_js.shape = JsShape::Pointer(PointerForm::FatSlice);
         t.insert(TypeDescriptor {
             id: REF_SLICE_U8,
             name: None,
@@ -1435,7 +1571,10 @@ mod guard_tests {
         );
         let five = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 5,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1473,7 +1612,10 @@ mod guard_tests {
 
         let zero = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1500,7 +1642,10 @@ mod guard_tests {
 
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1600,7 +1745,10 @@ mod guard_tests {
         let exit = b.block();
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );

@@ -35,7 +35,11 @@ fn path_stays_on_root(
                 ty: field_ty,
             } => {
                 let transparent = table
-                    .field(ty, variant, field)
+                    .field(
+                        ty,
+                        variant.map(mires_object::jir::types::VariantIdx),
+                        mires_object::jir::types::FieldIdx(field),
+                    )
                     .is_some_and(|f| f.key == FieldKey::Transparent);
                 if !transparent && table.transparent_field(ty).is_none() && !table.is_zst(ty) {
                     return false;
@@ -97,7 +101,7 @@ fn cell_type_eligible_for_identity(
 
 impl<'a> JsCx<'a> {
     pub(super) fn try_ptr_to_int_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
-        if !self.has_ptr_to_int_ops {
+        if !self.has_ptr_to_int_ops() {
             return Ok(None);
         }
         let Some(result) = op.result else {
@@ -583,17 +587,21 @@ impl<'a> JsCx<'a> {
         if table.is_zst(result_ty)
             && matches!(
                 table.enum_repr(table.peeled(base_ty)),
-                Some(
-                    EnumRepr::IntTag { fieldless: true }
-                        | EnumRepr::NullNiche { .. }
-                        | EnumRepr::SentinelNiche { .. }
-                        | EnumRepr::ErrBox { .. }
-                )
+                Some(EnumRepr::Specialized(
+                    mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: true }
+                        | mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                ))
             )
         {
             return Ok(jsast::undefined());
         }
-        let Some(descriptor) = table.field(base_ty, variant, field) else {
+        let Some(descriptor) = table.field(
+            base_ty,
+            variant.map(mires_object::jir::types::VariantIdx),
+            mires_object::jir::types::FieldIdx(field),
+        ) else {
             return Err(decline(
                 OpClass::Place,
                 format!("field {field} of a type with no such field"),
@@ -737,7 +745,7 @@ impl<'a> JsCx<'a> {
         result: ValueId,
         result_ty: TypeId,
     ) -> Res<Option<Expr>> {
-        if self.soa.is_none() || self.table.is_zst(result_ty) {
+        if self.plans.soa.is_none() || self.table.is_zst(result_ty) {
             return Ok(None);
         }
         let mut fields_rev = vec![field];
@@ -807,7 +815,10 @@ impl<'a> JsCx<'a> {
         let mut full_sub_path = base_sub_path.clone();
         let mut landed_leaf: Option<crate::plan::soa_vec::SoaColIdx> = None;
         for &fi in fields_rev.iter().rev() {
-            let Some(fdesc) = self.table.field(cur_ty, None, fi) else {
+            let Some(fdesc) =
+                self.table
+                    .field(cur_ty, None, mires_object::jir::types::FieldIdx(fi))
+            else {
                 return Ok(None);
             };
             if self.table.is_zst(fdesc.ty) {
@@ -933,7 +944,7 @@ impl<'a> JsCx<'a> {
             if active == dst_field {
                 return Ok(None);
             }
-            let Some(src_desc) = ufields.get(active as usize) else {
+            let Some(src_desc) = ufields.get(mires_object::jir::types::FieldIdx(active)) else {
                 return Ok(None);
             };
             if table.is_zst(src_desc.ty) {
@@ -1209,7 +1220,11 @@ impl<'a> JsCx<'a> {
     ) -> Res<Vec<Stmt>> {
         let table = self.table;
         let base_ty = self.ty_of(base)?;
-        let Some(descriptor) = table.field(base_ty, variant, field) else {
+        let Some(descriptor) = table.field(
+            base_ty,
+            variant.map(mires_object::jir::types::VariantIdx),
+            mires_object::jir::types::FieldIdx(field),
+        ) else {
             return Err(decline(
                 OpClass::Place,
                 format!("field {field} of a type with no such field"),
@@ -1218,12 +1233,12 @@ impl<'a> JsCx<'a> {
         if table.is_zst(descriptor.ty)
             && matches!(
                 table.enum_repr(table.peeled(base_ty)),
-                Some(
-                    EnumRepr::IntTag { fieldless: true }
-                        | EnumRepr::NullNiche { .. }
-                        | EnumRepr::SentinelNiche { .. }
-                        | EnumRepr::ErrBox { .. }
-                )
+                Some(EnumRepr::Specialized(
+                    mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: true }
+                        | mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                ))
             )
         {
             let val = self.expr_of(v)?;
@@ -1340,13 +1355,13 @@ impl<'a> JsCx<'a> {
                                 "PodFlat SetField ByteLeaf length/bounds violated",
                             );
                             self.write_place(
-                                JsPlace::Var(jsast::index(checked_base, checked_off)),
+                                JsPlace::elem(checked_base, checked_off),
                                 descriptor.ty,
                                 val,
                             )
                         } else {
                             self.write_place(
-                                JsPlace::Var(jsast::index(base_expr, jsast::num(offset as f64))),
+                                JsPlace::elem(base_expr, jsast::num(offset as f64)),
                                 descriptor.ty,
                                 val,
                             )
@@ -1407,13 +1422,17 @@ impl<'a> JsCx<'a> {
         } else {
             self.expr_of(v)?
         };
-        let target = value::field_expr(self.interns, self.expr_of(base)?, descriptor.key);
+        let target = JsPlace::from_expr(value::field_expr(
+            self.interns,
+            self.expr_of(base)?,
+            descriptor.key,
+        ));
         let mut stmts = if self.originates_from_raw_deref(base)? {
-            raw_slot_field_init_guards(&JsPlace::Var(target.clone()))
+            raw_slot_field_init_guards(&target)
         } else {
             Vec::new()
         };
-        stmts.extend(self.write_place(JsPlace::Var(target), descriptor.ty, value)?);
+        stmts.extend(self.write_place(target, descriptor.ty, value)?);
         Ok(stmts)
     }
 
@@ -1480,10 +1499,18 @@ impl<'a> JsCx<'a> {
         } else {
             self.expr_of(v)?
         };
-        if inline_whole_indirect_borrow && self.table.is_indirect(walk.ty) {
-            if let super::super::place::JsPlace::Var(target) = walk.place {
-                return self.overwrite_indirect(walk.ty, target, value);
-            }
+        if inline_whole_indirect_borrow
+            && self.table.is_indirect(walk.ty)
+            && matches!(
+                walk.place,
+                JsPlace::Local(_)
+                    | JsPlace::Field { .. }
+                    | JsPlace::Elem { .. }
+                    | JsPlace::Value(_)
+            )
+        {
+            let target = self.read_place(&walk.place);
+            return self.overwrite_indirect(walk.ty, target, value);
         }
         let mut stmts = if self.store_through_derefs_raw_pointer(pointer)? {
             raw_slot_field_init_guards(&walk.place)
@@ -1615,7 +1642,7 @@ impl<'a> JsCx<'a> {
     /// place to keep synthetic addresses stable. Must match `ssa/mod.rs::identity_preserved_locals`
     /// (which only clones moves of bare-borrowed locals, never field-only-borrowed locals).
     pub(super) fn cell_preserves_identity(&mut self, cell: CellId, cell_ty: TypeId) -> bool {
-        if !cell_type_eligible_for_identity(self.env.table, self.env.pod_flat, cell_ty) {
+        if !cell_type_eligible_for_identity(self.env.table, self.env.plans.pod_flat, cell_ty) {
             return false;
         }
         debug_assert_eq!(self.env.func.cells.get(cell).map(|c| c.ty), Some(cell_ty));
@@ -1626,7 +1653,7 @@ impl<'a> JsCx<'a> {
                 .func
                 .cells
                 .iter()
-                .map(|c| cell_type_eligible_for_identity(env.table, env.pod_flat, c.ty))
+                .map(|c| cell_type_eligible_for_identity(env.table, env.plans.pod_flat, c.ty))
                 .collect();
             let mut stores = IndexVec::from_elem(0u32, n);
             let mut bare_borrowed = IndexVec::from_elem(false, n);
@@ -1698,7 +1725,7 @@ impl<'a> JsCx<'a> {
             return Ok(None);
         };
         if !crate::analysis::heap::view_final_struct_field(self.func, self.table, root, path)
-            .is_some_and(|pair| self.heap().split_i64_fields.contains(&pair))
+            .is_some_and(|pair| self.heap().split_i64_fields().contains(&pair))
         {
             return Ok(None);
         }
@@ -1824,9 +1851,10 @@ impl<'a> JsCx<'a> {
     /// read-only (or immediately cloned via `OpKind::Copy`) within a same-block write-free window,
     /// so aliasing its parent buffer directly (or via `.subarray`) cannot observe or cause mutation.
     pub(in super::super) fn is_pod_flat_alias_field(&mut self, value: ValueId) -> bool {
-        if self.env.byte_views.raw_byte_derefs()
+        if self.env.plans.byte_views.raw_byte_derefs()
             || self
                 .env
+                .plans
                 .pod_flat
                 .is_none_or(crate::plan::pod_flat::PodFlatPlan::is_empty)
         {
@@ -1839,7 +1867,7 @@ impl<'a> JsCx<'a> {
                 compute_pod_flat_alias_fields(
                     env.func,
                     env.table,
-                    env.pod_flat.expect("checked non-empty"),
+                    env.plans.pod_flat.expect("checked non-empty"),
                 )
             })
             .contains(&value)
@@ -1852,7 +1880,7 @@ impl<'a> JsCx<'a> {
         base: ValueId,
         base_len: u64,
     ) -> (ValueId, u64, u64) {
-        if self.env.byte_views.raw_byte_derefs() {
+        if self.env.plans.byte_views.raw_byte_derefs() {
             return (base, 0, base_len);
         }
         let mut cur = base;
@@ -1877,7 +1905,11 @@ impl<'a> JsCx<'a> {
             let Ok(prev_ty) = self.ty_of(*prev) else {
                 break;
             };
-            let Some(desc) = self.table.field(prev_ty, None, *prev_field) else {
+            let Some(desc) = self.table.field(
+                prev_ty,
+                None,
+                mires_object::jir::types::FieldIdx(*prev_field),
+            ) else {
                 break;
             };
             if matches!(desc.key, FieldKey::Transparent) {
@@ -1905,7 +1937,7 @@ impl<'a> JsCx<'a> {
         &self,
         v: ValueId,
     ) -> Option<(ValueId, u64, u64, TypeId)> {
-        if self.env.byte_views.raw_byte_derefs() || !self.is_inline(v) {
+        if self.env.plans.byte_views.raw_byte_derefs() || !self.is_inline(v) {
             return None;
         }
         let Op {
@@ -1921,7 +1953,9 @@ impl<'a> JsCx<'a> {
             return None;
         };
         let base_ty = self.ty_of(*base).ok()?;
-        let desc = self.table.field(base_ty, None, *field)?;
+        let desc = self
+            .table
+            .field(base_ty, None, mires_object::jir::types::FieldIdx(*field))?;
         if matches!(desc.key, FieldKey::Transparent) {
             return None;
         }
@@ -2020,7 +2054,8 @@ fn compute_pod_flat_alias_fields(
             if table.is_zst(res_ty) {
                 continue;
             }
-            let Some(desc) = table.field(base_ty, None, *field) else {
+            let Some(desc) = table.field(base_ty, None, mires_object::jir::types::FieldIdx(*field))
+            else {
                 continue;
             };
             if matches!(desc.key, FieldKey::Transparent) {
@@ -2268,9 +2303,8 @@ pub(in crate::lower::js) fn raw_slot_field_init_guards_expr(expr: &Expr) -> Vec<
 
 fn raw_slot_field_init_guards(place: &JsPlace) -> Vec<Stmt> {
     let parent: &Expr = match place {
-        JsPlace::Var(Expr::Member(parent, _)) | JsPlace::Deref(Expr::Member(parent, _)) => {
-            parent.as_ref()
-        }
+        JsPlace::Field { base, .. } => base,
+        JsPlace::Deref(Expr::Member(parent, _)) => parent.as_ref(),
         JsPlace::Slot { pointer, .. } => {
             let tail = match pointer {
                 Expr::Seq(items) => items.last().unwrap_or(pointer),

@@ -9,7 +9,7 @@ use mires_object::jir::semantic::{
     DropGlue, HostPayload, ItemId, TypeId, UnaryOp,
 };
 
-use super::{CellId, SpillSlot, ValueId};
+use super::{CellId, NativeMapOp, SpillSlot, ValueId};
 
 /// The call target of a JIR-R [`OpKind::Call`] (or [`ThrowingOpKind::Call`]).
 ///
@@ -132,6 +132,210 @@ impl RCallee {
     pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         if let Self::Indirect { function, .. } = self {
             f(function);
+        }
+    }
+}
+
+/// Call-like operations that may throw / unwind and may optionally define a result [`ValueId`]
+/// (`Call`, `Intrinsic`, `Host`).
+///
+/// Unlike [`ThrowingOpKind`], effect-only throwing operations (`Drop` and `Assert`) do not exist
+/// in this enum, making result-bearing `Drop`/`Assert` [`InvokeOp`]s unrepresentable at compile
+/// time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallLikeThrowingOpKind {
+    Call {
+        callee: RCallee,
+        args: Vec<ValueId>,
+        track_caller: CallerLocation,
+        semantic: CallSemantic,
+    },
+    Intrinsic {
+        name: StrId,
+        types: Vec<TypeId>,
+        fallback: Option<DirectItemRef>,
+        args: Vec<ValueId>,
+        track_caller: CallerLocation,
+    },
+    Host {
+        payload: HostPayload,
+        args: Vec<ValueId>,
+    },
+}
+
+impl CallLikeThrowingOpKind {
+    /// Every value this call-like throwing op reads, in operand order.
+    pub fn uses(&self) -> Vec<ValueId> {
+        let mut uses = Vec::new();
+        self.for_each_use(|v| uses.push(v));
+        uses
+    }
+
+    /// Invokes `f` with every [`ValueId`] operand read by this op, in operand order.
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::Call { callee, args, .. } => {
+                callee.for_each_use(&mut f);
+                args.iter().copied().for_each(f);
+            }
+            Self::Intrinsic { args, .. } | Self::Host { args, .. } => {
+                args.iter().copied().for_each(f);
+            }
+        }
+    }
+
+    /// Mutably visits every [`ValueId`] operand read by this op, in operand order.
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        match self {
+            Self::Call { callee, args, .. } => {
+                callee.visit_values_mut(&mut f);
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Self::Intrinsic { args, .. } | Self::Host { args, .. } => {
+                for arg in args {
+                    f(arg);
+                }
+            }
+        }
+    }
+}
+
+impl From<CallLikeThrowingOpKind> for ThrowingOpKind {
+    #[inline]
+    fn from(kind: CallLikeThrowingOpKind) -> Self {
+        match kind {
+            CallLikeThrowingOpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            },
+            CallLikeThrowingOpKind::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            },
+            CallLikeThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
+        }
+    }
+}
+
+impl From<CallLikeThrowingOpKind> for OpKind {
+    #[inline]
+    fn from(kind: CallLikeThrowingOpKind) -> Self {
+        match kind {
+            CallLikeThrowingOpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            },
+            CallLikeThrowingOpKind::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            },
+            CallLikeThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
+        }
+    }
+}
+
+impl TryFrom<ThrowingOpKind> for CallLikeThrowingOpKind {
+    type Error = ThrowingOpKind;
+
+    #[inline]
+    fn try_from(kind: ThrowingOpKind) -> Result<Self, Self::Error> {
+        match kind {
+            ThrowingOpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Ok(Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            }),
+            ThrowingOpKind::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Ok(Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            }),
+            ThrowingOpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
+            other @ (ThrowingOpKind::Drop { .. } | ThrowingOpKind::Assert { .. }) => Err(other),
+        }
+    }
+}
+
+impl TryFrom<OpKind> for CallLikeThrowingOpKind {
+    type Error = OpKind;
+
+    #[inline]
+    fn try_from(kind: OpKind) -> Result<Self, Self::Error> {
+        match kind {
+            OpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Ok(Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            }),
+            OpKind::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Ok(Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            }),
+            OpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
+            other => Err(other),
         }
     }
 }
@@ -421,13 +625,17 @@ pub enum ThrowingOpMut<'a> {
 
 /// An unwind-protected operation embedded inside [`super::RTerm::Invoke`].
 ///
-/// Its inner [`Op`] is private and can only be constructed from a [`ThrowingOpKind`] (via
-/// [`Self::new`], [`Self::effect`], or [`Self::try_from_op`]) and mutated through throwing-only
-/// APIs ([`Self::as_throwing_mut`], [`Self::set_kind`], [`Self::visit_values_mut`],
-/// [`Self::visit_cells_mut`]). As a result, non-throwing ops (`Const`, `Copy`, `Binary`, ...)
-/// cannot inhabit [`super::RTerm::Invoke`] at compile time, while read-only access via [`Self::as_op`] /
-/// [`Deref<Target = Op>`] remains zero-cost so [`super::RBlock::all_ops`] inspects plain and invoke ops
-/// uniformly without allocation.
+/// Its inner [`Op`] is private and can only be constructed through checked throwing constructors
+/// ([`Self::call_like`], [`Self::drop`], [`Self::assert`], [`Self::effect`], or
+/// [`Self::try_from_op`]) and mutated through invariant-preserving APIs
+/// ([`Self::as_throwing_mut`], [`Self::set_call_like_kind`], [`Self::set_effect_kind`],
+/// [`Self::call_like_result_mut`], [`Self::visit_values_mut`], [`Self::visit_cells_mut`]). As a
+/// result:
+/// - Non-throwing ops (`Const`, `Copy`, `Binary`, ...) cannot inhabit [`super::RTerm::Invoke`] at
+///   compile time.
+/// - `Drop` and `Assert` can never carry `result: Some(_)` at compile time.
+/// - Read-only access via [`Self::as_op`] / [`Deref<Target = Op>`] remains zero-cost so
+///   [`super::RBlock::all_ops`] inspects plain and invoke ops uniformly without allocation.
 ///
 /// # Compile-time invariants
 ///
@@ -453,7 +661,60 @@ pub enum ThrowingOpMut<'a> {
 /// use mires_jir_ssa::repr::{InvokeOp, ThrowingOpKind, ValueId};
 /// use mires_object::jir::origin::OriginId;
 ///
-/// let _ = InvokeOp::new(Some(ValueId(1)), OriginId(0), ThrowingOpKind::Copy(ValueId(0)));
+/// let _ = InvokeOp::effect(OriginId(0), ThrowingOpKind::Copy(ValueId(0)));
+/// ```
+///
+/// `Drop` and `Assert` cannot be constructed with `result: Some(v)` via [`InvokeOp::call_like`]:
+///
+/// ```compile_fail,E0599
+/// use mires_jir_ssa::repr::{CallLikeThrowingOpKind, CellId, InvokeOp, Root, ValueId};
+/// use mires_object::jir::origin::OriginId;
+/// use mires_object::jir::semantic::DropGlue;
+///
+/// let _ = InvokeOp::call_like(
+///     Some(ValueId(1)),
+///     OriginId(0),
+///     CallLikeThrowingOpKind::Drop {
+///         root: Root::Cell(CellId(0)),
+///         path: Vec::new(),
+///         glue: DropGlue::Dynamic,
+///     },
+/// );
+/// ```
+///
+/// ```compile_fail,E0599
+/// use mires_jir_ssa::repr::{CallLikeThrowingOpKind, InvokeOp, RAssertMessage, ValueId};
+/// use mires_object::jir::origin::{CallerLocation, OriginId};
+///
+/// let _ = InvokeOp::call_like(
+///     Some(ValueId(1)),
+///     OriginId(0),
+///     CallLikeThrowingOpKind::Assert {
+///         cond: ValueId(0),
+///         expected: true,
+///         msg: RAssertMessage::NullPointer,
+///         track_caller: CallerLocation::None,
+///     },
+/// );
+/// ```
+///
+/// Passing a [`ThrowingOpKind`] (`Drop` or `Assert`) to [`InvokeOp::call_like`] is rejected at
+/// compile time:
+///
+/// ```compile_fail,E0308
+/// use mires_jir_ssa::repr::{CellId, InvokeOp, Root, ThrowingOpKind, ValueId};
+/// use mires_object::jir::origin::OriginId;
+/// use mires_object::jir::semantic::DropGlue;
+///
+/// let _ = InvokeOp::call_like(
+///     Some(ValueId(1)),
+///     OriginId(0),
+///     ThrowingOpKind::Drop {
+///         root: Root::Cell(CellId(0)),
+///         path: Vec::new(),
+///         glue: DropGlue::Dynamic,
+///     },
+/// );
 /// ```
 ///
 /// External code cannot forge [`InvokeOp`] by accessing its private inner field:
@@ -467,14 +728,28 @@ pub enum ThrowingOpMut<'a> {
 /// let _ = InvokeOp { op };
 /// ```
 ///
-/// Mutating an [`InvokeOp`] through `invoke_op_mut()` cannot replace its kind with a non-throwing
-/// [`OpKind`]:
+/// Mutating an [`InvokeOp`] cannot replace its kind with a non-throwing [`OpKind`], nor replace a
+/// result-bearing invoke with `Drop`/`Assert` while retaining its result:
 ///
 /// ```compile_fail,E0308
 /// use mires_jir_ssa::repr::{InvokeOp, OpKind, ValueId};
 ///
 /// fn corrupt(invoke: &mut InvokeOp) {
-///     invoke.set_kind(OpKind::Copy(ValueId(0)));
+///     invoke.set_effect_kind(OpKind::Copy(ValueId(0)));
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use mires_jir_ssa::repr::{InvokeOp, RAssertMessage, ThrowingOpKind, ValueId};
+/// use mires_object::jir::origin::CallerLocation;
+///
+/// fn corrupt_result_assert(invoke: &mut InvokeOp) {
+///     invoke.set_call_like_kind(ThrowingOpKind::Assert {
+///         cond: ValueId(0),
+///         expected: true,
+///         msg: RAssertMessage::NullPointer,
+///         track_caller: CallerLocation::None,
+///     });
 /// }
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -483,9 +758,14 @@ pub struct InvokeOp {
 }
 
 impl InvokeOp {
-    /// Constructs an [`InvokeOp`] from a [`ThrowingOpKind`].
+    /// Constructs a call-like [`InvokeOp`] (`Call`, `Intrinsic`, or `Host`) with an optional
+    /// result value.
     #[inline]
-    pub fn new(result: Option<ValueId>, origin: OriginId, kind: ThrowingOpKind) -> Self {
+    pub fn call_like(
+        result: Option<ValueId>,
+        origin: OriginId,
+        kind: CallLikeThrowingOpKind,
+    ) -> Self {
         Self {
             op: Op {
                 result,
@@ -495,21 +775,68 @@ impl InvokeOp {
         }
     }
 
-    /// Constructs a result-free [`InvokeOp`] from a [`ThrowingOpKind`].
+    /// Constructs a result-free `Drop` [`InvokeOp`].
     #[inline]
-    pub fn effect(origin: OriginId, kind: ThrowingOpKind) -> Self {
-        Self::new(None, origin, kind)
+    pub fn drop(origin: OriginId, root: Root, path: Vec<Proj>, glue: DropGlue) -> Self {
+        Self {
+            op: Op {
+                result: None,
+                origin,
+                kind: OpKind::Drop { root, path, glue },
+            },
+        }
     }
 
-    /// Promotes a plain [`Op`] into an [`InvokeOp`] if its kind is throwing, returning the
-    /// original [`Op`] unchanged otherwise.
+    /// Constructs a result-free `Assert` [`InvokeOp`].
+    #[inline]
+    pub fn assert(
+        origin: OriginId,
+        cond: ValueId,
+        expected: bool,
+        msg: RAssertMessage,
+        track_caller: CallerLocation,
+    ) -> Self {
+        Self {
+            op: Op {
+                result: None,
+                origin,
+                kind: OpKind::Assert {
+                    cond,
+                    expected,
+                    msg,
+                    track_caller,
+                },
+            },
+        }
+    }
+
+    /// Constructs a result-free [`InvokeOp`] from any [`ThrowingOpKind`].
+    #[inline]
+    pub fn effect(origin: OriginId, kind: ThrowingOpKind) -> Self {
+        Self {
+            op: Op {
+                result: None,
+                origin,
+                kind: kind.into(),
+            },
+        }
+    }
+
+    /// Promotes a plain [`Op`] into an [`InvokeOp`] if its kind is throwing and its `result` is
+    /// legal (`Drop` and `Assert` require `op.result.is_none()`), returning the original [`Op`]
+    /// unchanged otherwise.
     #[inline]
     #[expect(
         clippy::result_large_err,
         reason = "TryFrom-style conversion returns the input Op on mismatch without heap allocation"
     )]
     pub fn try_from_op(op: Op) -> Result<Self, Op> {
-        if op.kind.is_throwing() {
+        let valid = match &op.kind {
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => true,
+            OpKind::Drop { .. } | OpKind::Assert { .. } => op.result.is_none(),
+            _ => false,
+        };
+        if valid {
             Ok(Self { op })
         } else {
             Err(op)
@@ -570,11 +897,10 @@ impl InvokeOp {
     /// `Intrinsic`, or `Host`), returning `None` for `Drop` and `Assert`.
     #[inline]
     pub fn call_like_result_mut(&mut self) -> Option<&mut Option<ValueId>> {
-        matches!(
-            self.op.kind,
-            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-        )
-        .then_some(&mut self.op.result)
+        self.op
+            .kind
+            .is_call_like_throwing()
+            .then_some(&mut self.op.result)
     }
 
     /// The diagnostic origin of this operation.
@@ -589,9 +915,18 @@ impl InvokeOp {
         &mut self.op.origin
     }
 
-    /// Replaces this invoke op's kind with another [`ThrowingOpKind`].
+    /// Replaces this invoke op's kind with a call-like throwing op (`Call`, `Intrinsic`, or
+    /// `Host`), preserving any existing `result`.
     #[inline]
-    pub fn set_kind(&mut self, kind: ThrowingOpKind) {
+    pub fn set_call_like_kind(&mut self, kind: CallLikeThrowingOpKind) {
+        self.op.kind = kind.into();
+    }
+
+    /// Replaces this invoke op's kind with any [`ThrowingOpKind`] and clears `result` to `None`,
+    /// preserving the invariant that `Drop` and `Assert` never carry a result.
+    #[inline]
+    pub fn set_effect_kind(&mut self, kind: ThrowingOpKind) {
+        self.op.result = None;
         self.op.kind = kind.into();
     }
 
@@ -854,362 +1189,17 @@ pub enum OpKind {
     VtableEq { fat: ValueId, vtable: StrId },
 }
 
-/// Backing storage family of a committed native collection SSA operation.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum NativeMapKind {
-    JsMap,
-    JsSet,
-    Tier1Map,
-    Tier1Set,
-}
-
-impl NativeMapKind {
-    #[inline]
-    pub const fn is_tier1(self) -> bool {
-        matches!(self, Self::Tier1Map | Self::Tier1Set)
-    }
-
-    #[inline]
-    pub const fn is_set(self) -> bool {
-        matches!(self, Self::JsSet | Self::Tier1Set)
-    }
-}
-
-/// Backing array / mask projection of a Tier-1 flat TypedArray hash table (`m.c`, `m.k`, `m.v`, `m.m`).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Tier1ArrayField {
-    Ctrl,
-    Keys,
-    Vals,
-    Mask,
-}
-
-/// Logical key-encoding strategy carried by [`NativeMapKey`]; physical JS extraction (e.g.
-/// `NativeString` vs `BaselineString`, `HostUtf16` vs `Bytes` vs `FatSlice`) is resolved in
-/// Phase C against the final `HeapPlan` and `StrWireRepr`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum NativeMapKeyKind {
-    /// Direct primitive scalar (`i8..i32`, `u8..u32`, `usize`, `isize`, `char`, `bool`).
-    Direct { is_bool: bool },
-    /// Bijectively packed 2-tuple of scalar integers/`char`/`bool` (`<= 52` bits), passed as
-    /// two already-extracted scalar SSA values `(primary, secondary)`.
-    PackedPair {
-        a_bits: u8,
-        b_bits: u8,
-        a_bool: bool,
-        b_bool: bool,
-    },
-    /// Borrowed `&str` value (resolved in Phase C against `StrWireRepr`).
-    StrRef,
-    /// Owned `String` or `&String` value (resolved in Phase C against `native_string_enabled` /
-    /// `native_vec_enabled` / `StrWireRepr`).
-    OwnedString,
-    /// Borrowed `&[u16]` slice value.
-    U16SliceRef,
-    /// Owned `Vec<u16>` or `&Vec<u16>` value.
-    OwnedU16Vec,
-    /// Borrowed `&[u8]` slice value.
-    U8SliceRef,
-    /// Owned `Vec<u8>` or `&Vec<u8>` value.
-    OwnedU8Vec,
-}
-
-/// Key operands for a [`NativeMapOp`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct NativeMapKey {
-    pub kind: NativeMapKeyKind,
-    /// Primary key operand (scalar/`&str`/`String`/`Vec`/`&[u8]`/`&[u16]`, or first element for `PackedPair`).
-    pub primary: ValueId,
-    /// Second scalar element for `PackedPair`; `None` for all other key kinds.
-    pub secondary: Option<ValueId>,
-    /// Original owned key stored into `[v, orig_k]` when `NativeMapMeta::preserve_key` is true.
-    pub preserve_orig: Option<ValueId>,
-}
-
-impl NativeMapKey {
-    #[inline]
-    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
-        f(self.primary);
-        if let Some(s) = self.secondary {
-            f(s);
-        }
-        if let Some(orig) = self.preserve_orig {
-            f(orig);
-        }
-    }
-
-    #[inline]
-    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        f(&mut self.primary);
-        if let Some(s) = self.secondary.as_mut() {
-            f(s);
-        }
-        if let Some(orig) = self.preserve_orig.as_mut() {
-            f(orig);
-        }
-    }
-}
-
-/// Self-contained representation metadata carried on [`NativeMapOp`] (works across ThinLTO partitions).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct NativeMapMeta {
-    pub map_ty: TypeId,
-    pub key_ty: TypeId,
-    pub val_ty: Option<TypeId>,
-    pub kind: NativeMapKind,
-    /// True when direct non-`undefined` values are stored unboxed in `JsMap` (no `[v]` wrapper).
-    pub unboxed_values: bool,
-    /// True when `JsMap` entries store `[v, orig_k]` to preserve owned key identity/capacity.
-    pub preserve_key: bool,
-    /// Tier-1 key backing tag (`0 = U32`, `1 = I32`, `2 = F64`).
-    pub tier1_key_code: u8,
-    /// Tier-1 value backing tag (`-1 = None`, `0..=7 = TypedArray`, `8 = JsArray`).
-    pub tier1_val_code: i8,
-    /// True when Tier-1 key is `bool` (stored as 0/1).
-    pub tier1_key_is_bool: bool,
-    /// True when this is an ordered `BTreeMap` with `&str`/`String` keys (must stay in `Bytes`).
-    pub is_btree_str: bool,
-    /// True when `WithCapacity` / `Reserve` must check 32-bit hash capacity overflow.
-    pub checks_hash_capacity: bool,
-}
-
-/// Concrete action performed by [`OpKind::NativeMap`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum NativeMapAction {
-    /// Allocate an empty map/set.
-    New,
-    /// Allocate a map/set with initial capacity `cap`.
-    WithCapacity { cap: ValueId },
-    /// Element count (`usize`).
-    Len { map: ValueId },
-    /// Empty check (`bool`).
-    IsEmpty { map: ValueId },
-    /// Key membership check (`bool`).
-    Has { map: ValueId, key: NativeMapKey },
-    /// Lookup probe returning an opaque `Carrier::NativeMap` slot/entry token.
-    Probe { map: ValueId, key: NativeMapKey },
-    /// Hit test on a [`Self::Probe`] token (`bool`). Pure, reads no heap.
-    SlotIsHit { slot: ValueId },
-    /// Read stored value `V` from a proven-hit [`Self::Probe`] token.
-    SlotReadVal { map: ValueId, slot: ValueId },
-    /// Borrow `&V` or `&mut V` from a proven-hit [`Self::Probe`] token.
-    SlotReadRef {
-        map: ValueId,
-        slot: ValueId,
-        mutable: bool,
-    },
-    /// Overwrite stored value `V` in an existing hit slot without rehashing.
-    SlotWriteVal {
-        map: ValueId,
-        slot: ValueId,
-        val: ValueId,
-    },
-    /// Project a Tier-1 backing field (`m.c`, `m.k`, `m.v`, `m.m`), LICM-hoistable in read-only loops.
-    Tier1Field {
-        map: ValueId,
-        field: Tier1ArrayField,
-    },
-    /// Insert/overwrite `(key, val)`; returns `Option<V>` when `op.result.is_some()`, or void fast path when `None`.
-    Insert {
-        map: ValueId,
-        key: NativeMapKey,
-        val: ValueId,
-    },
-    /// Set insert `key`; returns `bool` when `op.result.is_some()`, or void fast path when `None`.
-    SetInsert { map: ValueId, key: NativeMapKey },
-    /// Remove `key`; returns `Option<V>`/`bool` when `op.result.is_some()`, or void fast path when `None`.
-    Remove { map: ValueId, key: NativeMapKey },
-    /// Remove all entries (only emitted when element drops are trivially nonthrowing).
-    Clear { map: ValueId },
-    /// Reserve `additional` slots.
-    Reserve { map: ValueId, additional: ValueId },
-}
-
-impl NativeMapAction {
-    #[inline]
-    pub const fn produces_value(&self) -> Option<bool> {
-        match self {
-            Self::New
-            | Self::WithCapacity { .. }
-            | Self::Len { .. }
-            | Self::IsEmpty { .. }
-            | Self::Has { .. }
-            | Self::Probe { .. }
-            | Self::SlotIsHit { .. }
-            | Self::SlotReadVal { .. }
-            | Self::SlotReadRef { .. }
-            | Self::Tier1Field { .. } => Some(true),
-            Self::SlotWriteVal { .. } | Self::Clear { .. } | Self::Reserve { .. } => Some(false),
-            Self::Insert { .. } | Self::SetInsert { .. } | Self::Remove { .. } => None,
-        }
-    }
-
-    #[inline]
-    pub const fn is_pure_no_heap(&self) -> bool {
-        matches!(self, Self::SlotIsHit { .. })
-    }
-
-    #[inline]
-    pub const fn is_alloc(&self) -> bool {
-        matches!(self, Self::New | Self::WithCapacity { .. })
-    }
-
-    #[inline]
-    pub const fn is_read_only(&self) -> bool {
-        matches!(
-            self,
-            Self::Len { .. }
-                | Self::IsEmpty { .. }
-                | Self::Has { .. }
-                | Self::Probe { .. }
-                | Self::SlotIsHit { .. }
-                | Self::SlotReadVal { .. }
-                | Self::SlotReadRef { .. }
-                | Self::Tier1Field { .. }
-        )
-    }
-
-    #[inline]
-    pub const fn is_mutating(&self) -> bool {
-        matches!(
-            self,
-            Self::SlotWriteVal { .. }
-                | Self::Insert { .. }
-                | Self::SetInsert { .. }
-                | Self::Remove { .. }
-                | Self::Clear { .. }
-                | Self::Reserve { .. }
-        )
-    }
-
-    #[inline]
-    pub const fn may_rehash_or_remove(&self) -> bool {
-        matches!(
-            self,
-            Self::Insert { .. }
-                | Self::SetInsert { .. }
-                | Self::Remove { .. }
-                | Self::Clear { .. }
-                | Self::Reserve { .. }
-        )
-    }
-
-    #[inline]
-    pub const fn map_operand(&self) -> Option<ValueId> {
-        match *self {
-            Self::New | Self::WithCapacity { .. } | Self::SlotIsHit { .. } => None,
-            Self::Len { map }
-            | Self::IsEmpty { map }
-            | Self::Has { map, .. }
-            | Self::Probe { map, .. }
-            | Self::SlotReadVal { map, .. }
-            | Self::SlotReadRef { map, .. }
-            | Self::SlotWriteVal { map, .. }
-            | Self::Tier1Field { map, .. }
-            | Self::Insert { map, .. }
-            | Self::SetInsert { map, .. }
-            | Self::Remove { map, .. }
-            | Self::Clear { map }
-            | Self::Reserve { map, .. } => Some(map),
-        }
-    }
-
-    #[inline]
-    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
-        match self {
-            Self::New => {}
-            Self::WithCapacity { cap } => f(*cap),
-            Self::Len { map }
-            | Self::IsEmpty { map }
-            | Self::Tier1Field { map, .. }
-            | Self::Clear { map } => f(*map),
-            Self::SlotIsHit { slot } => f(*slot),
-            Self::Has { map, key }
-            | Self::Probe { map, key }
-            | Self::SetInsert { map, key }
-            | Self::Remove { map, key } => {
-                f(*map);
-                key.for_each_use(f);
-            }
-            Self::SlotReadVal { map, slot } | Self::SlotReadRef { map, slot, .. } => {
-                f(*map);
-                f(*slot);
-            }
-            Self::SlotWriteVal { map, slot, val } => {
-                f(*map);
-                f(*slot);
-                f(*val);
-            }
-            Self::Insert { map, key, val } => {
-                f(*map);
-                key.for_each_use(&mut f);
-                f(*val);
-            }
-            Self::Reserve { map, additional } => {
-                f(*map);
-                f(*additional);
-            }
-        }
-    }
-
-    #[inline]
-    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        match self {
-            Self::New => {}
-            Self::WithCapacity { cap } => f(cap),
-            Self::Len { map }
-            | Self::IsEmpty { map }
-            | Self::Tier1Field { map, .. }
-            | Self::Clear { map } => f(map),
-            Self::SlotIsHit { slot } => f(slot),
-            Self::Has { map, key }
-            | Self::Probe { map, key }
-            | Self::SetInsert { map, key }
-            | Self::Remove { map, key } => {
-                f(map);
-                key.visit_values_mut(f);
-            }
-            Self::SlotReadVal { map, slot } | Self::SlotReadRef { map, slot, .. } => {
-                f(map);
-                f(slot);
-            }
-            Self::SlotWriteVal { map, slot, val } => {
-                f(map);
-                f(slot);
-                f(val);
-            }
-            Self::Insert { map, key, val } => {
-                f(map);
-                key.visit_values_mut(&mut f);
-                f(val);
-            }
-            Self::Reserve { map, additional } => {
-                f(map);
-                f(additional);
-            }
-        }
-    }
-}
-
-/// Payload of [`OpKind::NativeMap`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct NativeMapOp {
-    pub meta: NativeMapMeta,
-    pub action: NativeMapAction,
-}
-
-impl NativeMapOp {
-    #[inline]
-    pub const fn may_abort(&self) -> bool {
-        self.meta.checks_hash_capacity
-            && matches!(
-                self.action,
-                NativeMapAction::WithCapacity { .. } | NativeMapAction::Reserve { .. }
-            )
-    }
-}
-
 impl OpKind {
+    /// Whether this operation kind is a call-like throwing op (`Call`, `Intrinsic`, or `Host`)
+    /// that may optionally produce a result value.
+    #[inline]
+    pub const fn is_call_like_throwing(&self) -> bool {
+        matches!(
+            self,
+            Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. }
+        )
+    }
+
     /// Whether this operation kind may throw / unwind and is therefore legal inside
     /// [`super::RTerm::Invoke`].
     #[inline]

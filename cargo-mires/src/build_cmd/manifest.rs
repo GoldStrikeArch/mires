@@ -1,0 +1,468 @@
+//! Raw Cargo artifact & sidecar discovery, dev `.parts/` sync, and artifact manifest extraction.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mires_config::{Artifact, ArtifactManifest, JsonChunkInfo, Sha256Hex};
+
+use crate::error::{io_err, Result};
+use crate::util::{
+    append_ext, collect_cargo_artifact_dirs,
+    find_artifact_manifest as find_single_artifact_manifest,
+};
+
+use super::publish::{external_shim_relative_path_str, same_existing_file};
+
+/// Locate the actual output path `rustc` / `mires-link` wrote (inside `deps/` or
+/// Cargo 1.102+'s `build/<pkg>/<hash>/out/`), where `.map`, `.d.ts`, and `.artifacts.json`
+/// sidecars reside.
+pub(super) fn locate_raw_artifact(
+    uplifted: &Path,
+    recorded_raw: Option<&Path>,
+    uplifted_bytes: &[u8],
+) -> PathBuf {
+    if let Some(raw) = recorded_raw {
+        if raw.is_file() {
+            return raw.to_path_buf();
+        }
+    }
+
+    if has_any_sidecar(uplifted) {
+        return uplifted.to_path_buf();
+    }
+
+    let (Some(parent), Some(file_name)) = (uplifted.parent(), uplifted.file_name()) else {
+        return uplifted.to_path_buf();
+    };
+    let stem = uplifted.file_stem().and_then(|s| s.to_str());
+    let crate_stem = stem.map(|s| s.replace('-', "_"));
+    let ext = uplifted.extension().and_then(|s| s.to_str());
+
+    let mut best_match: Option<((u8, SystemTime), PathBuf)> = None;
+    for dir in collect_cargo_artifact_dirs(parent) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if !candidate.is_file() {
+                continue;
+            }
+            let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_exact_bare =
+                stem.is_some_and(|s| name == s) || crate_stem.as_deref().is_some_and(|s| name == s);
+            let cand_ext = candidate.extension().and_then(|e| e.to_str());
+            let cand_stem = candidate.file_stem().and_then(|s| s.to_str());
+            let is_exact_ext = cand_ext == ext
+                && (stem.is_some_and(|s| cand_stem == Some(s))
+                    || crate_stem.as_deref().is_some_and(|s| cand_stem == Some(s)));
+            let is_prefixed = stem.is_some_and(|s| {
+                name.starts_with(s) && name.as_bytes().get(s.len()) == Some(&b'-')
+            }) || crate_stem.as_deref().is_some_and(|s| {
+                name.starts_with(s) && name.as_bytes().get(s.len()) == Some(&b'-')
+            });
+            let is_bare = is_exact_bare || cand_ext.is_none();
+            let matches_name = is_exact_bare
+                || is_exact_ext
+                || (is_prefixed && (cand_ext.is_none() || cand_ext == ext));
+            if !matches_name {
+                continue;
+            }
+            if !fs::read(&candidate).is_ok_and(|bytes| bytes == uplifted_bytes) {
+                continue;
+            }
+            let rank = match (has_any_sidecar(&candidate), is_bare) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let key = (rank, modified);
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_key, best_p)| (key, &candidate) > (*best_key, best_p))
+            {
+                best_match = Some((key, candidate));
+            }
+        }
+    }
+
+    if let Some((_, found)) = best_match {
+        return found;
+    }
+
+    let deps_dir = parent.join("deps");
+    if let Some(stem) = stem {
+        let bare_candidates = [deps_dir.join(stem), deps_dir.join(stem.replace('-', "_"))];
+        for candidate in bare_candidates {
+            if candidate.is_file() && has_any_sidecar(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    let direct_dep = deps_dir.join(file_name);
+    if direct_dep.is_file() {
+        return direct_dep;
+    }
+
+    uplifted.to_path_buf()
+}
+
+fn has_any_sidecar(path: &Path) -> bool {
+    append_ext(path, ".map").is_file()
+        || path.with_extension("d.ts").is_file()
+        || append_ext(path, ".artifacts.json").is_file()
+        || parts_dir_for(path).is_some_and(|dir| dir.is_dir())
+}
+
+fn parts_dir_for(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())?;
+    Some(parent.join(format!("{stem}.parts")))
+}
+
+pub(super) fn find_parts_dir(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
+    if let Some(primary) = parts_dir_for(raw) {
+        if primary.is_dir() {
+            return Some(primary);
+        }
+    }
+    if let Some(fallback) = parts_dir_for(uplifted) {
+        if fallback.is_dir() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+pub(super) fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<(u64, Vec<PathBuf>)> {
+    let mut src_files: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+    let entries = fs::read_dir(src_dir).map_err(|err| {
+        io_err(
+            format!("failed to read dev parts directory `{}`", src_dir.display()),
+            err,
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            io_err(
+                format!(
+                    "failed to iterate dev parts directory `{}`",
+                    src_dir.display()
+                ),
+                err,
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|err| {
+            io_err(
+                format!("failed to inspect `{}`", entry.path().display()),
+                err,
+            )
+        })?;
+        if file_type.is_file() {
+            src_files.insert(entry.file_name(), entry.path());
+        }
+    }
+
+    if same_existing_file(src_dir, dst_dir) {
+        let mut total_bytes = 0u64;
+        let mut paths = Vec::with_capacity(src_files.len());
+        for src_path in src_files.values() {
+            total_bytes += fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
+            paths.push(src_path.clone());
+        }
+        return Ok((total_bytes, paths));
+    }
+
+    fs::create_dir_all(dst_dir).map_err(|err| {
+        io_err(
+            format!(
+                "failed to create dev parts directory `{}`",
+                dst_dir.display()
+            ),
+            err,
+        )
+    })?;
+
+    let mut total_bytes = 0u64;
+    let mut published_paths = Vec::with_capacity(src_files.len());
+    for (name, src_path) in &src_files {
+        let dst_path = dst_dir.join(name);
+        total_bytes += copy_if_changed_file(src_path, &dst_path)?;
+        published_paths.push(dst_path);
+    }
+
+    let existing = fs::read_dir(dst_dir).map_err(|err| {
+        io_err(
+            format!("failed to read dev parts directory `{}`", dst_dir.display()),
+            err,
+        )
+    })?;
+    for entry in existing {
+        let entry = entry.map_err(|err| {
+            io_err(
+                format!(
+                    "failed to iterate dev parts directory `{}`",
+                    dst_dir.display()
+                ),
+                err,
+            )
+        })?;
+        if src_files.contains_key(&entry.file_name()) {
+            continue;
+        }
+        let stale = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| io_err(format!("failed to inspect `{}`", stale.display()), err))?;
+        if file_type.is_dir() {
+            fs::remove_dir_all(&stale).map_err(|err| {
+                io_err(
+                    format!("failed to remove stale directory `{}`", stale.display()),
+                    err,
+                )
+            })?;
+        } else {
+            fs::remove_file(&stale).map_err(|err| {
+                io_err(
+                    format!("failed to remove stale file `{}`", stale.display()),
+                    err,
+                )
+            })?;
+        }
+    }
+
+    Ok((total_bytes, published_paths))
+}
+
+fn copy_if_changed_file(src: &Path, dst: &Path) -> Result<u64> {
+    let src_meta = fs::metadata(src)
+        .map_err(|err| io_err(format!("failed to stat `{}`", src.display()), err))?;
+    let src_len = src_meta.len();
+    if let Ok(dst_meta) = fs::metadata(dst) {
+        if dst_meta.is_file() && dst_meta.len() == src_len {
+            if let (Ok(src_mtime), Ok(dst_mtime)) = (src_meta.modified(), dst_meta.modified()) {
+                if dst_mtime > src_mtime {
+                    return Ok(src_len);
+                }
+            }
+            let src_bytes = fs::read(src)
+                .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
+            let dst_bytes = fs::read(dst)
+                .map_err(|err| io_err(format!("failed to read `{}`", dst.display()), err))?;
+            if src_bytes == dst_bytes {
+                return Ok(src_len);
+            }
+            fs::write(dst, &src_bytes)
+                .map_err(|err| io_err(format!("failed to write `{}`", dst.display()), err))?;
+            return Ok(src_len);
+        }
+    }
+    fs::copy(src, dst).map_err(|err| {
+        io_err(
+            format!("failed to copy `{}` to `{}`", src.display(), dst.display()),
+            err,
+        )
+    })?;
+    Ok(src_len)
+}
+
+pub(super) fn find_sidecar<F>(raw: &Path, uplifted: &Path, derive: F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> PathBuf,
+{
+    let primary = derive(raw);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let fallback = derive(uplifted);
+    fallback.is_file().then_some(fallback)
+}
+
+pub(super) fn find_artifact_manifest(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
+    find_single_artifact_manifest(raw).or_else(|| find_single_artifact_manifest(uplifted))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PublishedManifest {
+    pub(super) manifest_path: PathBuf,
+    pub(super) manifest: ArtifactManifest,
+    pub(super) chunks: Vec<JsonChunkInfo>,
+    pub(super) external_imports: Vec<String>,
+}
+
+/// Extract unique external bare/non-local import specifiers from a linker `.artifacts.json`
+/// manifest, sorted and deduplicated.
+///
+/// Inspects every artifact's `imports` map and collects specifiers whose mapped target is
+/// `null`, excluding relative (`./` / `../`) chunk, runtime, and local asset imports.
+pub fn extract_external_imports(doc: &ArtifactManifest) -> Vec<String> {
+    let mut external = BTreeSet::new();
+    for artifact in doc.artifacts.values() {
+        for (specifier, target) in &artifact.imports {
+            if target.is_none()
+                && !specifier.is_empty()
+                && !specifier.starts_with("./")
+                && !specifier.starts_with("../")
+            {
+                external.insert(specifier.clone());
+            }
+        }
+    }
+    external.into_iter().collect()
+}
+
+/// Extract safe relative paths (e.g. `"helper.js"`, `"sub/util.mjs"`) for `./...` imports in
+/// `manifest.artifacts[*].imports` that are not already known emitted files in `out_dir`.
+pub fn extract_local_asset_candidates(
+    doc: &ArtifactManifest,
+    known_emitted: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut candidates = BTreeSet::new();
+    for artifact in doc.artifacts.values() {
+        for (specifier, target) in &artifact.imports {
+            if target.is_some() {
+                continue;
+            }
+            let Some(rel) = external_shim_relative_path_str(specifier) else {
+                continue;
+            };
+            if known_emitted.contains(&rel)
+                || rel
+                    .split('/')
+                    .next()
+                    .is_some_and(|first| known_emitted.contains(first))
+                || doc.artifacts.contains_key(&rel)
+            {
+                continue;
+            }
+            candidates.insert(rel);
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+pub(super) fn merge_dep_files(base: Vec<PathBuf>, local_assets: &[PathBuf]) -> Vec<PathBuf> {
+    let mut merged: BTreeSet<PathBuf> = base.into_iter().collect();
+    merged.extend(local_assets.iter().cloned());
+    merged.into_iter().collect()
+}
+
+fn is_react_server_specifier(spec: &str) -> bool {
+    spec == "react-dom/server"
+        || spec.starts_with("react-dom/server.")
+        || spec.starts_with("react-dom/server/")
+}
+
+fn is_react_client_specifier(spec: &str) -> bool {
+    spec == "react"
+        || spec.starts_with("react/")
+        || spec == "react-dom"
+        || spec == "react-dom/client"
+}
+
+pub(super) fn js_imports_react_server(js_text: &str) -> bool {
+    js_text.contains("\"react-dom/server") || js_text.contains("'react-dom/server")
+}
+
+/// Returns `true` if a code-split chunk should receive a `"use client";` directive when
+/// `--use-client` is enabled: only chunks importing React client APIs, never `ssr` chunks.
+pub(crate) fn chunk_should_emit_use_client(
+    chunk_name: Option<&str>,
+    artifact_doc: &Artifact,
+    js_text: &str,
+) -> bool {
+    if chunk_name.is_some_and(|name| name.eq_ignore_ascii_case("ssr")) {
+        return false;
+    }
+    if artifact_doc
+        .imports
+        .keys()
+        .any(|spec| is_react_server_specifier(spec))
+        || js_imports_react_server(js_text)
+    {
+        return false;
+    }
+    artifact_doc
+        .imports
+        .keys()
+        .any(|spec| is_react_client_specifier(spec))
+        || js_text.contains("\"react\"")
+        || js_text.contains("'react'")
+        || js_text.contains("\"react/")
+        || js_text.contains("'react/")
+        || js_text.contains("\"react-dom/client\"")
+        || js_text.contains("'react-dom/client'")
+}
+
+pub(super) fn extract_published_chunks(
+    doc: &ArtifactManifest,
+    raw_name: Option<&str>,
+    out_dir: &Path,
+    rewritten_chunks: &BTreeMap<String, (u64, Sha256Hex)>,
+    include_source_map: bool,
+    include_dts: bool,
+) -> Result<Vec<JsonChunkInfo>> {
+    let mut chunks = Vec::new();
+    for (name, entry) in &doc.entries {
+        let prog_rel = entry.program.as_str();
+        if raw_name == Some(prog_rel) {
+            continue;
+        }
+        let path = out_dir.join(prog_rel);
+        if !path.is_file() {
+            continue;
+        }
+        let kind = entry.kind;
+        let art = doc.artifacts.get(prog_rel);
+
+        let source_map = if include_source_map {
+            art.and_then(|a| a.source_map.as_deref())
+                .map(|rel| out_dir.join(rel))
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
+
+        let dts = if include_dts {
+            art.and_then(|a| a.declarations.as_deref())
+                .map(|rel| out_dir.join(rel))
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
+
+        let (bytes, sha256) = if let Some((b, h)) = rewritten_chunks.get(prog_rel) {
+            (*b, h.clone())
+        } else if let Some(a) = art {
+            (a.bytes, a.sha256.clone())
+        } else {
+            let raw = fs::read(&path)
+                .map_err(|err| io_err(format!("failed to read chunk `{}`", path.display()), err))?;
+            (raw.len() as u64, mires_config::sha256_bytes(&raw))
+        };
+
+        chunks.push(JsonChunkInfo {
+            name: name.clone(),
+            kind,
+            path,
+            source_map,
+            dts,
+            sha256,
+            bytes,
+        });
+    }
+    Ok(chunks)
+}

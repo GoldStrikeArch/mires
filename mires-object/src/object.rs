@@ -1055,10 +1055,13 @@ mod tests {
     const REF_I32: TypeId = TypeId(6);
 
     fn scalar(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
-        let int = match kind {
-            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-            _ => None,
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
         };
+        let mut js = JsFacts::plain(TypeId(id));
+        js.is_indirect = size == 0;
+        js.shape = shape;
         TypeDescriptor {
             id: TypeId(id),
             name: None,
@@ -1067,19 +1070,7 @@ mod tests {
                 size,
                 std::num::NonZeroU64::new(size.max(1)).expect("non-zero align"),
             ),
-            js: JsFacts {
-                int,
-                is_indirect: size == 0,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js,
         }
     }
 
@@ -1144,7 +1135,10 @@ mod tests {
                     },
                     right: Operand {
                         ty: I32,
-                        kind: OperandKind::Constant(Constant::Scalar { bits: 1, bytes: 4 }),
+                        kind: OperandKind::Constant(Constant::Scalar {
+                            bits: 1,
+                            width: IntWidth::W32,
+                        }),
                     },
                 },
             },

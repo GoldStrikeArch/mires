@@ -294,23 +294,48 @@ pub(super) enum SpeedBatchOutcome {
     Failed,
 }
 
-pub(super) struct SameCalleeBatchCx<'a> {
-    pub(super) processed: &'a mut [bool],
+/// Lifecycle state of one collected call site inside a caller.
+///
+/// Couples whether a site is still unprocessed with the [`eligibility::Criterion`] proving it
+/// qualified, eliminating parallel `processed: Vec<bool>` + `criteria: Vec<Option<Criterion>>`
+/// arrays and `.expect("unprocessed site qualified")` panics.
+#[derive(Clone, Copy, Debug)]
+enum SiteState {
+    Pending(eligibility::Criterion),
+    Done,
+}
+
+impl SiteState {
+    #[inline]
+    const fn is_done(self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    #[inline]
+    const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    #[inline]
+    fn take_pending(&mut self) -> Option<eligibility::Criterion> {
+        match std::mem::replace(self, Self::Done) {
+            Self::Pending(c) => Some(c),
+            Self::Done => None,
+        }
+    }
+}
+
+struct SameCalleeBatchCx<'a> {
+    site_states: &'a mut [SiteState],
     pub(super) failed_callees: &'a mut BTreeSet<JsName>,
     pub(super) sole_full_batch_tried: &'a mut BTreeSet<JsName>,
     pub(super) pre_blocked_blocks: &'a [bool],
 }
 
-pub(super) struct SiteCapQuery<'a> {
-    pub(super) callee_func: &'a Func,
-    pub(super) callee_bytes: u64,
-    pub(super) is_sole: bool,
-    pub(super) in_loop: bool,
-    pub(super) has_track_caller: bool,
-    pub(super) trivial_leaf: bool,
-    pub(super) repr_sole_exempt: bool,
-    pub(super) cold_diverging: bool,
-    pub(super) callee_has_multi_ret: bool,
+struct SiteCapQuery<'a> {
+    callee_func: &'a Func,
+    callee_bytes: u64,
+    flags: cost::SiteFlags,
 }
 
 /// Protects candidate native map/set/iterator, `Rc`/`Arc`, and `RefCell` methods and drop glues

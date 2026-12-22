@@ -118,7 +118,9 @@ impl<'a> SemanticInterpreter<'a> {
             .map(|projection| {
                 Ok(match projection {
                     Projection::Deref => PathStep::Deref,
-                    Projection::Field { field, .. } => PathStep::Field { field: *field },
+                    Projection::Field { field, .. } => PathStep::Field {
+                        field: field.as_u32(),
+                    },
                     Projection::Index(local) => {
                         let index = self
                             .heap
@@ -144,7 +146,9 @@ impl<'a> SemanticInterpreter<'a> {
                         to: *to,
                         from_end: *from_end,
                     },
-                    Projection::Downcast { variant } => PathStep::Downcast { variant: *variant },
+                    Projection::Downcast { variant } => PathStep::Downcast {
+                        variant: variant.as_u32(),
+                    },
                     Projection::OpaqueCast(_) | Projection::UnwrapUnsafeBinder(_) => {
                         return Err(Trap::Unsupported("binder projection"));
                     }
@@ -271,7 +275,7 @@ impl<'a> SemanticInterpreter<'a> {
                     .map(|operand| self.operand(operand))
                     .collect::<Result<Vec<_>, _>>()?;
                 let variant = match kind {
-                    AggregateKind::Adt { variant, .. } => *variant,
+                    AggregateKind::Adt { variant, .. } => variant.as_u32(),
                     AggregateKind::RawPointer { .. } => {
                         return Err(Trap::Unsupported("raw pointer aggregate"));
                     }
@@ -286,7 +290,7 @@ impl<'a> SemanticInterpreter<'a> {
                     let mut union = fresh_aggregate(*result, 0, self.table)?;
                     if let Value::Aggregate { fields: slots, .. } = &mut union {
                         let slot = slots
-                            .get_mut(*active as usize)
+                            .get_mut(active.as_usize())
                             .ok_or(Trap::Malformed("union active field out of range"))?;
                         *slot = fields.into_iter().next().unwrap_or(Value::Unit);
                     }
@@ -313,7 +317,7 @@ impl<'a> SemanticInterpreter<'a> {
                     return Err(Trap::Ub("set discriminant of an unsized place"));
                 };
                 let mut slot = self.heap.slot_for_write(&write_path, self.table)?;
-                eval::set_discriminant(&mut slot, *variant, navigated.ty, self.table)
+                eval::set_discriminant(&mut slot, variant.as_u32(), navigated.ty, self.table)
             }
             StatementKind::StorageLive(local) => {
                 let heap = self.local(*local)?;

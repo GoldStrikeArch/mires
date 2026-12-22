@@ -29,7 +29,8 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth,
-    NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable, VariantIdx,
+    WireEnumRepr,
 };
 use mires_object::opts::{EcmaTarget, Opts};
 
@@ -59,7 +60,7 @@ pub(crate) struct FastDevInput<'a> {
     )]
     pub(crate) drop_glue: &'a DropGlueIndex,
     pub(crate) opts: &'a Opts,
-    pub(crate) fat_str: bool,
+    pub(crate) str_repr: crate::lower::StrWireRepr,
     pub(crate) track_panic_unwind: bool,
     pub(crate) link_table: &'a BTreeMap<JsName, LinkItem>,
 }
@@ -204,10 +205,11 @@ mod screened {
     impl<'a> ScreenedBody<'a> {
         /// Screens `input` and constructs a proof token iff `fast_dev` may emit it directly.
         pub(super) fn screen(input: &'a FastDevInput<'a>) -> Option<Self> {
-            if input.opts.is_optimized() || !input.opts.fast_dev {
+            if input.opts.is_optimized() || !input.opts.fast_dev() || input.str_repr.is_host_utf16()
+            {
                 return None;
             }
-            let bigint_lits = BigIntLits::from_target(input.opts.ecma_target);
+            let bigint_lits = BigIntLits::from_target(input.opts.ecma_target());
             let analysis = super::analyze_and_screen(input, bigint_lits)?;
             Some(Self {
                 input,
@@ -375,7 +377,7 @@ impl<'a> Emitter<'a> {
 
     /// Records a source-map entry at the current output byte offset when `source_map` is enabled.
     pub(super) fn record_origin(&mut self, origin: Option<&Origin>) {
-        if !self.input().opts.source_map {
+        if !self.input().opts.source_map() {
             return;
         }
         let Some(fact) = origin
@@ -463,7 +465,7 @@ fn emit_function(screened: &ScreenedBody<'_>) -> Option<FastDevItem> {
     let mut all_raw: Vec<(usize, Loc, Option<String>)> = Vec::new();
     let dpath = debug_path(input);
 
-    if input.opts.comments && !dpath.is_empty() {
+    if input.opts.comments() && !dpath.is_empty() {
         header.push_str("// ");
         for ch in dpath.chars() {
             if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
@@ -475,7 +477,7 @@ fn emit_function(screened: &ScreenedBody<'_>) -> Option<FastDevItem> {
         header.push('\n');
     }
 
-    if input.opts.source_map {
+    if input.opts.source_map() {
         if let Some(root_loc) = input
             .origins
             .and_then(|o| o.root)
@@ -603,13 +605,13 @@ fn emit_function(screened: &ScreenedBody<'_>) -> Option<FastDevItem> {
     header.push_str(&body_em.out);
     header.push_str("}\n");
 
-    if input.opts.source_map {
+    if input.opts.source_map() {
         for (off, loc, name) in body_em.raw_maps {
             all_raw.push((body_offset + off, loc, name));
         }
     }
 
-    let map = if input.opts.source_map && !all_raw.is_empty() {
+    let map = if input.opts.source_map() && !all_raw.is_empty() {
         item_map(resolve_offsets(&header, all_raw))
     } else {
         ItemMap::default()
@@ -660,10 +662,21 @@ fn resolve_offsets(out: &str, raw: Vec<(usize, Loc, Option<String>)>) -> Vec<Map
 // Pre-screen eligibility and local analysis (O(|blocks| + |stmts| + |locals|))
 // ---------------------------------------------------------------------------------------------
 
+/// Borrow posture observed on a JIR-S local during `fast_dev` pre-screening.
+///
+/// Direct and indirect locals are mutually exclusive by type, so this enum makes the impossible
+/// `(direct_bare_borrowed: true, indirect_borrowed: true)` combination unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum LocalBorrowKind {
+    #[default]
+    None,
+    DirectBare,
+    Indirect,
+}
+
 #[derive(Default)]
 struct LocalUsage {
-    direct_bare_borrowed: bool,
-    indirect_borrowed: bool,
+    borrow: LocalBorrowKind,
     whole_writes: u32,
     proj_writes: u32,
     deep_proj_write: bool,
@@ -921,11 +934,12 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
         let u = &usage[local];
         let is_indirect = table.is_indirect(decl.ty);
         if is_indirect {
-            indirect_borrowed[local] = u.indirect_borrowed;
+            let is_indirect_borrowed = u.borrow == LocalBorrowKind::Indirect;
+            indirect_borrowed[local] = is_indirect_borrowed;
             // Identity-preservation bailout: an indirect local that is borrowed and overwritten
             // whole more than once (or argument overwritten whole, or mixed whole + proj write)
             // may require `__rt.overwrite` identity preservation handled by full SSA.
-            if u.indirect_borrowed
+            if is_indirect_borrowed
                 && (u.whole_writes > 1
                     || (decl.role == LocalRole::Argument && u.whole_writes > 0)
                     || (u.whole_writes > 0 && u.proj_writes > 0))
@@ -951,7 +965,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
                     needs_fresh_container[local] = true;
                 }
             }
-        } else if u.direct_bare_borrowed && !table.is_zst(decl.ty) {
+        } else if u.borrow == LocalBorrowKind::DirectBare && !table.is_zst(decl.ty) {
             boxed_locals[local] = true;
         }
     }
@@ -1013,10 +1027,13 @@ impl Screener<'_> {
                     self.screen_place(place, PlaceAccess::SetDiscriminant, &mut moved_since_init)?;
                     let peeled = table.peeled(place.ty);
                     let repr = table.enum_repr(peeled)?;
-                    if !matches!(repr, EnumRepr::Number { .. } | EnumRepr::Tag { .. }) {
+                    if !matches!(
+                        repr,
+                        EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { .. })
+                    ) {
                         return None;
                     }
-                    if (*variant as usize) >= table.variants(peeled).len() {
+                    if variant.as_usize() >= table.variants(peeled).len() {
                         return None;
                     }
                 }
@@ -1192,19 +1209,17 @@ impl Screener<'_> {
                     AdtKind::Enum { variants, .. } => {
                         let repr = table.enum_repr(ty)?;
                         match repr {
-                            EnumRepr::Number { width, .. } => {
+                            EnumRepr::Wire(WireEnumRepr::Number { width, .. }) => {
                                 if width == IntWidth::W128
                                     || (width == IntWidth::W64 && !self.bigint_lits.is_native())
                                 {
                                     return None;
                                 }
                             }
-                            EnumRepr::Tag { .. } => {}
-                            EnumRepr::State
-                            | EnumRepr::IntTag { .. }
-                            | EnumRepr::NullNiche { .. }
-                            | EnumRepr::SentinelNiche { .. }
-                            | EnumRepr::ErrBox { .. } => return None,
+                            EnumRepr::Wire(WireEnumRepr::Tag { .. }) => {}
+                            EnumRepr::Wire(WireEnumRepr::State) | EnumRepr::Specialized(_) => {
+                                return None;
+                            }
                         }
                         for v in variants {
                             for f in &v.fields {
@@ -1241,7 +1256,7 @@ fn supports_fresh_container(table: &TypeTable, ty: TypeId) -> bool {
             ..
         }) => matches!(
             table.enum_repr(peeled),
-            Some(EnumRepr::Tag { fieldless: false })
+            Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
         ),
         Some(TypeKind::Tuple(elems)) => !elems.is_empty(),
         Some(TypeKind::Closure { .. }) => true,
@@ -1282,7 +1297,7 @@ fn can_inline_clone(table: &TypeTable, root_ty: TypeId) -> bool {
             } => {
                 if !matches!(
                     table.enum_repr(peeled),
-                    Some(EnumRepr::Tag { fieldless: false })
+                    Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
                 ) {
                     return false;
                 }
@@ -1360,7 +1375,7 @@ fn screen_deref_projection(
             let pt_peeled = table.peeled(pointee);
             match table.get(pt_peeled)?.kind {
                 TypeKind::Str => {
-                    if !input.fat_str
+                    if !input.str_repr.is_fat()
                         || !is_last
                         || !matches!(
                             access,
@@ -1448,7 +1463,7 @@ impl Screener<'_> {
         self.screen_type(place.ty)?;
 
         let mut cur_ty = decl.ty;
-        let mut cur_variant: Option<u32> = None;
+        let mut cur_variant: Option<VariantIdx> = None;
         let mut saw_deref = false;
         let mut only_transparent_or_downcast = true;
         let mut real_steps_before_deref = 0usize;
@@ -1465,7 +1480,7 @@ impl Screener<'_> {
                 }
                 Projection::Downcast { variant } => {
                     let peeled = table.peeled(cur_ty);
-                    if (variant as usize) >= table.variants(peeled).len() {
+                    if variant.as_usize() >= table.variants(peeled).len() {
                         return None;
                     }
                     cur_variant = Some(variant);
@@ -1605,9 +1620,9 @@ impl Screener<'_> {
             PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. } => {
                 if !saw_deref {
                     if local_indirect {
-                        u.indirect_borrowed = true;
+                        u.borrow = LocalBorrowKind::Indirect;
                     } else if only_transparent_or_downcast {
-                        u.direct_bare_borrowed = true;
+                        u.borrow = LocalBorrowKind::DirectBare;
                     }
                 }
             }
@@ -1653,10 +1668,10 @@ impl Screener<'_> {
     fn screen_constant(&mut self, constant: &Constant, ty: TypeId) -> Option<()> {
         match constant {
             Constant::ZeroSized => Some(()),
-            Constant::Scalar { bits, .. } => self.screen_const_tree(
+            Constant::Scalar { bits, width } => self.screen_const_tree(
                 &ConstTree::Scalar {
                     bits: *bits,
-                    bytes: 0,
+                    width: *width,
                 },
                 ty,
             ),
@@ -1708,7 +1723,7 @@ impl Screener<'_> {
                         } = &desc.kind
                         {
                             if fields.len() == sfields.len() {
-                                if let Some(sub) = fields.get(inner.field as usize) {
+                                if let Some(sub) = fields.get(inner.field.as_usize()) {
                                     stack.push((sub, inner.ty, depth + 1));
                                     continue;
                                 }
@@ -1732,7 +1747,7 @@ impl Screener<'_> {
                 }
                 ConstTree::Str(id) => {
                     let ok = value::is_const_str_ptr(table, ty)
-                        || (input.fat_str
+                        || (input.str_repr.is_fat()
                             && value::is_mut_str_ptr(table, ty)
                             && !value::is_mutable_ptr(table, ty));
                     if !ok {
@@ -1777,7 +1792,7 @@ impl Screener<'_> {
                 },
                 ConstTree::Variant { variant, fields } => {
                     let variants = table.variants(ty);
-                    let vdesc = variants.get(*variant as usize)?;
+                    let vdesc = variants.get(variant.as_usize())?;
                     if fields.len() != vdesc.fields.len() {
                         return None;
                     }
@@ -1845,7 +1860,7 @@ impl Screener<'_> {
                     TypeKind::RawPointer {
                         pointee,
                         mutable: false,
-                    } if input.fat_str && value::is_str(table, pointee) => {
+                    } if input.str_repr.is_fat() && value::is_str(table, pointee) => {
                         if let ConstTree::Str(_) = inner.as_ref() {
                             stack.push((inner.as_ref(), ty, depth + 1));
                         } else {
@@ -1922,31 +1937,40 @@ fn screen_scalar_const(
                     },
                 ..
             } => {
-                if matches!(table.enum_repr(ty), Some(EnumRepr::Number { .. })) {
+                if matches!(
+                    table.enum_repr(ty),
+                    Some(EnumRepr::Wire(WireEnumRepr::Number { .. }))
+                ) {
                     return Some(());
                 }
                 if let EnumTagLayout::Direct(width) = tag_layout {
                     let idx = variants
-                        .iter()
-                        .position(|v| width.truncate(v.logical_discr as u128) == bits)?;
+                        .iter_enumerated()
+                        .find(|(_, v)| width.truncate(v.logical_discr as u128) == bits)
+                        .map(|(idx, _)| idx)?;
                     if variants[idx].fields.iter().all(|f| table.is_zst(f.ty)) {
                         return Some(());
                     }
                     return None;
                 }
                 let (idx, carries_payload) = if let EnumTagLayout::Niche(niche) = tag_layout {
-                    let idx = value::niche_variant(table, variants, niche, bits);
+                    let idx = VariantIdx(value::niche_variant(
+                        table,
+                        variants.as_slice(),
+                        niche,
+                        bits,
+                    ));
                     (idx, idx == niche.untagged_variant)
                 } else {
-                    let mut inhabited = variants.iter().enumerate().filter(|(_, v)| {
+                    let mut inhabited = variants.iter_enumerated().filter(|(_, v)| {
                         !v.fields.iter().any(|f| value::is_uninhabited(table, f.ty))
                     });
                     match (inhabited.next(), inhabited.next()) {
-                        (Some((sole, _)), None) => (sole as u32, true),
+                        (Some((sole, _)), None) => (sole, true),
                         _ => return None,
                     }
                 };
-                let v = variants.get(idx as usize)?;
+                let v = variants.get(idx)?;
                 let mut payload_ty = None;
                 for f in &v.fields {
                     if matches!(f.key, FieldKey::Transparent) || table.is_zst(f.ty) {
@@ -2150,7 +2174,7 @@ impl Screener<'_> {
                                 kind: AdtKind::Enum { variants, .. },
                                 ..
                             } => {
-                                let v = variants.get(*variant as usize)?;
+                                let v = variants.get(*variant)?;
                                 (v.fields.len() == operands.len()).then_some(())
                             }
                             _ => None,
@@ -2180,7 +2204,7 @@ fn screen_cast(
                 || table.int_info(from_ty).is_some()
                 || matches!(
                     table.enum_repr(table.peeled(from_ty)),
-                    Some(EnumRepr::Number { .. })
+                    Some(EnumRepr::Wire(WireEnumRepr::Number { .. }))
                 );
             let to_ok = value::is_char(table, to_ty) || table.int_info(to_ty).is_some();
             (from_ok && to_ok).then_some(())
@@ -2196,7 +2220,7 @@ fn screen_cast(
         .then_some(()),
         CastKind::Subtype => {
             if is_any_str_ptr(table, from_ty) || is_any_str_ptr(table, to_ty) {
-                return (classify_fat_str_cast(table, input.fat_str, from_ty, to_ty)
+                return (classify_fat_str_cast(table, input.str_repr, from_ty, to_ty)
                     == Some(FatStrCast::Identity))
                 .then_some(());
             }
@@ -2251,7 +2275,7 @@ fn screen_cast(
                 ) => {
                     if is_any_str_ptr(table, from_ty) || is_any_str_ptr(table, to_ty) {
                         return (*src_pt == *dst_pt
-                            && classify_fat_str_cast(table, input.fat_str, from_ty, to_ty)
+                            && classify_fat_str_cast(table, input.str_repr, from_ty, to_ty)
                                 == Some(FatStrCast::Identity))
                         .then_some(());
                     }
@@ -2268,8 +2292,8 @@ fn screen_cast(
                 _ => None,
             }
         }
-        CastKind::PtrToPtr => screen_ptr_to_ptr(table, input.fat_str, from_ty, to_ty),
-        CastKind::Transmute => screen_transmute(table, input.fat_str, from_ty, to_ty),
+        CastKind::PtrToPtr => screen_ptr_to_ptr(table, input.str_repr, from_ty, to_ty),
+        CastKind::Transmute => screen_transmute(table, input.str_repr, from_ty, to_ty),
         CastKind::PointerExposeProvenance
         | CastKind::PointerWithExposedProvenance
         | CastKind::FnPtrToPtr
@@ -2288,7 +2312,7 @@ fn may_trigger_pod_elem_field_raw_view(input: &FastDevInput<'_>, place: &Place) 
         return false;
     };
     let mut cur_ty = input.body.locals[place.local].ty;
-    let mut cur_variant: Option<u32> = None;
+    let mut cur_variant: Option<VariantIdx> = None;
     let mut step_tys: Vec<TypeId> = Vec::with_capacity(place.projection.len());
     let mut field_offsets: Vec<Option<u64>> = Vec::with_capacity(place.projection.len());
     for proj in &place.projection {
@@ -2399,7 +2423,7 @@ fn may_trigger_pod_elem_field_raw_view(input: &FastDevInput<'_>, place: &Place) 
                     | TypeKind::CoroutineClosure { .. },
                 ) => table
                     .get(peeled_agg)
-                    .map_or(&[][..], |d| d.js.fields.as_slice()),
+                    .map_or(&[][..], |d| d.aggregate_fields()),
                 _ => &[],
             };
             let all_same_size_or_nested = fields.iter().all(|f| {
@@ -2436,9 +2460,9 @@ pub(super) fn has_offset0_strict_prefix(table: &TypeTable, ty: TypeId) -> bool {
         TypeKind::Tuple(elems)
         | TypeKind::Closure { upvars: elems, .. }
         | TypeKind::CoroutineClosure { upvars: elems, .. }
-            if desc.js.fields.len() == elems.len() =>
+            if desc.aggregate_fields().len() == elems.len() =>
         {
-            desc.js.fields.as_slice()
+            desc.aggregate_fields()
         }
         _ => return false,
     };
@@ -2457,7 +2481,7 @@ pub(super) fn has_offset0_strict_prefix(table: &TypeTable, ty: TypeId) -> bool {
 
 pub(super) fn direct_enum_int_tag(table: &TypeTable, ty: TypeId) -> Option<(u32, bool)> {
     match table.enum_repr(table.peeled(ty))? {
-        EnumRepr::Number { width, signed } => Some((width.bits(), signed)),
+        EnumRepr::Wire(WireEnumRepr::Number { width, signed }) => Some((width.bits(), signed)),
         _ => None,
     }
 }
@@ -2474,8 +2498,12 @@ pub(super) fn ptr_addr_stride(table: &TypeTable, pointee: TypeId) -> u64 {
         .max(1)
 }
 
-pub(super) fn is_fat_str_ptr(table: &TypeTable, fat_str: bool, ty: TypeId) -> bool {
-    value::is_mut_str_ptr(table, ty) || (fat_str && value::is_const_str_ptr(table, ty))
+pub(super) fn is_fat_str_ptr(
+    table: &TypeTable,
+    str_repr: crate::lower::StrWireRepr,
+    ty: TypeId,
+) -> bool {
+    value::is_mut_str_ptr(table, ty) || (str_repr.is_fat() && value::is_const_str_ptr(table, ty))
 }
 
 pub(super) fn is_any_str_ptr(table: &TypeTable, ty: TypeId) -> bool {
@@ -2490,11 +2518,11 @@ pub(super) enum FatStrCast {
 
 pub(super) fn classify_fat_str_cast(
     table: &TypeTable,
-    fat_str: bool,
+    str_repr: crate::lower::StrWireRepr,
     from_ty: TypeId,
     to_ty: TypeId,
 ) -> Option<FatStrCast> {
-    if !fat_str {
+    if !str_repr.is_fat() {
         return None;
     }
     let from_pt = value::pointee_of(table, from_ty)?;
@@ -2531,12 +2559,12 @@ pub(super) fn classify_fat_str_cast(
 /// and `lower/js/ptr/cast.rs`.
 fn screen_ptr_to_ptr(
     table: &TypeTable,
-    fat_str: bool,
+    str_repr: crate::lower::StrWireRepr,
     from_ty: TypeId,
     to_ty: TypeId,
 ) -> Option<()> {
     if is_any_str_ptr(table, from_ty) || is_any_str_ptr(table, to_ty) {
-        return classify_fat_str_cast(table, fat_str, from_ty, to_ty).map(|_| ());
+        return classify_fat_str_cast(table, str_repr, from_ty, to_ty).map(|_| ());
     }
     let (Some(from_pt), Some(to_pt)) = (
         value::pointee_of(table, from_ty),
@@ -2605,7 +2633,7 @@ fn screen_ptr_to_ptr(
 /// Screens `CastKind::Transmute` against exact safe fast-path cases matching `lower/js/unsize.rs`.
 fn screen_transmute(
     table: &TypeTable,
-    fat_str: bool,
+    str_repr: crate::lower::StrWireRepr,
     from_ty: TypeId,
     to_ty: TypeId,
 ) -> Option<()> {
@@ -2621,7 +2649,7 @@ fn screen_transmute(
         return Some(());
     }
     if is_any_str_ptr(table, from) || is_any_str_ptr(table, to) {
-        return classify_fat_str_cast(table, fat_str, from, to).map(|_| ());
+        return classify_fat_str_cast(table, str_repr, from, to).map(|_| ());
     }
     // Reject single-field indirect struct wrapper transmutes handled by `unwrap_wrappers` /
     // `target_wrappers` (they have `peeled != inner` when not `repr(transparent)`).
@@ -2731,7 +2759,7 @@ fn screen_transmute(
         {
             return None;
         }
-        return screen_ptr_to_ptr(table, fat_str, from, to);
+        return screen_ptr_to_ptr(table, str_repr, from, to);
     }
     None
 }
@@ -2826,7 +2854,7 @@ impl Screener<'_> {
         if call.semantic.is_host() {
             return None;
         }
-        if !input.fat_str && call.semantic.standard().is_some_and(|op| op.is_str()) {
+        if !input.str_repr.is_fat() && call.semantic.standard().is_some_and(|op| op.is_str()) {
             return None;
         }
 
@@ -3115,7 +3143,7 @@ fn find_unanimous_location_keys(table: &TypeTable, interns: &Interns) -> Option<
 
     for desc in table.iter() {
         let TypeKind::Adt {
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         } = &desc.kind
         else {
@@ -3328,7 +3356,7 @@ fn allocate_local_names(
         }
     }
 
-    let readable = !input.opts.minify.is_enabled();
+    let readable = !input.opts.minify().is_enabled();
     let mut names = Vec::with_capacity(input.body.locals.len());
 
     for (local, _decl) in input.body.locals.iter_enumerated() {

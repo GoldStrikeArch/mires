@@ -12,13 +12,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, RCallee, ValueId, VerifiedFunc};
+use crate::jir::repr::{
+    Carrier, Decision, Func, FuncStage, Op, OpKind, RBlockId, RCallee, ValueId, VerifiedFunc,
+};
 use crate::jir::semantic::{CallSemantic, TypeId};
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::candidates;
 use super::cfg::{Cfg, DefUse};
-use super::tx::{try_rewrite_func, Evidence, TxOutcome};
+use super::tx::{try_run_plan_with_interns, Evidence, TxOutcome};
 
 /// What the pass changed.
 #[derive(Clone, Debug, Default)]
@@ -34,7 +36,7 @@ struct Contract {
 }
 
 /// Rebuilds eligible call-result copies in every caller, transactionally per function.
-pub fn run<S>(
+pub fn run<S: FuncStage>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
 ) -> ProjectionStats {
@@ -59,15 +61,20 @@ pub fn run<S>(
         let Some(Ok(func)) = funcs.get(&name) else {
             continue;
         };
-        match try_rewrite_func::<_, S>(func, &table.types, |rewritten| {
-            let fields = expand_copies(rewritten, table, &contracts);
-            (fields > 0).then_some((
-                fields,
-                Evidence::StructuralOnly(
-                    "projection field-copy expansion is validated by call contracts and SSA carrier verification",
-                ),
-            ))
-        }) {
+        match try_run_plan_with_interns::<_, _, S>(
+            func,
+            table,
+            |f| plan_copy_expansions(f, table, &contracts),
+            |rewritten, plan| {
+                let fields = apply_copy_expansions(rewritten, plan);
+                (
+                    fields,
+                    Evidence::StructuralOnly(
+                        "projection field-copy expansion is validated by call contracts and SSA carrier verification",
+                    ),
+                )
+            },
+        ) {
             TxOutcome::Unchanged | TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {}
             TxOutcome::Committed {
                 func: rewritten, ..
@@ -142,12 +149,23 @@ fn forwarded_fields(func: &Func, table: &crate::jir::TypeTable) -> Option<Contra
     })
 }
 
-/// Expands copies fed directly by contracted calls. Returns the number of forwarded fields.
-fn expand_copies(
-    func: &mut Func,
+struct PlannedCopySite {
+    op_index: usize,
+    source: ValueId,
+    result_ty: TypeId,
+    field_sources: Vec<(TypeId, Option<ValueId>)>,
+}
+
+struct CopyExpansionPlan {
+    by_block: BTreeMap<RBlockId, Vec<PlannedCopySite>>,
+}
+
+/// Read-only analysis planning all eligible call-result copy expansions in `func`.
+fn plan_copy_expansions(
+    func: &Func,
     interns: &Interns,
     contracts: &BTreeMap<JsName, Contract>,
-) -> u32 {
+) -> Decision<(), CopyExpansionPlan> {
     let mut calls: BTreeMap<ValueId, (RBlockId, usize, Contract, Vec<ValueId>)> = BTreeMap::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_index, op) in block.all_ops().enumerate() {
@@ -181,7 +199,7 @@ fn expand_copies(
         }
     }
     if calls.is_empty() {
-        return 0;
+        return Decision::Skip(());
     }
 
     let cfg = Cfg::of(func);
@@ -190,13 +208,13 @@ fn expand_copies(
     // unconditionally enters a unique-predecessor successor, and the copy occurs before any use
     // of the result or effect in that successor. The same predicate within one block admits pure
     // producer bookkeeping while continuing to reject the mutation regression protected below.
-    let mut safe_copies: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut by_block: BTreeMap<RBlockId, Vec<PlannedCopySite>> = BTreeMap::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_index, op) in block.plain_ops.iter().enumerate() {
-            let (Some(_), OpKind::Copy(source)) = (op.result, &op.kind) else {
+            let (Some(result), OpKind::Copy(source)) = (op.result, &op.kind) else {
                 continue;
             };
-            let Some((call_block, call_index, _, _)) = calls.get(source) else {
+            let Some((call_block, call_index, contract, args)) = calls.get(source) else {
                 continue;
             };
             let prefix_is_safe = |ops: &[Op]| {
@@ -225,38 +243,16 @@ fn expand_copies(
                     && cfg.preds[block_id].as_slice() == [*call_block]
                     && prefix_is_safe(&block.plain_ops[..op_index])
             };
-            if safe {
-                safe_copies.insert((block_id, op_index));
-            }
-        }
-    }
-
-    let mut forwarded = 0u32;
-    for block_id in func.blocks.indices() {
-        let ops = std::mem::take(&mut func.blocks[block_id].plain_ops);
-        let mut rewritten = Vec::with_capacity(ops.len());
-        for (op_index, mut op) in ops.into_iter().enumerate() {
-            let (Some(result), OpKind::Copy(source)) = (op.result, &op.kind) else {
-                rewritten.push(op);
-                continue;
-            };
-            let Some((_call_block, _call_index, contract, args)) = calls.get(source) else {
-                rewritten.push(op);
-                continue;
-            };
-            if !safe_copies.contains(&(block_id, op_index)) {
-                rewritten.push(op);
+            if !safe {
                 continue;
             }
             let result_def = func.values[result];
             if result_def.ty != contract.ty || result_def.carrier != Carrier::Baseline {
-                rewritten.push(op);
                 continue;
             }
             let Some(shape) =
                 candidates::scalar_shape(&interns.types, result_def.ty).map(|s| s.fields)
             else {
-                rewritten.push(op);
                 continue;
             };
             if shape.len() != contract.fields.len()
@@ -265,17 +261,50 @@ fn expand_copies(
                     parameter.is_some_and(|parameter| func.values[args[parameter]].ty != ty)
                 })
             {
-                rewritten.push(op);
                 continue;
             }
+            let field_sources: Vec<(TypeId, Option<ValueId>)> = shape
+                .iter()
+                .zip(&contract.fields)
+                .map(|(&ty, parameter)| (ty, parameter.map(|p| args[p])))
+                .collect();
+            if field_sources.iter().any(|(_, src)| src.is_some()) {
+                by_block.entry(block_id).or_default().push(PlannedCopySite {
+                    op_index,
+                    source: *source,
+                    result_ty: result_def.ty,
+                    field_sources,
+                });
+            }
+        }
+    }
+    if by_block.is_empty() {
+        Decision::Skip(())
+    } else {
+        Decision::Rewrite(CopyExpansionPlan { by_block })
+    }
+}
 
-            let mut fields = Vec::with_capacity(shape.len());
-            let mut prefix = Vec::with_capacity(shape.len() * 2);
-            for (field, (&ty, parameter)) in shape.iter().zip(&contract.fields).enumerate() {
-                let value = match parameter {
-                    Some(parameter) => {
+/// Applies a non-empty [`CopyExpansionPlan`] to `func`, returning the number of forwarded fields.
+fn apply_copy_expansions(func: &mut Func, plan: CopyExpansionPlan) -> u32 {
+    let mut forwarded = 0u32;
+    for (block_id, sites) in plan.by_block {
+        let mut site_by_idx: BTreeMap<usize, PlannedCopySite> =
+            sites.into_iter().map(|s| (s.op_index, s)).collect();
+        let ops = std::mem::take(&mut func.blocks[block_id].plain_ops);
+        let mut rewritten = Vec::with_capacity(ops.len());
+        for (op_index, mut op) in ops.into_iter().enumerate() {
+            let Some(site) = site_by_idx.remove(&op_index) else {
+                rewritten.push(op);
+                continue;
+            };
+            let mut fields = Vec::with_capacity(site.field_sources.len());
+            let mut prefix = Vec::with_capacity(site.field_sources.len() * 2);
+            for (field, (ty, arg_src)) in site.field_sources.into_iter().enumerate() {
+                let value = match arg_src {
+                    Some(arg) => {
                         forwarded += 1;
-                        args[*parameter]
+                        arg
                     }
                     None => {
                         let read = func.push_value(ty, Carrier::Baseline, op.origin);
@@ -283,7 +312,7 @@ fn expand_copies(
                             result: Some(read),
                             origin: op.origin,
                             kind: OpKind::Field {
-                                base: *source,
+                                base: site.source,
                                 variant: None,
                                 field: field as u32,
                             },
@@ -303,7 +332,7 @@ fn expand_copies(
             }
             rewritten.extend(prefix);
             op.kind = OpKind::Aggregate {
-                ty: result_def.ty,
+                ty: site.result_ty,
                 variant: 0,
                 active_field: None,
                 fields,
@@ -313,6 +342,19 @@ fn expand_copies(
         func.blocks[block_id].plain_ops = rewritten;
     }
     forwarded
+}
+
+/// Expands copies fed directly by contracted calls. Returns the number of forwarded fields.
+#[cfg(test)]
+fn expand_copies(
+    func: &mut Func,
+    interns: &Interns,
+    contracts: &BTreeMap<JsName, Contract>,
+) -> u32 {
+    match plan_copy_expansions(func, interns, contracts) {
+        Decision::Skip(()) => 0,
+        Decision::Rewrite(plan) => apply_copy_expansions(func, plan),
+    }
 }
 
 #[cfg(test)]
@@ -343,20 +385,11 @@ mod tests {
     fn interns() -> Interns {
         let mut interns = Interns::new();
         let scalar = JsFacts {
-            int: Some(IntFacts {
+            shape: crate::jir::types::JsShape::Int(IntFacts {
                 signed: true,
                 width: mires_object::jir::types::IntWidth::W32,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: I32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(I32)
         };
         interns.intern_type(TypeDescriptor {
             id: I32,
@@ -381,17 +414,12 @@ mod tests {
             kind: TypeKind::Tuple(vec![I32, I32]),
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: PAIR,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields,
+                shape: crate::jir::types::JsShape::PositionalFields(
+                    mires_object::index_vec::IndexVec::from(fields),
+                ),
+                ..JsFacts::plain(PAIR)
             },
         });
         interns
@@ -420,7 +448,10 @@ mod tests {
         let _second = callee.param(I32, O);
         let seven = callee.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             I32,
             O,
         );
@@ -466,7 +497,10 @@ mod tests {
         // bookkeeping before it. Neither should hide the forwarding contract.
         let _gap = caller.op(
             copy_block,
-            OpKind::Const(ConstTree::Scalar { bits: 9, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 9,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             I32,
             O,
         );

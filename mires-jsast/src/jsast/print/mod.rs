@@ -17,6 +17,7 @@ use super::ast::{
     Stmt, SwitchCase, UnOp, PREC_ASSIGN, PREC_CALL, PREC_COND, PREC_UNARY,
 };
 use super::build::{is_plain_ident, lower_logical_assignment};
+use super::prop::PropKey;
 use noinline::{NoinlineTracker, NOINLINE_COMMENT};
 use sink::{write_number, CountingSink, PrintSink};
 
@@ -36,7 +37,43 @@ use sink::{write_number, CountingSink, PrintSink};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Style {
     Readable,
-    Compact,
+    Compact {
+        /// Whether to emit `/*#__NOINLINE__*/` annotations on single-use/arrow calls.
+        /// Enabled under `ReleaseSpeed` (preventing Terser `reduce_funcs` IIFE regressions) and
+        /// disabled under `ReleaseSize` so size builds omit the 17-byte hint comments.
+        emit_noinline: bool,
+    },
+}
+
+impl Style {
+    /// Compact output with `/*#__NOINLINE__*/` annotations enabled.
+    pub const fn compact() -> Self {
+        Self::Compact {
+            emit_noinline: true,
+        }
+    }
+
+    /// Compact output without `/*#__NOINLINE__*/` annotations (e.g. size builds).
+    pub const fn compact_no_noinline() -> Self {
+        Self::Compact {
+            emit_noinline: false,
+        }
+    }
+
+    /// Returns `true` for any [`Style::Compact`] variant.
+    pub const fn is_compact(self) -> bool {
+        matches!(self, Self::Compact { .. })
+    }
+
+    /// Returns `true` when `/*#__NOINLINE__*/` annotations should be emitted.
+    pub const fn emit_noinline(self) -> bool {
+        matches!(
+            self,
+            Self::Compact {
+                emit_noinline: true
+            }
+        )
+    }
 }
 
 /// Configuration for rendering JavaScript AST nodes.
@@ -44,10 +81,6 @@ pub enum Style {
 pub struct PrintOptions {
     pub style: Style,
     pub target: EcmaTarget,
-    /// Whether to emit `/*#__NOINLINE__*/` annotations on single-use/arrow calls in compact output.
-    /// Enabled under `ReleaseSpeed` (preventing Terser `reduce_funcs` IIFE regressions) and
-    /// disabled under `ReleaseSize` so size builds omit the 17-byte hint comments.
-    pub emit_noinline: bool,
 }
 
 impl Default for PrintOptions {
@@ -55,7 +88,6 @@ impl Default for PrintOptions {
         Self {
             style: Style::Readable,
             target: EcmaTarget::Latest,
-            emit_noinline: false,
         }
     }
 }
@@ -63,15 +95,16 @@ impl Default for PrintOptions {
 impl PrintOptions {
     /// Derives printer options from backend/linker [`Opts`].
     pub fn from_opts(opts: &Opts) -> Self {
-        let compact = opts.minify.is_enabled();
+        let style = if opts.minify().is_enabled() {
+            Style::Compact {
+                emit_noinline: opts.profile() == Some(Profile::ReleaseSpeed),
+            }
+        } else {
+            Style::Readable
+        };
         Self {
-            style: if compact {
-                Style::Compact
-            } else {
-                Style::Readable
-            },
-            target: opts.ecma_target,
-            emit_noinline: compact && opts.profile == Some(Profile::ReleaseSpeed),
+            style,
+            target: opts.ecma_target(),
         }
     }
 }
@@ -96,29 +129,22 @@ pub fn program_to_string_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> String {
-    program_to_string_with_options(
-        items,
-        PrintOptions {
-            style,
-            target,
-            emit_noinline: style == Style::Compact,
-        },
-    )
+    program_to_string_with_options(items, PrintOptions { style, target })
 }
 
 /// Renders a program using explicit [`PrintOptions`].
 pub fn program_to_string_with_options(stmts: &[Stmt], options: PrintOptions) -> String {
     let mut printer = Printer::new(options.style, options.target);
-    print_program(&mut printer, stmts, options.emit_noinline);
+    print_program(&mut printer, stmts);
     printer.out
 }
 
 /// Returns the exact compact UTF-8 byte length of a single top-level declaration (matching
-/// `program_to_string_styled_for_target(std::slice::from_ref(decl), Style::Compact, target).len()`),
+/// `program_to_string_styled_for_target(std::slice::from_ref(decl), Style::compact(), target).len()`),
 /// without cloning `decl` or allocating an output buffer.
 pub fn decl_compact_len(decl: &Stmt, target: EcmaTarget) -> usize {
-    let mut printer = Printer::new_counting(Style::Compact, target);
-    print_program(&mut printer, std::slice::from_ref(decl), true);
+    let mut printer = Printer::new_counting(Style::compact(), target);
+    print_program(&mut printer, std::slice::from_ref(decl));
     printer.out.len()
 }
 
@@ -157,7 +183,6 @@ pub fn program_to_string_mapped_styled(
         PrintOptions {
             style,
             target: EcmaTarget::Latest,
-            emit_noinline: style == Style::Compact,
         },
     )
 }
@@ -171,16 +196,7 @@ pub fn program_to_string_mapped_for(
     style: Style,
     target: EcmaTarget,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(
-        items,
-        names,
-        at,
-        PrintOptions {
-            style,
-            target,
-            emit_noinline: style == Style::Compact,
-        },
-    )
+    render_mapped(items, names, at, PrintOptions { style, target })
 }
 
 /// Renders one top-level declaration and its source-map entries using `opts`.
@@ -220,18 +236,14 @@ fn render_mapped<S: Borrow<Stmt>>(
         named: false,
         raw: Vec::new(),
     });
-    print_program(&mut printer, items, options.emit_noinline);
+    print_program(&mut printer, items);
     let state = printer.maps.take().expect("just installed");
     let mappings = resolve_offsets(&printer.out, state.raw);
     (printer.out, mappings)
 }
 
-fn print_program<S: Borrow<Stmt>, W: PrintSink>(
-    printer: &mut Printer<W>,
-    items: &[S],
-    emit_noinline: bool,
-) {
-    let prev_noinline = (printer.compact() && emit_noinline).then(|| {
+fn print_program<S: Borrow<Stmt>, W: PrintSink>(printer: &mut Printer<W>, items: &[S]) {
+    let prev_noinline = printer.style.emit_noinline().then(|| {
         printer
             .noinline
             .replace(NoinlineTracker::for_program(items, printer.target))
@@ -309,7 +321,7 @@ pub fn expr_to_string_styled_for_target(expr: &Expr, style: Style, target: EcmaT
 }
 
 fn raw_stmt_compact_len(stmt: &Stmt, target: EcmaTarget) -> usize {
-    let mut printer = Printer::new_counting(Style::Compact, target);
+    let mut printer = Printer::new_counting(Style::compact(), target);
     printer.stmt(stmt);
     printer.out.len()
 }
@@ -373,7 +385,7 @@ impl Printer<CountingSink> {
 
 impl<W: PrintSink> Printer<W> {
     fn compact(&self) -> bool {
-        self.style == Style::Compact
+        self.style.is_compact()
     }
 
     /// Writes `text`, and the space after it that only readable output wants.
@@ -602,7 +614,7 @@ impl<W: PrintSink> Printer<W> {
     fn assign_target(&mut self, target: &AssignTarget) {
         match target {
             AssignTarget::Ident(name) => self.out.push_str(name),
-            AssignTarget::Member(obj, name) => self.member_expr(obj, name),
+            AssignTarget::Member { object, prop } => self.member_expr(object, prop.as_str()),
             AssignTarget::Index(obj, index) => {
                 self.object_of_access(obj);
                 self.out.push_char('[');
@@ -690,7 +702,7 @@ impl<W: PrintSink> Printer<W> {
         self.end_glue(mark);
     }
 
-    fn object_expr(&mut self, entries: &[(String, Expr)]) {
+    fn object_expr(&mut self, entries: &[(PropKey, Expr)]) {
         if entries.is_empty() {
             self.out.push_str("{}");
             return;
@@ -703,15 +715,21 @@ impl<W: PrintSink> Printer<W> {
             if i > 0 {
                 self.separator();
             }
-            if key == "__proto__" {
-                // Bare `__proto__:` or quoted `"__proto__":` in an object literal sets
-                // `[[Prototype]]` in JS instead of defining an own data property; computed
-                // property syntax creates a normal own property in ES2015+.
-                self.out.push_str("[\"__proto__\"]");
-            } else if is_plain_ident(key) {
-                self.out.push_str(key);
-            } else {
-                self.out.push_js_string(key);
+            match key {
+                PropKey::Proto => {
+                    // Bare `__proto__:` or quoted `"__proto__":` in an object literal sets
+                    // `[[Prototype]]` in JS instead of defining an own data property; computed
+                    // property syntax creates a normal own property in ES2015+.
+                    self.out.push_str("[\"__proto__\"]");
+                }
+                PropKey::Plain(name) => {
+                    let raw = name.as_str();
+                    if is_plain_ident(raw) {
+                        self.out.push_str(raw);
+                    } else {
+                        self.out.push_js_string(raw);
+                    }
+                }
             }
             self.spaced(":");
             self.expr(value, PREC_ASSIGN);

@@ -26,8 +26,9 @@ use mires_object::jir::semantic::{
     InlineHint, ItemId, Signature, TypeId, UnaryOp,
 };
 use mires_object::jir::types::{
-    AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
-    LayoutFacts, PointerForm, TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+    AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+    JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
+    TypeKind, VariantDescriptor, WireEnumRepr,
 };
 
 use crate::item::JsName;
@@ -39,7 +40,9 @@ use crate::jir::repr::{
 use crate::jir::summary::ItemSummary;
 use crate::jsast;
 use crate::lower::js::verify_ast::{verify_decl, VerifyConfig};
-use crate::lower::{lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr};
+use crate::lower::{
+    lower_func_probe, LowerInput, StrWireRepr, DEFAULT_WHOLE_PROGRAM_PLANS, EMPTY_CALL_RETARGETS,
+};
 use crate::opt::dce;
 use crate::opt::dynamic_witness::{ScopedDynamicWitness, WitnessPass};
 use crate::opt::gvn;
@@ -162,45 +165,33 @@ fn base_desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             size,
             NonZeroU64::new(size.clamp(1, 8)).expect("invariant: clamped align is non-zero"),
         ),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(id),
     }
 }
 
 fn int_desc(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
     let size = u64::from(width.bits() / 8);
     let mut d = base_desc(id, TypeKind::Integer { signed, width }, size);
-    d.js.int = Some(IntFacts { signed, width });
+    d.js.shape = JsShape::Int(IntFacts { signed, width });
     d.js.byte_element = !signed && width == IntWidth::W8;
     d
 }
 
 fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
     let mut d = base_desc(id, TypeKind::Reference { pointee, mutable }, 4);
-    d.js.pointer_form = Some(form);
+    d.js.shape = JsShape::Pointer(form);
     d
 }
 
 fn raw_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
     let mut d = base_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-    d.js.pointer_form = Some(form);
+    d.js.shape = JsShape::Pointer(form);
     d
 }
 
 fn tuple_desc(id: TypeId, elems: Vec<(TypeId, u64)>, size: u64) -> TypeDescriptor {
     let elem_tys: Vec<TypeId> = elems.iter().map(|&(t, _)| t).collect();
-    let fields: Vec<FieldDescriptor> = elems
+    let fields: IndexVec<_, FieldDescriptor> = elems
         .into_iter()
         .enumerate()
         .map(|(idx, (ty, offset))| FieldDescriptor {
@@ -212,7 +203,9 @@ fn tuple_desc(id: TypeId, elems: Vec<(TypeId, u64)>, size: u64) -> TypeDescripto
     let mut d = base_desc(id, TypeKind::Tuple(elem_tys), size);
     d.js.is_indirect = !fields.is_empty();
     d.js.needs_clone = !fields.is_empty();
-    d.js.fields = fields;
+    if !fields.is_empty() {
+        d.js.shape = JsShape::PositionalFields(fields);
+    }
     d
 }
 
@@ -249,7 +242,7 @@ fn build_fuzz_interns() -> Interns {
     interns.intern_type(tuple_desc(I64_BOOL, vec![(I64, 0), (BOOL, 8)], 16));
     interns.intern_type(tuple_desc(TUP_I32_U32, vec![(I32, 0), (U32, 4)], 8));
 
-    let pair_fields = vec![
+    let pair_fields = IndexVec::from(vec![
         FieldDescriptor {
             ty: I32,
             offset: 0,
@@ -260,27 +253,28 @@ fn build_fuzz_interns() -> Interns {
             offset: 4,
             key: FieldKey::Name(fb),
         },
-    ];
+    ]);
     let mut pair = base_desc(
         PAIR,
         TypeKind::Adt {
             def: def_id(200),
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: pair_name,
-                fields: pair_fields.clone(),
+                fields: pair_fields,
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     pair.name = Some(pair_name);
     pair.js.is_indirect = true;
     pair.js.needs_clone = true;
-    pair.js.fields = pair_fields;
     interns.intern_type(pair);
 
-    let triple_fields = vec![
+    let triple_fields = IndexVec::from(vec![
         FieldDescriptor {
             ty: I32,
             offset: 0,
@@ -296,24 +290,25 @@ fn build_fuzz_interns() -> Interns {
             offset: 16,
             key: FieldKey::Name(fflag),
         },
-    ];
+    ]);
     let mut triple = base_desc(
         TRIPLE,
         TypeKind::Adt {
             def: def_id(201),
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: triple_name,
-                fields: triple_fields.clone(),
+                fields: triple_fields,
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         24,
     );
     triple.name = Some(triple_name);
     triple.js.is_indirect = true;
     triple.js.needs_clone = true;
-    triple.js.fields = triple_fields;
     interns.intern_type(triple);
 
     let mut maybe = base_desc(
@@ -321,35 +316,37 @@ fn build_fuzz_interns() -> Interns {
         TypeKind::Adt {
             def: def_id(202),
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: v_none,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v_some,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             ty: I32,
                             offset: 4,
                             key: FieldKey::Index(0),
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     maybe.name = Some(maybe_name);
     maybe.js.is_indirect = true;
     maybe.js.needs_clone = true;
-    maybe.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    maybe.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(maybe);
 
     let mut arr = base_desc(
@@ -362,11 +359,11 @@ fn build_fuzz_interns() -> Interns {
     );
     arr.js.is_indirect = true;
     arr.js.needs_clone = true;
-    arr.js.fields = vec![FieldDescriptor {
+    arr.js.shape = JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
         ty: U32,
         offset: 0,
         key: FieldKey::Index(0),
-    }];
+    }]));
     interns.intern_type(arr);
 
     let mut slice = base_desc(SLICE_U32, TypeKind::Slice(U32), 0);
@@ -463,7 +460,7 @@ fn c_bool(b: &mut FuncBuilder, bb: RBlockId, val: bool) -> ValueId {
         bb,
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val),
-            bytes: 1,
+            width: IntWidth::W8,
         }),
         BOOL,
         O,
@@ -475,7 +472,7 @@ fn c_u8(b: &mut FuncBuilder, bb: RBlockId, val: u8) -> ValueId {
         bb,
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val),
-            bytes: 1,
+            width: IntWidth::W8,
         }),
         U8,
         O,
@@ -487,7 +484,7 @@ fn c_i32(b: &mut FuncBuilder, bb: RBlockId, val: i32) -> ValueId {
         bb,
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val as u32),
-            bytes: 4,
+            width: IntWidth::W32,
         }),
         I32,
         O,
@@ -499,7 +496,7 @@ fn c_u32(b: &mut FuncBuilder, bb: RBlockId, val: u32) -> ValueId {
         bb,
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val),
-            bytes: 4,
+            width: IntWidth::W32,
         }),
         U32,
         O,
@@ -511,7 +508,7 @@ fn c_i64(b: &mut FuncBuilder, bb: RBlockId, val: i64) -> ValueId {
         bb,
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val as u64),
-            bytes: 8,
+            width: IntWidth::W64,
         }),
         I64,
         O,
@@ -523,7 +520,7 @@ fn c_u64(b: &mut FuncBuilder, bb: RBlockId, val: u64) -> ValueId {
         bb,
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val),
-            bytes: 8,
+            width: IntWidth::W64,
         }),
         U64,
         O,
@@ -2761,30 +2758,23 @@ fn lower_and_verify_ast(
         semantic: BodySemantic::Ordinary,
         signature: func.sig.clone(),
     });
-    let items = crate::lower::js::host::ItemIndex::new();
-    let vtables = crate::lower::js::unsize::VtableIndex::new();
     let opts = Opts::for_profile(profile);
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
         body: crate::item::BodyRef::Decoded(&body),
         origins: None,
+        origin_object: None,
         interns,
         table: &interns.types,
         opts: &opts,
-        items: &items,
-        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-        vtables: &vtables,
-        phase: LoweringPhase::BuildOnly,
-        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-        heap: None,
-        nested_clone: NestedClone::default(),
+        plans: &DEFAULT_WHOLE_PROGRAM_PLANS,
+        call_retargets: EMPTY_CALL_RETARGETS,
         str_repr: StrWireRepr::default(),
-        track_panic_unwind: false,
+        ascii: None,
     };
-    let lowered = lower_func(&input, func)
-        .unwrap_or_else(|decline| panic!("lower_func declined `{name}`: {decline:?}"));
+    let lowered = lower_func_probe(&input, func)
+        .unwrap_or_else(|decline| panic!("lower_func_probe declined `{name}`: {decline:?}"));
     let cfg = VerifyConfig::default();
     if let Err(errs) = verify_decl(&lowered.decl, &cfg) {
         panic!(
@@ -2915,10 +2905,7 @@ fn run_ablation_pass_subset(seed: u64, base: &Func, interns: &Interns, rng: &mut
 fn ssa_fuzz_full_pipeline_and_witnesses() {
     let seeds = configured_seeds(120);
     let interns = build_fuzz_interns();
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_optimizer(OptimizerConfig::on());
 
     let mut total_dce = 0u64;
     let mut total_sroa = 0u64;
@@ -3017,10 +3004,7 @@ fn ssa_fuzz_full_pipeline_and_witnesses() {
 fn ssa_fuzz_dynamic_witness_mode() {
     let seeds = configured_seeds(80);
     let interns = build_fuzz_interns();
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_optimizer(OptimizerConfig::on());
 
     let _dw_guard = ScopedDynamicWitness::enable();
     for seed in 0..seeds {
@@ -3079,13 +3063,11 @@ fn ssa_fuzz_pass_subset_ablation() {
 
         // 1. Pipeline-level OptimizerPassMask subset
         let mask = masks[(seed as usize) % masks.len()];
-        let opts = Opts {
-            optimizer: OptimizerConfig::On {
-                passes: mask,
-                weight_alloc: OptimizerConfig::on().weight_alloc(),
-            },
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_optimizer(OptimizerConfig::On {
+            passes: mask,
+            weight_alloc: OptimizerConfig::on().weight_alloc(),
+            thin_lto: OptimizerConfig::on().thin_lto(),
+        });
         let verified_in = generated
             .func
             .clone()
@@ -3129,10 +3111,7 @@ fn ssa_fuzz_pass_subset_ablation() {
 fn ssa_fuzz_js_lowering_and_ast_verify() {
     let seeds = configured_seeds(28);
     let interns = build_fuzz_interns();
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_optimizer(OptimizerConfig::on());
 
     for seed in 0..seeds {
         let generated = generate_func(seed);

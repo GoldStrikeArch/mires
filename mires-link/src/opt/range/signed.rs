@@ -10,17 +10,20 @@ use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits, sign_extend};
-use super::super::witness::{ClosedWitness, CmpOp, IntBytes, ScalarBits};
-use super::intervals::{eval_relational_delta, PairRelations};
-use super::iv::{eval_cmp_ord, eval_interval_cmp, signed_bounds, SIv};
+use super::super::witness::ClosedWitness;
+use super::domain::{
+    active_fact_indices, build_term_fact_table, collect_param_edges, const_shift_amount,
+    eval_domain_comparison, exclude_ne_endpoints, interval_at_dom, normalize_cmp_binary,
+    peel_affine_under, scope_fact_list, single_switch_edge, ActiveFacts, Bound, CmpIntervals,
+    CmpQuery, DomainEnv, HasSite, IntDomain, NeFactEntry, NormalizedCmp, OrderFactView,
+    SignedDomain,
+};
+use super::intervals::{BinTransfer, Phase2Ctx};
+use super::iv::{signed_bounds, SIv};
 use super::{is_bool_ty, Analysis, OpSite, Rel, Site};
 
-/// One side of a signed comparison fact.
-#[derive(Clone, Copy, Debug)]
-enum SBound {
-    Value(ValueId),
-    Const(i128),
-}
+type SBound = Bound<i128>;
+type SNeFact = NeFactEntry<i128>;
 
 /// One known-true signed comparison `x rel y`.
 #[derive(Clone, Copy, Debug)]
@@ -31,12 +34,28 @@ struct SFact {
     site: Site,
 }
 
-/// One known-true signed disequality `v != c`.
-#[derive(Clone, Copy, Debug)]
-struct SNeFact {
-    v: ValueId,
-    c: i128,
-    site: Site,
+impl HasSite for SFact {
+    #[inline]
+    fn site(&self) -> Site {
+        self.site
+    }
+}
+
+impl OrderFactView<i128> for SFact {
+    #[inline]
+    fn x(&self) -> Bound<i128> {
+        self.x
+    }
+
+    #[inline]
+    fn rel(&self) -> Rel {
+        self.rel
+    }
+
+    #[inline]
+    fn y(&self) -> Bound<i128> {
+        self.y
+    }
 }
 
 /// Lightweight signed integer interval analysis computed lazily only when a function contains
@@ -119,8 +138,8 @@ impl SignedAnalysis {
             let cv = unsigned.canon(v);
             let bits = self.widths[cv]?;
             match unsigned.def_kind(func, cv) {
-                Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) => {
-                    Some(sign_extend(mask_bits(mask(*raw, *bytes), bits), bits))
+                Some(OpKind::Const(ConstTree::Scalar { bits: raw, width })) => {
+                    Some(SignedDomain::decode_scalar(*raw, width.bytes(), bits))
                 }
                 _ => None,
             }
@@ -149,27 +168,21 @@ impl SignedAnalysis {
                     site,
                 });
             };
-            match (op, positive) {
-                (BinaryOp::Lt, true) => push(*l, Rel::Lt, *r),
-                (BinaryOp::Lt, false) => push(*r, Rel::Le, *l),
-                (BinaryOp::Le, true) => push(*l, Rel::Le, *r),
-                (BinaryOp::Le, false) => push(*r, Rel::Lt, *l),
-                (BinaryOp::Gt, true) => push(*r, Rel::Lt, *l),
-                (BinaryOp::Gt, false) => push(*l, Rel::Le, *r),
-                (BinaryOp::Ge, true) => push(*r, Rel::Le, *l),
-                (BinaryOp::Ge, false) => push(*l, Rel::Lt, *r),
-                (BinaryOp::Eq, true) | (BinaryOp::Ne, false) => {
+            match normalize_cmp_binary(*op, positive) {
+                Some(NormalizedCmp::Order { rel, swap: false }) => push(*l, rel, *r),
+                Some(NormalizedCmp::Order { rel, swap: true }) => push(*r, rel, *l),
+                Some(NormalizedCmp::Eq) => {
                     push(*l, Rel::Le, *r);
                     push(*r, Rel::Le, *l);
                 }
-                (BinaryOp::Ne, true) | (BinaryOp::Eq, false) => {
+                Some(NormalizedCmp::Ne) => {
                     if let Some(c) = const_val(*r) {
                         ne_facts.push(SNeFact { v: *l, c, site });
                     } else if let Some(c) = const_val(*l) {
                         ne_facts.push(SNeFact { v: *r, c, site });
                     }
                 }
-                _ => {}
+                None => {}
             }
         };
 
@@ -212,25 +225,7 @@ impl SignedAnalysis {
             else {
                 continue;
             };
-            let mut single: Option<Option<u128>> = None;
-            let mut many = false;
-            for case in cases {
-                if case.target.block == block_id {
-                    if single.is_some() {
-                        many = true;
-                        break;
-                    }
-                    single = Some(Some(case.value));
-                }
-            }
-            if !many && default.block == block_id {
-                if single.is_some() {
-                    many = true;
-                } else {
-                    single = Some(None);
-                }
-            }
-            let Some(only_edge) = (!many).then_some(single).flatten() else {
+            let Some(only_edge) = single_switch_edge(cases, default, block_id) else {
                 continue;
             };
             let site = Site::Edge {
@@ -285,75 +280,18 @@ impl SignedAnalysis {
     }
 
     pub(super) fn scope_facts(&mut self, unsigned: &Analysis) {
-        let has_facts = !self.facts.is_empty();
-        let has_ne_facts = !self.ne_facts.is_empty();
-        if !has_facts && !has_ne_facts {
-            return;
-        }
-        let n_blocks = self.entry_facts.len();
-        let by_edge = if has_facts {
-            let mut map: IndexVec<RBlockId, Vec<usize>> = IndexVec::from_elem(Vec::new(), n_blocks);
-            for (i, fact) in self.facts.iter().enumerate() {
-                match fact.site {
-                    Site::Edge { target, .. } => map[target].push(i),
-                    Site::Assert { block, .. } => self.block_assert_facts[block].push(i),
-                }
-            }
-            Some(map)
-        } else {
-            None
-        };
-        let ne_by_edge = if has_ne_facts {
-            let mut map: IndexVec<RBlockId, Vec<usize>> = IndexVec::from_elem(Vec::new(), n_blocks);
-            for (i, fact) in self.ne_facts.iter().enumerate() {
-                match fact.site {
-                    Site::Edge { target, .. } => map[target].push(i),
-                    Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(i),
-                }
-            }
-            Some(map)
-        } else {
-            None
-        };
-        for &block in &unsigned.doms.rpo {
-            let idom = unsigned.doms.idom[block].filter(|&i| i != block);
-            if let Some(ref by_edge) = by_edge {
-                let edges = &by_edge[block];
-                let mut list = match idom {
-                    Some(idom) => {
-                        let mut inherited = Vec::with_capacity(
-                            self.entry_facts[idom].len()
-                                + self.block_assert_facts[idom].len()
-                                + edges.len(),
-                        );
-                        inherited.extend_from_slice(&self.entry_facts[idom]);
-                        inherited.extend_from_slice(&self.block_assert_facts[idom]);
-                        inherited
-                    }
-                    None => Vec::with_capacity(edges.len()),
-                };
-                list.extend_from_slice(edges);
-                self.entry_facts[block] = list;
-            }
-            if let Some(ref ne_by_edge) = ne_by_edge {
-                let edges = &ne_by_edge[block];
-                let mut ne_list = match idom {
-                    Some(idom) => {
-                        let mut inherited = Vec::with_capacity(
-                            self.entry_ne_facts[idom].len()
-                                + self.block_assert_ne_facts[idom].len()
-                                + edges.len(),
-                        );
-                        inherited.extend_from_slice(&self.entry_ne_facts[idom]);
-                        inherited.extend_from_slice(&self.block_assert_ne_facts[idom]);
-                        inherited
-                    }
-                    None => Vec::with_capacity(edges.len()),
-                };
-                ne_list.extend_from_slice(edges);
-                self.entry_ne_facts[block] = ne_list;
-            }
-        }
+        scope_fact_list(
+            &unsigned.doms,
+            &self.facts,
+            &mut self.entry_facts,
+            &mut self.block_assert_facts,
+        );
+        scope_fact_list(
+            &unsigned.doms,
+            &self.ne_facts,
+            &mut self.entry_ne_facts,
+            &mut self.block_assert_ne_facts,
+        );
     }
 
     pub(super) fn active_facts_at<'a>(
@@ -362,102 +300,22 @@ impl SignedAnalysis {
         op_index: usize,
         deleted: &BTreeSet<OpSite>,
     ) -> (Cow<'a, [usize]>, Cow<'a, [usize]>) {
-        let no_deleted = deleted.is_empty();
-        let entry = &self.entry_facts[block];
-        let local = &self.block_assert_facts[block];
-        let has_local = local.iter().any(|&i| {
-            matches!(
-                self.facts[i].site,
-                Site::Assert { block: fb, index: fi, .. }
-                    if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
-            )
-        });
-        let active_facts = if no_deleted && !has_local {
-            Cow::Borrowed(entry.as_slice())
-        } else {
-            let mut out = Vec::with_capacity(entry.len() + usize::from(has_local) * local.len());
-            if no_deleted {
-                out.extend_from_slice(entry);
-            } else {
-                for &i in entry {
-                    let keep = match self.facts[i].site {
-                        Site::Assert {
-                            block: fb,
-                            index: fi,
-                            ..
-                        } => !deleted.contains(&OpSite {
-                            block: fb,
-                            index: fi,
-                        }),
-                        Site::Edge { .. } => true,
-                    };
-                    if keep {
-                        out.push(i);
-                    }
-                }
-            }
-            if has_local {
-                for &i in local {
-                    if matches!(
-                        self.facts[i].site,
-                        Site::Assert { block: fb, index: fi, .. }
-                            if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
-                    ) {
-                        out.push(i);
-                    }
-                }
-            }
-            Cow::Owned(out)
-        };
-
-        let entry_ne = &self.entry_ne_facts[block];
-        let local_ne = &self.block_assert_ne_facts[block];
-        let has_local_ne = local_ne.iter().any(|&i| {
-            matches!(
-                self.ne_facts[i].site,
-                Site::Assert { block: fb, index: fi, .. }
-                    if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
-            )
-        });
-        let active_ne = if no_deleted && !has_local_ne {
-            Cow::Borrowed(entry_ne.as_slice())
-        } else {
-            let mut out =
-                Vec::with_capacity(entry_ne.len() + usize::from(has_local_ne) * local_ne.len());
-            if no_deleted {
-                out.extend_from_slice(entry_ne);
-            } else {
-                for &i in entry_ne {
-                    let keep = match self.ne_facts[i].site {
-                        Site::Assert {
-                            block: fb,
-                            index: fi,
-                            ..
-                        } => !deleted.contains(&OpSite {
-                            block: fb,
-                            index: fi,
-                        }),
-                        Site::Edge { .. } => true,
-                    };
-                    if keep {
-                        out.push(i);
-                    }
-                }
-            }
-            if has_local_ne {
-                for &i in local_ne {
-                    if matches!(
-                        self.ne_facts[i].site,
-                        Site::Assert { block: fb, index: fi, .. }
-                            if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
-                    ) {
-                        out.push(i);
-                    }
-                }
-            }
-            Cow::Owned(out)
-        };
-        (active_facts, active_ne)
+        (
+            active_fact_indices(
+                &self.facts,
+                &self.entry_facts[block],
+                &self.block_assert_facts[block],
+                op_index,
+                deleted,
+            ),
+            active_fact_indices(
+                &self.ne_facts,
+                &self.entry_ne_facts[block],
+                &self.block_assert_ne_facts[block],
+                op_index,
+                deleted,
+            ),
+        )
     }
 
     pub(super) fn interval_at(
@@ -466,17 +324,7 @@ impl SignedAnalysis {
         v: ValueId,
         block: RBlockId,
     ) -> Option<SIv> {
-        let c = unsigned.canon(v);
-        if c != v && unsigned.doms.dominates(unsigned.def_blocks[c], block) {
-            match (self.intervals[v], self.intervals[c]) {
-                (Some(a), Some(b)) => {
-                    SIv::try_new(a.lo().max(b.lo()), a.hi().min(b.hi())).or(Some(b))
-                }
-                (a, b) => b.or(a),
-            }
-        } else {
-            self.intervals[v]
-        }
+        interval_at_dom::<SignedDomain>(&self.intervals, unsigned, v, block)
     }
 
     pub(super) fn interval_under_in(
@@ -484,12 +332,11 @@ impl SignedAnalysis {
         unsigned: &Analysis,
         v: ValueId,
         block: RBlockId,
-        facts: &[usize],
-        ne_facts: &[usize],
+        active: ActiveFacts<'_>,
     ) -> Option<SIv> {
         let mut iv = self.interval_at(unsigned, v, block)?;
         let canon = unsigned.canon(v);
-        for &index in facts {
+        for &index in active.facts {
             let fact = &self.facts[index];
             if matches!(fact.x, SBound::Value(x) if unsigned.canon(x) == canon) {
                 let bound_hi = match fact.y {
@@ -497,13 +344,7 @@ impl SignedAnalysis {
                     SBound::Const(c) => Some(c),
                 };
                 if let Some(bound_hi) = bound_hi {
-                    let cap = match fact.rel {
-                        Rel::Le => Some(bound_hi),
-                        Rel::Lt => bound_hi.checked_sub(1),
-                    };
-                    if let Some(cap) = cap {
-                        iv = iv.clamp_hi(cap);
-                    }
+                    iv = SignedDomain::clamp_hi_rel(iv, fact.rel, bound_hi);
                 }
             }
             if matches!(fact.y, SBound::Value(y) if unsigned.canon(y) == canon) {
@@ -512,32 +353,17 @@ impl SignedAnalysis {
                     SBound::Const(c) => Some(c),
                 };
                 if let Some(bound_lo) = bound_lo {
-                    let floor = match fact.rel {
-                        Rel::Le => Some(bound_lo),
-                        Rel::Lt => bound_lo.checked_add(1),
-                    };
-                    if let Some(floor) = floor {
-                        iv = iv.raise_lo(floor);
-                    }
+                    iv = SignedDomain::raise_lo_rel(iv, fact.rel, bound_lo);
                 }
             }
         }
-        for _ in 0..4 {
-            let mut tightened = false;
-            for &ni in ne_facts {
-                let nf = &self.ne_facts[ni];
-                if unsigned.canon(nf.v) != canon {
-                    continue;
-                }
-                let (next_iv, did_tighten) = iv.exclude_endpoint(nf.c);
-                iv = next_iv;
-                tightened |= did_tighten;
-            }
-            if !tightened {
-                break;
-            }
-        }
-        Some(iv)
+        Some(exclude_ne_endpoints::<SignedDomain>(
+            iv,
+            canon,
+            &self.ne_facts,
+            active.ne_facts,
+            unsigned,
+        ))
     }
 
     pub(super) fn interval_in(
@@ -550,8 +376,10 @@ impl SignedAnalysis {
             unsigned,
             v,
             block,
-            &self.entry_facts[block],
-            &self.entry_ne_facts[block],
+            ActiveFacts {
+                facts: &self.entry_facts[block],
+                ne_facts: &self.entry_ne_facts[block],
+            },
         )
     }
 
@@ -563,7 +391,15 @@ impl SignedAnalysis {
         v: ValueId,
     ) -> Option<SIv> {
         let (facts, ne_facts) = self.active_facts_at(block, usize::MAX, deleted);
-        self.interval_under_in(unsigned, v, block, &facts, &ne_facts)
+        self.interval_under_in(
+            unsigned,
+            v,
+            block,
+            ActiveFacts {
+                facts: &facts,
+                ne_facts: &ne_facts,
+            },
+        )
     }
 
     pub(super) fn compute_intervals(
@@ -582,23 +418,7 @@ impl SignedAnalysis {
             }
         }
 
-        let mut param_edges: Vec<(RBlockId, ValueId, ValueId)> = Vec::new();
-        if func.blocks.len() > 1 {
-            for &block in &unsigned.doms.rpo {
-                for (target, args) in func.blocks[block].term.edges() {
-                    if target.0 == 0 {
-                        continue;
-                    }
-                    let params = &func.blocks[target].params;
-                    for (&arg, &param) in args.iter().zip(params.iter()) {
-                        if self.widths[param].is_some() {
-                            param_edges.push((block, param, arg));
-                        }
-                    }
-                }
-            }
-        }
-
+        let (param_edges, _) = collect_param_edges(func, &unsigned.doms, &self.widths);
         if param_edges.is_empty() {
             for &block in &unsigned.doms.rpo {
                 for op in func.blocks[block].all_ops() {
@@ -620,30 +440,13 @@ impl SignedAnalysis {
         for &(src, _, _) in &param_edges {
             src_needed[src] = true;
         }
-        let term_facts: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_fn(func.blocks.len(), |b| {
-                if !src_needed[b] {
-                    return Vec::new();
-                }
-                let entry = &self.entry_facts[b];
-                let local = &self.block_assert_facts[b];
-                let mut list = Vec::with_capacity(entry.len() + local.len());
-                list.extend_from_slice(entry);
-                list.extend_from_slice(local);
-                list
-            });
-        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_fn(func.blocks.len(), |b| {
-                if !src_needed[b] {
-                    return Vec::new();
-                }
-                let entry = &self.entry_ne_facts[b];
-                let local = &self.block_assert_ne_facts[b];
-                let mut list = Vec::with_capacity(entry.len() + local.len());
-                list.extend_from_slice(entry);
-                list.extend_from_slice(local);
-                list
-            });
+        let term_facts =
+            build_term_fact_table(&self.entry_facts, &self.block_assert_facts, &src_needed);
+        let term_ne_facts = build_term_fact_table(
+            &self.entry_ne_facts,
+            &self.block_assert_ne_facts,
+            &src_needed,
+        );
 
         let mut pending_slots: Vec<Option<SIv>> = vec![None; func.values.len()];
         let mut pending_keys: Vec<ValueId> = Vec::new();
@@ -656,8 +459,10 @@ impl SignedAnalysis {
                     unsigned,
                     arg,
                     block,
-                    &term_facts[block],
-                    &term_ne_facts[block],
+                    ActiveFacts {
+                        facts: &term_facts[block],
+                        ne_facts: &term_ne_facts[block],
+                    },
                 ) else {
                     continue;
                 };
@@ -754,8 +559,8 @@ impl SignedAnalysis {
         let (smin, smax) = signed_bounds(bits);
         let top = Some(SIv::full(smin, smax));
         match kind {
-            OpKind::Const(ConstTree::Scalar { bits: raw, bytes }) => Some(SIv::point(sign_extend(
-                mask_bits(mask(*raw, *bytes), bits),
+            OpKind::Const(ConstTree::Scalar { bits: raw, width }) => Some(SIv::point(sign_extend(
+                mask_bits(mask(*raw, width.bytes()), bits),
                 bits,
             ))),
             OpKind::Copy(v) | OpKind::Move(v) => match self.widths[*v] {
@@ -798,61 +603,52 @@ impl SignedAnalysis {
                     return top;
                 }
                 self.transfer_signed_binary(
-                    func, table, unsigned, block, *op, *l, *r, bits, smin, smax,
+                    func,
+                    table,
+                    unsigned,
+                    block,
+                    BinTransfer {
+                        op: *op,
+                        l: *l,
+                        r: *r,
+                        bits,
+                    },
                 )
             }
             _ => top,
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "signed binary interval transfer mirrors unsigned transfer_unsigned_binary"
-    )]
     pub(super) fn transfer_signed_binary(
         &self,
         func: &Func,
         table: &TypeTable,
         unsigned: &Analysis,
         block: RBlockId,
-        op: BinaryOp,
-        l: ValueId,
-        r: ValueId,
-        bits: u32,
-        smin: i128,
-        smax: i128,
+        bin: BinTransfer,
     ) -> Option<SIv> {
+        let (smin, smax) = signed_bounds(bin.bits);
         let top = Some(SIv::full(smin, smax));
-        if op == BinaryOp::BitAnd {
+        if bin.op == BinaryOp::BitAnd {
             return Some(bitand_signed_transfer(
-                self.interval_in(unsigned, l, block),
-                self.interval_in(unsigned, r, block),
+                self.interval_in(unsigned, bin.l, block),
+                self.interval_in(unsigned, bin.r, block),
                 smin,
                 smax,
             ));
         }
-        if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked) {
-            if let Some(OpKind::Const(ConstTree::Scalar {
-                bits: shift_raw,
-                bytes,
-            })) = unsigned.def_kind(func, unsigned.canon(r))
-            {
-                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+        if matches!(bin.op, BinaryOp::Shr | BinaryOp::ShrUnchecked) {
+            if let Some(shift) = const_shift_amount(func, unsigned, bin.r, bin.bits) {
                 let l_iv = self
-                    .interval_in(unsigned, l, block)
+                    .interval_in(unsigned, bin.l, block)
                     .unwrap_or_else(|| SIv::full(smin, smax));
                 return SIv::try_new(l_iv.lo() >> shift, l_iv.hi() >> shift).or(top);
             }
             return top;
         }
-        if matches!(op, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
-            if let Some(OpKind::Const(ConstTree::Scalar {
-                bits: shift_raw,
-                bytes,
-            })) = unsigned.def_kind(func, unsigned.canon(r))
-            {
-                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
-                let l_iv = self.interval_in(unsigned, l, block)?;
+        if matches!(bin.op, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
+            if let Some(shift) = const_shift_amount(func, unsigned, bin.r, bin.bits) {
+                let l_iv = self.interval_in(unsigned, bin.l, block)?;
                 if shift == 0 {
                     return Some(l_iv);
                 }
@@ -862,42 +658,29 @@ impl SignedAnalysis {
             }
             return top;
         }
-        let l_iv = self.interval_in(unsigned, l, block)?;
-        let r_iv = self.interval_in(unsigned, r, block)?;
-        if matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
-            let (l_base, l_off) = self.peel_signed_under(
-                func,
-                table,
-                unsigned,
-                block,
-                l,
-                &self.entry_facts[block],
-                &self.entry_ne_facts[block],
-            );
-            let (r_base, r_off) = self.peel_signed_under(
-                func,
-                table,
-                unsigned,
-                block,
-                r,
-                &self.entry_facts[block],
-                &self.entry_ne_facts[block],
-            );
+        let l_iv = self.interval_in(unsigned, bin.l, block)?;
+        let r_iv = self.interval_in(unsigned, bin.r, block)?;
+        if matches!(bin.op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
+            let entry = ActiveFacts {
+                facts: &self.entry_facts[block],
+                ne_facts: &self.entry_ne_facts[block],
+            };
+            let (l_base, l_off) =
+                self.peel_signed_under(func, table, unsigned, block, bin.l, entry);
+            let (r_base, r_off) =
+                self.peel_signed_under(func, table, unsigned, block, bin.r, entry);
             if l_base == r_base {
-                if let Some(diff) = l_off.checked_sub(r_off) {
-                    if diff >= smin && diff <= smax {
-                        return Some(SIv::point(diff));
-                    }
+                if let Some(pt) = l_off
+                    .checked_sub(r_off)
+                    .and_then(|d| SignedDomain::point_from_diff(d, bin.bits))
+                {
+                    return Some(pt);
                 }
             }
         }
-        Some(signed_binary_transfer(op, l_iv, r_iv, smin, smax))
+        Some(signed_binary_transfer(bin.op, l_iv, r_iv, smin, smax))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "signed offset peeling shares analysis state and active block facts"
-    )]
     pub(super) fn peel_signed_under(
         &self,
         func: &Func,
@@ -905,232 +688,46 @@ impl SignedAnalysis {
         unsigned: &Analysis,
         block: RBlockId,
         v: ValueId,
-        facts: &[usize],
-        ne_facts: &[usize],
+        active: ActiveFacts<'_>,
     ) -> (ValueId, i128) {
-        let mut at = v;
-        let mut offset = 0i128;
-        for _ in 0..8 {
-            if unsigned.defs[at].is_none() {
-                let c = unsigned.canon(at);
-                if c != at && unsigned.doms.dominates(unsigned.def_blocks[c], block) {
-                    at = c;
-                }
-            }
-            let Some(kind) = unsigned.def_kind(func, at) else {
-                break;
-            };
-            match kind {
-                OpKind::Copy(src) | OpKind::Move(src) => {
-                    at = *src;
-                }
-                OpKind::Cast {
-                    kind: CastKind::IntToInt,
-                    v: src,
-                    from,
-                    to,
-                } if matches!(
-                    (table.int_info(*from), table.int_info(*to)),
-                    (Some((true, fb)), Some((true, tb))) if fb == tb
-                ) =>
-                {
-                    at = *src;
-                }
-                OpKind::Binary { op, l, r, ty } => {
-                    let Some((true, bits)) = table.int_info(*ty) else {
-                        break;
-                    };
-                    let (smin, smax) = signed_bounds(bits);
-                    let point_of = |side: ValueId| -> Option<i128> {
-                        if let Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) =
-                            unsigned.def_kind(func, unsigned.canon(side))
-                        {
-                            return Some(sign_extend(mask_bits(mask(*raw, *bytes), bits), bits));
-                        }
-                        self.interval_under_in(unsigned, side, block, facts, ne_facts)
-                            .and_then(|iv| (iv.lo() == iv.hi()).then_some(iv.lo()))
-                    };
-                    match op {
-                        BinaryOp::Add | BinaryOp::AddUnchecked => {
-                            let (base, k) = match (point_of(*l), point_of(*r)) {
-                                (None, Some(k)) => (*l, k),
-                                (Some(k), None) => (*r, k),
-                                _ => break,
-                            };
-                            let Some(iv) =
-                                self.interval_under_in(unsigned, base, block, facts, ne_facts)
-                            else {
-                                break;
-                            };
-                            let (Some(lo), Some(hi)) =
-                                (iv.lo().checked_add(k), iv.hi().checked_add(k))
-                            else {
-                                break;
-                            };
-                            if lo < smin || hi > smax {
-                                break;
-                            }
-                            let Some(total) = offset.checked_add(k) else {
-                                break;
-                            };
-                            offset = total;
-                            at = base;
-                        }
-                        BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                            let Some(k) = point_of(*r) else { break };
-                            if point_of(*l).is_some() {
-                                break;
-                            }
-                            let Some(iv) =
-                                self.interval_under_in(unsigned, *l, block, facts, ne_facts)
-                            else {
-                                break;
-                            };
-                            let (Some(lo), Some(hi)) =
-                                (iv.lo().checked_sub(k), iv.hi().checked_sub(k))
-                            else {
-                                break;
-                            };
-                            if lo < smin || hi > smax {
-                                break;
-                            }
-                            let Some(total) = offset.checked_sub(k) else {
-                                break;
-                            };
-                            offset = total;
-                            at = *l;
-                        }
-                        _ => break,
-                    }
-                }
-                _ => break,
-            }
-        }
-        (unsigned.canon(at), offset)
+        peel_affine_under::<SignedDomain>(func, table, unsigned, block, v, |val| {
+            self.interval_under_in(unsigned, val, block, active)
+        })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evaluates one signed integer comparison using proven signed intervals and peels"
-    )]
     pub(super) fn interval_comparison(
         &self,
-        func: &Func,
-        table: &TypeTable,
+        eval: Phase2Ctx<'_>,
         unsigned: &Analysis,
-        block: RBlockId,
-        op_index: usize,
-        deleted: &BTreeSet<OpSite>,
-        cmp_op: CmpOp,
-        l: ValueId,
-        r: ValueId,
-        ty: TypeId,
-        bits: u32,
+        site: OpSite,
+        cmp: CmpQuery,
     ) -> Option<(bool, Option<ClosedWitness>)> {
-        let (active_facts, active_ne) = self.active_facts_at(block, op_index, deleted);
-        let l_iv = self.interval_under_in(unsigned, l, block, &active_facts, &active_ne)?;
-        let r_iv = self.interval_under_in(unsigned, r, block, &active_facts, &active_ne)?;
-        if let Some(result) =
-            eval_interval_cmp(cmp_op, (l_iv.lo(), l_iv.hi()), (r_iv.lo(), r_iv.hi()))
-        {
-            let witness = if l_iv.lo() == l_iv.hi() && r_iv.lo() == r_iv.hi() {
-                IntBytes::from_bits(bits).map(|bytes| ClosedWitness::ConstFold {
-                    op: cmp_op,
-                    ty,
-                    l: ScalarBits {
-                        bits: mask_bits(l_iv.lo() as u128, bits),
-                        bytes,
-                    },
-                    r: ScalarBits {
-                        bits: mask_bits(r_iv.lo() as u128, bits),
-                        bytes,
-                    },
-                    result,
-                })
-            } else {
-                None
-            };
-            return Some((result, witness));
-        }
-        if matches!(cmp_op, CmpOp::Eq | CmpOp::Ne) {
-            let check_ne = |var: ValueId, pt: i128| {
-                let vc = unsigned.canon(var);
-                active_ne.iter().any(|&ni| {
-                    unsigned.canon(self.ne_facts[ni].v) == vc && self.ne_facts[ni].c == pt
-                })
-            };
-            let proven_ne = (r_iv.lo() == r_iv.hi() && check_ne(l, r_iv.lo()))
-                || (l_iv.lo() == l_iv.hi() && check_ne(r, l_iv.lo()));
-            if proven_ne {
-                return Some((cmp_op == CmpOp::Ne, None));
-            }
-        }
-        let (l_base, l_off) =
-            self.peel_signed_under(func, table, unsigned, block, l, &active_facts, &active_ne);
-        let (r_base, r_off) =
-            self.peel_signed_under(func, table, unsigned, block, r, &active_facts, &active_ne);
-        if l_base == r_base {
-            return Some((eval_cmp_ord(cmp_op, l_off.cmp(&r_off)), None));
-        }
-        let lc = unsigned.canon(l);
-        let rc = unsigned.canon(r);
-        if lc != rc {
-            if let Some(res) =
-                self.relational_fact_cmp(unsigned, &active_facts, cmp_op, bits, lc, 0, rc, 0)
-            {
-                return Some((res, None));
-            }
-        }
-        if l_base != r_base && ((l_base, l_off) != (lc, 0) || (r_base, r_off) != (rc, 0)) {
-            if let Some(res) = self.relational_fact_cmp(
-                unsigned,
-                &active_facts,
-                cmp_op,
-                bits,
-                l_base,
-                l_off,
-                r_base,
-                r_off,
-            ) {
-                return Some((res, None));
-            }
-        }
-        None
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evaluates signed peeled affine pair against active dominating relational facts"
-    )]
-    fn relational_fact_cmp(
-        &self,
-        unsigned: &Analysis,
-        active_facts: &[usize],
-        cmp_op: CmpOp,
-        bits: u32,
-        a: ValueId,
-        a_off: i128,
-        b: ValueId,
-        b_off: i128,
-    ) -> Option<bool> {
-        let mut rels = PairRelations::default();
-        for &fi in active_facts {
-            let fact = &self.facts[fi];
-            let (SBound::Value(vx), SBound::Value(vy)) = (fact.x, fact.y) else {
-                continue;
-            };
-            if self.widths[vx] != Some(bits) || self.widths[vy] != Some(bits) {
-                continue;
-            }
-            let cx = unsigned.canon(vx);
-            let cy = unsigned.canon(vy);
-            if cx == a && cy == b {
-                rels.ab.record(fact.rel);
-            } else if cx == b && cy == a {
-                rels.ba.record(fact.rel);
-            }
-        }
-        eval_relational_delta(cmp_op, a_off, b_off, rels)
+        let (active_facts, active_ne) = self.active_facts_at(site.block, site.index, eval.deleted);
+        let active = ActiveFacts {
+            facts: &active_facts,
+            ne_facts: &active_ne,
+        };
+        let l_iv = self.interval_under_in(unsigned, cmp.l, site.block, active)?;
+        let r_iv = self.interval_under_in(unsigned, cmp.r, site.block, active)?;
+        let env = DomainEnv::<SignedDomain, SFact> {
+            unsigned,
+            facts: &self.facts,
+            ne_facts: &self.ne_facts,
+            widths: &self.widths,
+            active,
+        };
+        eval_domain_comparison(
+            &env,
+            cmp,
+            CmpIntervals {
+                orig_l: l_iv,
+                orig_r: r_iv,
+                l: l_iv,
+                r: r_iv,
+            },
+            |v| self.peel_signed_under(eval.func, eval.table, unsigned, site.block, v, active),
+            || None,
+        )
     }
 }
 

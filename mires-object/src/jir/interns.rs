@@ -844,7 +844,7 @@ impl Interns {
                 ));
             }
             schema.verify_keys()?;
-            for &(_, name_id) in &schema.variant_names {
+            for &(_, name_id) in schema.variant_names() {
                 if self.str(name_id).is_none() {
                     return Err(VerifyError::new(format!(
                         "late-IR export schema references missing variant name string {}",
@@ -852,7 +852,7 @@ impl Interns {
                     )));
                 }
             }
-            for &(_, _, policy) in &schema.fields {
+            for &(_, _, policy) in schema.fields() {
                 if let Some(name_id) = policy.rename() {
                     if self.str(name_id).is_none() {
                         return Err(VerifyError::new(format!(
@@ -899,7 +899,7 @@ impl Interns {
                 continue;
             }
             if let Some(schema) = self.export_schemas.get(&ty_id) {
-                for &(_, _, policy) in &schema.fields {
+                for &(_, _, policy) in schema.fields() {
                     if let Some(default_fn) = policy.default_fn() {
                         out.insert(default_fn.link_name);
                     }
@@ -958,19 +958,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(TypeId(id)),
         }
     }
 
@@ -1201,9 +1189,11 @@ mod tests {
 
     #[test]
     fn interns_checkpoint_full_and_rollback_full_restore_bit_for_bit() {
+        use crate::index_vec::IndexVec;
         use crate::jir::semantic::DefinitionId;
         use crate::jir::types::{
-            AdtKind, AdtMeta, EnumTagLayout, ExportSchema, SpecializedEnumRepr, VariantDescriptor,
+            AdtKind, EnumMeta, EnumTagLayout, ExportSchema, FieldIdx, NominalAbi, PinnedBoundary,
+            SpecializedEnumRepr, VariantDescriptor, VariantIdx,
         };
 
         let mut interns = Interns::new();
@@ -1223,32 +1213,22 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![VariantDescriptor {
+                    variants: IndexVec::from(vec![VariantDescriptor {
                         name: StrId(0),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
-                    }],
+                    }]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: base_enum,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(base_enum),
         });
         let base_sig = interns.intern_sig(SigDescriptor {
             inputs: vec![TypeId(1)],
@@ -1286,16 +1266,14 @@ mod tests {
         interns.types.set_specialized_enum_repr(
             extra_enum,
             SpecializedEnumRepr::SentinelNiche {
-                none_variant: 0,
-                some_variant: 1,
-                some_field: 0,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
             },
         );
         interns.types.set_sentinel_none(Some("$sn".to_owned()));
-        let added_schema = ExportSchema {
-            variant_names: vec![(0, extra_s)],
-            fields: Vec::new(),
-        };
+        let added_schema =
+            ExportSchema::try_new(vec![(VariantIdx(0), extra_s)], Vec::new()).unwrap();
         interns.intern_export_schema(base_enum, added_schema);
         assert_ne!(interns, expected);
 

@@ -8,7 +8,8 @@ use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{BlockTarget, FuncBuilder, RAssertMessage, SwitchCase};
 use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
+    FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+    PinnedBoundary, StructMeta, TypeDescriptor,
 };
 use crate::jir::StrId;
 
@@ -29,19 +30,13 @@ const REF_U32: TypeId = TypeId(19);
 const NON_NULL_U8: TypeId = TypeId(22);
 const O: OriginId = OriginId(1);
 
-fn js(id: TypeId, int: Option<IntFacts>, fields: Vec<FieldDescriptor>) -> JsFacts {
+fn js(id: TypeId, int: Option<IntFacts>, indirect: bool) -> JsFacts {
     JsFacts {
-        int,
-        is_indirect: !fields.is_empty(),
-        needs_clone: !fields.is_empty(),
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
+        is_indirect: indirect,
+        needs_clone: indirect,
         byte_element: id == U8,
-        fields,
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(id)
     }
 }
 
@@ -59,7 +54,7 @@ fn scalar(id: TypeId, kind: TypeKind, int: Option<IntFacts>) -> TypeDescriptor {
         name: None,
         kind,
         layout: LayoutFacts::unknown(true),
-        js: js(id, int, Vec::new()),
+        js: js(id, int, false),
     }
 }
 
@@ -69,6 +64,7 @@ fn aggregate_type(
     fields: Vec<FieldDescriptor>,
     iterator: IteratorIdentity,
 ) -> TypeDescriptor {
+    let indirect = !fields.is_empty();
     TypeDescriptor {
         id,
         name: None,
@@ -78,17 +74,19 @@ fn aggregate_type(
                 local_hash: id.0 as u64,
             },
             args,
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
-                fields: fields.clone(),
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                iterator,
-                ..Default::default()
+                fields: IndexVec::from(fields),
+                meta: StructMeta {
+                    iterator,
+                    ..Default::default()
+                },
             },
         },
         layout: LayoutFacts::unknown(true),
-        js: js(id, None, fields),
+        js: js(id, None, indirect),
     }
 }
 
@@ -203,7 +201,10 @@ fn table() -> TypeTable {
 fn constant(builder: &mut FuncBuilder, block: RBlockId, bits: u128) -> ValueId {
     builder.op(
         block,
-        OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits,
+            width: IntWidth::W32,
+        }),
         USIZE,
         O,
     )
@@ -1301,7 +1302,10 @@ fn scalarized_loop_with_invariant_end_param_and_slice_view_source_lowers() {
     );
     let zero = builder.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         USIZE,
         O,
     );
@@ -1338,7 +1342,10 @@ fn scalarized_loop_with_invariant_end_param_and_slice_view_source_lowers() {
 
     let one = builder.op(
         driver,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         USIZE,
         O,
     );
@@ -2625,19 +2632,7 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
             length: 4,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: ARR_U8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(ARR_U8),
     });
 
     let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
@@ -2754,7 +2749,10 @@ fn scalarized_slice_any_parameterized_exit_lowers_and_rejects_tainted_exit_arg()
         );
         let c_false = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             BOOL,
             O,
         );
@@ -2808,7 +2806,10 @@ fn scalarized_slice_any_parameterized_exit_lowers_and_rejects_tainted_exit_arg()
         );
         let c_true = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
             BOOL,
             O,
         );
@@ -2863,19 +2864,7 @@ fn scalarized_slice_any_parameterized_exit_lowers_and_rejects_tainted_exit_arg()
             length: 4,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: ARR_U8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(ARR_U8),
     });
     let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
         Err(mires_interp::Trap::Hook("unexpected".to_owned()))

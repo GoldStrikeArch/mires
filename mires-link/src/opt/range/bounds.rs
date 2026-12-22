@@ -6,7 +6,9 @@ use std::num::NonZeroU128;
 use crate::analysis::effects::Purity as EffectsPurity;
 use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::repr::{Func, Op, OpKind, RBlockId, RCallee, ValueId};
-use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, TypeId,
+};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -15,6 +17,7 @@ use super::super::witness::{
     ArenaIndexSource, BoundsFact, ChainStep, GuardSite, MinBridge, NumericBound, SentinelGuard,
     SubOffset, SumBaseRel,
 };
+use super::domain::ActiveFacts;
 use super::gvn::LenOrigin;
 use super::iv::width_max;
 use super::{
@@ -192,6 +195,68 @@ impl Analysis {
 
         // 2b. Downward-monotone loop parameter bound (`base` is a downward-monotone param <= or <
         // `length_term`, e.g. `while j > 0 { a[j - 1]; a[j]; j -= 1; }` or `while k > 0 { k -= 1; a[k]; }`).
+        if let Some(dl) = self.prove_downward_loop(
+            block,
+            (base, k_index),
+            length_term,
+            ActiveFacts {
+                facts: &active_facts,
+                ne_facts: &active_ne,
+            },
+            deleted,
+        ) {
+            return Some((idx, len, dl));
+        }
+
+        // 3. Symbolic bitmask bound: `idx = x & mask`, where `mask == len - 1` (and `len >= 1`),
+        // or `mask == (1 << k) - 1` and `len` has exact `vec_one_shl_len == (k, _)`.
+        if let Some(bm) = self.prove_bitmask(func, table, idx, len, &active_facts, &active_ne) {
+            return Some((idx, len, bm));
+        }
+
+        // 4. Local non-escaping bounded-element `Vec` (`LocalBoundedVec`, e.g. `earcut::refine`,
+        // `fflate::h_tree`, `d3-hierarchy::circles::siblings`, `minisearch::order`).
+        if let Some(lbv) =
+            self.prove_local_bounded_vec(func, table, idx, length_term, &active_facts, &active_ne)
+        {
+            return Some((idx, len, lbv));
+        }
+
+        // 5. Whole-program monotone-arena & `ReturnVecElemBound` invariant (`MonotoneArena`).
+        if ctx.arena_facts.is_some() {
+            if let Some(ma) = self.prove_monotone_arena(idx, length_term, &active_ne) {
+                return Some((idx, len, ma));
+            }
+        }
+
+        // 6. Bounded transitive relational chain (`BitAndMask`, `SubMonotone`, `AddSubMonotone`,
+        // `SumCancel`, `MinParam`, and 2-step `Guard` transitivity).
+        let chain_idx = raw_cond_operands.map_or(idx, |(ri, _)| ri);
+        let mut prover = LenChainProver {
+            analysis: self,
+            ctx,
+            target_len: raw_len,
+            length_term,
+            site,
+            active_facts: &active_facts,
+            deleted,
+            visited: vec![self.canon(chain_idx)],
+        };
+        if let Some(steps) = prover.prove(chain_idx) {
+            return Some((idx, len, BoundsFact::Chain(steps)));
+        }
+
+        None
+    }
+
+    fn prove_downward_loop(
+        &self,
+        block: RBlockId,
+        (base, k_index): (ValueId, i128),
+        length_term: ValueId,
+        active: ActiveFacts<'_>,
+        deleted: &BTreeSet<OpSite>,
+    ) -> Option<BoundsFact> {
         for db in &self.downward_bounds {
             if db.param != base || db.len_canon != length_term {
                 continue;
@@ -225,7 +290,8 @@ impl Analysis {
                         continue;
                     }
                     // For `k <= len` with `k_index < 0`, find a dominating guard proving `k >= 1`!
-                    let guard = active_facts
+                    let guard = active
+                        .facts
                         .iter()
                         .find_map(|&fi| {
                             let f = &self.facts[fi];
@@ -244,7 +310,7 @@ impl Analysis {
                             proves_pos.then_some(f.site.guard())
                         })
                         .or_else(|| {
-                            active_ne.iter().find_map(|&ni| {
+                            active.ne_facts.iter().find_map(|&ni| {
                                 let nf = &self.ne_facts[ni];
                                 (self.canon(nf.v) == base && nf.c == 0).then_some(nf.site.guard())
                             })
@@ -254,56 +320,16 @@ impl Analysis {
             };
             if let Some(guard) = witness_guard {
                 if let Ok(sub_offset) = u128::try_from(-k_index) {
-                    return Some((
-                        idx,
-                        len,
-                        BoundsFact::DownwardLoop {
-                            header: db.header,
-                            param: db.param,
-                            guard,
-                            sub_offset,
-                            strict,
-                        },
-                    ));
+                    return Some(BoundsFact::DownwardLoop {
+                        header: db.header,
+                        param: db.param,
+                        guard,
+                        sub_offset,
+                        strict,
+                    });
                 }
             }
         }
-
-        // 3. Symbolic bitmask bound: `idx = x & mask`, where `mask == len - 1` (and `len >= 1`),
-        // or `mask == (1 << k) - 1` and `len` has exact `vec_one_shl_len == (k, _)`.
-        if let Some(bm) = self.prove_bitmask(func, table, idx, len, &active_facts, &active_ne) {
-            return Some((idx, len, bm));
-        }
-
-        // 4. Local non-escaping bounded-element `Vec` (`LocalBoundedVec`, e.g. `earcut::refine`,
-        // `fflate::h_tree`, `d3-hierarchy::circles::siblings`, `minisearch::order`).
-        if let Some(lbv) =
-            self.prove_local_bounded_vec(func, table, idx, length_term, &active_facts, &active_ne)
-        {
-            return Some((idx, len, lbv));
-        }
-
-        // 5. Whole-program monotone-arena & `ReturnVecElemBound` invariant (`MonotoneArena`).
-        if ctx.arena_facts.is_some() {
-            if let Some(ma) = self.prove_monotone_arena(idx, length_term, &active_ne) {
-                return Some((idx, len, ma));
-            }
-        }
-
-        // 6. Bounded transitive relational chain (`BitAndMask`, `SubMonotone`, `AddSubMonotone`,
-        // `SumCancel`, `MinParam`, and 2-step `Guard` transitivity).
-        if let Some(steps) = self.prove_chain(
-            ctx,
-            raw_cond_operands.map_or(idx, |(ri, _)| ri),
-            raw_len,
-            length_term,
-            site,
-            &active_facts,
-            deleted,
-        ) {
-            return Some((idx, len, BoundsFact::Chain(steps)));
-        }
-
         None
     }
 
@@ -462,12 +488,12 @@ impl Analysis {
         if !matches!(table.int_info(*ty), Some((false, _))) {
             return None;
         }
-        let OpKind::Const(ConstTree::Scalar { bits: kb, bytes }) =
+        let OpKind::Const(ConstTree::Scalar { bits: kb, width }) =
             self.def_kind(func, self.canon(*r))?
         else {
             return None;
         };
-        let k = mask(*kb, *bytes);
+        let k = mask(*kb, width.bytes());
         let lc = self.canon(*l);
         let &lvi = self
             .load_to_local_vec
@@ -676,879 +702,15 @@ impl Analysis {
             (
                 Some(OpKind::Const(ConstTree::Scalar {
                     bits: ba,
-                    bytes: wa,
+                    width: wa,
                 })),
                 Some(OpKind::Const(ConstTree::Scalar {
                     bits: bb,
-                    bytes: wb,
+                    width: wb,
                 })),
-            ) => mask(*ba, *wa) == mask(*bb, *wb),
+            ) => mask(*ba, wa.bytes()) == mask(*bb, wb.bytes()),
             _ => false,
         }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "bounded relational chain entry point threading raw target_len for reread checks"
-    )]
-    fn prove_chain(
-        &self,
-        ctx: RangeInputs<'_>,
-        idx: ValueId,
-        target_len: Option<ValueId>,
-        length_term: ValueId,
-        site: OpSite,
-        active_facts: &[usize],
-        deleted: &BTreeSet<OpSite>,
-    ) -> Option<Vec<ChainStep>> {
-        let mut visited: Vec<ValueId> = vec![self.canon(idx)];
-        let steps = self.prove_chain_to_len(
-            ctx,
-            idx,
-            0,
-            target_len,
-            length_term,
-            false,
-            site,
-            active_facts,
-            deleted,
-            0,
-            &mut visited,
-        )?;
-        (!steps.is_empty() && steps.len() <= 6).then_some(steps)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "bounded depth-3 relational chain solver matching witness::check_bounds_chain"
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exhaustive 7-rule relational chain solver mirroring witness::check_bounds_chain"
-    )]
-    fn prove_chain_to_len(
-        &self,
-        ctx: RangeInputs<'_>,
-        cur: ValueId,
-        cur_add: u128,
-        target_len: Option<ValueId>,
-        length_term: ValueId,
-        any_strict: bool,
-        site: OpSite,
-        active_facts: &[usize],
-        deleted: &BTreeSet<OpSite>,
-        depth: u8,
-        visited: &mut Vec<ValueId>,
-    ) -> Option<Vec<ChainStep>> {
-        let func = ctx.func;
-        let table = ctx.table;
-        let block = site.block;
-        let index = site.index;
-        let cur_c = self.canon(cur);
-
-        if cur_add == 0 && any_strict && cur_c == length_term {
-            return Some(Vec::new());
-        }
-
-        // Rule A: Single dominating guard directly reaching `length_term`.
-        let (cur_base, cur_k) = self.peel(func, table, block, cur);
-        let cur_k_shifted = i128::try_from(cur_add)
-            .ok()
-            .and_then(|a| cur_k.checked_add(a));
-        let shifted_guard_ok = |fx_base: ValueId, fx_k: i128| -> bool {
-            if cur_base != fx_base {
-                return false;
-            }
-            let Some(ck) = cur_k_shifted else {
-                return false;
-            };
-            if ck > fx_k {
-                return false;
-            }
-            if cur_add > 0 && fx_k > 0 {
-                let Ok(fx_k_u) = u128::try_from(fx_k) else {
-                    return false;
-                };
-                let Some(bits) = self.widths[cur_base] else {
-                    return false;
-                };
-                let Some(iv) = self.interval_in(cur_base, block) else {
-                    return false;
-                };
-                if iv
-                    .hi()
-                    .checked_add(fx_k_u)
-                    .is_none_or(|s| s > width_max(bits))
-                {
-                    return false;
-                }
-            }
-            true
-        };
-        for &fi in active_facts {
-            let fact = &self.facts[fi];
-            if fact.synthetic_interval_only {
-                continue;
-            }
-            if !any_strict && fact.rel != Rel::Lt {
-                continue;
-            }
-            let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
-                continue;
-            };
-            if self.canon(fy) != length_term {
-                continue;
-            }
-            let (fx_base, fx_k) = self.peel(func, table, block, fx);
-            if !shifted_guard_ok(fx_base, fx_k) {
-                continue;
-            }
-            let rhs_reread = target_len.is_none_or(|tl| !self.same_ssa_scalar(func, table, fy, tl));
-            let lhs_reread = !self.same_ssa_scalar(
-                func,
-                table,
-                self.peel_identity_affine(func, table, cur),
-                self.peel_identity_affine(func, table, fx),
-            );
-            if (rhs_reread || lhs_reread) && self.effect_between(ctx, fact.site, block, index) {
-                continue;
-            }
-            return Some(vec![ChainStep::Guard {
-                guard: fact.site.guard(),
-                lhs: fx,
-                rhs: fy,
-                strict: fact.rel == Rel::Lt,
-            }]);
-        }
-
-        if depth >= 3 {
-            return None;
-        }
-
-        // When carrying a pending `AddSubMonotone` offset, only an intermediate `Guard` step
-        // (Rule E) may consume it, mirroring `witness::check_bounds_chain`.
-        if cur_add > 0 {
-            if depth < 2 {
-                for &fi in active_facts {
-                    let fact = &self.facts[fi];
-                    if fact.synthetic_interval_only {
-                        continue;
-                    }
-                    let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
-                        continue;
-                    };
-                    let fyc = self.canon(fy);
-                    if fyc == length_term || visited.contains(&fyc) {
-                        continue;
-                    }
-                    let (fx_base, fx_k) = self.peel(func, table, block, fx);
-                    if !shifted_guard_ok(fx_base, fx_k) {
-                        continue;
-                    }
-                    let lhs_reread = !self.same_ssa_scalar(
-                        func,
-                        table,
-                        self.peel_identity_affine(func, table, cur),
-                        self.peel_identity_affine(func, table, fx),
-                    );
-                    if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
-                        continue;
-                    }
-                    visited.push(fyc);
-                    let tail = self.prove_chain_to_len(
-                        ctx,
-                        fy,
-                        0,
-                        target_len,
-                        length_term,
-                        any_strict || fact.rel == Rel::Lt,
-                        site,
-                        active_facts,
-                        deleted,
-                        depth + 1,
-                        visited,
-                    );
-                    visited.pop();
-                    if let Some(mut tail) = tail {
-                        tail.insert(
-                            0,
-                            ChainStep::Guard {
-                                guard: fact.site.guard(),
-                                lhs: fx,
-                                rhs: fy,
-                                strict: fact.rel == Rel::Lt,
-                            },
-                        );
-                        return Some(tail);
-                    }
-                }
-            }
-            return None;
-        }
-
-        let cur_p = self.peel_identity(func, table, cur);
-
-        // Rule B: Unsigned `BitAnd`: `(a & m) <= m`.
-        if let Some(OpKind::Binary {
-            op: BinaryOp::BitAnd,
-            l,
-            r,
-            ty,
-        }) = self.def_kind(func, cur_p)
-        {
-            if matches!(table.int_info(*ty), Some((false, _))) {
-                for mask_val in [*l, *r] {
-                    let mc = self.canon(mask_val);
-                    if visited.contains(&mc) {
-                        continue;
-                    }
-                    visited.push(mc);
-                    let tail = self.prove_chain_to_len(
-                        ctx,
-                        mask_val,
-                        0,
-                        target_len,
-                        length_term,
-                        any_strict,
-                        site,
-                        active_facts,
-                        deleted,
-                        depth + 1,
-                        visited,
-                    );
-                    visited.pop();
-                    if let Some(mut tail) = tail {
-                        tail.insert(
-                            0,
-                            ChainStep::BitAndMask {
-                                lhs: cur_p,
-                                mask: mask_val,
-                            },
-                        );
-                        return Some(tail);
-                    }
-                }
-            }
-        }
-
-        // Rule C: Non-underflowing unsigned `Sub`: `minuend - subtrahend <= minuend`.
-        if let Some(OpKind::Binary {
-            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-            l: minuend,
-            r: subtrahend,
-            ty,
-        }) = self.def_kind(func, cur_p)
-        {
-            if let Some((false, bits)) = table.int_info(*ty) {
-                let min_p = self.peel_copy(func, *minuend);
-                let min_c = self.canon(*minuend);
-                if !visited.contains(&min_c) {
-                    // Candidate bases: `minuend`, or addends of `minuend = al + ar`.
-                    let mut bases: Vec<(ValueId, bool)> = vec![(*minuend, true)];
-                    if let Some(OpKind::Binary {
-                        op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                        l: al,
-                        r: ar,
-                        ty: aty,
-                    }) = self.def_kind(func, min_p)
-                    {
-                        if table.int_info(*aty) == Some((false, bits)) {
-                            let max = width_max(bits);
-                            let non_wrapping = self
-                                .interval_in(*al, block)
-                                .zip(self.interval_in(*ar, block))
-                                .is_some_and(|(a, b)| {
-                                    a.hi().checked_add(b.hi()).is_some_and(|s| s <= max)
-                                });
-                            bases.push((*al, non_wrapping));
-                            bases.push((*ar, non_wrapping));
-                        }
-                    }
-
-                    let mut cert: Option<(GuardSite, Option<MinBridge>, bool)> = None;
-                    for &(base, already_nonwrap) in &bases {
-                        if let Some((sg, bm)) = self.find_le_or_min_cert(
-                            ctx,
-                            *subtrahend,
-                            base,
-                            site,
-                            active_facts,
-                            deleted,
-                        ) {
-                            cert = Some((sg, bm, already_nonwrap));
-                            break;
-                        }
-                    }
-
-                    if let Some((sub_guard, bridge_min, already_nonwrap)) = cert {
-                        visited.push(min_c);
-                        let tail = self.prove_chain_to_len(
-                            ctx,
-                            *minuend,
-                            0,
-                            target_len,
-                            length_term,
-                            any_strict,
-                            site,
-                            active_facts,
-                            deleted,
-                            depth + 1,
-                            visited,
-                        );
-                        visited.pop();
-                        if let Some(mut tail) = tail {
-                            // If `base` was an addend of `minuend = al + ar`, require either
-                            // interval no-wrap or `SumCancel` on `minuend` (which proves no-wrap).
-                            let tail_proves_nowrap = matches!(
-                                tail.first(),
-                                Some(ChainStep::SumCancel { lhs, .. }) if self.canon(*lhs) == min_c
-                            );
-                            if already_nonwrap || tail_proves_nowrap {
-                                tail.insert(
-                                    0,
-                                    ChainStep::SubMonotone {
-                                        lhs: cur_p,
-                                        minuend: *minuend,
-                                        sub_guard,
-                                        bridge_min,
-                                    },
-                                );
-                                return Some(tail);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Rule C2: Non-underflowing subtraction + non-wrapping constant offset:
-        // `(base - subtrahend) + offset <= base + offset` when `subtrahend <= base` and
-        // `base <= width_max(bits) - offset`.
-        let add_operands = match self.def_kind(func, cur_p) {
-            Some(OpKind::Binary {
-                op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                l,
-                r,
-                ty,
-            }) => Some((*l, *r, *ty)),
-            Some(OpKind::Field {
-                base: fb,
-                variant: None,
-                field: 0,
-            }) => match self.def_kind(func, self.peel_copy(func, *fb)) {
-                Some(OpKind::Binary {
-                    op: BinaryOp::AddWithOverflow,
-                    l,
-                    r,
-                    ty,
-                }) => Some((*l, *r, *ty)),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((al, ar, ty)) = add_operands {
-            if let Some((false, bits)) = table.int_info(ty) {
-                let max = width_max(bits);
-                let const_u = |v: ValueId| match self.def_kind(func, self.canon(v)) {
-                    Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) => {
-                        Some(mask(*raw, *bytes).min(max))
-                    }
-                    _ => None,
-                };
-                let pair = match (const_u(al), const_u(ar)) {
-                    (None, Some(k)) if k > 0 => Some((al, k)),
-                    (Some(k), None) if k > 0 => Some((ar, k)),
-                    _ => None,
-                };
-                if let Some((sub_val, offset)) = pair {
-                    let sub_p = self.peel_copy(func, sub_val);
-                    let sub_operands = match self.def_kind(func, sub_p) {
-                        Some(OpKind::Binary {
-                            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                            l,
-                            r,
-                            ty: sty,
-                        }) => Some((*l, *r, *sty)),
-                        Some(OpKind::Field {
-                            base: fb,
-                            variant: None,
-                            field: 0,
-                        }) => match self.def_kind(func, self.peel_copy(func, *fb)) {
-                            Some(OpKind::Binary {
-                                op: BinaryOp::SubWithOverflow,
-                                l,
-                                r,
-                                ty: sty,
-                            }) => Some((*l, *r, *sty)),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some((base, subtrahend, sty)) = sub_operands {
-                        let base_c = self.canon(base);
-                        let nonwrap = table.int_info(sty) == Some((false, bits))
-                            && !visited.contains(&base_c)
-                            && max.checked_sub(offset).is_some_and(|lim| {
-                                self.interval_in(base, block)
-                                    .is_some_and(|iv| iv.hi() <= lim)
-                            });
-                        if nonwrap {
-                            if let Some((sub_guard, bridge_min)) = self.find_le_or_min_cert(
-                                ctx,
-                                subtrahend,
-                                base,
-                                site,
-                                active_facts,
-                                deleted,
-                            ) {
-                                visited.push(base_c);
-                                let tail = self.prove_chain_to_len(
-                                    ctx,
-                                    base,
-                                    offset,
-                                    target_len,
-                                    length_term,
-                                    any_strict,
-                                    site,
-                                    active_facts,
-                                    deleted,
-                                    depth + 1,
-                                    visited,
-                                );
-                                visited.pop();
-                                if let Some(mut tail) = tail {
-                                    tail.insert(
-                                        0,
-                                        ChainStep::AddSubMonotone {
-                                            lhs: cur_p,
-                                            base,
-                                            offset,
-                                            sub_guard,
-                                            bridge_min,
-                                        },
-                                    );
-                                    return Some(tail);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Rule D: Sum cancellation `base + x < hi` (or `<= hi`) via `base <= sub_base <= hi` and
-        // `x </<= (mid <=) hi - sub_base`, supporting both plain and `*WithOverflow` `Field(0)` ops.
-        if let Some((al, ar, ty)) = add_operands {
-            if let Some((false, bits)) = table.int_info(ty) {
-                for (base, x) in [(al, ar), (ar, al)] {
-                    let (x_base, x_k) = self.peel(func, table, block, x);
-                    for &fi in active_facts {
-                        let fact = &self.facts[fi];
-                        if fact.synthetic_interval_only {
-                            continue;
-                        }
-                        let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
-                            continue;
-                        };
-                        let (fx_base, fx_k) = self.peel(func, table, block, fx);
-                        if x_base != fx_base || x_k > fx_k {
-                            continue;
-                        }
-                        let lhs_reread = !self.same_ssa_scalar(
-                            func,
-                            table,
-                            self.peel_identity_affine(func, table, x),
-                            self.peel_identity_affine(func, table, fx),
-                        );
-                        if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
-                            continue;
-                        }
-                        let mut diffs: Vec<(ValueId, Option<MinBridge>)> = vec![(fy, None)];
-                        let fyc = self.canon(fy);
-                        for mp in &self.min_param_facts {
-                            if self.canon(mp.param) == fyc
-                                && self.doms.dominates(mp.block, block)
-                                && !Self::is_site_deleted(mp.other_guard, deleted)
-                            {
-                                diffs.push((
-                                    mp.rhs,
-                                    Some(MinBridge::Param {
-                                        mid: mp.param,
-                                        guard: mp.other_guard.guard(),
-                                    }),
-                                ));
-                            }
-                        }
-                        for mf in &self.min_intrinsic_facts {
-                            if self.canon(mf.res) == fyc && self.doms.dominates(mf.block, block) {
-                                diffs.push((mf.rhs, Some(MinBridge::Intrinsic { mid: mf.res })));
-                            }
-                        }
-                        for (diff, bridge_min) in diffs {
-                            let match_rhs = match bridge_min {
-                                None => diff,
-                                Some(
-                                    MinBridge::Param { mid, .. } | MinBridge::Intrinsic { mid },
-                                ) => mid,
-                            };
-                            let rhs_reread = !self.same_ssa_scalar(func, table, fy, match_rhs);
-                            if rhs_reread && self.effect_between(ctx, fact.site, block, index) {
-                                continue;
-                            }
-                            let diff_p = self.peel_identity(func, table, diff);
-                            let diff_sub = match self.def_kind(func, diff_p) {
-                                Some(OpKind::Binary {
-                                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                                    l: hi,
-                                    r: sub_base,
-                                    ty: sty,
-                                }) => Some((*hi, *sub_base, *sty)),
-                                Some(OpKind::Field {
-                                    base: fb,
-                                    variant: None,
-                                    field: 0,
-                                }) => match self
-                                    .def_kind(func, self.peel_identity(func, table, *fb))
-                                {
-                                    Some(OpKind::Binary {
-                                        op: BinaryOp::SubWithOverflow,
-                                        l: hi,
-                                        r: sub_base,
-                                        ty: sty,
-                                    }) => Some((*hi, *sub_base, *sty)),
-                                    _ => None,
-                                },
-                                _ => None,
-                            };
-                            let Some((hi, sub_base, sty)) = diff_sub else {
-                                continue;
-                            };
-                            if table.int_info(sty) != Some((false, bits)) {
-                                continue;
-                            }
-                            let base_rel = if self.canon(sub_base) == self.canon(base) {
-                                SumBaseRel::Same
-                            } else if let Some(guard) =
-                                self.find_direct_le_guard(ctx, base, sub_base, site, active_facts)
-                            {
-                                SumBaseRel::LeGuard { sub_base, guard }
-                            } else {
-                                let base_p = self.peel_identity(func, table, base);
-                                let base_sub = match self.def_kind(func, base_p) {
-                                    Some(OpKind::Binary {
-                                        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                                        l: bl,
-                                        r: br,
-                                        ty: bty,
-                                    }) => Some((*bl, *br, *bty)),
-                                    Some(OpKind::Field {
-                                        base: fb,
-                                        variant: None,
-                                        field: 0,
-                                    }) => match self
-                                        .def_kind(func, self.peel_identity(func, table, *fb))
-                                    {
-                                        Some(OpKind::Binary {
-                                            op: BinaryOp::SubWithOverflow,
-                                            l: bl,
-                                            r: br,
-                                            ty: bty,
-                                        }) => Some((*bl, *br, *bty)),
-                                        _ => None,
-                                    },
-                                    _ => None,
-                                };
-                                let Some((bl, br, bty)) = base_sub else {
-                                    continue;
-                                };
-                                if table.int_info(bty) != Some((false, bits))
-                                    || self.canon(bl) != self.canon(sub_base)
-                                {
-                                    continue;
-                                }
-                                let Some(dist_guard) = self.find_direct_le_guard(
-                                    ctx,
-                                    br,
-                                    sub_base,
-                                    site,
-                                    active_facts,
-                                ) else {
-                                    continue;
-                                };
-                                SumBaseRel::SubMonotone {
-                                    sub_base,
-                                    dist_guard,
-                                }
-                            };
-                            let hic = self.canon(hi);
-                            if visited.contains(&hic) {
-                                continue;
-                            }
-                            let Some((base_guard, base_bridge_min)) = self.find_le_or_min_cert(
-                                ctx,
-                                sub_base,
-                                hi,
-                                site,
-                                active_facts,
-                                deleted,
-                            ) else {
-                                continue;
-                            };
-                            visited.push(hic);
-                            let tail = self.prove_chain_to_len(
-                                ctx,
-                                hi,
-                                0,
-                                target_len,
-                                length_term,
-                                any_strict || fact.rel == Rel::Lt,
-                                site,
-                                active_facts,
-                                deleted,
-                                depth + 1,
-                                visited,
-                            );
-                            visited.pop();
-                            if let Some(mut tail) = tail {
-                                tail.insert(
-                                    0,
-                                    ChainStep::SumCancel {
-                                        lhs: cur_p,
-                                        base,
-                                        base_rel,
-                                        x,
-                                        diff: diff_p,
-                                        rhs: hi,
-                                        x_guard: fact.site.guard(),
-                                        x_strict: fact.rel == Rel::Lt,
-                                        base_guard,
-                                        base_bridge_min,
-                                        bridge_min,
-                                    },
-                                );
-                                return Some(tail);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Rule E & F: Intermediate `Guard` or `MinParam` hop (capped at depth < 2).
-        if depth < 2 {
-            for &fi in active_facts {
-                let fact = &self.facts[fi];
-                if fact.synthetic_interval_only {
-                    continue;
-                }
-                let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
-                    continue;
-                };
-                let fyc = self.canon(fy);
-                if fyc == length_term || visited.contains(&fyc) {
-                    continue;
-                }
-                let (fx_base, fx_k) = self.peel(func, table, block, fx);
-                if cur_base != fx_base || cur_k > fx_k {
-                    continue;
-                }
-                let lhs_reread = !self.same_ssa_scalar(
-                    func,
-                    table,
-                    self.peel_identity_affine(func, table, cur),
-                    self.peel_identity_affine(func, table, fx),
-                );
-                if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
-                    continue;
-                }
-                visited.push(fyc);
-                let tail = self.prove_chain_to_len(
-                    ctx,
-                    fy,
-                    0,
-                    target_len,
-                    length_term,
-                    any_strict || fact.rel == Rel::Lt,
-                    site,
-                    active_facts,
-                    deleted,
-                    depth + 1,
-                    visited,
-                );
-                visited.pop();
-                if let Some(mut tail) = tail {
-                    tail.insert(
-                        0,
-                        ChainStep::Guard {
-                            guard: fact.site.guard(),
-                            lhs: fx,
-                            rhs: fy,
-                            strict: fact.rel == Rel::Lt,
-                        },
-                    );
-                    return Some(tail);
-                }
-            }
-
-            for mp in &self.min_param_facts {
-                if self.canon(mp.param) != cur_c
-                    || !self.doms.dominates(mp.block, block)
-                    || Self::is_site_deleted(mp.other_guard, deleted)
-                {
-                    continue;
-                }
-                let rhsc = self.canon(mp.rhs);
-                if visited.contains(&rhsc) {
-                    continue;
-                }
-                visited.push(rhsc);
-                let tail = self.prove_chain_to_len(
-                    ctx,
-                    mp.rhs,
-                    0,
-                    target_len,
-                    length_term,
-                    any_strict,
-                    site,
-                    active_facts,
-                    deleted,
-                    depth + 1,
-                    visited,
-                );
-                visited.pop();
-                if let Some(mut tail) = tail {
-                    tail.insert(
-                        0,
-                        ChainStep::MinParam {
-                            lhs: mp.param,
-                            rhs: mp.rhs,
-                            other_guard: mp.other_guard.guard(),
-                        },
-                    );
-                    return Some(tail);
-                }
-            }
-
-            for mf in &self.min_intrinsic_facts {
-                if self.canon(mf.res) != cur_c || !self.doms.dominates(mf.block, block) {
-                    continue;
-                }
-                let rhsc = self.canon(mf.rhs);
-                if visited.contains(&rhsc) {
-                    continue;
-                }
-                visited.push(rhsc);
-                let tail = self.prove_chain_to_len(
-                    ctx,
-                    mf.rhs,
-                    0,
-                    target_len,
-                    length_term,
-                    any_strict,
-                    site,
-                    active_facts,
-                    deleted,
-                    depth + 1,
-                    visited,
-                );
-                visited.pop();
-                if let Some(mut tail) = tail {
-                    tail.insert(
-                        0,
-                        ChainStep::MinIntrinsic {
-                            lhs: mf.res,
-                            rhs: mf.rhs,
-                        },
-                    );
-                    return Some(tail);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn find_direct_le_guard(
-        &self,
-        ctx: RangeInputs<'_>,
-        lo: ValueId,
-        hi: ValueId,
-        site: OpSite,
-        active_facts: &[usize],
-    ) -> Option<GuardSite> {
-        let (lo_base, lo_k) = self.peel(ctx.func, ctx.table, site.block, lo);
-        let hic = self.canon(hi);
-        for &fi in active_facts {
-            let fact = &self.facts[fi];
-            if fact.synthetic_interval_only {
-                continue;
-            }
-            let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
-                continue;
-            };
-            if self.canon(fy) != hic {
-                continue;
-            }
-            let (fx_base, fx_k) = self.peel(ctx.func, ctx.table, site.block, fx);
-            if lo_base != fx_base || lo_k > fx_k {
-                continue;
-            }
-            let rhs_reread = !self.same_ssa_scalar(ctx.func, ctx.table, fy, hi);
-            let lhs_reread = !self.same_ssa_scalar(
-                ctx.func,
-                ctx.table,
-                self.peel_identity_affine(ctx.func, ctx.table, lo),
-                self.peel_identity_affine(ctx.func, ctx.table, fx),
-            );
-            if !(rhs_reread || lhs_reread)
-                || !self.effect_between(ctx, fact.site, site.block, site.index)
-            {
-                return Some(fact.site.guard());
-            }
-        }
-        None
-    }
-
-    fn find_le_or_min_cert(
-        &self,
-        ctx: RangeInputs<'_>,
-        lo: ValueId,
-        hi: ValueId,
-        site: OpSite,
-        active_facts: &[usize],
-        deleted: &BTreeSet<OpSite>,
-    ) -> Option<(GuardSite, Option<MinBridge>)> {
-        if let Some(guard) = self.find_direct_le_guard(ctx, lo, hi, site, active_facts) {
-            return Some((guard, None));
-        }
-        let hic = self.canon(hi);
-        for mp in &self.min_param_facts {
-            if self.canon(mp.rhs) == hic
-                && self.doms.dominates(mp.block, site.block)
-                && !Self::is_site_deleted(mp.other_guard, deleted)
-            {
-                if let Some(guard) =
-                    self.find_direct_le_guard(ctx, lo, mp.param, site, active_facts)
-                {
-                    return Some((
-                        guard,
-                        Some(MinBridge::Param {
-                            mid: mp.param,
-                            guard: mp.other_guard.guard(),
-                        }),
-                    ));
-                }
-            }
-        }
-        for mf in &self.min_intrinsic_facts {
-            if self.canon(mf.rhs) == hic && self.doms.dominates(mf.block, site.block) {
-                if let Some(guard) = self.find_direct_le_guard(ctx, lo, mf.res, site, active_facts)
-                {
-                    return Some((guard, Some(MinBridge::Intrinsic { mid: mf.res })));
-                }
-            }
-        }
-        None
     }
 
     /// Whether an op that may observe or write memory sits on a path from the fact's
@@ -1727,6 +889,789 @@ impl Analysis {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ShiftedPeel {
+    base: ValueId,
+    add: u128,
+    k_shifted: Option<i128>,
+}
+
+#[derive(Clone, Copy)]
+enum SubPeel {
+    Copy,
+    Identity,
+}
+
+/// Stateful depth-3 relational chain solver mirroring `witness::check_bounds_chain`.
+struct LenChainProver<'a> {
+    analysis: &'a Analysis,
+    ctx: RangeInputs<'a>,
+    target_len: Option<ValueId>,
+    length_term: ValueId,
+    site: OpSite,
+    active_facts: &'a [usize],
+    deleted: &'a BTreeSet<OpSite>,
+    visited: Vec<ValueId>,
+}
+
+impl LenChainProver<'_> {
+    fn prove(&mut self, idx: ValueId) -> Option<Vec<ChainStep>> {
+        let steps = self.prove_to_len(idx, 0, false, 0)?;
+        (!steps.is_empty() && steps.len() <= 6).then_some(steps)
+    }
+
+    fn prove_to_len(
+        &mut self,
+        cur: ValueId,
+        cur_add: u128,
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        let cur_c = self.analysis.canon(cur);
+        if cur_add == 0 && any_strict && cur_c == self.length_term {
+            return Some(Vec::new());
+        }
+
+        let peeled = self.peel_shifted(cur, cur_add);
+        if let Some(steps) = self.try_direct_guard(cur, peeled, any_strict) {
+            return Some(steps);
+        }
+        if depth >= 3 {
+            return None;
+        }
+
+        // When carrying a pending `AddSubMonotone` offset, only an intermediate `Guard` step
+        // (Rule E) may consume it, mirroring `witness::check_bounds_chain`.
+        if cur_add > 0 {
+            return (depth < 2)
+                .then(|| self.try_intermediate_guard(cur, peeled, any_strict, depth))
+                .flatten();
+        }
+
+        let cur_p = self
+            .analysis
+            .peel_identity(self.ctx.func, self.ctx.table, cur);
+        if let Some(steps) = self.try_bitand(cur_p, any_strict, depth) {
+            return Some(steps);
+        }
+        if let Some(steps) = self.try_sub_monotone(cur_p, any_strict, depth) {
+            return Some(steps);
+        }
+        if let Some(add_ops) = self.extract_add_operands(cur_p) {
+            if let Some(steps) = self.try_add_sub_monotone(cur_p, add_ops, any_strict, depth) {
+                return Some(steps);
+            }
+            if let Some(steps) = self.try_sum_cancel(cur_p, add_ops, any_strict, depth) {
+                return Some(steps);
+            }
+        }
+        if depth < 2 {
+            if let Some(steps) = self.try_intermediate_guard(cur, peeled, any_strict, depth) {
+                return Some(steps);
+            }
+            if let Some(steps) = self.try_min_hop(cur_c, any_strict, depth) {
+                return Some(steps);
+            }
+        }
+        None
+    }
+
+    fn peel_shifted(&self, cur: ValueId, add: u128) -> ShiftedPeel {
+        let (base, k) = self
+            .analysis
+            .peel(self.ctx.func, self.ctx.table, self.site.block, cur);
+        let k_shifted = i128::try_from(add).ok().and_then(|a| k.checked_add(a));
+        ShiftedPeel {
+            base,
+            add,
+            k_shifted,
+        }
+    }
+
+    fn shifted_guard_ok(&self, peeled: ShiftedPeel, fx_base: ValueId, fx_k: i128) -> bool {
+        if peeled.base != fx_base {
+            return false;
+        }
+        let Some(ck) = peeled.k_shifted else {
+            return false;
+        };
+        if ck > fx_k {
+            return false;
+        }
+        if peeled.add > 0 && fx_k > 0 {
+            let Ok(fx_k_u) = u128::try_from(fx_k) else {
+                return false;
+            };
+            let Some(bits) = self.analysis.widths[peeled.base] else {
+                return false;
+            };
+            let Some(iv) = self.analysis.interval_in(peeled.base, self.site.block) else {
+                return false;
+            };
+            if iv
+                .hi()
+                .checked_add(fx_k_u)
+                .is_none_or(|s| s > width_max(bits))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_lhs_reread(&self, a: ValueId, b: ValueId) -> bool {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        !self.analysis.same_ssa_scalar(
+            func,
+            table,
+            self.analysis.peel_identity_affine(func, table, a),
+            self.analysis.peel_identity_affine(func, table, b),
+        )
+    }
+
+    fn extract_add_operands(&self, v: ValueId) -> Option<(ValueId, ValueId, TypeId)> {
+        let func = self.ctx.func;
+        match self.analysis.def_kind(func, v) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ty,
+            }) => Some((*l, *r, *ty)),
+            Some(OpKind::Field {
+                base: fb,
+                variant: None,
+                field: 0,
+            }) => match self
+                .analysis
+                .def_kind(func, self.analysis.peel_copy(func, *fb))
+            {
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) => Some((*l, *r, *ty)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn extract_sub_operands(
+        &self,
+        v: ValueId,
+        mode: SubPeel,
+    ) -> Option<(ValueId, ValueId, TypeId)> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        match self.analysis.def_kind(func, v) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            }) => Some((*l, *r, *ty)),
+            Some(OpKind::Field {
+                base: fb,
+                variant: None,
+                field: 0,
+            }) => {
+                let peeled = match mode {
+                    SubPeel::Copy => self.analysis.peel_copy(func, *fb),
+                    SubPeel::Identity => self.analysis.peel_identity(func, table, *fb),
+                };
+                match self.analysis.def_kind(func, peeled) {
+                    Some(OpKind::Binary {
+                        op: BinaryOp::SubWithOverflow,
+                        l,
+                        r,
+                        ty,
+                    }) => Some((*l, *r, *ty)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Rule A: Single dominating guard directly reaching `length_term`.
+    fn try_direct_guard(
+        &self,
+        cur: ValueId,
+        peeled: ShiftedPeel,
+        any_strict: bool,
+    ) -> Option<Vec<ChainStep>> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        for &fi in self.active_facts {
+            let fact = &self.analysis.facts[fi];
+            if fact.synthetic_interval_only {
+                continue;
+            }
+            if !any_strict && fact.rel != Rel::Lt {
+                continue;
+            }
+            let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
+                continue;
+            };
+            if self.analysis.canon(fy) != self.length_term {
+                continue;
+            }
+            let (fx_base, fx_k) = self.analysis.peel(func, table, self.site.block, fx);
+            if !self.shifted_guard_ok(peeled, fx_base, fx_k) {
+                continue;
+            }
+            let rhs_reread = self
+                .target_len
+                .is_none_or(|tl| !self.analysis.same_ssa_scalar(func, table, fy, tl));
+            let lhs_reread = self.has_lhs_reread(cur, fx);
+            if (rhs_reread || lhs_reread)
+                && self.analysis.effect_between(
+                    self.ctx,
+                    fact.site,
+                    self.site.block,
+                    self.site.index,
+                )
+            {
+                continue;
+            }
+            return Some(vec![ChainStep::Guard {
+                guard: fact.site.guard(),
+                lhs: fx,
+                rhs: fy,
+                strict: fact.rel == Rel::Lt,
+            }]);
+        }
+        None
+    }
+
+    /// Rule E (and pending `AddSubMonotone` offset consumption): intermediate `Guard` hop.
+    fn try_intermediate_guard(
+        &mut self,
+        cur: ValueId,
+        peeled: ShiftedPeel,
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        for &fi in self.active_facts {
+            let fact = &self.analysis.facts[fi];
+            if fact.synthetic_interval_only {
+                continue;
+            }
+            let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
+                continue;
+            };
+            let fyc = self.analysis.canon(fy);
+            if fyc == self.length_term || self.visited.contains(&fyc) {
+                continue;
+            }
+            let (fx_base, fx_k) = self.analysis.peel(func, table, self.site.block, fx);
+            if !self.shifted_guard_ok(peeled, fx_base, fx_k) {
+                continue;
+            }
+            if self.has_lhs_reread(cur, fx)
+                && self.analysis.effect_between(
+                    self.ctx,
+                    fact.site,
+                    self.site.block,
+                    self.site.index,
+                )
+            {
+                continue;
+            }
+            self.visited.push(fyc);
+            let tail = self.prove_to_len(fy, 0, any_strict || fact.rel == Rel::Lt, depth + 1);
+            self.visited.pop();
+            if let Some(mut tail) = tail {
+                tail.insert(
+                    0,
+                    ChainStep::Guard {
+                        guard: fact.site.guard(),
+                        lhs: fx,
+                        rhs: fy,
+                        strict: fact.rel == Rel::Lt,
+                    },
+                );
+                return Some(tail);
+            }
+        }
+        None
+    }
+
+    /// Rule B: Unsigned `BitAnd`: `(a & m) <= m`.
+    fn try_bitand(
+        &mut self,
+        cur_p: ValueId,
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        let Some(OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l,
+            r,
+            ty,
+        }) = self.analysis.def_kind(self.ctx.func, cur_p)
+        else {
+            return None;
+        };
+        if !matches!(self.ctx.table.int_info(*ty), Some((false, _))) {
+            return None;
+        }
+        for mask_val in [*l, *r] {
+            let mc = self.analysis.canon(mask_val);
+            if self.visited.contains(&mc) {
+                continue;
+            }
+            self.visited.push(mc);
+            let tail = self.prove_to_len(mask_val, 0, any_strict, depth + 1);
+            self.visited.pop();
+            if let Some(mut tail) = tail {
+                tail.insert(
+                    0,
+                    ChainStep::BitAndMask {
+                        lhs: cur_p,
+                        mask: mask_val,
+                    },
+                );
+                return Some(tail);
+            }
+        }
+        None
+    }
+
+    /// Rule C: Non-underflowing unsigned `Sub`: `minuend - subtrahend <= minuend`.
+    fn try_sub_monotone(
+        &mut self,
+        cur_p: ValueId,
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        let Some(OpKind::Binary {
+            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+            l: minuend,
+            r: subtrahend,
+            ty,
+        }) = self.analysis.def_kind(func, cur_p)
+        else {
+            return None;
+        };
+        let Some((false, bits)) = table.int_info(*ty) else {
+            return None;
+        };
+        let min_p = self.analysis.peel_copy(func, *minuend);
+        let min_c = self.analysis.canon(*minuend);
+        if self.visited.contains(&min_c) {
+            return None;
+        }
+        // Candidate bases: `minuend`, or addends of `minuend = al + ar`.
+        let mut bases: Vec<(ValueId, bool)> = vec![(*minuend, true)];
+        if let Some(OpKind::Binary {
+            op: BinaryOp::Add | BinaryOp::AddUnchecked,
+            l: al,
+            r: ar,
+            ty: aty,
+        }) = self.analysis.def_kind(func, min_p)
+        {
+            if table.int_info(*aty) == Some((false, bits)) {
+                let max = width_max(bits);
+                let non_wrapping = self
+                    .analysis
+                    .interval_in(*al, self.site.block)
+                    .zip(self.analysis.interval_in(*ar, self.site.block))
+                    .is_some_and(|(a, b)| a.hi().checked_add(b.hi()).is_some_and(|s| s <= max));
+                bases.push((*al, non_wrapping));
+                bases.push((*ar, non_wrapping));
+            }
+        }
+
+        let (sub_guard, bridge_min, already_nonwrap) =
+            bases.into_iter().find_map(|(base, already_nonwrap)| {
+                self.find_le_or_min_cert(*subtrahend, base)
+                    .map(|(sg, bm)| (sg, bm, already_nonwrap))
+            })?;
+
+        self.visited.push(min_c);
+        let tail = self.prove_to_len(*minuend, 0, any_strict, depth + 1);
+        self.visited.pop();
+        let mut tail = tail?;
+        // If `base` was an addend of `minuend = al + ar`, require either interval no-wrap or
+        // `SumCancel` on `minuend` (which proves no-wrap).
+        let tail_proves_nowrap = matches!(
+            tail.first(),
+            Some(ChainStep::SumCancel { lhs, .. }) if self.analysis.canon(*lhs) == min_c
+        );
+        if !already_nonwrap && !tail_proves_nowrap {
+            return None;
+        }
+        tail.insert(
+            0,
+            ChainStep::SubMonotone {
+                lhs: cur_p,
+                minuend: *minuend,
+                sub_guard,
+                bridge_min,
+            },
+        );
+        Some(tail)
+    }
+
+    /// Rule C2: Non-underflowing subtraction + non-wrapping constant offset:
+    /// `(base - subtrahend) + offset <= base + offset` when `subtrahend <= base` and
+    /// `base <= width_max(bits) - offset`.
+    fn try_add_sub_monotone(
+        &mut self,
+        cur_p: ValueId,
+        (al, ar, ty): (ValueId, ValueId, TypeId),
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        let Some((false, bits)) = table.int_info(ty) else {
+            return None;
+        };
+        let max = width_max(bits);
+        let const_u = |v: ValueId| match self.analysis.def_kind(func, self.analysis.canon(v)) {
+            Some(OpKind::Const(ConstTree::Scalar { bits: raw, width })) => {
+                Some(mask(*raw, width.bytes()).min(max))
+            }
+            _ => None,
+        };
+        let (sub_val, offset) = match (const_u(al), const_u(ar)) {
+            (None, Some(k)) if k > 0 => (al, k),
+            (Some(k), None) if k > 0 => (ar, k),
+            _ => return None,
+        };
+        let sub_p = self.analysis.peel_copy(func, sub_val);
+        let (base, subtrahend, sty) = self.extract_sub_operands(sub_p, SubPeel::Copy)?;
+        let base_c = self.analysis.canon(base);
+        let nonwrap = table.int_info(sty) == Some((false, bits))
+            && !self.visited.contains(&base_c)
+            && max.checked_sub(offset).is_some_and(|lim| {
+                self.analysis
+                    .interval_in(base, self.site.block)
+                    .is_some_and(|iv| iv.hi() <= lim)
+            });
+        if !nonwrap {
+            return None;
+        }
+        let (sub_guard, bridge_min) = self.find_le_or_min_cert(subtrahend, base)?;
+        self.visited.push(base_c);
+        let tail = self.prove_to_len(base, offset, any_strict, depth + 1);
+        self.visited.pop();
+        let mut tail = tail?;
+        tail.insert(
+            0,
+            ChainStep::AddSubMonotone {
+                lhs: cur_p,
+                base,
+                offset,
+                sub_guard,
+                bridge_min,
+            },
+        );
+        Some(tail)
+    }
+
+    /// Rule D: Sum cancellation `base + x < hi` (or `<= hi`) via `base <= sub_base <= hi` and
+    /// `x </<= (mid <=) hi - sub_base`, supporting both plain and `*WithOverflow` `Field(0)` ops.
+    fn try_sum_cancel(
+        &mut self,
+        cur_p: ValueId,
+        (al, ar, ty): (ValueId, ValueId, TypeId),
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        let Some((false, bits)) = table.int_info(ty) else {
+            return None;
+        };
+        for (base, x) in [(al, ar), (ar, al)] {
+            let (x_base, x_k) = self.analysis.peel(func, table, self.site.block, x);
+            for &fi in self.active_facts {
+                let fact = &self.analysis.facts[fi];
+                if fact.synthetic_interval_only {
+                    continue;
+                }
+                let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
+                    continue;
+                };
+                let (fx_base, fx_k) = self.analysis.peel(func, table, self.site.block, fx);
+                if x_base != fx_base || x_k > fx_k {
+                    continue;
+                }
+                if self.has_lhs_reread(x, fx)
+                    && self.analysis.effect_between(
+                        self.ctx,
+                        fact.site,
+                        self.site.block,
+                        self.site.index,
+                    )
+                {
+                    continue;
+                }
+                for (diff, bridge_min) in self.collect_min_diffs(fy) {
+                    let match_rhs = match bridge_min {
+                        None => diff,
+                        Some(MinBridge::Param { mid, .. } | MinBridge::Intrinsic { mid }) => mid,
+                    };
+                    let rhs_reread = !self.analysis.same_ssa_scalar(func, table, fy, match_rhs);
+                    if rhs_reread
+                        && self.analysis.effect_between(
+                            self.ctx,
+                            fact.site,
+                            self.site.block,
+                            self.site.index,
+                        )
+                    {
+                        continue;
+                    }
+                    let diff_p = self.analysis.peel_identity(func, table, diff);
+                    let Some((hi, sub_base, sty)) =
+                        self.extract_sub_operands(diff_p, SubPeel::Identity)
+                    else {
+                        continue;
+                    };
+                    if table.int_info(sty) != Some((false, bits)) {
+                        continue;
+                    }
+                    let Some(base_rel) = self.resolve_sum_base_rel(base, sub_base, bits) else {
+                        continue;
+                    };
+                    let hic = self.analysis.canon(hi);
+                    if self.visited.contains(&hic) {
+                        continue;
+                    }
+                    let Some((base_guard, base_bridge_min)) =
+                        self.find_le_or_min_cert(sub_base, hi)
+                    else {
+                        continue;
+                    };
+                    self.visited.push(hic);
+                    let tail =
+                        self.prove_to_len(hi, 0, any_strict || fact.rel == Rel::Lt, depth + 1);
+                    self.visited.pop();
+                    if let Some(mut tail) = tail {
+                        tail.insert(
+                            0,
+                            ChainStep::SumCancel {
+                                lhs: cur_p,
+                                base,
+                                base_rel,
+                                x,
+                                diff: diff_p,
+                                rhs: hi,
+                                x_guard: fact.site.guard(),
+                                x_strict: fact.rel == Rel::Lt,
+                                base_guard,
+                                base_bridge_min,
+                                bridge_min,
+                            },
+                        );
+                        return Some(tail);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_min_diffs(&self, fy: ValueId) -> Vec<(ValueId, Option<MinBridge>)> {
+        let mut diffs: Vec<(ValueId, Option<MinBridge>)> = vec![(fy, None)];
+        let fyc = self.analysis.canon(fy);
+        for mp in &self.analysis.min_param_facts {
+            if self.analysis.canon(mp.param) == fyc
+                && self.analysis.doms.dominates(mp.block, self.site.block)
+                && !Analysis::is_site_deleted(mp.other_guard, self.deleted)
+            {
+                diffs.push((
+                    mp.rhs,
+                    Some(MinBridge::Param {
+                        mid: mp.param,
+                        guard: mp.other_guard.guard(),
+                    }),
+                ));
+            }
+        }
+        for mf in &self.analysis.min_intrinsic_facts {
+            if self.analysis.canon(mf.res) == fyc
+                && self.analysis.doms.dominates(mf.block, self.site.block)
+            {
+                diffs.push((mf.rhs, Some(MinBridge::Intrinsic { mid: mf.res })));
+            }
+        }
+        diffs
+    }
+
+    fn resolve_sum_base_rel(
+        &self,
+        base: ValueId,
+        sub_base: ValueId,
+        bits: u32,
+    ) -> Option<SumBaseRel> {
+        if self.analysis.canon(sub_base) == self.analysis.canon(base) {
+            return Some(SumBaseRel::Same);
+        }
+        if let Some(guard) = self.find_direct_le_guard(base, sub_base) {
+            return Some(SumBaseRel::LeGuard { sub_base, guard });
+        }
+        let base_p = self
+            .analysis
+            .peel_identity(self.ctx.func, self.ctx.table, base);
+        let (bl, br, bty) = self.extract_sub_operands(base_p, SubPeel::Identity)?;
+        if self.ctx.table.int_info(bty) != Some((false, bits))
+            || self.analysis.canon(bl) != self.analysis.canon(sub_base)
+        {
+            return None;
+        }
+        let dist_guard = self.find_direct_le_guard(br, sub_base)?;
+        Some(SumBaseRel::SubMonotone {
+            sub_base,
+            dist_guard,
+        })
+    }
+
+    /// Rule F: Intermediate `MinParam` or `MinIntrinsic` hop.
+    fn try_min_hop(
+        &mut self,
+        cur_c: ValueId,
+        any_strict: bool,
+        depth: u8,
+    ) -> Option<Vec<ChainStep>> {
+        for mp in &self.analysis.min_param_facts {
+            if self.analysis.canon(mp.param) != cur_c
+                || !self.analysis.doms.dominates(mp.block, self.site.block)
+                || Analysis::is_site_deleted(mp.other_guard, self.deleted)
+            {
+                continue;
+            }
+            let rhsc = self.analysis.canon(mp.rhs);
+            if self.visited.contains(&rhsc) {
+                continue;
+            }
+            self.visited.push(rhsc);
+            let tail = self.prove_to_len(mp.rhs, 0, any_strict, depth + 1);
+            self.visited.pop();
+            if let Some(mut tail) = tail {
+                tail.insert(
+                    0,
+                    ChainStep::MinParam {
+                        lhs: mp.param,
+                        rhs: mp.rhs,
+                        other_guard: mp.other_guard.guard(),
+                    },
+                );
+                return Some(tail);
+            }
+        }
+        for mf in &self.analysis.min_intrinsic_facts {
+            if self.analysis.canon(mf.res) != cur_c
+                || !self.analysis.doms.dominates(mf.block, self.site.block)
+            {
+                continue;
+            }
+            let rhsc = self.analysis.canon(mf.rhs);
+            if self.visited.contains(&rhsc) {
+                continue;
+            }
+            self.visited.push(rhsc);
+            let tail = self.prove_to_len(mf.rhs, 0, any_strict, depth + 1);
+            self.visited.pop();
+            if let Some(mut tail) = tail {
+                tail.insert(
+                    0,
+                    ChainStep::MinIntrinsic {
+                        lhs: mf.res,
+                        rhs: mf.rhs,
+                    },
+                );
+                return Some(tail);
+            }
+        }
+        None
+    }
+
+    fn find_direct_le_guard(&self, lo: ValueId, hi: ValueId) -> Option<GuardSite> {
+        let func = self.ctx.func;
+        let table = self.ctx.table;
+        let (lo_base, lo_k) = self.analysis.peel(func, table, self.site.block, lo);
+        let hic = self.analysis.canon(hi);
+        for &fi in self.active_facts {
+            let fact = &self.analysis.facts[fi];
+            if fact.synthetic_interval_only {
+                continue;
+            }
+            let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
+                continue;
+            };
+            if self.analysis.canon(fy) != hic {
+                continue;
+            }
+            let (fx_base, fx_k) = self.analysis.peel(func, table, self.site.block, fx);
+            if lo_base != fx_base || lo_k > fx_k {
+                continue;
+            }
+            let rhs_reread = !self.analysis.same_ssa_scalar(func, table, fy, hi);
+            let lhs_reread = self.has_lhs_reread(lo, fx);
+            if !(rhs_reread || lhs_reread)
+                || !self.analysis.effect_between(
+                    self.ctx,
+                    fact.site,
+                    self.site.block,
+                    self.site.index,
+                )
+            {
+                return Some(fact.site.guard());
+            }
+        }
+        None
+    }
+
+    fn find_le_or_min_cert(
+        &self,
+        lo: ValueId,
+        hi: ValueId,
+    ) -> Option<(GuardSite, Option<MinBridge>)> {
+        if let Some(guard) = self.find_direct_le_guard(lo, hi) {
+            return Some((guard, None));
+        }
+        let hic = self.analysis.canon(hi);
+        for mp in &self.analysis.min_param_facts {
+            if self.analysis.canon(mp.rhs) == hic
+                && self.analysis.doms.dominates(mp.block, self.site.block)
+                && !Analysis::is_site_deleted(mp.other_guard, self.deleted)
+            {
+                if let Some(guard) = self.find_direct_le_guard(lo, mp.param) {
+                    return Some((
+                        guard,
+                        Some(MinBridge::Param {
+                            mid: mp.param,
+                            guard: mp.other_guard.guard(),
+                        }),
+                    ));
+                }
+            }
+        }
+        for mf in &self.analysis.min_intrinsic_facts {
+            if self.analysis.canon(mf.rhs) == hic
+                && self.analysis.doms.dominates(mf.block, self.site.block)
+            {
+                if let Some(guard) = self.find_direct_le_guard(lo, mf.res) {
+                    return Some((guard, Some(MinBridge::Intrinsic { mid: mf.res })));
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1740,7 +1685,9 @@ mod tests {
     use crate::jir::semantic::{
         AbiSignature, BinaryOp, CallSemantic, DefinitionId, ItemId, Signature, TypeId, UnaryOp,
     };
-    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+    };
     use crate::opt::range::run_with_interns_facts_and_effects;
     use crate::opt::witness;
 
@@ -1763,19 +1710,7 @@ mod tests {
     }
 
     fn base_js(peeled: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(peeled)
     }
 
     fn make_interns() -> Interns {
@@ -1792,13 +1727,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
                 ..base_js(USIZE)
             },
@@ -1808,13 +1743,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W8,
+                width: IntWidth::W8,
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
-                    width: mires_object::jir::types::IntWidth::W8,
+                    width: IntWidth::W8,
                 }),
                 byte_element: true,
                 ..base_js(U8)
@@ -2095,7 +2030,7 @@ mod tests {
             blk,
             OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
                 bits: index,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             USIZE,
             O,
@@ -2191,7 +2126,10 @@ mod tests {
         let ptr = b.param(MUT_PTR_U8, O);
         let two = b.op(
             entry,
-            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2257,7 +2195,10 @@ mod tests {
         let ptr2 = b2.param(MUT_PTR_U8, O);
         let two2 = b2.op(
             e2,
-            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2385,7 +2326,10 @@ mod tests {
         );
         let c2 = b3.op(
             b_then,
-            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2401,7 +2345,10 @@ mod tests {
         );
         let c3 = b3.op(
             b_else,
-            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 3, bytes: 4 }),
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
+                bits: 3,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2420,7 +2367,10 @@ mod tests {
         push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 2);
         let zero = b3.op(
             b_join,
-            OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(crate::jir::semantic::ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );

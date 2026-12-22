@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::host::HostIntrinsic;
-use mires_object::index_vec::IndexVec;
 
 use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
@@ -17,7 +16,7 @@ use crate::jir::repr::{
 use crate::jir::semantic::{CallSemantic, CastKind, ConstTree, HostPayload, ItemId, TypeId};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
-use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
+use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
 use super::analysis::ProgramReactFacts;
 use super::common::*;
@@ -50,30 +49,39 @@ pub(super) fn push_dep_unique(deps: &mut Vec<DepSource>, dep: DepSource) -> bool
     true
 }
 
+/// Per-function read-only analysis context shared by [`unique_consumed_local_cell_init`] and
+/// [`extract_arg_deps`].
+pub(super) struct DepExtractCtx<'a> {
+    pub(super) func: &'a Func,
+    pub(super) interns: &'a Interns,
+    pub(super) funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    pub(super) doms: &'a Dominators,
+    pub(super) in_loop: &'a [bool],
+    pub(super) du: &'a DefsAndUses,
+}
+
 /// Checks whether a frame-local `cell` is initialized by a single `CellStore` dominating
-/// `(site_block, site_oi)`, borrowed ONLY by `(borrow_bi, borrow_oi)`, never loaded directly,
-/// and dropped only with no-op drop glue — returning that unique initializer `ValueId`.
+/// `call_site`, borrowed ONLY by `borrow_site`, never loaded directly, and dropped only with
+/// no-op drop glue — returning that unique initializer `ValueId`.
 ///
 /// Handles `HostBox::with_ref`'s `let mut slot = Some(f)` / `Cell<Option<F>>` wrapper pattern
 /// fail-closed: any read or extra borrow of `cell` after `BoxRef` immediately rejects.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies single-init dead-after-site local cell invariant for closure capture peeling"
-)]
 pub(super) fn unique_consumed_local_cell_init(
-    func: &Func,
-    interns: &Interns,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    doms: &Dominators,
-    in_loop: &[bool],
-    uses: &IndexVec<ValueId, Vec<(RBlockId, usize)>>,
-    term_uses: &IndexVec<ValueId, bool>,
+    ctx: &DepExtractCtx<'_>,
     cell: CellId,
-    borrow_bi: RBlockId,
-    borrow_oi: usize,
-    site_block: RBlockId,
-    site_oi: usize,
+    (borrow_bi, borrow_oi): (RBlockId, usize),
+    (site_block, site_oi): (RBlockId, usize),
 ) -> Option<ValueId> {
+    let DepExtractCtx {
+        func,
+        interns,
+        funcs,
+        doms,
+        in_loop,
+        du,
+    } = *ctx;
+    let uses = &du.uses;
+    let term_uses = &du.term_uses;
     let mut init_val: Option<(RBlockId, usize, ValueId)> = None;
     let mut borrow_res: Option<ValueId> = None;
 
@@ -207,19 +215,9 @@ pub(super) fn unique_consumed_local_cell_init(
 /// Recursively peels transparent wrappers, `Aggregate` structs/tuples/`Option::Some`/`Closure`
 /// environments, and frame-local `Cell` borrows from an argument value `v`, extracting all
 /// `strict_eq_dep_ty` dependency keys needed to soundly key a `c(N)` cache entry.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive fail-closed dependency extractor over JIR-R values and local cells"
-)]
 pub(super) fn extract_arg_deps(
-    func: &Func,
-    interns: &Interns,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    doms: &Dominators,
-    in_loop: &[bool],
-    du: &DefsAndUses,
-    site_block: RBlockId,
-    site_oi: usize,
+    ctx: &DepExtractCtx<'_>,
+    call_site: (RBlockId, usize),
     mut v: ValueId,
     allow_consumed_mut_cell: bool,
     deps: &mut Vec<DepSource>,
@@ -228,6 +226,14 @@ pub(super) fn extract_arg_deps(
     if depth == 0 {
         return false;
     }
+    let DepExtractCtx {
+        func,
+        interns,
+        funcs,
+        du,
+        ..
+    } = *ctx;
+    let (site_block, site_oi) = call_site;
     let types = &interns.types;
     let ty = func.values[v].ty;
     if types.is_zst(ty) {
@@ -271,20 +277,7 @@ pub(super) fn extract_arg_deps(
         }
         OpKind::Aggregate { fields, .. } => {
             for &fv in fields {
-                if !extract_arg_deps(
-                    func,
-                    interns,
-                    funcs,
-                    doms,
-                    in_loop,
-                    du,
-                    site_block,
-                    site_oi,
-                    fv,
-                    allow_consumed_mut_cell,
-                    deps,
-                    depth - 1,
-                ) {
+                if !extract_arg_deps(ctx, call_site, fv, allow_consumed_mut_cell, deps, depth - 1) {
                     return false;
                 }
             }
@@ -361,14 +354,8 @@ pub(super) fn extract_arg_deps(
                 }
             }
             extract_arg_deps(
-                func,
-                interns,
-                funcs,
-                doms,
-                in_loop,
-                du,
-                site_block,
-                site_oi,
+                ctx,
+                call_site,
                 *base,
                 *mutable && allow_consumed_mut_cell,
                 deps,
@@ -392,31 +379,13 @@ pub(super) fn extract_arg_deps(
             if *mutable && !allow_consumed_mut_cell {
                 return false;
             }
-            let Some(init_val) = unique_consumed_local_cell_init(
-                func,
-                interns,
-                funcs,
-                doms,
-                in_loop,
-                &du.uses,
-                &du.term_uses,
-                *cell,
-                dbi,
-                doi,
-                site_block,
-                site_oi,
-            ) else {
+            let Some(init_val) = unique_consumed_local_cell_init(ctx, *cell, (dbi, doi), call_site)
+            else {
                 return false;
             };
             extract_arg_deps(
-                func,
-                interns,
-                funcs,
-                doms,
-                in_loop,
-                du,
-                site_block,
-                site_oi,
+                ctx,
+                call_site,
                 init_val,
                 allow_consumed_mut_cell,
                 deps,
@@ -430,14 +399,8 @@ pub(super) fn extract_arg_deps(
             ) && args.len() == 1 =>
         {
             extract_arg_deps(
-                func,
-                interns,
-                funcs,
-                doms,
-                in_loop,
-                du,
-                site_block,
-                site_oi,
+                ctx,
+                call_site,
                 args[0],
                 allow_consumed_mut_cell,
                 deps,
@@ -497,6 +460,22 @@ pub(super) fn memoize_custom_hooks_with_stats(
         let in_loop = blocks_in_loops(func);
         let doms = Dominators::of(func);
         let du = build_defs_and_uses(func);
+        let dep_ctx = DepExtractCtx {
+            func,
+            interns,
+            funcs,
+            doms: &doms,
+            in_loop: &in_loop,
+            du: &du,
+        };
+        let ro_env = ReadOnlyAuditEnv {
+            table,
+            funcs,
+            live,
+            items,
+            render_pure,
+            heap: Some(heap),
+        };
 
         let mut sites: Vec<CustomHookMemoSite> = Vec::new();
         for (bi, block) in func.blocks.iter_enumerated() {
@@ -530,10 +509,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                             let mut deps = Vec::new();
                             let mut ok = true;
                             for &arg in args {
-                                if !extract_arg_deps(
-                                    func, interns, funcs, &doms, &in_loop, &du, bi, oi, arg, false,
-                                    &mut deps, 6,
-                                ) {
+                                if !extract_arg_deps(&dep_ctx, (bi, oi), arg, false, &mut deps, 6) {
                                     ok = false;
                                     break;
                                 }
@@ -557,10 +533,8 @@ pub(super) fn memoize_custom_hooks_with_stats(
                             .is_some_and(|c| arg_mut_pure.contains(c) && nontrivial_fn.contains(c));
                         if pure_clos && is_host_handle_like(types, func.values[box_handle].ty) {
                             let mut deps = vec![DepSource::Value(box_handle)];
-                            let ok = extract_arg_deps(
-                                func, interns, funcs, &doms, &in_loop, &du, bi, oi, clos_arg, true,
-                                &mut deps, 8,
-                            );
+                            let ok =
+                                extract_arg_deps(&dep_ctx, (bi, oi), clos_arg, true, &mut deps, 8);
                             (ok && deps.len() <= MAX_CUSTOM_HOOK_DEPS).then_some(deps)
                         } else {
                             None
@@ -602,16 +576,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                             continue;
                         }
                     } else if is_deeply_freeze_gc_ty(types, call_ty, 6)
-                        && is_read_only_gc_result(
-                            table,
-                            funcs,
-                            live,
-                            items,
-                            render_pure,
-                            Some(heap),
-                            &hook_name,
-                            call_res,
-                        )
+                        && is_read_only_gc_result(ro_env, &hook_name, call_res)
                     {
                         (oi, call_res, call_ty, true)
                     } else {
@@ -619,16 +584,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                         continue;
                     }
                 } else if is_deeply_freeze_gc_ty(types, call_ty, 6)
-                    && is_read_only_gc_result(
-                        table,
-                        funcs,
-                        live,
-                        items,
-                        render_pure,
-                        Some(heap),
-                        &hook_name,
-                        call_res,
-                    )
+                    && is_read_only_gc_result(ro_env, &hook_name, call_res)
                 {
                     (oi, call_res, call_ty, true)
                 } else {
@@ -681,7 +637,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
             cur_slot += s.deps.len() + 1;
         }
 
-        let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+        let outcome = try_rewrite_func_with_interns(func, &next_interns, |candidate| {
             // 1. Prepend `let $ = c(total_slots);` at the entry block start.
             let entry_origin = candidate.blocks[RBlockId(0)]
                 .plain_ops
@@ -696,7 +652,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                     origin: entry_origin,
                     kind: OpKind::Const(ConstTree::Scalar {
                         bits: total_slots as u128,
-                        bytes: 4,
+                        width: mires_object::jir::types::IntWidth::W32,
                     }),
                 },
                 Op {
@@ -797,7 +753,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                         origin,
                         kind: OpKind::Const(ConstTree::Scalar {
                             bits: (base_slot + j) as u128,
-                            bytes: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
                         }),
                     });
                     candidate.blocks[cur_chk_bb].plain_ops.push(host_marker_op(
@@ -853,7 +809,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                         origin,
                         kind: OpKind::Const(ConstTree::Scalar {
                             bits: (base_slot + j) as u128,
-                            bytes: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
                         }),
                     });
                     miss_ops.push(host_marker_op(
@@ -871,7 +827,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                     origin,
                     kind: OpKind::Const(ConstTree::Scalar {
                         bits: (base_slot + dep_vals.len()) as u128,
-                        bytes: 4,
+                        width: mires_object::jir::types::IntWidth::W32,
                     }),
                 });
                 let stored_val = if site.use_raw_js {
@@ -920,7 +876,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
                         origin,
                         kind: OpKind::Const(ConstTree::Scalar {
                             bits: (base_slot + dep_vals.len()) as u128,
-                            bytes: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
                         }),
                     },
                     host_marker_op(

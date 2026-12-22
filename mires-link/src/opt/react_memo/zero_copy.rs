@@ -26,7 +26,7 @@ use crate::jir::semantic::{
 use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
-use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
+use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
 use super::callbacks::*;
 use super::common::*;
@@ -73,6 +73,39 @@ impl DeadClonePlan {
             self.effect_ops.insert((bi, oi));
         }
     }
+}
+
+/// Checks that `v` is never returned, thrown, or switched on in any terminator, and invokes
+/// `on_param` for every block parameter receiving `v` across any branch edge. Returns `false`
+/// (fail closed) on escaping terminators or malformed branch target arg positions.
+fn visit_non_escaping_term_params(
+    func: &Func,
+    v: ValueId,
+    mut on_param: impl FnMut(ValueId),
+) -> bool {
+    for blk in &func.blocks {
+        match &blk.term {
+            RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == v => return false,
+            RTerm::Switch { scrut, .. } if *scrut == v => return false,
+            _ => {}
+        }
+        let mut ok = true;
+        blk.term.for_each_target(|t| {
+            for (pos, &arg) in t.args.iter().enumerate() {
+                if arg == v {
+                    if let Some(&param) = func.blocks[t.block].params.get(pos) {
+                        on_param(param);
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Traces a length value `len_v` back to the length of some `Vec<E, Global>` value `val` of type
@@ -253,6 +286,31 @@ pub(super) struct CellAggregateFieldWrites {
     pub(super) plan: DeadClonePlan,
 }
 
+fn record_noop_cell_drop(
+    func: &Func,
+    interns: &Interns,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    heap: &HeapPlan,
+    plan: &mut DeadClonePlan,
+    loc: (RBlockId, usize),
+    drop: (CellId, &[Proj], &mires_object::jir::semantic::DropGlue),
+) -> Option<()> {
+    let (cell, path, glue) = drop;
+    if !is_effectively_noop_drop(
+        func,
+        interns,
+        funcs,
+        Some(heap),
+        Root::Cell(cell),
+        path,
+        glue,
+    ) {
+        return None;
+    }
+    plan.record_site(func, loc.0, loc.1);
+    Some(())
+}
+
 /// Extracts exact per-field `StoreThrough` writes into a freshly allocated local struct/tuple cell
 /// (`CellAlloc` + `BorrowView(Cell(c), [Field(fi)])` + `StoreThrough` + single `CellLoad(c)`).
 pub(super) fn extract_cell_aggregate_field_writes(
@@ -312,18 +370,15 @@ pub(super) fn extract_cell_aggregate_field_writes(
                     path: dp,
                     glue,
                 } if *c == cell => {
-                    if !is_effectively_noop_drop(
+                    record_noop_cell_drop(
                         func,
                         interns,
                         funcs,
-                        Some(heap),
-                        Root::Cell(*c),
-                        dp,
-                        glue,
-                    ) {
-                        return None;
-                    }
-                    plan.record_site(func, bi, oi);
+                        heap,
+                        &mut plan,
+                        (bi, oi),
+                        (*c, dp, glue),
+                    )?;
                 }
                 OpKind::BorrowView {
                     root: Root::Cell(c),
@@ -434,6 +489,154 @@ pub(super) fn trace_value_of_ty(
     (func.values[v].ty == expected_ty).then_some(v)
 }
 
+#[derive(Clone, Copy)]
+enum PtrViewRecordMode {
+    RecordAll,
+    RecordMutAndCopyOnly,
+}
+
+struct InlineVecClonePtrState<'a> {
+    plan: &'a mut DeadClonePlan,
+    saw_copy_src: &'a mut Option<ValueId>,
+    copy_counts: &'a mut Vec<ValueId>,
+}
+
+/// Shared pointer-use audit for both cell-backed (`match_inline_vec_clone_cell`) and SSA-form
+/// (`match_inline_vec_clone_ssa`) inline `Vec::clone` sequences.
+fn audit_inline_vec_clone_ptr_view(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    expected_ty: TypeId,
+    (ptr_res, path): (ValueId, &[Proj]),
+    record_mode: PtrViewRecordMode,
+    state: &mut InlineVecClonePtrState<'_>,
+) -> Option<()> {
+    let types = &interns.types;
+    let init_is_len = path.len() == 1
+        && matches!(path[0], Proj::Field { field, .. }
+            if is_vec_len_field(types, interns, expected_ty, field));
+    if !init_is_len && !path.is_empty() {
+        return None;
+    }
+    let record_bridge = matches!(record_mode, PtrViewRecordMode::RecordAll);
+    let mut pwork = vec![(ptr_res, init_is_len)];
+    let mut pvis = BTreeSet::from([(ptr_res, init_is_len)]);
+    while let Some((pv, is_len_ptr)) = pwork.pop() {
+        if du.term_uses[pv]
+            && !visit_non_escaping_term_params(func, pv, |param| {
+                if pvis.insert((param, is_len_ptr)) {
+                    pwork.push((param, is_len_ptr));
+                }
+            })
+        {
+            return None;
+        }
+        for &(ubi, uoi) in &du.uses[pv] {
+            let uop = func.blocks[ubi].op(uoi)?;
+            match &uop.kind {
+                OpKind::Copy(s) | OpKind::Move(s) if *s == pv => {
+                    let ur = uop.result?;
+                    if record_bridge {
+                        state.plan.record_site(func, ubi, uoi);
+                    }
+                    if pvis.insert((ur, is_len_ptr)) {
+                        pwork.push((ur, is_len_ptr));
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                    v: s,
+                    ..
+                } if *s == pv => {
+                    let ur = uop.result?;
+                    if record_bridge {
+                        state.plan.record_site(func, ubi, uoi);
+                    }
+                    if pvis.insert((ur, is_len_ptr)) {
+                        pwork.push((ur, is_len_ptr));
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path: sub_path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(s),
+                    path: sub_path,
+                    ..
+                } if *s == pv && !is_len_ptr => {
+                    let sub_is_len = match sub_path.as_slice() {
+                        [Proj::Deref, Proj::Field { field, .. }] | [Proj::Field { field, .. }] => {
+                            is_vec_len_field(types, interns, expected_ty, *field)
+                        }
+                        _ => false,
+                    };
+                    if !sub_is_len {
+                        return None;
+                    }
+                    let ur = uop.result?;
+                    if record_bridge {
+                        state.plan.record_site(func, ubi, uoi);
+                    }
+                    if pvis.insert((ur, true)) {
+                        pwork.push((ur, true));
+                    }
+                }
+                OpKind::Call {
+                    args,
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecAsMutPtr
+                            | StandardOperation::NativeVecAsMutSlice
+                            | StandardOperation::VecAsMutSlice,
+                        ),
+                    ..
+                } if args.as_slice() == [pv] && !is_len_ptr => {
+                    let ur = uop.result?;
+                    state.plan.record_site(func, ubi, uoi);
+                    if pvis.insert((ur, false)) {
+                        pwork.push((ur, false));
+                    }
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if matches!(interns.str(*name), Some("copy_nonoverlapping" | "copy"))
+                        && args.len() >= 3
+                        && args[1] == pv
+                        && args[0] != pv
+                        && !is_len_ptr =>
+                {
+                    let src_vec = trace_vec_ref_or_slice_source_with_dead(
+                        func,
+                        interns,
+                        du,
+                        args[0],
+                        expected_ty,
+                        &mut state.plan.dead_values,
+                    )?;
+                    if let Some(prev_src) = *state.saw_copy_src {
+                        if prev_src != src_vec {
+                            return None;
+                        }
+                    } else {
+                        *state.saw_copy_src = Some(src_vec);
+                    }
+                    state.copy_counts.push(args[2]);
+                    state.plan.record_site(func, ubi, uoi);
+                }
+                OpKind::StoreThrough { ptr, v: stored }
+                    if *ptr == pv && *stored != pv && is_len_ptr =>
+                {
+                    state.plan.record_site(func, ubi, uoi);
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(())
+}
+
 /// Recognizes an inline cell-backed `Vec::clone` (`NativeVecWithCapacity(len(src))` +
 /// `copy_nonoverlapping(src, dst, len(src))` + `len` write) whose cell `cell` is never read except
 /// at the single `CellLoad(cell)` feeding `BoxNew`, returning `(source_vec_val, dead_ops)`.
@@ -502,18 +705,15 @@ pub(super) fn match_inline_vec_clone_cell(
                     path: dp,
                     glue,
                 } if *c == cell => {
-                    if !is_effectively_noop_drop(
+                    record_noop_cell_drop(
                         func,
                         interns,
                         funcs,
-                        Some(heap),
-                        Root::Cell(*c),
-                        dp,
-                        glue,
-                    ) {
-                        return None;
-                    }
-                    plan.record_site(func, bi, oi);
+                        heap,
+                        &mut plan,
+                        (bi, oi),
+                        (*c, dp, glue),
+                    )?;
                 }
                 OpKind::BorrowView {
                     root: Root::Cell(c),
@@ -526,150 +726,21 @@ pub(super) fn match_inline_vec_clone_cell(
                     ..
                 } if *c == cell => {
                     let ptr_res = op.result?;
-                    let init_is_len = path.len() == 1
-                        && matches!(path[0], Proj::Field { field, .. }
-                            if is_vec_len_field(types, interns, expected_ty, field));
-                    if !init_is_len && !path.is_empty() {
-                        return None;
-                    }
                     plan.record_site(func, bi, oi);
-                    let mut pwork = vec![(ptr_res, init_is_len)];
-                    let mut pvis = BTreeSet::from([(ptr_res, init_is_len)]);
-                    while let Some((pv, is_len_ptr)) = pwork.pop() {
-                        if du.term_uses[pv] {
-                            for blk in &func.blocks {
-                                match &blk.term {
-                                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv))
-                                        if *rv == pv =>
-                                    {
-                                        return None;
-                                    }
-                                    RTerm::Switch { scrut, .. } if *scrut == pv => return None,
-                                    _ => {}
-                                }
-                                let mut ok = true;
-                                blk.term.for_each_target(|t| {
-                                    for (pos, &arg) in t.args.iter().enumerate() {
-                                        if arg == pv {
-                                            if let Some(&param) =
-                                                func.blocks[t.block].params.get(pos)
-                                            {
-                                                if pvis.insert((param, is_len_ptr)) {
-                                                    pwork.push((param, is_len_ptr));
-                                                }
-                                            } else {
-                                                ok = false;
-                                            }
-                                        }
-                                    }
-                                });
-                                if !ok {
-                                    return None;
-                                }
-                            }
-                        }
-                        for &(ubi, uoi) in &du.uses[pv] {
-                            let uop = func.blocks[ubi].op(uoi)?;
-                            match &uop.kind {
-                                OpKind::Copy(s) | OpKind::Move(s) if *s == pv => {
-                                    let ur = uop.result?;
-                                    plan.record_site(func, ubi, uoi);
-                                    if pvis.insert((ur, is_len_ptr)) {
-                                        pwork.push((ur, is_len_ptr));
-                                    }
-                                }
-                                OpKind::Cast {
-                                    kind:
-                                        CastKind::PtrToPtr
-                                        | CastKind::Subtype
-                                        | CastKind::PointerCoercion,
-                                    v: s,
-                                    ..
-                                } if *s == pv => {
-                                    let ur = uop.result?;
-                                    plan.record_site(func, ubi, uoi);
-                                    if pvis.insert((ur, is_len_ptr)) {
-                                        pwork.push((ur, is_len_ptr));
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Value(s),
-                                    path: sub_path,
-                                    ..
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Value(s),
-                                    path: sub_path,
-                                    ..
-                                } if *s == pv && !is_len_ptr => {
-                                    let sub_is_len = match sub_path.as_slice() {
-                                        [Proj::Deref, Proj::Field { field, .. }]
-                                        | [Proj::Field { field, .. }] => {
-                                            is_vec_len_field(types, interns, expected_ty, *field)
-                                        }
-                                        _ => false,
-                                    };
-                                    if !sub_is_len {
-                                        return None;
-                                    }
-                                    let ur = uop.result?;
-                                    plan.record_site(func, ubi, uoi);
-                                    if pvis.insert((ur, true)) {
-                                        pwork.push((ur, true));
-                                    }
-                                }
-                                OpKind::Call {
-                                    args,
-                                    semantic:
-                                        CallSemantic::Standard(
-                                            StandardOperation::NativeVecAsMutPtr
-                                            | StandardOperation::NativeVecAsMutSlice
-                                            | StandardOperation::VecAsMutSlice,
-                                        ),
-                                    ..
-                                } if args.as_slice() == [pv] && !is_len_ptr => {
-                                    let ur = uop.result?;
-                                    plan.record_site(func, ubi, uoi);
-                                    if pvis.insert((ur, false)) {
-                                        pwork.push((ur, false));
-                                    }
-                                }
-                                OpKind::Intrinsic { name, args, .. }
-                                    if matches!(
-                                        interns.str(*name),
-                                        Some("copy_nonoverlapping" | "copy")
-                                    ) && args.len() >= 3
-                                        && args[1] == pv
-                                        && args[0] != pv
-                                        && !is_len_ptr =>
-                                {
-                                    let src_vec = trace_vec_ref_or_slice_source_with_dead(
-                                        func,
-                                        interns,
-                                        du,
-                                        args[0],
-                                        expected_ty,
-                                        &mut plan.dead_values,
-                                    )?;
-                                    if let Some(prev_src) = saw_copy_src {
-                                        if prev_src != src_vec {
-                                            return None;
-                                        }
-                                    } else {
-                                        saw_copy_src = Some(src_vec);
-                                    }
-                                    copy_counts.push(args[2]);
-                                    plan.record_site(func, ubi, uoi);
-                                }
-                                OpKind::StoreThrough { ptr, v: stored }
-                                    if *ptr == pv && *stored != pv && is_len_ptr =>
-                                {
-                                    plan.record_site(func, ubi, uoi);
-                                }
-                                _ => return None,
-                            }
-                        }
-                    }
+                    let mut ptr_state = InlineVecClonePtrState {
+                        plan: &mut plan,
+                        saw_copy_src: &mut saw_copy_src,
+                        copy_counts: &mut copy_counts,
+                    };
+                    audit_inline_vec_clone_ptr_view(
+                        func,
+                        interns,
+                        du,
+                        expected_ty,
+                        (ptr_res, path),
+                        PtrViewRecordMode::RecordAll,
+                        &mut ptr_state,
+                    )?;
                 }
                 _ => {}
             }
@@ -689,33 +760,23 @@ pub(super) fn match_inline_vec_clone_cell(
     Some((src_from_len, plan))
 }
 
-/// Recognizes an inline SSA-form `Vec::clone` (after `cell_promote` / `sroa`) where `r0` is
-/// allocated via `NativeVecWithCapacity(len(src))` and mutated exclusively by
-/// `copy_nonoverlapping(src, dst, len)` + `.len` update before feeding `BoxNew`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies exclusive SSA ownership and exact Vec::clone copy_nonoverlapping + len update"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "threads funcs and heap for no-op drop checks on SSA inline Vec clones"
-)]
-pub(super) fn match_inline_vec_clone_ssa(
+#[derive(Clone, Copy)]
+struct CloneAnalysisCtx<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    du: &'a DefsAndUses,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    heap: &'a HeapPlan,
+    identity_clone_fns: &'a BTreeSet<JsName>,
+}
+
+/// Traces back from `expr` (possibly a merge block param of `if l > 0`) to a single
+/// `NativeVecWithCapacity` / `VecWithCapacity` allocation root.
+fn find_unique_vec_with_capacity_root(
     func: &Func,
-    interns: &Interns,
     du: &DefsAndUses,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    heap: &HeapPlan,
     expr: ValueId,
-    expected_ty: TypeId,
-    box_site: (RBlockId, usize),
-) -> Option<(ValueId, DeadClonePlan)> {
-    let types = &interns.types;
-    if func.values[expr].ty != expected_ty || !is_direct_global_vec_ty(types, expected_ty) {
-        return None;
-    }
-    // Trace back from `expr` (possibly a merge block param of `if l > 0`) to a single
-    // `NativeVecWithCapacity` / `VecWithCapacity` root `r0`.
+) -> Option<ValueId> {
     let mut r0_cand: Option<ValueId> = None;
     let mut bwork = vec![expr];
     let mut bvis = BTreeSet::from([expr]);
@@ -773,7 +834,26 @@ pub(super) fn match_inline_vec_clone_ssa(
             }
         }
     }
-    let r0 = r0_cand?;
+    r0_cand
+}
+
+/// Recognizes an inline SSA-form `Vec::clone` (after `cell_promote` / `sroa`) where `r0` is
+/// allocated via `NativeVecWithCapacity(len(src))` and mutated exclusively by
+/// `copy_nonoverlapping(src, dst, len)` + `.len` update before feeding `BoxNew`.
+fn match_inline_vec_clone_ssa(
+    ctx: &CloneAnalysisCtx<'_>,
+    expr: ValueId,
+    expected_ty: TypeId,
+    box_site: (RBlockId, usize),
+) -> Option<(ValueId, DeadClonePlan)> {
+    let func = ctx.func;
+    let interns = ctx.interns;
+    let du = ctx.du;
+    let types = &interns.types;
+    if func.values[expr].ty != expected_ty || !is_direct_global_vec_ty(types, expected_ty) {
+        return None;
+    }
+    let r0 = find_unique_vec_with_capacity_root(func, du, expr)?;
     let (r0_bi, r0_oi) = du.defs[r0]?;
     let OpKind::Call { args: r0_args, .. } = &func.blocks[r0_bi].op(r0_oi)?.kind else {
         return None;
@@ -800,25 +880,14 @@ pub(super) fn match_inline_vec_clone_ssa(
     let mut fwork = vec![r0];
     let mut fvis = BTreeSet::from([r0]);
     while let Some(v) = fwork.pop() {
-        if du.term_uses[v] {
-            for blk in &func.blocks {
-                match &blk.term {
-                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == v => return None,
-                    RTerm::Switch { scrut, .. } if *scrut == v => return None,
-                    _ => {}
+        if du.term_uses[v]
+            && !visit_non_escaping_term_params(func, v, |param| {
+                if fvis.insert(param) {
+                    fwork.push(param);
                 }
-                blk.term.for_each_target(|t| {
-                    for (pos, &arg) in t.args.iter().enumerate() {
-                        if arg == v {
-                            if let Some(&param) = func.blocks[t.block].params.get(pos) {
-                                if fvis.insert(param) {
-                                    fwork.push(param);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
+            })
+        {
+            return None;
         }
         for &(bi, oi) in &du.uses[v] {
             if (bi, oi) == box_site {
@@ -845,8 +914,8 @@ pub(super) fn match_inline_vec_clone_ssa(
                 } if is_effectively_noop_drop(
                     func,
                     interns,
-                    funcs,
-                    Some(heap),
+                    ctx.funcs,
+                    Some(ctx.heap),
                     *root,
                     dp,
                     glue,
@@ -865,146 +934,20 @@ pub(super) fn match_inline_vec_clone_ssa(
                     ..
                 } if *s == v => {
                     let ptr_res = op.result?;
-                    let init_is_len = path.len() == 1
-                        && matches!(path[0], Proj::Field { field, .. }
-                            if is_vec_len_field(types, interns, expected_ty, field));
-                    if !init_is_len && !path.is_empty() {
-                        return None;
-                    }
-                    let mut pwork = vec![(ptr_res, init_is_len)];
-                    let mut pvis = BTreeSet::from([(ptr_res, init_is_len)]);
-                    while let Some((pv, is_len_ptr)) = pwork.pop() {
-                        if du.term_uses[pv] {
-                            for blk in &func.blocks {
-                                match &blk.term {
-                                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv))
-                                        if *rv == pv =>
-                                    {
-                                        return None;
-                                    }
-                                    RTerm::Switch { scrut, .. } if *scrut == pv => return None,
-                                    _ => {}
-                                }
-                                let mut ok = true;
-                                blk.term.for_each_target(|t| {
-                                    for (pos, &arg) in t.args.iter().enumerate() {
-                                        if arg == pv {
-                                            if let Some(&param) =
-                                                func.blocks[t.block].params.get(pos)
-                                            {
-                                                if pvis.insert((param, is_len_ptr)) {
-                                                    pwork.push((param, is_len_ptr));
-                                                }
-                                            } else {
-                                                ok = false;
-                                            }
-                                        }
-                                    }
-                                });
-                                if !ok {
-                                    return None;
-                                }
-                            }
-                        }
-                        for &(ubi, uoi) in &du.uses[pv] {
-                            let uop = func.blocks[ubi].op(uoi)?;
-                            match &uop.kind {
-                                OpKind::Copy(s) | OpKind::Move(s) if *s == pv => {
-                                    let ur = uop.result?;
-                                    if pvis.insert((ur, is_len_ptr)) {
-                                        pwork.push((ur, is_len_ptr));
-                                    }
-                                }
-                                OpKind::Cast {
-                                    kind:
-                                        CastKind::PtrToPtr
-                                        | CastKind::Subtype
-                                        | CastKind::PointerCoercion,
-                                    v: s,
-                                    ..
-                                } if *s == pv => {
-                                    let ur = uop.result?;
-                                    if pvis.insert((ur, is_len_ptr)) {
-                                        pwork.push((ur, is_len_ptr));
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Value(s),
-                                    path: sub_path,
-                                    ..
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Value(s),
-                                    path: sub_path,
-                                    ..
-                                } if *s == pv && !is_len_ptr => {
-                                    let sub_is_len = match sub_path.as_slice() {
-                                        [Proj::Deref, Proj::Field { field, .. }]
-                                        | [Proj::Field { field, .. }] => {
-                                            is_vec_len_field(types, interns, expected_ty, *field)
-                                        }
-                                        _ => false,
-                                    };
-                                    if !sub_is_len {
-                                        return None;
-                                    }
-                                    let ur = uop.result?;
-                                    if pvis.insert((ur, true)) {
-                                        pwork.push((ur, true));
-                                    }
-                                }
-                                OpKind::Call {
-                                    args,
-                                    semantic:
-                                        CallSemantic::Standard(
-                                            StandardOperation::NativeVecAsMutPtr
-                                            | StandardOperation::NativeVecAsMutSlice
-                                            | StandardOperation::VecAsMutSlice,
-                                        ),
-                                    ..
-                                } if args.as_slice() == [pv] && !is_len_ptr => {
-                                    let ur = uop.result?;
-                                    plan.record_site(func, ubi, uoi);
-                                    if pvis.insert((ur, false)) {
-                                        pwork.push((ur, false));
-                                    }
-                                }
-                                OpKind::Intrinsic { name, args, .. }
-                                    if matches!(
-                                        interns.str(*name),
-                                        Some("copy_nonoverlapping" | "copy")
-                                    ) && args.len() >= 3
-                                        && args[1] == pv
-                                        && args[0] != pv
-                                        && !is_len_ptr =>
-                                {
-                                    let src_vec = trace_vec_ref_or_slice_source_with_dead(
-                                        func,
-                                        interns,
-                                        du,
-                                        args[0],
-                                        expected_ty,
-                                        &mut plan.dead_values,
-                                    )?;
-                                    if let Some(prev_src) = saw_copy_src {
-                                        if prev_src != src_vec {
-                                            return None;
-                                        }
-                                    } else {
-                                        saw_copy_src = Some(src_vec);
-                                    }
-                                    copy_counts.push(args[2]);
-                                    plan.record_site(func, ubi, uoi);
-                                }
-                                OpKind::StoreThrough { ptr, v: stored }
-                                    if *ptr == pv && *stored != pv && is_len_ptr =>
-                                {
-                                    plan.record_site(func, ubi, uoi);
-                                }
-                                _ => return None,
-                            }
-                        }
-                    }
+                    let mut ptr_state = InlineVecClonePtrState {
+                        plan: &mut plan,
+                        saw_copy_src: &mut saw_copy_src,
+                        copy_counts: &mut copy_counts,
+                    };
+                    audit_inline_vec_clone_ptr_view(
+                        func,
+                        interns,
+                        du,
+                        expected_ty,
+                        (ptr_res, path),
+                        PtrViewRecordMode::RecordMutAndCopyOnly,
+                        &mut ptr_state,
+                    )?;
                 }
                 _ => return None,
             }
@@ -1196,19 +1139,41 @@ pub(super) fn has_only_consumer(
     })
 }
 
+/// Verifies every field `(fi, fty, stored, site)` of a cloned struct/tuple is a pure clone of
+/// field `fi` of the same `expected_ty` base value.
+fn trace_cloned_aggregate_fields(
+    ctx: &CloneAnalysisCtx<'_>,
+    expected_ty: TypeId,
+    fields: impl IntoIterator<Item = (u32, TypeId, ValueId, (RBlockId, usize))>,
+    mut total_plan: DeadClonePlan,
+    depth: u8,
+) -> Option<(ClonedTarget, DeadClonePlan)> {
+    let mut common_base: Option<ValueId> = None;
+    for (fi, fty, stored, site) in fields {
+        let (ftarget, fplan) = trace_pure_clone_expr(ctx, stored, fty, site, depth + 1)?;
+        let ClonedTarget::FieldOf { base, field } = ftarget else {
+            return None;
+        };
+        if field != fi || ctx.func.values[base].ty != expected_ty {
+            return None;
+        }
+        if let Some(prev) = common_base {
+            if prev != base {
+                return None;
+            }
+        } else {
+            common_base = Some(base);
+        }
+        total_plan.extend(fplan);
+    }
+    let base = common_base?;
+    Some((ClonedTarget::Whole(base), total_plan))
+}
+
 /// Traces `expr` (fed into `consumer_site`) to determine if it is a pure structural clone of a
 /// value (or field of a value), collecting the exact dead clone ops to remove upon elision.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive pure-clone recognizer covering direct clone calls, inline Vec::clone, and Aggregate field clones"
-)]
-pub(super) fn trace_pure_clone_expr(
-    func: &Func,
-    interns: &Interns,
-    du: &DefsAndUses,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    heap: &HeapPlan,
-    identity_clone_fns: &BTreeSet<JsName>,
+fn trace_pure_clone_expr(
+    ctx: &CloneAnalysisCtx<'_>,
     expr: ValueId,
     expected_ty: TypeId,
     consumer_site: (RBlockId, usize),
@@ -1217,18 +1182,12 @@ pub(super) fn trace_pure_clone_expr(
     if depth > 4 {
         return None;
     }
+    let func = ctx.func;
+    let interns = ctx.interns;
+    let du = ctx.du;
     let types = &interns.types;
     // Inline SSA `Vec::clone` (may end at a merge block param!).
-    if let Some((src, plan)) = match_inline_vec_clone_ssa(
-        func,
-        interns,
-        du,
-        funcs,
-        heap,
-        expr,
-        expected_ty,
-        consumer_site,
-    ) {
+    if let Some((src, plan)) = match_inline_vec_clone_ssa(ctx, expr, expected_ty, consumer_site) {
         return Some((ClonedTarget::Whole(src), plan));
     }
 
@@ -1254,12 +1213,7 @@ pub(super) fn trace_pure_clone_expr(
             return None;
         }
         return trace_pure_clone_expr(
-            func,
-            interns,
-            du,
-            funcs,
-            heap,
-            identity_clone_fns,
+            ctx,
             arg,
             expected_ty,
             (RBlockId(u32::MAX), usize::MAX),
@@ -1280,69 +1234,36 @@ pub(super) fn trace_pure_clone_expr(
             if !only_this_consumer(expr) {
                 return None;
             }
-            trace_pure_clone_expr(
-                func,
-                interns,
-                du,
-                funcs,
-                heap,
-                identity_clone_fns,
-                *s,
-                expected_ty,
-                (bi, oi),
-                depth + 1,
-            )
+            trace_pure_clone_expr(ctx, *s, expected_ty, (bi, oi), depth + 1)
         }
         OpKind::CellLoad(c) => {
             if !only_this_consumer(expr) {
                 return None;
             }
             if let Some((src, plan)) =
-                match_inline_vec_clone_cell(func, interns, du, funcs, heap, *c, expected_ty)
+                match_inline_vec_clone_cell(func, interns, du, ctx.funcs, ctx.heap, *c, expected_ty)
             {
                 return Some((ClonedTarget::Whole(src), plan));
             }
-            if let Some(CellAggregateFieldWrites {
+            let CellAggregateFieldWrites {
                 non_zst_fields,
                 field_writes,
-                plan: mut total_plan,
-            }) =
-                extract_cell_aggregate_field_writes(func, interns, du, funcs, heap, *c, expected_ty)
-            {
-                let mut common_base: Option<ValueId> = None;
-                for (fi, fty) in non_zst_fields {
-                    let &(stored, store_site) = field_writes.get(&fi)?;
-                    let (ftarget, fplan) = trace_pure_clone_expr(
-                        func,
-                        interns,
-                        du,
-                        funcs,
-                        heap,
-                        identity_clone_fns,
-                        stored,
-                        fty,
-                        store_site,
-                        depth + 1,
-                    )?;
-                    let ClonedTarget::FieldOf { base, field } = ftarget else {
-                        return None;
-                    };
-                    if field != fi || func.values[base].ty != expected_ty {
-                        return None;
-                    }
-                    if let Some(prev) = common_base {
-                        if prev != base {
-                            return None;
-                        }
-                    } else {
-                        common_base = Some(base);
-                    }
-                    total_plan.extend(fplan);
-                }
-                let base = common_base?;
-                return Some((ClonedTarget::Whole(base), total_plan));
+                plan,
+            } = extract_cell_aggregate_field_writes(
+                func,
+                interns,
+                du,
+                ctx.funcs,
+                ctx.heap,
+                *c,
+                expected_ty,
+            )?;
+            let mut field_items = Vec::with_capacity(non_zst_fields.len());
+            for (fi, fty) in non_zst_fields {
+                let &(stored, store_site) = field_writes.get(&fi)?;
+                field_items.push((fi, fty, stored, store_site));
             }
-            None
+            trace_cloned_aggregate_fields(ctx, expected_ty, field_items, plan, depth)
         }
         OpKind::Field {
             base,
@@ -1369,7 +1290,7 @@ pub(super) fn trace_pure_clone_expr(
                     if let RCallee::Direct { link_name, .. } = callee {
                         interns
                             .str(*link_name)
-                            .is_some_and(|s| identity_clone_fns.contains(s))
+                            .is_some_and(|s| ctx.identity_clone_fns.contains(s))
                     } else {
                         false
                     }
@@ -1381,7 +1302,7 @@ pub(super) fn trace_pure_clone_expr(
                 ) => {
                     if let RCallee::Direct { link_name, .. } = callee {
                         interns.str(*link_name).is_some_and(|s| {
-                            identity_clone_fns.contains(s)
+                            ctx.identity_clone_fns.contains(s)
                                 || matches!(
                                     semantic,
                                     CallSemantic::Standard(StandardOperation::NativeStrFromStr)
@@ -1410,42 +1331,17 @@ pub(super) fn trace_pure_clone_expr(
             if !only_this_consumer(expr) {
                 return None;
             }
-            let mut common_base: Option<ValueId> = None;
-            let mut total_plan = DeadClonePlan::default();
-            for (fi, &fv) in fields.iter().enumerate() {
+            let field_items = fields.iter().enumerate().filter_map(|(fi, &fv)| {
                 let fty = func.values[fv].ty;
-                if types.is_zst(fty) {
-                    continue;
-                }
-                let (ftarget, fplan) = trace_pure_clone_expr(
-                    func,
-                    interns,
-                    du,
-                    funcs,
-                    heap,
-                    identity_clone_fns,
-                    fv,
-                    fty,
-                    (bi, oi),
-                    depth + 1,
-                )?;
-                let ClonedTarget::FieldOf { base, field } = ftarget else {
-                    return None;
-                };
-                if field != fi as u32 || func.values[base].ty != expected_ty {
-                    return None;
-                }
-                if let Some(prev) = common_base {
-                    if prev != base {
-                        return None;
-                    }
-                } else {
-                    common_base = Some(base);
-                }
-                total_plan.extend(fplan);
-            }
-            let base = common_base?;
-            Some((ClonedTarget::Whole(base), total_plan))
+                (!types.is_zst(fty)).then_some((fi as u32, fty, fv, (bi, oi)))
+            });
+            trace_cloned_aggregate_fields(
+                ctx,
+                expected_ty,
+                field_items,
+                DeadClonePlan::default(),
+                depth,
+            )
         }
         _ => None,
     }
@@ -1468,34 +1364,18 @@ pub(super) fn value_def_block(func: &Func, du: &DefsAndUses, v: ValueId) -> Opti
 ///   recorded in `dead_clone_plan`), OR
 /// - `box_arg` is a direct `Copy`/uncloned value that is ALSO consumed outside `box_site` (so an
 ///   impure or non-identity `Clone::clone` whose result feeds ONLY `BoxNew` fails closed!).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "traces BoxNew payload back to source value and dead clone ops"
-)]
-pub(super) fn trace_miss_box_arg(
-    func: &Func,
-    interns: &Interns,
-    du: &DefsAndUses,
+fn trace_miss_box_arg(
+    ctx: &CloneAnalysisCtx<'_>,
     doms: &Dominators,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    heap: &HeapPlan,
-    identity_clone_fns: &BTreeSet<JsName>,
     box_arg: ValueId,
     box_site: (RBlockId, usize),
 ) -> Option<(ValueId, DeadClonePlan)> {
+    let func = ctx.func;
+    let du = ctx.du;
     let payload_ty = func.values[box_arg].ty;
-    if let Some((ClonedTarget::Whole(src), plan)) = trace_pure_clone_expr(
-        func,
-        interns,
-        du,
-        funcs,
-        heap,
-        identity_clone_fns,
-        box_arg,
-        payload_ty,
-        box_site,
-        0,
-    ) {
+    if let Some((ClonedTarget::Whole(src), plan)) =
+        trace_pure_clone_expr(ctx, box_arg, payload_ty, box_site, 0)
+    {
         if value_def_block(func, du, src).is_some_and(|sb| doms.dominates(sb, box_site.0)) {
             return Some((src, plan));
         }
@@ -1596,24 +1476,273 @@ pub(super) fn trace_miss_box_arg(
     None
 }
 
+#[derive(Clone, Copy)]
+struct PureGetClonedEnv<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    items: &'a ItemIndex,
+    heap: &'a HeapPlan,
+    identity_clone_fns: &'a BTreeSet<JsName>,
+}
+
+struct PureGetClonedAudit<'a> {
+    env: PureGetClonedEnv<'a>,
+    cf: &'a Func,
+    ci: &'a Interns,
+    expected_ty: TypeId,
+    depth: u8,
+    box_aliases: BTreeSet<ValueId>,
+    visited_cells: BTreeSet<CellId>,
+    zst_carriers: BTreeSet<ValueId>,
+    zst_cells: BTreeSet<CellId>,
+    res_aliases: BTreeSet<ValueId>,
+}
+
+impl PureGetClonedAudit<'_> {
+    fn is_zst_v(&self, v: ValueId) -> bool {
+        self.zst_carriers.contains(&v)
+            || is_zst_only_carrier_ty(&self.ci.types, self.cf.values[v].ty, 4)
+    }
+
+    fn audit_op(&mut self, op: &Op) -> bool {
+        let types = &self.ci.types;
+        match &op.kind {
+            OpKind::Const(_) => {
+                if let Some(r) = op.result {
+                    if is_zst_only_carrier_ty(types, self.cf.values[r].ty, 4) {
+                        self.zst_carriers.insert(r);
+                    }
+                }
+                true
+            }
+            OpKind::CellAlloc(c) => {
+                if is_zst_only_carrier_ty(types, self.cf.cells[*c].ty, 4) {
+                    self.zst_cells.insert(*c);
+                }
+                true
+            }
+            OpKind::CellStore { cell, v } => {
+                if self.box_aliases.contains(v) {
+                    self.visited_cells.insert(*cell);
+                    true
+                } else if self.is_zst_v(*v) {
+                    self.zst_cells.insert(*cell);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::CellLoad(c) => {
+                let Some(r) = op.result else { return true };
+                if self.visited_cells.contains(c) {
+                    self.box_aliases.insert(r);
+                    true
+                } else if self.zst_cells.contains(c) || self.is_zst_v(r) {
+                    self.zst_carriers.insert(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) => {
+                let Some(r) = op.result else { return true };
+                if self.box_aliases.contains(s) {
+                    self.box_aliases.insert(r);
+                    true
+                } else if self.res_aliases.contains(s) {
+                    self.res_aliases.insert(r);
+                    true
+                } else if self.is_zst_v(*s) || self.is_zst_v(r) {
+                    self.zst_carriers.insert(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                v: s,
+                ..
+            } => {
+                let Some(r) = op.result else { return true };
+                if self.box_aliases.contains(s) {
+                    self.box_aliases.insert(r);
+                    true
+                } else if self.is_zst_v(*s) || self.is_zst_v(r) {
+                    self.zst_carriers.insert(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                let Some(r) = op.result else { return true };
+                let is_box = match *root {
+                    Root::Value(v) => self.box_aliases.contains(&v),
+                    Root::Cell(c) => self.visited_cells.contains(&c),
+                };
+                let is_zst_root = match *root {
+                    Root::Value(v) => self.is_zst_v(v),
+                    Root::Cell(c) => self.zst_cells.contains(&c),
+                };
+                if is_box
+                    && is_single_field_proj_path(
+                        types,
+                        self.cf.root_ty(*root).unwrap_or(self.expected_ty),
+                        path,
+                    )
+                {
+                    self.box_aliases.insert(r);
+                    true
+                } else if is_zst_root || self.is_zst_v(r) {
+                    self.zst_carriers.insert(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::Aggregate { fields, .. } => {
+                let Some(r) = op.result else { return true };
+                if single_non_zst_field(types, self.cf.values[r].ty)
+                    .and_then(|(f, _)| fields.get(f as usize))
+                    .is_some_and(|fv| self.box_aliases.contains(fv))
+                {
+                    self.box_aliases.insert(r);
+                    true
+                } else if fields.iter().all(|&fv| self.is_zst_v(fv)) {
+                    self.zst_carriers.insert(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                let Some(r) = op.result else { return true };
+                if self.box_aliases.contains(base)
+                    && single_non_zst_field(types, self.cf.values[*base].ty)
+                        .is_some_and(|(sf, _)| sf == *field)
+                {
+                    self.box_aliases.insert(r);
+                    true
+                } else if self.is_zst_v(*base) || self.is_zst_v(r) {
+                    self.zst_carriers.insert(r);
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::Drop { root, path, glue } => is_effectively_noop_drop(
+                self.cf,
+                self.ci,
+                self.env.funcs,
+                Some(self.env.heap),
+                *root,
+                path,
+                glue,
+            ),
+            OpKind::Call { .. } => self.audit_call_op(op),
+            _ => false,
+        }
+    }
+
+    fn audit_call_op(&mut self, op: &Op) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        if let Some(intr) = call_host_intrinsic(op, self.ci) {
+            return match intr {
+                HostIntrinsic::Erase | HostIntrinsic::Read if args.len() == 1 => {
+                    if let Some(r) = op.result {
+                        if self.box_aliases.contains(&args[0]) {
+                            self.box_aliases.insert(r);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                }
+                HostIntrinsic::BoxVal
+                    if args.len() == 1
+                        && self.box_aliases.contains(&args[0])
+                        && self.res_aliases.is_empty() =>
+                {
+                    let Some(r) = op.result else { return false };
+                    if self.cf.values[r].ty != self.expected_ty {
+                        return false;
+                    }
+                    if !is_pure_box_val_op(self.env, op, self.ci, self.expected_ty, self.depth + 1)
+                    {
+                        return false;
+                    }
+                    self.res_aliases.insert(r);
+                    true
+                }
+                HostIntrinsic::BoxRef
+                    if args.len() == 2
+                        && self.box_aliases.contains(&args[0])
+                        && self.res_aliases.is_empty() =>
+                {
+                    let Some(r) = op.result else { return false };
+                    if self.cf.values[r].ty != self.expected_ty {
+                        return false;
+                    }
+                    let Some(clos_fn) = resolve_closure_fn_name(
+                        self.cf.values[args[1]].ty,
+                        self.ci,
+                        self.env.items,
+                    ) else {
+                        return false;
+                    };
+                    if !self.env.identity_clone_fns.contains(&clos_fn) {
+                        return false;
+                    }
+                    self.res_aliases.insert(r);
+                    true
+                }
+                _ => false,
+            };
+        }
+        if matches!(semantic, CallSemantic::Ordinary)
+            && args.len() == 1
+            && self.box_aliases.contains(&args[0])
+            && self.res_aliases.is_empty()
+        {
+            let Some(r) = op.result else { return false };
+            let RCallee::Direct { link_name, .. } = callee else {
+                return false;
+            };
+            let Some(cs) = self.ci.str(*link_name) else {
+                return false;
+            };
+            let sub = JsName::new(cs.to_owned());
+            if !is_pure_get_cloned_fn(self.env, &sub, self.expected_ty, self.depth + 1) {
+                return false;
+            }
+            self.res_aliases.insert(r);
+            return true;
+        }
+        false
+    }
+}
+
 /// Checks whether a callee function `cname` is a pure `HostBox::<T>::get_cloned` / `host_box_val`
 /// helper taking 1 param (`HostBox<T>` or `&HostBox<T>`) and returning a pure identity clone of `T`
 /// via `BoxVal` or `BoxRef` with zero side effects.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies single-box get_cloned / host_box_val helper purity across BoxVal and BoxRef"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-function fail-closed audit of HostBox get_cloned / host_box_val helpers"
-)]
-pub(super) fn is_pure_get_cloned_fn(
+fn is_pure_get_cloned_fn(
+    env: PureGetClonedEnv<'_>,
     cname: &JsName,
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    items: &ItemIndex,
-    heap: &HeapPlan,
-    identity_clone_fns: &BTreeSet<JsName>,
     expected_ty: TypeId,
     depth: u8,
 ) -> bool {
@@ -1621,272 +1750,56 @@ pub(super) fn is_pure_get_cloned_fn(
         return false;
     }
     let (Some(Ok(cf)), Some(ci)) = (
-        funcs.get(cname),
-        table.get(cname).and_then(|it| it.jir.interns()),
+        env.funcs.get(cname),
+        env.table.get(cname).and_then(|it| it.jir.interns()),
     ) else {
         return false;
     };
     if cf.params().len() != 1 || cf.sig.result != expected_ty {
         return false;
     }
-    let types = &ci.types;
     let reach_ret = can_reach_return(cf);
     if !reach_ret[0] {
         return false;
     }
-    let p0 = cf.params()[0];
-    let mut box_aliases = BTreeSet::from([p0]);
-    let mut visited_cells = BTreeSet::new();
-    let mut zst_carriers: BTreeSet<ValueId> = BTreeSet::new();
-    let mut zst_cells: BTreeSet<CellId> = BTreeSet::new();
-    let mut res_aliases: BTreeSet<ValueId> = BTreeSet::new();
-    let mut saw_ret = false;
-
-    let is_zst_v = |v: ValueId, carriers: &BTreeSet<ValueId>| -> bool {
-        carriers.contains(&v) || is_zst_only_carrier_ty(types, cf.values[v].ty, 4)
+    let mut audit = PureGetClonedAudit {
+        env,
+        cf,
+        ci,
+        expected_ty,
+        depth,
+        box_aliases: BTreeSet::from([cf.params()[0]]),
+        visited_cells: BTreeSet::new(),
+        zst_carriers: BTreeSet::new(),
+        zst_cells: BTreeSet::new(),
+        res_aliases: BTreeSet::new(),
     };
+    let mut saw_ret = false;
 
     for (bi, blk) in cf.blocks.iter_enumerated() {
         if !reach_ret[bi.0 as usize] {
             continue;
         }
         for op in blk.all_ops() {
-            match &op.kind {
-                OpKind::Const(_) => {
-                    if let Some(r) = op.result {
-                        if is_zst_only_carrier_ty(types, cf.values[r].ty, 4) {
-                            zst_carriers.insert(r);
-                        }
-                    }
-                }
-                OpKind::CellAlloc(c) => {
-                    if is_zst_only_carrier_ty(types, cf.cells[*c].ty, 4) {
-                        zst_cells.insert(*c);
-                    }
-                }
-                OpKind::CellStore { cell, v } => {
-                    if box_aliases.contains(v) {
-                        visited_cells.insert(*cell);
-                    } else if is_zst_v(*v, &zst_carriers) {
-                        zst_cells.insert(*cell);
-                    } else {
-                        return false;
-                    }
-                }
-                OpKind::CellLoad(c) => {
-                    if visited_cells.contains(c) {
-                        if let Some(r) = op.result {
-                            box_aliases.insert(r);
-                        }
-                    } else if let Some(r) = op.result {
-                        if zst_cells.contains(c) || is_zst_v(r, &zst_carriers) {
-                            zst_carriers.insert(r);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) => {
-                    if let Some(r) = op.result {
-                        if box_aliases.contains(s) {
-                            box_aliases.insert(r);
-                        } else if res_aliases.contains(s) {
-                            res_aliases.insert(r);
-                        } else if is_zst_v(*s, &zst_carriers) || is_zst_v(r, &zst_carriers) {
-                            zst_carriers.insert(r);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                OpKind::Cast {
-                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
-                    v: s,
-                    ..
-                } => {
-                    if let Some(r) = op.result {
-                        if box_aliases.contains(s) {
-                            box_aliases.insert(r);
-                        } else if is_zst_v(*s, &zst_carriers) || is_zst_v(r, &zst_carriers) {
-                            zst_carriers.insert(r);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
-                    let is_box = match *root {
-                        Root::Value(v) => box_aliases.contains(&v),
-                        Root::Cell(c) => visited_cells.contains(&c),
-                    };
-                    let is_zst_root = match *root {
-                        Root::Value(v) => is_zst_v(v, &zst_carriers),
-                        Root::Cell(c) => zst_cells.contains(&c),
-                    };
-                    if let Some(r) = op.result {
-                        if is_box
-                            && is_single_field_proj_path(
-                                types,
-                                cf.root_ty(*root).unwrap_or(expected_ty),
-                                path,
-                            )
-                        {
-                            box_aliases.insert(r);
-                        } else if is_zst_root || is_zst_v(r, &zst_carriers) {
-                            zst_carriers.insert(r);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                OpKind::Aggregate { fields, .. } => {
-                    if let Some(r) = op.result {
-                        if single_non_zst_field(types, cf.values[r].ty)
-                            .and_then(|(f, _)| fields.get(f as usize))
-                            .is_some_and(|fv| box_aliases.contains(fv))
-                        {
-                            box_aliases.insert(r);
-                        } else if fields.iter().all(|&fv| is_zst_v(fv, &zst_carriers)) {
-                            zst_carriers.insert(r);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                OpKind::Field {
-                    base,
-                    variant: None,
-                    field,
-                } => {
-                    if let Some(r) = op.result {
-                        if box_aliases.contains(base)
-                            && single_non_zst_field(types, cf.values[*base].ty)
-                                .is_some_and(|(sf, _)| sf == *field)
-                        {
-                            box_aliases.insert(r);
-                        } else if is_zst_v(*base, &zst_carriers) || is_zst_v(r, &zst_carriers) {
-                            zst_carriers.insert(r);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-                OpKind::Drop { root, path, glue } => {
-                    if !is_effectively_noop_drop(cf, ci, funcs, Some(heap), *root, path, glue) {
-                        return false;
-                    }
-                }
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if let Some(intr) = call_host_intrinsic(op, ci) {
-                        match intr {
-                            HostIntrinsic::Erase | HostIntrinsic::Read if args.len() == 1 => {
-                                if let Some(r) = op.result {
-                                    if box_aliases.contains(&args[0]) {
-                                        box_aliases.insert(r);
-                                    } else {
-                                        return false;
-                                    }
-                                }
-                            }
-                            HostIntrinsic::BoxVal
-                                if args.len() == 1
-                                    && box_aliases.contains(&args[0])
-                                    && res_aliases.is_empty() =>
-                            {
-                                let Some(r) = op.result else { return false };
-                                if cf.values[r].ty != expected_ty {
-                                    return false;
-                                }
-                                let ok = is_pure_box_val_op(
-                                    op,
-                                    ci,
-                                    table,
-                                    funcs,
-                                    items,
-                                    heap,
-                                    identity_clone_fns,
-                                    expected_ty,
-                                    depth + 1,
-                                );
-                                if !ok {
-                                    return false;
-                                }
-                                res_aliases.insert(r);
-                            }
-                            HostIntrinsic::BoxRef
-                                if args.len() == 2
-                                    && box_aliases.contains(&args[0])
-                                    && res_aliases.is_empty() =>
-                            {
-                                let Some(r) = op.result else { return false };
-                                if cf.values[r].ty != expected_ty {
-                                    return false;
-                                }
-                                let Some(clos_fn) =
-                                    resolve_closure_fn_name(cf.values[args[1]].ty, ci, items)
-                                else {
-                                    return false;
-                                };
-                                if !identity_clone_fns.contains(&clos_fn) {
-                                    return false;
-                                }
-                                res_aliases.insert(r);
-                            }
-                            _ => return false,
-                        }
-                    } else if matches!(semantic, CallSemantic::Ordinary)
-                        && args.len() == 1
-                        && box_aliases.contains(&args[0])
-                        && res_aliases.is_empty()
-                    {
-                        let Some(r) = op.result else { return false };
-                        let RCallee::Direct { link_name, .. } = callee else {
-                            return false;
-                        };
-                        let Some(cs) = ci.str(*link_name) else {
-                            return false;
-                        };
-                        let sub = JsName::new(cs.to_owned());
-                        if !is_pure_get_cloned_fn(
-                            &sub,
-                            table,
-                            funcs,
-                            items,
-                            heap,
-                            identity_clone_fns,
-                            expected_ty,
-                            depth + 1,
-                        ) {
-                            return false;
-                        }
-                        res_aliases.insert(r);
-                    } else {
-                        return false;
-                    }
-                }
-                _ => return false,
+            if !audit.audit_op(op) {
+                return false;
             }
         }
         match &blk.term {
-            RTerm::Return(Some(rv)) if res_aliases.contains(rv) => {
+            RTerm::Return(Some(rv)) if audit.res_aliases.contains(rv) => {
                 saw_ret = true;
             }
             RTerm::Goto(target) | RTerm::Invoke { normal: target, .. } => {
                 for (pos, &arg) in target.args.iter().enumerate() {
                     if let Some(&param) = cf.blocks[target.block].params.get(pos) {
-                        if box_aliases.contains(&arg) {
-                            box_aliases.insert(param);
+                        if audit.box_aliases.contains(&arg) {
+                            audit.box_aliases.insert(param);
                         }
-                        if zst_carriers.contains(&arg) {
-                            zst_carriers.insert(param);
+                        if audit.zst_carriers.contains(&arg) {
+                            audit.zst_carriers.insert(param);
                         }
-                        if res_aliases.contains(&arg) {
-                            res_aliases.insert(param);
+                        if audit.res_aliases.contains(&arg) {
+                            audit.res_aliases.insert(param);
                         }
                     }
                 }
@@ -1894,21 +1807,13 @@ pub(super) fn is_pure_get_cloned_fn(
             _ => return false,
         }
     }
-    saw_ret && !res_aliases.is_empty()
+    saw_ret && !audit.res_aliases.is_empty()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks BoxVal direct-interception eligibility or delegates to host_box_val body purity audit"
-)]
-pub(super) fn is_pure_box_val_op(
+fn is_pure_box_val_op(
+    env: PureGetClonedEnv<'_>,
     op: &Op,
     interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    items: &ItemIndex,
-    heap: &HeapPlan,
-    identity_clone_fns: &BTreeSet<JsName>,
     expected_ty: TypeId,
     depth: u8,
 ) -> bool {
@@ -1922,17 +1827,8 @@ pub(super) fn is_pure_box_val_op(
     {
         if let Some(cs) = interns.str(*link_name) {
             let cname = JsName::new(cs.to_owned());
-            if funcs.contains_key(&cname) {
-                return is_pure_get_cloned_fn(
-                    &cname,
-                    table,
-                    funcs,
-                    items,
-                    heap,
-                    identity_clone_fns,
-                    expected_ty,
-                    depth,
-                );
+            if env.funcs.contains_key(&cname) {
+                return is_pure_get_cloned_fn(env, &cname, expected_ty, depth);
             }
         }
     }
@@ -1941,7 +1837,7 @@ pub(super) fn is_pure_box_val_op(
     if !types.needs_clone(expected_ty) {
         return true;
     }
-    heap.native_string_enabled
+    env.heap.native_string_enabled()
         && types
             .get(expected_ty)
             .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
@@ -1983,6 +1879,1167 @@ pub(super) struct ElisionProgramFacts<'a> {
     pub(super) du_cache: BTreeMap<JsName, DefsAndUses>,
 }
 
+fn collect_const_fn_refs(root_tree: &ConstTree, interns: &Interns, out: &mut Vec<JsName>) {
+    let mut stack = vec![root_tree];
+    while let Some(tree) = stack.pop() {
+        match tree {
+            ConstTree::Global { target, .. } => {
+                if let Some(s) = target.link_name().and_then(|id| interns.str(id)) {
+                    out.push(JsName::new(s.to_owned()));
+                }
+            }
+            ConstTree::Aggregate(fields)
+            | ConstTree::Variant { fields, .. }
+            | ConstTree::Slice(fields)
+            | ConstTree::ConstSlot {
+                elements: fields, ..
+            } => {
+                for f in fields {
+                    stack.push(f);
+                }
+            }
+            ConstTree::Reference(inner) => stack.push(inner),
+            ConstTree::Dyn { data, vtable, .. } => {
+                stack.push(data);
+                if let Some(s) = interns.str(*vtable) {
+                    out.push(JsName::new(s.to_owned()));
+                }
+            }
+            ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
+                if let Some(s) = interns.str(target.link_name) {
+                    out.push(JsName::new(s.to_owned()));
+                }
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. } => {}
+        }
+    }
+}
+
+struct ReachabilityBuilder<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &'a BTreeSet<JsName>,
+    items: &'a ItemIndex,
+    interns_map: &'a BTreeMap<JsName, &'a Interns>,
+    reachable_live: BTreeSet<JsName>,
+    rwork: Vec<JsName>,
+    address_taken: BTreeSet<JsName>,
+    direct_callers: BTreeMap<JsName, Vec<(JsName, RBlockId, usize)>>,
+    host_closure_sites: BTreeMap<JsName, Vec<HostClosureSite>>,
+}
+
+impl<'a> ReachabilityBuilder<'a> {
+    fn run(mut self) -> Self {
+        for name in self.live {
+            let is_seed = match self.table.get(name) {
+                None => true,
+                Some(it) => {
+                    it.kind != ItemKind::Fn
+                        || !matches!(it.linkage, Linkage::Internal)
+                        || !matches!(self.funcs.get(name), Some(Ok(_)))
+                        || !self.interns_map.contains_key(name)
+                }
+            };
+            if is_seed && self.reachable_live.insert(name.clone()) {
+                self.rwork.push(name.clone());
+            }
+        }
+        while let Some(other_name) = self.rwork.pop() {
+            self.visit_item(other_name);
+        }
+        self
+    }
+
+    fn mark_reachable(&mut self, target: JsName, mark_addr_taken: bool) {
+        if mark_addr_taken {
+            self.address_taken.insert(target.clone());
+        }
+        if self.live.contains(&target) && self.reachable_live.insert(target.clone()) {
+            self.rwork.push(target);
+        }
+    }
+
+    fn mark_refs_addr_taken(&mut self, refs: &BTreeSet<JsName>) {
+        for r in refs {
+            self.mark_reachable(r.clone(), true);
+        }
+    }
+
+    fn mark_payload_helpers(&mut self, semantic: &CallSemantic, other_interns: &Interns) {
+        if let Some(payload) = semantic.host_payload() {
+            for (_, helper) in payload.helpers() {
+                if let Some(s) = other_interns.str(helper.link_name) {
+                    self.mark_reachable(JsName::new(s.to_owned()), true);
+                }
+            }
+        }
+    }
+
+    fn collect_ty_closures(&mut self, ty: TypeId, other_interns: &Interns) {
+        let mut tstack = vec![(ty, 0u8)];
+        while let Some((cur, depth)) = tstack.pop() {
+            if depth > 4 {
+                continue;
+            }
+            if let Some(cfn) = resolve_closure_fn_name(cur, other_interns, self.items) {
+                self.mark_reachable(cfn, true);
+                continue;
+            }
+            let Some(desc) = other_interns.types.get(cur) else {
+                continue;
+            };
+            match &desc.kind {
+                TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                    tstack.push((*pointee, depth + 1));
+                }
+                TypeKind::Tuple(elems) => {
+                    for &e in elems {
+                        tstack.push((e, depth + 1));
+                    }
+                }
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => {
+                    for f in fields {
+                        tstack.push((f.ty, depth + 1));
+                    }
+                }
+                TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            tstack.push((f.ty, depth + 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_args_closures(
+        &mut self,
+        args: &[ValueId],
+        other_fn: &Func,
+        other_interns: &Interns,
+    ) {
+        for &a in args {
+            self.collect_ty_closures(other_fn.values[a].ty, other_interns);
+        }
+    }
+
+    fn visit_item(&mut self, other_name: JsName) {
+        let Some(other_item) = self.table.get(&other_name) else {
+            return;
+        };
+        if other_item.kind != ItemKind::Fn {
+            self.mark_refs_addr_taken(&other_item.refs);
+            return;
+        }
+        let (Some(Ok(other_fn)), Some(&other_interns)) = (
+            self.funcs.get(&other_name),
+            self.interns_map.get(&other_name),
+        ) else {
+            self.mark_refs_addr_taken(&other_item.refs);
+            return;
+        };
+        let mut const_refs = Vec::new();
+        for (bi, blk) in other_fn.blocks.iter_enumerated() {
+            for (oi, op) in blk.all_ops().enumerate() {
+                match &op.kind {
+                    OpKind::Const(tree) => {
+                        const_refs.clear();
+                        collect_const_fn_refs(tree, other_interns, &mut const_refs);
+                        for target in const_refs.drain(..) {
+                            self.mark_reachable(target, true);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(r),
+                        ..
+                    } => {
+                        if let Some(s) = other_interns.str(r.link_name) {
+                            self.mark_reachable(JsName::new(s.to_owned()), false);
+                        }
+                    }
+                    OpKind::Call { .. } => {
+                        self.visit_call_op(&other_name, other_fn, other_interns, (bi, oi), op);
+                    }
+                    OpKind::Host { args, .. } => {
+                        self.collect_args_closures(args, other_fn, other_interns);
+                    }
+                    OpKind::Intrinsic { fallback, args, .. } => {
+                        if let Some(d) = fallback {
+                            if let Some(s) = other_interns.str(d.link_name) {
+                                self.mark_reachable(JsName::new(s.to_owned()), true);
+                            }
+                        }
+                        self.collect_args_closures(args, other_fn, other_interns);
+                    }
+                    OpKind::Cast { kind, from, .. }
+                        if matches!(kind, CastKind::PointerCoercion | CastKind::Transmute) =>
+                    {
+                        self.collect_ty_closures(*from, other_interns);
+                        if *kind == CastKind::PointerCoercion {
+                            for r in &other_item.refs {
+                                if self
+                                    .table
+                                    .get(r)
+                                    .is_some_and(|it| it.kind == ItemKind::Vtable)
+                                {
+                                    self.mark_reachable(r.clone(), false);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn visit_call_op(
+        &mut self,
+        other_name: &JsName,
+        other_fn: &Func,
+        other_interns: &Interns,
+        (bi, oi): (RBlockId, usize),
+        op: &Op,
+    ) {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return;
+        };
+        let host_closure_specs = if matches!(callee, RCallee::Direct { .. }) {
+            call_host_intrinsic(op, other_interns)
+                .map_or(&[][..], |intr| host_closure_arg_specs(intr, args.len()))
+        } else {
+            &[]
+        };
+        if !host_closure_specs.is_empty() {
+            // Every intrinsic in `host_closure_arg_specs` is unconditionally intercepted by
+            // `lower::js::host::lower_call`; its Rust marker stub (`host_callback0`,
+            // `host_box_ref`, ...) is never called at runtime, so do not traverse the dead stub
+            // body into `reachable_live`/`direct_callers`. Still retain any explicit payload
+            // helpers (fail closed).
+            self.mark_payload_helpers(semantic, other_interns);
+            for (arg_idx, &a) in args.iter().enumerate() {
+                let a_ty = other_fn.values[a].ty;
+                let tracked = host_closure_specs
+                    .iter()
+                    .find(|s| s.arg_idx == arg_idx)
+                    .and_then(|spec| {
+                        if spec.needs_no_drop_glue
+                            && ty_needs_raw_layout_drop(&other_interns.types, a_ty)
+                        {
+                            return None;
+                        }
+                        let clos_fn = resolve_env_closure_fn_name(a_ty, other_interns, self.items)?;
+                        (self.live.contains(&clos_fn)
+                            && matches!(self.funcs.get(&clos_fn), Some(Ok(_))))
+                        .then_some(clos_fn)
+                    });
+                if let Some(clos_fn) = tracked {
+                    self.host_closure_sites
+                        .entry(clos_fn.clone())
+                        .or_default()
+                        .push(HostClosureSite {
+                            caller_fn: other_name.clone(),
+                            bi,
+                            oi,
+                            arg_idx,
+                        });
+                    if self.reachable_live.insert(clos_fn.clone()) {
+                        self.rwork.push(clos_fn);
+                    }
+                } else {
+                    self.collect_ty_closures(a_ty, other_interns);
+                }
+            }
+            return;
+        }
+        match callee {
+            RCallee::Direct { link_name, .. } => {
+                self.mark_payload_helpers(semantic, other_interns);
+                // Match `lower::js::host::intercepts`: only `BoxVal` and `VecArr` markers can fall
+                // back to calling their Rust stub body; all other known host payloads lower
+                // directly at the call site without executing the stub.
+                let intercepted_host_stub = match semantic.host_payload() {
+                    Some(
+                        HostPayload::Extern(_) | HostPayload::Block(_) | HostPayload::Map { .. },
+                    ) => true,
+                    Some(HostPayload::Marker { .. }) => call_host_intrinsic(op, other_interns)
+                        .is_some_and(|intr| {
+                            !matches!(intr, HostIntrinsic::BoxVal | HostIntrinsic::VecArr)
+                        }),
+                    None => false,
+                };
+                if let Some(s) = other_interns.str(*link_name) {
+                    let target = JsName::new(s.to_owned());
+                    if !intercepted_host_stub {
+                        self.mark_reachable(target.clone(), false);
+                    }
+                    if matches!(semantic, CallSemantic::Ordinary) {
+                        self.direct_callers
+                            .entry(target.clone())
+                            .or_default()
+                            .push((other_name.clone(), bi, oi));
+                        if !matches!(self.funcs.get(&target), Some(Ok(_))) {
+                            self.collect_args_closures(args, other_fn, other_interns);
+                        }
+                    } else {
+                        if !intercepted_host_stub {
+                            self.address_taken.insert(target);
+                        }
+                        self.collect_args_closures(args, other_fn, other_interns);
+                    }
+                }
+            }
+            RCallee::Indirect { function, .. } => {
+                self.collect_ty_closures(other_fn.values[*function].ty, other_interns);
+                self.collect_args_closures(args, other_fn, other_interns);
+            }
+            RCallee::Foreign { .. } | RCallee::Runtime { .. } | RCallee::Virtual { .. } => {
+                self.collect_args_closures(args, other_fn, other_interns);
+            }
+            RCallee::Nop => {}
+        }
+    }
+}
+
+/// Indexes private `KeyedCache` containers owned by any reachable `c(N)` component.
+fn index_private_caches(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    items: &ItemIndex,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    reachable_live: &BTreeSet<JsName>,
+) -> Vec<(JsName, PrivateCacheIndex)> {
+    let mut private_caches: Vec<(JsName, PrivateCacheIndex)> = Vec::new();
+    for fname in reachable_live {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(fname), interns_map.get(fname)) else {
+            continue;
+        };
+        let mut cache_roots = Vec::new();
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if is_memo_cache_alloc(op, interns).is_some() {
+                    if let Some(res) = op.result {
+                        cache_roots.push(res);
+                    }
+                }
+            }
+        }
+        if cache_roots.is_empty() {
+            continue;
+        }
+        let du = build_defs_and_uses(func);
+        let types = &interns.types;
+        for arr_root in cache_roots {
+            let Some((arr_aliases, param_roots, _)) =
+                collect_local_slot_array_aliases(func, interns, &du, arr_root)
+            else {
+                continue;
+            };
+            if !param_roots.is_empty() {
+                continue;
+            }
+            let mut slot_sets: BTreeMap<usize, Vec<(RBlockId, usize, ValueId)>> = BTreeMap::new();
+            let mut slot_gets: BTreeMap<usize, Vec<ValueId>> = BTreeMap::new();
+            for &av in &arr_aliases {
+                for &(bi, oi) in &du.uses[av] {
+                    let Some(op) = func.blocks[bi].op(oi) else {
+                        continue;
+                    };
+                    let OpKind::Call { args, .. } = &op.kind else {
+                        continue;
+                    };
+                    match call_host_intrinsic(op, interns) {
+                        Some(HostIntrinsic::SlotSet) if args.len() == 3 && args[0] == av => {
+                            if let Some(idx) = const_u32_val(func, types, &du.defs, args[1]) {
+                                slot_sets.entry(idx).or_default().push((bi, oi, args[2]));
+                            }
+                        }
+                        Some(HostIntrinsic::SlotGet) if args.len() == 2 && args[0] == av => {
+                            if let (Some(idx), Some(res)) =
+                                (const_u32_val(func, types, &du.defs, args[1]), op.result)
+                            {
+                                slot_gets.entry(idx).or_default().push(res);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut pc = PrivateCacheIndex::default();
+            let mut direct_kc_slots = BTreeSet::new();
+            let owner = PrivateCacheOwnerCtx {
+                table,
+                funcs,
+                items,
+                owner_fn: fname,
+                owner_cache_aliases: &arr_aliases,
+            };
+            for (&kc_slot, writes) in &slot_sets {
+                let reads_slice = slot_gets.get(&kc_slot).map_or(&[][..], Vec::as_slice);
+                let prev_count = pc.array_stores.len();
+                analyze_private_cache_slot(&owner, kc_slot, writes, reads_slice, &mut pc);
+                if pc.array_stores.len() > prev_count {
+                    direct_kc_slots.insert(kc_slot);
+                }
+            }
+            discover_indirect_private_caches(
+                table,
+                funcs,
+                items,
+                fname,
+                &arr_aliases,
+                &direct_kc_slots,
+                &mut pc,
+            );
+            if !pc.retrieved_entries.is_empty()
+                || !pc.array_stores.is_empty()
+                || !pc.map_stores.is_empty()
+            {
+                private_caches.push((fname.clone(), pc));
+            }
+        }
+    }
+    private_caches
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct SlotFrame {
+    caller_fn: JsName,
+    call_res: Option<ValueId>,
+    const_args: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct SlotAuditState {
+    fname: JsName,
+    val: ValueId,
+    path: SmallFieldPath,
+    fid: u32,
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct SlotCellState {
+    fname: JsName,
+    cell: CellId,
+    path: SmallFieldPath,
+    fid: u32,
+}
+
+struct SlotExclusivityAuditor<'a, 'b> {
+    facts: &'b mut ElisionProgramFacts<'a>,
+    slot_idx: usize,
+    private_owner: Option<JsName>,
+    allowed_writes: &'b BTreeSet<(JsName, RBlockId, usize)>,
+    allowed_reads: &'b BTreeSet<(JsName, RBlockId, usize)>,
+    saw_sentinel_or_dep_eq: &'b mut bool,
+    frame_nodes: Vec<Option<(SlotFrame, u32, u8)>>,
+    frame_intern: BTreeMap<(SlotFrame, u32), u32>,
+    visited: BTreeSet<SlotAuditState>,
+    visited_cells: BTreeSet<SlotCellState>,
+    work: Vec<SlotAuditState>,
+    slot_gets_by_idx: BTreeMap<usize, Vec<(JsName, ValueId)>>,
+    dep_slots_to_check: BTreeSet<usize>,
+}
+
+impl<'a, 'b> SlotExclusivityAuditor<'a, 'b> {
+    fn new(
+        facts: &'b mut ElisionProgramFacts<'a>,
+        origin: &CacheOrigin,
+        slot_idx: usize,
+        allowed_writes: &'b BTreeSet<(JsName, RBlockId, usize)>,
+        allowed_reads: &'b BTreeSet<(JsName, RBlockId, usize)>,
+        saw_sentinel_or_dep_eq: &'b mut bool,
+    ) -> Self {
+        let (root_fn, root_val, private_owner) = match origin {
+            CacheOrigin::MemoAlloc(f, v) | CacheOrigin::Detached(f, v) => (f.clone(), *v, None),
+            CacheOrigin::PrivateInner {
+                owner_fn,
+                root_fn,
+                root_val,
+                ..
+            } => (root_fn.clone(), *root_val, Some(owner_fn.clone())),
+        };
+        let seed = SlotAuditState {
+            fname: root_fn,
+            val: root_val,
+            path: SmallFieldPath::empty(),
+            fid: 0,
+        };
+        let mut visited = BTreeSet::new();
+        visited.insert(seed.clone());
+        Self {
+            facts,
+            slot_idx,
+            private_owner,
+            allowed_writes,
+            allowed_reads,
+            saw_sentinel_or_dep_eq,
+            frame_nodes: vec![None],
+            frame_intern: BTreeMap::new(),
+            visited,
+            visited_cells: BTreeSet::new(),
+            work: vec![seed],
+            slot_gets_by_idx: BTreeMap::new(),
+            dep_slots_to_check: BTreeSet::new(),
+        }
+    }
+
+    fn enqueue(&mut self, st: SlotAuditState) {
+        if self.visited.insert(st.clone()) {
+            self.work.push(st);
+        }
+    }
+
+    fn enqueue_in_fn(&mut self, base: &SlotAuditState, val: ValueId, path: SmallFieldPath) {
+        self.enqueue(SlotAuditState {
+            fname: base.fname.clone(),
+            val,
+            path,
+            fid: base.fid,
+        });
+    }
+
+    fn push_frame(&mut self, parent: u32, frame: SlotFrame) -> Option<u32> {
+        let depth = self
+            .frame_nodes
+            .get(parent as usize)
+            .and_then(|n| n.as_ref().map(|(_, _, d)| *d))
+            .unwrap_or(0)
+            + 1;
+        if depth > 10 {
+            return None;
+        }
+        let key = (frame.clone(), parent);
+        if let Some(&id) = self.frame_intern.get(&key) {
+            return Some(id);
+        }
+        let id = u32::try_from(self.frame_nodes.len()).ok()?;
+        self.frame_nodes.push(Some((frame, parent, depth)));
+        self.frame_intern.insert(key, id);
+        Some(id)
+    }
+
+    fn resolve_slot_idx(
+        &self,
+        func: &Func,
+        types: &TypeTable,
+        du: &DefsAndUses,
+        frame_id: u32,
+        mut idx_v: ValueId,
+    ) -> Option<usize> {
+        if let Some(c) = const_u32_val(func, types, &du.defs, idx_v) {
+            return Some(c);
+        }
+        for _ in 0..8 {
+            if let Some(p_pos) = func.params().iter().position(|&p| p == idx_v) {
+                let (frame, _, _) = self.frame_nodes.get(frame_id as usize)?.as_ref()?;
+                return frame.const_args.get(p_pos).copied().flatten();
+            }
+            let (bi, oi) = du.defs[idx_v]?;
+            let op = func.blocks[bi].op(oi)?;
+            match &op.kind {
+                OpKind::Copy(s) | OpKind::Move(s) => idx_v = *s,
+                OpKind::Aggregate { fields, .. } => {
+                    let (sf, _) = single_non_zst_field(types, func.values[idx_v].ty)?;
+                    idx_v = *fields.get(sf as usize)?;
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if single_non_zst_field(types, func.values[*base].ty)
+                    .is_some_and(|(sf, _)| sf == *field) =>
+                {
+                    idx_v = *base;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn run(mut self) -> bool {
+        while let Some(st) = self.work.pop() {
+            if self.visited.len() > MAX_SLOT_EXCLUSIVITY_STATES {
+                return false;
+            }
+            let (Some(Ok(func)), Some(interns)) = (
+                self.facts.funcs.get(&st.fname),
+                self.facts
+                    .table
+                    .get(&st.fname)
+                    .and_then(|it| it.jir.interns()),
+            ) else {
+                return false;
+            };
+            let (term_used, uses_copy) = {
+                let Some(du) = self.facts.du(&st.fname) else {
+                    return false;
+                };
+                (du.term_uses[st.val], du.uses[st.val].clone())
+            };
+            if term_used && !self.audit_terminator_uses(func, &st) {
+                return false;
+            }
+            for (bi, oi) in uses_copy {
+                if !self.audit_op_use(func, interns, (bi, oi), &st) {
+                    return false;
+                }
+            }
+        }
+        self.audit_dep_slots()
+    }
+
+    fn audit_terminator_uses(&mut self, func: &Func, st: &SlotAuditState) -> bool {
+        for blk in &func.blocks {
+            match &blk.term {
+                RTerm::Return(Some(rv)) if *rv == st.val => {
+                    let Some((caller_fn, call_res, parent_fid)) = self
+                        .frame_nodes
+                        .get(st.fid as usize)
+                        .and_then(|n| n.as_ref())
+                        .map(|(f, pfid, _)| (f.caller_fn.clone(), f.call_res, *pfid))
+                    else {
+                        return false;
+                    };
+                    if let Some(call_res) = call_res {
+                        self.enqueue(SlotAuditState {
+                            fname: caller_fn,
+                            val: call_res,
+                            path: st.path,
+                            fid: parent_fid,
+                        });
+                    }
+                }
+                RTerm::Throw(Some(rv)) if *rv == st.val => return false,
+                RTerm::Switch { scrut, .. } if *scrut == st.val => return false,
+                _ => {}
+            }
+            let mut edge_ok = true;
+            blk.term.for_each_target(|t| {
+                for (pos, &arg) in t.args.iter().enumerate() {
+                    if arg == st.val {
+                        if let Some(&param) = func.blocks[t.block].params.get(pos) {
+                            self.enqueue_in_fn(st, param, st.path);
+                        } else {
+                            edge_ok = false;
+                        }
+                    }
+                }
+            });
+            if !edge_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn audit_op_use(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        (bi, oi): (RBlockId, usize),
+        st: &SlotAuditState,
+    ) -> bool {
+        let Some(op) = func.blocks[bi].op(oi) else {
+            return false;
+        };
+        let types = &interns.types;
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) if *s == st.val => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path);
+                true
+            }
+            OpKind::CellStore { cell, v } if *v == st.val => {
+                self.audit_cell_store(func, interns, *cell, st)
+            }
+            OpKind::Aggregate { fields, .. } => {
+                let Some(res) = op.result else { return false };
+                if let Some((sf, _)) = single_non_zst_field(types, func.values[res].ty) {
+                    if fields.get(sf as usize) == Some(&st.val) {
+                        self.enqueue_in_fn(st, res, st.path);
+                    }
+                } else {
+                    for (fi, &fv) in fields.iter().enumerate() {
+                        if fv == st.val {
+                            let Some(next_path) = st.path.push(fi as u32) else {
+                                return false;
+                            };
+                            self.enqueue_in_fn(st, res, next_path);
+                        }
+                    }
+                }
+                true
+            }
+            OpKind::Field { base, field, .. } if *base == st.val => {
+                let Some(res) = op.result else { return false };
+                if let Some((sf, _)) = single_non_zst_field(types, func.values[*base].ty) {
+                    if sf == *field {
+                        self.enqueue_in_fn(st, res, st.path);
+                    }
+                    true
+                } else if let Some((popped, expected)) = st.path.pop() {
+                    if expected == *field {
+                        self.enqueue_in_fn(st, res, popped);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: proj,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path: proj,
+                ..
+            } if *v == st.val => {
+                let Some(res) = op.result else { return false };
+                match step_field_path_proj(types, func.values[*v].ty, proj, st.path) {
+                    ProjStepResult::Matched(next_path) => {
+                        self.enqueue_in_fn(st, res, next_path);
+                        true
+                    }
+                    ProjStepResult::SiblingField => true,
+                    ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => false,
+                }
+            }
+            OpKind::Discriminant(_) => true,
+            OpKind::SetField {
+                base,
+                variant: None,
+                field,
+                v,
+            } if *base == st.val
+                && *v != st.val
+                && st
+                    .path
+                    .pop()
+                    .is_some_and(|(_, expected)| expected != *field) =>
+            {
+                true
+            }
+            OpKind::StoreThrough { ptr, v }
+                if !st.path.is_empty()
+                    && *ptr == st.val
+                    && *v != st.val
+                    && is_empty_enum_variant_val(
+                        func,
+                        &self.facts.du_cache[&st.fname].defs,
+                        *v,
+                    ) =>
+            {
+                true
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if interns.str(*name) == Some("read_via_copy") && args.as_slice() == [st.val] =>
+            {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path);
+                true
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                v: s,
+                ..
+            } if *s == st.val => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path);
+                true
+            }
+            OpKind::Drop {
+                root,
+                path: dp,
+                glue,
+            } => is_effectively_noop_drop(
+                func,
+                interns,
+                self.facts.funcs,
+                Some(self.facts.heap),
+                *root,
+                dp,
+                glue,
+            ),
+            OpKind::Call { .. } => self.audit_call_op(func, interns, (bi, oi), op, st),
+            _ => false,
+        }
+    }
+
+    fn audit_cell_store(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        cell: CellId,
+        st: &SlotAuditState,
+    ) -> bool {
+        let cell_key = SlotCellState {
+            fname: st.fname.clone(),
+            cell,
+            path: st.path,
+            fid: st.fid,
+        };
+        if !self.visited_cells.insert(cell_key) {
+            return true;
+        }
+        let types = &interns.types;
+        for cblk in &func.blocks {
+            for cop in cblk.all_ops() {
+                match &cop.kind {
+                    OpKind::CellAlloc(c) if *c == cell => {}
+                    OpKind::CellStore { cell: c, v: cv } if *c == cell => {
+                        if *cv != st.val
+                            && !(!st.path.is_empty()
+                                && is_empty_enum_variant_val(
+                                    func,
+                                    &self.facts.du_cache[&st.fname].defs,
+                                    *cv,
+                                ))
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::CellLoad(c) if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        self.enqueue_in_fn(st, res, st.path);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        ..
+                    } if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        match step_field_path_proj(types, func.cells[*c].ty, proj, st.path) {
+                            ProjStepResult::Matched(next_path) => {
+                                self.enqueue_in_fn(st, res, next_path);
+                            }
+                            ProjStepResult::SiblingField => {}
+                            ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => {
+                                return false;
+                            }
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        path: dp,
+                        glue,
+                    } if *c == cell
+                        && !is_effectively_noop_drop(
+                            func,
+                            interns,
+                            self.facts.funcs,
+                            Some(self.facts.heap),
+                            Root::Cell(*c),
+                            dp,
+                            glue,
+                        ) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn audit_call_op(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        (bi, oi): (RBlockId, usize),
+        op: &Op,
+        st: &SlotAuditState,
+    ) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        if let Some(intr) = call_host_intrinsic(op, interns) {
+            return self.audit_host_intrinsic(func, interns, (bi, oi), op, st, intr);
+        }
+        if st.path.is_empty()
+            && args.first() == Some(&st.val)
+            && js_arg_method_name(op, interns).as_deref() == Some("fill")
+        {
+            // Fresh detached `new Array(N).fill(sentinel)` initialization.
+            if let Some(res) = op.result {
+                self.enqueue_in_fn(st, res, st.path);
+            }
+            return true;
+        }
+        if !matches!(semantic, CallSemantic::Ordinary) {
+            return false;
+        }
+        let RCallee::Direct { link_name, .. } = callee else {
+            return false;
+        };
+        let Some(cs) = interns.str(*link_name) else {
+            return false;
+        };
+        let cname = JsName::new(cs.to_owned());
+        let Some(Ok(cf)) = self.facts.funcs.get(&cname) else {
+            return false;
+        };
+        if is_empty_noop_fn(cf) {
+            return true;
+        }
+        let const_args: Vec<Option<usize>> = {
+            let du = &self.facts.du_cache[&st.fname];
+            args.iter()
+                .map(|&a| self.resolve_slot_idx(func, &interns.types, du, st.fid, a))
+                .collect()
+        };
+        let Some(next_fid) = self.push_frame(
+            st.fid,
+            SlotFrame {
+                caller_fn: st.fname.clone(),
+                call_res: op.result,
+                const_args,
+            },
+        ) else {
+            return false;
+        };
+        for (pos, &arg) in args.iter().enumerate() {
+            if arg == st.val {
+                let Some(&param) = cf.params().get(pos) else {
+                    return false;
+                };
+                self.enqueue(SlotAuditState {
+                    fname: cname.clone(),
+                    val: param,
+                    path: st.path,
+                    fid: next_fid,
+                });
+            }
+        }
+        true
+    }
+
+    fn audit_host_intrinsic(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        (bi, oi): (RBlockId, usize),
+        op: &Op,
+        st: &SlotAuditState,
+        intr: HostIntrinsic,
+    ) -> bool {
+        let OpKind::Call { args, .. } = &op.kind else {
+            return false;
+        };
+        let types = &interns.types;
+        match intr {
+            HostIntrinsic::Erase | HostIntrinsic::Read
+                if st.path.is_empty() && args.as_slice() == [st.val] =>
+            {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path);
+                true
+            }
+            HostIntrinsic::StrictEq | HostIntrinsic::IsUndefined | HostIntrinsic::IsNull
+                if st.path.is_empty() =>
+            {
+                true
+            }
+            HostIntrinsic::ArrLit if st.path.is_empty() => {
+                // Private `KeyedCache` inner slot array (either retrieved from `private_owner` OR
+                // freshly allocated via `Detached` `new Array(N).fill(sentinel)` on a miss branch!)
+                // being stored back into a verified private `KeyedCache` entry.
+                let Some(res) = op.result else { return false };
+                self.facts.private_caches.iter().any(|(ofn, pc)| {
+                    self.private_owner.as_ref().is_none_or(|owner| ofn == owner)
+                        && verify_entry_stored_only_in_private_cache(
+                            self.facts.table,
+                            self.facts.funcs,
+                            &mut self.facts.du_cache,
+                            pc,
+                            &st.fname,
+                            res,
+                        )
+                })
+            }
+            HostIntrinsic::SlotSet
+                if st.path.is_empty() && args.len() == 3 && args[0] == st.val =>
+            {
+                if args[2] == st.val {
+                    return false;
+                }
+                let du = &self.facts.du_cache[&st.fname];
+                let Some(resolved) = self.resolve_slot_idx(func, types, du, st.fid, args[1]) else {
+                    return false;
+                };
+                resolved != self.slot_idx
+                    || self.allowed_writes.contains(&(st.fname.clone(), bi, oi))
+            }
+            HostIntrinsic::SlotGet
+                if st.path.is_empty() && args.len() == 2 && args[0] == st.val =>
+            {
+                let du = &self.facts.du_cache[&st.fname];
+                let Some(resolved) = self.resolve_slot_idx(func, types, du, st.fid, args[1]) else {
+                    return false;
+                };
+                if let Some(res) = op.result {
+                    self.slot_gets_by_idx
+                        .entry(resolved)
+                        .or_default()
+                        .push((st.fname.clone(), res));
+                    if resolved == self.slot_idx
+                        && !self.allowed_reads.contains(&(st.fname.clone(), bi, oi))
+                    {
+                        // Must be a strictly read-only dep check (`StrictEq` and/or copying into a
+                        // constant dep slot != slot_idx).
+                        return check_only_strict_eq_or_dep_copy(
+                            func,
+                            interns,
+                            du,
+                            res,
+                            self.slot_idx,
+                            &mut self.dep_slots_to_check,
+                            self.saw_sentinel_or_dep_eq,
+                        );
+                    }
+                }
+                true
+            }
+            _ => self.audit_host_closure_intrinsic(func, interns, op, st, intr),
+        }
+    }
+
+    fn audit_host_closure_intrinsic(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        op: &Op,
+        st: &SlotAuditState,
+        intr: HostIntrinsic,
+    ) -> bool {
+        let OpKind::Call { args, .. } = &op.kind else {
+            return false;
+        };
+        let specs = host_closure_arg_specs(intr, args.len());
+        if specs.is_empty() {
+            return false;
+        }
+        for (pos, &a) in args.iter().enumerate() {
+            if a == st.val && !specs.iter().any(|s| s.arg_idx == pos) {
+                return false;
+            }
+        }
+        for spec in specs {
+            if args[spec.arg_idx] != st.val {
+                continue;
+            }
+            if spec.needs_no_drop_glue
+                && ty_needs_raw_layout_drop(&interns.types, func.values[st.val].ty)
+            {
+                return false;
+            }
+            let Some(clos_fn) =
+                resolve_env_closure_fn_name(func.values[st.val].ty, interns, self.facts.items)
+            else {
+                return false;
+            };
+            let Some(Ok(cf)) = self.facts.funcs.get(&clos_fn) else {
+                return false;
+            };
+            let Some(&p0) = cf.params().first() else {
+                return false;
+            };
+            let next_fid = match spec.ret_mode {
+                HostClosureReturn::ToCallResult => {
+                    let Some(nfid) = self.push_frame(
+                        st.fid,
+                        SlotFrame {
+                            caller_fn: st.fname.clone(),
+                            call_res: op.result,
+                            const_args: Vec::new(),
+                        },
+                    ) else {
+                        return false;
+                    };
+                    nfid
+                }
+                HostClosureReturn::EscapesToJs => 0u32,
+            };
+            self.enqueue(SlotAuditState {
+                fname: clos_fn,
+                val: p0,
+                path: st.path,
+                fid: next_fid,
+            });
+        }
+        true
+    }
+
+    /// Verifies every dep slot copied from `slot_idx` (e.g. `e[3] = e[2]`) is ONLY ever read into
+    /// `StrictEq` (never `BoxVal`/`BoxRef`/`BoxMut`/escaping).
+    fn audit_dep_slots(&mut self) -> bool {
+        let dep_slots: Vec<usize> = self.dep_slots_to_check.iter().copied().collect();
+        for dep_slot in dep_slots {
+            let Some(reads) = self.slot_gets_by_idx.get(&dep_slot) else {
+                continue;
+            };
+            for (rf, rv) in reads {
+                let (Some(Ok(rfunc)), Some(rinterns)) = (
+                    self.facts.funcs.get(rf),
+                    self.facts.table.get(rf).and_then(|it| it.jir.interns()),
+                ) else {
+                    return false;
+                };
+                let Some(rdu) = self.facts.du(rf) else {
+                    return false;
+                };
+                let mut dummy_deps = BTreeSet::new();
+                if !check_only_strict_eq_or_dep_copy(
+                    rfunc,
+                    rinterns,
+                    rdu,
+                    *rv,
+                    dep_slot,
+                    &mut dummy_deps,
+                    self.saw_sentinel_or_dep_eq,
+                ) || !dummy_deps.is_empty()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 impl<'a> ElisionProgramFacts<'a> {
     fn du(&mut self, fname: &JsName) -> Option<&DefsAndUses> {
         if !self.du_cache.contains_key(fname) {
@@ -1993,10 +3050,27 @@ impl<'a> ElisionProgramFacts<'a> {
         self.du_cache.get(fname)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "computes whole-program reachability, address-taken, purity, and cache-origin facts once"
-    )]
+    fn pure_get_cloned_env(&self) -> PureGetClonedEnv<'_> {
+        PureGetClonedEnv {
+            table: self.table,
+            funcs: self.funcs,
+            items: self.items,
+            heap: self.heap,
+            identity_clone_fns: &self.identity_clone_fns,
+        }
+    }
+
+    fn read_only_audit_env(&self) -> ReadOnlyAuditEnv<'_> {
+        ReadOnlyAuditEnv {
+            table: self.table,
+            funcs: self.funcs,
+            live: &self.reachable_live,
+            items: self.items,
+            render_pure: &self.render_pure,
+            heap: Some(self.heap),
+        }
+    }
+
     fn build(
         table: &'a BTreeMap<JsName, LinkItem>,
         funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -2015,520 +3089,35 @@ impl<'a> ElisionProgramFacts<'a> {
         // Compute exact post-inlining reachability from roots/exports/vtables/statics/opaque items
         // so dead uncalled `Linkage::Internal` wrappers (e.g. already-inlined `FnOnce::call_once`)
         // cannot spuriously poison `direct_callers` or `find_private_cache_roots`.
-        let collect_const_fn_refs =
-            |root_tree: &ConstTree, interns: &Interns, out: &mut Vec<JsName>| {
-                let mut stack = vec![root_tree];
-                while let Some(tree) = stack.pop() {
-                    match tree {
-                        ConstTree::Global { target, .. } => {
-                            if let Some(s) = target.link_name().and_then(|id| interns.str(id)) {
-                                out.push(JsName::new(s.to_owned()));
-                            }
-                        }
-                        ConstTree::Aggregate(fields)
-                        | ConstTree::Variant { fields, .. }
-                        | ConstTree::Slice(fields)
-                        | ConstTree::ConstSlot {
-                            elements: fields, ..
-                        } => {
-                            for f in fields {
-                                stack.push(f);
-                            }
-                        }
-                        ConstTree::Reference(inner) => stack.push(inner),
-                        ConstTree::Dyn { data, vtable, .. } => {
-                            stack.push(data);
-                            if let Some(s) = interns.str(*vtable) {
-                                out.push(JsName::new(s.to_owned()));
-                            }
-                        }
-                        ConstTree::StaticField { target, .. }
-                        | ConstTree::StaticSlice { target, .. } => {
-                            if let Some(s) = interns.str(target.link_name) {
-                                out.push(JsName::new(s.to_owned()));
-                            }
-                        }
-                        ConstTree::Unit
-                        | ConstTree::Scalar { .. }
-                        | ConstTree::Str(_)
-                        | ConstTree::Address(_)
-                        | ConstTree::SliceAddress { .. } => {}
-                    }
-                }
-            };
+        let reach = ReachabilityBuilder {
+            table,
+            funcs,
+            live,
+            items,
+            interns_map: &interns_map,
+            reachable_live: BTreeSet::new(),
+            rwork: Vec::new(),
+            address_taken: BTreeSet::new(),
+            direct_callers: BTreeMap::new(),
+            host_closure_sites: BTreeMap::new(),
+        }
+        .run();
 
-        let mut reachable_live: BTreeSet<JsName> = BTreeSet::new();
-        let mut rwork: Vec<JsName> = Vec::new();
-        for name in live {
-            let is_seed = match table.get(name) {
-                None => true,
-                Some(it) => {
-                    it.kind != ItemKind::Fn
-                        || !matches!(it.linkage, Linkage::Internal)
-                        || !matches!(funcs.get(name), Some(Ok(_)))
-                        || !interns_map.contains_key(name)
-                }
-            };
-            if is_seed && reachable_live.insert(name.clone()) {
-                rwork.push(name.clone());
-            }
-        }
-        let mut address_taken: BTreeSet<JsName> = BTreeSet::new();
-        let mut direct_callers: BTreeMap<JsName, Vec<(JsName, RBlockId, usize)>> = BTreeMap::new();
-        let mut host_closure_sites: BTreeMap<JsName, Vec<HostClosureSite>> = BTreeMap::new();
-        while let Some(other_name) = rwork.pop() {
-            let Some(other_item) = table.get(&other_name) else {
-                continue;
-            };
-            if other_item.kind != ItemKind::Fn {
-                for r in &other_item.refs {
-                    address_taken.insert(r.clone());
-                    if live.contains(r) && reachable_live.insert(r.clone()) {
-                        rwork.push(r.clone());
-                    }
-                }
-                continue;
-            }
-            let (Some(Ok(other_fn)), Some(&other_interns)) =
-                (funcs.get(&other_name), interns_map.get(&other_name))
-            else {
-                for r in &other_item.refs {
-                    address_taken.insert(r.clone());
-                    if live.contains(r) && reachable_live.insert(r.clone()) {
-                        rwork.push(r.clone());
-                    }
-                }
-                continue;
-            };
-            let collect_ty_closures =
-                |ty: TypeId,
-                 addr_taken: &mut BTreeSet<JsName>,
-                 rlive: &mut BTreeSet<JsName>,
-                 work: &mut Vec<JsName>| {
-                    let mut tstack = vec![(ty, 0u8)];
-                    while let Some((cur, depth)) = tstack.pop() {
-                        if depth > 4 {
-                            continue;
-                        }
-                        if let Some(cfn) = resolve_closure_fn_name(cur, other_interns, items) {
-                            addr_taken.insert(cfn.clone());
-                            if live.contains(&cfn) && rlive.insert(cfn.clone()) {
-                                work.push(cfn);
-                            }
-                            continue;
-                        }
-                        let Some(desc) = other_interns.types.get(cur) else {
-                            continue;
-                        };
-                        match &desc.kind {
-                            TypeKind::Reference { pointee, .. }
-                            | TypeKind::RawPointer { pointee, .. } => {
-                                tstack.push((*pointee, depth + 1));
-                            }
-                            TypeKind::Tuple(elems) => {
-                                for &e in elems {
-                                    tstack.push((e, depth + 1));
-                                }
-                            }
-                            TypeKind::Adt {
-                                kind: AdtKind::Struct { fields, .. },
-                                ..
-                            } => {
-                                for f in fields {
-                                    tstack.push((f.ty, depth + 1));
-                                }
-                            }
-                            TypeKind::Adt {
-                                kind: AdtKind::Enum { variants, .. },
-                                ..
-                            } => {
-                                for v in variants {
-                                    for f in &v.fields {
-                                        tstack.push((f.ty, depth + 1));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                };
-            let mut const_refs = Vec::new();
-            for (bi, blk) in other_fn.blocks.iter_enumerated() {
-                for (oi, op) in blk.all_ops().enumerate() {
-                    match &op.kind {
-                        OpKind::Const(tree) => {
-                            const_refs.clear();
-                            collect_const_fn_refs(tree, other_interns, &mut const_refs);
-                            for target in const_refs.drain(..) {
-                                address_taken.insert(target.clone());
-                                if live.contains(&target) && reachable_live.insert(target.clone()) {
-                                    rwork.push(target);
-                                }
-                            }
-                        }
-                        OpKind::Drop {
-                            glue: DropGlue::Direct(r),
-                            ..
-                        } => {
-                            if let Some(s) = other_interns.str(r.link_name) {
-                                let target = JsName::new(s.to_owned());
-                                if live.contains(&target) && reachable_live.insert(target.clone()) {
-                                    rwork.push(target);
-                                }
-                            }
-                        }
-                        OpKind::Call {
-                            callee,
-                            args,
-                            semantic,
-                            ..
-                        } => {
-                            let host_closure_specs = if matches!(callee, RCallee::Direct { .. }) {
-                                call_host_intrinsic(op, other_interns).map_or(&[][..], |intr| {
-                                    host_closure_arg_specs(intr, args.len())
-                                })
-                            } else {
-                                &[]
-                            };
-                            if !host_closure_specs.is_empty() {
-                                // Every intrinsic in `host_closure_arg_specs` is unconditionally
-                                // intercepted by `lower::js::host::lower_call`; its Rust marker
-                                // stub (`host_callback0`, `host_box_ref`, ...) is never called at
-                                // runtime, so do not traverse the dead stub body into
-                                // `reachable_live`/`direct_callers`. Still retain any explicit
-                                // payload helpers (fail closed).
-                                if let Some(payload) = semantic.host_payload() {
-                                    for (_, helper) in payload.helpers() {
-                                        if let Some(s) = other_interns.str(helper.link_name) {
-                                            let target = JsName::new(s.to_owned());
-                                            address_taken.insert(target.clone());
-                                            if live.contains(&target)
-                                                && reachable_live.insert(target.clone())
-                                            {
-                                                rwork.push(target);
-                                            }
-                                        }
-                                    }
-                                }
-                                for (arg_idx, &a) in args.iter().enumerate() {
-                                    let a_ty = other_fn.values[a].ty;
-                                    let tracked = host_closure_specs
-                                        .iter()
-                                        .find(|s| s.arg_idx == arg_idx)
-                                        .and_then(|spec| {
-                                            if spec.needs_no_drop_glue
-                                                && ty_needs_raw_layout_drop(
-                                                    &other_interns.types,
-                                                    a_ty,
-                                                )
-                                            {
-                                                return None;
-                                            }
-                                            let clos_fn = resolve_env_closure_fn_name(
-                                                a_ty,
-                                                other_interns,
-                                                items,
-                                            )?;
-                                            (live.contains(&clos_fn)
-                                                && matches!(funcs.get(&clos_fn), Some(Ok(_))))
-                                            .then_some(clos_fn)
-                                        });
-                                    if let Some(clos_fn) = tracked {
-                                        host_closure_sites
-                                            .entry(clos_fn.clone())
-                                            .or_default()
-                                            .push(HostClosureSite {
-                                                caller_fn: other_name.clone(),
-                                                bi,
-                                                oi,
-                                                arg_idx,
-                                            });
-                                        if reachable_live.insert(clos_fn.clone()) {
-                                            rwork.push(clos_fn);
-                                        }
-                                    } else {
-                                        collect_ty_closures(
-                                            a_ty,
-                                            &mut address_taken,
-                                            &mut reachable_live,
-                                            &mut rwork,
-                                        );
-                                    }
-                                }
-                                continue;
-                            }
-                            match callee {
-                                RCallee::Direct { link_name, .. } => {
-                                    if let Some(payload) = semantic.host_payload() {
-                                        for (_, helper) in payload.helpers() {
-                                            if let Some(s) = other_interns.str(helper.link_name) {
-                                                let htarget = JsName::new(s.to_owned());
-                                                address_taken.insert(htarget.clone());
-                                                if live.contains(&htarget)
-                                                    && reachable_live.insert(htarget.clone())
-                                                {
-                                                    rwork.push(htarget);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    // Match `lower::js::host::intercepts`: only `BoxVal` and
-                                    // `VecArr` markers can fall back to calling their Rust stub
-                                    // body; all other known host payloads lower directly at the
-                                    // call site without executing the stub.
-                                    let intercepted_host_stub = match semantic.host_payload() {
-                                        Some(
-                                            HostPayload::Extern(_)
-                                            | HostPayload::Block(_)
-                                            | HostPayload::Map { .. },
-                                        ) => true,
-                                        Some(HostPayload::Marker { .. }) => call_host_intrinsic(
-                                            op,
-                                            other_interns,
-                                        )
-                                        .is_some_and(|intr| {
-                                            !matches!(
-                                                intr,
-                                                HostIntrinsic::BoxVal | HostIntrinsic::VecArr
-                                            )
-                                        }),
-                                        None => false,
-                                    };
-                                    if let Some(s) = other_interns.str(*link_name) {
-                                        let target = JsName::new(s.to_owned());
-                                        if !intercepted_host_stub
-                                            && live.contains(&target)
-                                            && reachable_live.insert(target.clone())
-                                        {
-                                            rwork.push(target.clone());
-                                        }
-                                        if matches!(semantic, CallSemantic::Ordinary) {
-                                            direct_callers
-                                                .entry(target.clone())
-                                                .or_default()
-                                                .push((other_name.clone(), bi, oi));
-                                            if !matches!(funcs.get(&target), Some(Ok(_))) {
-                                                for &a in args {
-                                                    collect_ty_closures(
-                                                        other_fn.values[a].ty,
-                                                        &mut address_taken,
-                                                        &mut reachable_live,
-                                                        &mut rwork,
-                                                    );
-                                                }
-                                            }
-                                        } else {
-                                            if !intercepted_host_stub {
-                                                address_taken.insert(target);
-                                            }
-                                            for &a in args {
-                                                collect_ty_closures(
-                                                    other_fn.values[a].ty,
-                                                    &mut address_taken,
-                                                    &mut reachable_live,
-                                                    &mut rwork,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                RCallee::Indirect { function, .. } => {
-                                    collect_ty_closures(
-                                        other_fn.values[*function].ty,
-                                        &mut address_taken,
-                                        &mut reachable_live,
-                                        &mut rwork,
-                                    );
-                                    for &a in args {
-                                        collect_ty_closures(
-                                            other_fn.values[a].ty,
-                                            &mut address_taken,
-                                            &mut reachable_live,
-                                            &mut rwork,
-                                        );
-                                    }
-                                }
-                                RCallee::Foreign { .. }
-                                | RCallee::Runtime { .. }
-                                | RCallee::Virtual { .. } => {
-                                    for &a in args {
-                                        collect_ty_closures(
-                                            other_fn.values[a].ty,
-                                            &mut address_taken,
-                                            &mut reachable_live,
-                                            &mut rwork,
-                                        );
-                                    }
-                                }
-                                RCallee::Nop => {}
-                            }
-                        }
-                        OpKind::Host { args, .. } => {
-                            for &a in args {
-                                collect_ty_closures(
-                                    other_fn.values[a].ty,
-                                    &mut address_taken,
-                                    &mut reachable_live,
-                                    &mut rwork,
-                                );
-                            }
-                        }
-                        OpKind::Intrinsic { fallback, args, .. } => {
-                            if let Some(d) = fallback {
-                                if let Some(s) = other_interns.str(d.link_name) {
-                                    let target = JsName::new(s.to_owned());
-                                    address_taken.insert(target.clone());
-                                    if live.contains(&target)
-                                        && reachable_live.insert(target.clone())
-                                    {
-                                        rwork.push(target);
-                                    }
-                                }
-                            }
-                            for &a in args {
-                                collect_ty_closures(
-                                    other_fn.values[a].ty,
-                                    &mut address_taken,
-                                    &mut reachable_live,
-                                    &mut rwork,
-                                );
-                            }
-                        }
-                        OpKind::Cast { kind, from, .. }
-                            if matches!(kind, CastKind::PointerCoercion | CastKind::Transmute) =>
-                        {
-                            collect_ty_closures(
-                                *from,
-                                &mut address_taken,
-                                &mut reachable_live,
-                                &mut rwork,
-                            );
-                            if *kind == CastKind::PointerCoercion {
-                                for r in &other_item.refs {
-                                    if table.get(r).is_some_and(|it| it.kind == ItemKind::Vtable)
-                                        && live.contains(r)
-                                        && reachable_live.insert(r.clone())
-                                    {
-                                        rwork.push(r.clone());
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        // Index private `KeyedCache` containers owned by any reachable `c(N)` component.
-        let mut private_caches: Vec<(JsName, PrivateCacheIndex)> = Vec::new();
-        for fname in &reachable_live {
-            let (Some(Ok(func)), Some(&interns)) = (funcs.get(fname), interns_map.get(fname))
-            else {
-                continue;
-            };
-            let mut cache_roots = Vec::new();
-            for blk in &func.blocks {
-                for op in blk.all_ops() {
-                    if is_memo_cache_alloc(op, interns).is_some() {
-                        if let Some(res) = op.result {
-                            cache_roots.push(res);
-                        }
-                    }
-                }
-            }
-            if cache_roots.is_empty() {
-                continue;
-            }
-            let du = build_defs_and_uses(func);
-            let types = &interns.types;
-            for arr_root in cache_roots {
-                let Some((arr_aliases, param_roots, _)) =
-                    collect_local_slot_array_aliases(func, interns, &du, arr_root)
-                else {
-                    continue;
-                };
-                if !param_roots.is_empty() {
-                    continue;
-                }
-                let mut slot_sets: BTreeMap<usize, Vec<(RBlockId, usize, ValueId)>> =
-                    BTreeMap::new();
-                let mut slot_gets: BTreeMap<usize, Vec<ValueId>> = BTreeMap::new();
-                for &av in &arr_aliases {
-                    for &(bi, oi) in &du.uses[av] {
-                        let Some(op) = func.blocks[bi].op(oi) else {
-                            continue;
-                        };
-                        let OpKind::Call { args, .. } = &op.kind else {
-                            continue;
-                        };
-                        match call_host_intrinsic(op, interns) {
-                            Some(HostIntrinsic::SlotSet) if args.len() == 3 && args[0] == av => {
-                                if let Some(idx) = const_u32_val(func, types, &du.defs, args[1]) {
-                                    slot_sets.entry(idx).or_default().push((bi, oi, args[2]));
-                                }
-                            }
-                            Some(HostIntrinsic::SlotGet) if args.len() == 2 && args[0] == av => {
-                                if let (Some(idx), Some(res)) =
-                                    (const_u32_val(func, types, &du.defs, args[1]), op.result)
-                                {
-                                    slot_gets.entry(idx).or_default().push(res);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let mut pc = PrivateCacheIndex::default();
-                let mut direct_kc_slots = BTreeSet::new();
-                for (&kc_slot, writes) in &slot_sets {
-                    let reads_slice = slot_gets.get(&kc_slot).map_or(&[][..], Vec::as_slice);
-                    let prev_count = pc.array_stores.len();
-                    analyze_private_cache_slot(
-                        table,
-                        funcs,
-                        items,
-                        fname,
-                        &arr_aliases,
-                        kc_slot,
-                        writes,
-                        reads_slice,
-                        &mut pc,
-                    );
-                    if pc.array_stores.len() > prev_count {
-                        direct_kc_slots.insert(kc_slot);
-                    }
-                }
-                discover_indirect_private_caches(
-                    table,
-                    funcs,
-                    items,
-                    fname,
-                    &arr_aliases,
-                    &direct_kc_slots,
-                    &mut pc,
-                );
-                if !pc.retrieved_entries.is_empty()
-                    || !pc.array_stores.is_empty()
-                    || !pc.map_stores.is_empty()
-                {
-                    private_caches.push((fname.clone(), pc));
-                }
-            }
-        }
+        let private_caches =
+            index_private_caches(table, funcs, items, &interns_map, &reach.reachable_live);
 
         Self {
             table,
             funcs,
             live,
-            reachable_live,
+            reachable_live: reach.reachable_live,
             items,
             heap,
             render_pure,
             identity_clone_fns,
-            address_taken,
-            direct_callers,
-            host_closure_sites,
+            address_taken: reach.address_taken,
+            direct_callers: reach.direct_callers,
+            host_closure_sites: reach.host_closure_sites,
             private_caches,
             du_cache: BTreeMap::new(),
         }
@@ -2555,12 +3144,23 @@ impl<'a> ElisionProgramFacts<'a> {
         start_fn: &JsName,
         start_val: ValueId,
     ) -> Option<BTreeSet<CacheOrigin>> {
+        fn push_st(
+            visited: &mut BTreeSet<(JsName, ValueId, SmallFieldPath)>,
+            work: &mut Vec<(JsName, ValueId, SmallFieldPath)>,
+            st: (JsName, ValueId, SmallFieldPath),
+        ) {
+            if visited.insert(st.clone()) {
+                work.push(st);
+            }
+        }
         let mut roots: BTreeSet<CacheOrigin> = BTreeSet::new();
         let mut visited: BTreeSet<(JsName, ValueId, SmallFieldPath)> = BTreeSet::new();
         let mut work: Vec<(JsName, ValueId, SmallFieldPath)> = Vec::new();
-        let seed = (start_fn.clone(), start_val, SmallFieldPath::empty());
-        visited.insert(seed.clone());
-        work.push(seed);
+        push_st(
+            &mut visited,
+            &mut work,
+            (start_fn.clone(), start_val, SmallFieldPath::empty()),
+        );
 
         while let Some((fname, v, path)) = work.pop() {
             if visited.len() > MAX_CACHE_ROOT_STATES {
@@ -2577,68 +3177,30 @@ impl<'a> ElisionProgramFacts<'a> {
 
             if let Some((bi, oi)) = def_site {
                 let op = func.blocks[bi].op(oi)?;
-                // Check for private cache roots when `path.is_empty()`.
                 if path.is_empty() {
-                    if is_memo_cache_alloc(op, interns).is_some() {
-                        roots.insert(CacheOrigin::MemoAlloc(fname.clone(), v));
-                        continue;
-                    }
-                    let _ = self.du(&fname)?;
-                    let defs = &self.du_cache[&fname].defs;
-                    if is_fresh_detached_array_val(func, interns, defs, v) {
-                        roots.insert(CacheOrigin::Detached(fname.clone(), v));
-                        continue;
-                    }
-                    let mut matched_inner = None;
-                    for (owner_fn, pc) in &self.private_caches {
-                        if is_retrieved_sub_cache_slot(func, interns, defs, pc, &fname, v)
-                            || is_entry_inner_cache_helper_call(
-                                self.table, self.funcs, func, interns, defs, pc, &fname, v,
-                            )
-                        {
-                            let kc_slot = pc
-                                .retrieved_entries
-                                .keys()
-                                .next()
-                                .map_or(0, |&(slot, _)| slot);
-                            matched_inner = Some(CacheOrigin::PrivateInner {
-                                owner_fn: owner_fn.clone(),
-                                kc_slot,
-                                root_fn: fname.clone(),
-                                root_val: v,
-                            });
-                            break;
-                        }
-                    }
-                    if let Some(orig) = matched_inner {
+                    if let Some(orig) = self.match_private_cache_root(func, interns, &fname, v, op)
+                    {
                         roots.insert(orig);
                         continue;
                     }
                 }
-
                 match &op.kind {
                     OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) => {
-                        let st = (fname.clone(), *s, path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(&mut visited, &mut work, (fname.clone(), *s, path));
                     }
                     OpKind::Cast {
                         kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
                         v: s,
                         ..
                     } => {
-                        let st = (fname.clone(), *s, path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(&mut visited, &mut work, (fname.clone(), *s, path));
                     }
                     OpKind::CellLoad(c) => {
-                        let sv = unique_cell_store_val(func, *c)?;
-                        let st = (fname.clone(), sv, path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(
+                            &mut visited,
+                            &mut work,
+                            (fname.clone(), unique_cell_store_val(func, *c)?, path),
+                        );
                     }
                     OpKind::BorrowView {
                         root: Root::Cell(c),
@@ -2653,10 +3215,7 @@ impl<'a> ElisionProgramFacts<'a> {
                         let next_path =
                             push_proj_fields_backward(types, func.cells[*c].ty, proj, path)?;
                         let sv = unique_cell_store_val(func, *c)?;
-                        let st = (fname.clone(), sv, next_path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(&mut visited, &mut work, (fname.clone(), sv, next_path));
                     }
                     OpKind::BorrowView {
                         root: Root::Value(s),
@@ -2670,24 +3229,15 @@ impl<'a> ElisionProgramFacts<'a> {
                     } => {
                         let next_path =
                             push_proj_fields_backward(types, func.values[*s].ty, proj, path)?;
-                        let st = (fname.clone(), *s, next_path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(&mut visited, &mut work, (fname.clone(), *s, next_path));
                     }
                     OpKind::Aggregate { fields, .. } => {
                         if let Some((sf, _)) = single_non_zst_field(types, func.values[v].ty) {
                             let &inner = fields.get(sf as usize)?;
-                            let st = (fname.clone(), inner, path);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
+                            push_st(&mut visited, &mut work, (fname.clone(), inner, path));
                         } else if let Some((popped, expected)) = path.pop() {
                             let &inner = fields.get(expected as usize)?;
-                            let st = (fname.clone(), inner, popped);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
+                            push_st(&mut visited, &mut work, (fname.clone(), inner, popped));
                         } else {
                             return None;
                         }
@@ -2701,25 +3251,19 @@ impl<'a> ElisionProgramFacts<'a> {
                             && single_non_zst_field(types, func.values[*base].ty)
                                 .is_some_and(|(sf, _)| sf == *field)
                         {
-                            let st = (fname.clone(), *base, path);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
+                            push_st(&mut visited, &mut work, (fname.clone(), *base, path));
                         } else {
-                            let next_path = path.push(*field)?;
-                            let st = (fname.clone(), *base, next_path);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
+                            push_st(
+                                &mut visited,
+                                &mut work,
+                                (fname.clone(), *base, path.push(*field)?),
+                            );
                         }
                     }
                     OpKind::Intrinsic { name, args, .. }
                         if interns.str(*name) == Some("read_via_copy") && args.len() == 1 =>
                     {
-                        let st = (fname.clone(), args[0], path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(&mut visited, &mut work, (fname.clone(), args[0], path));
                     }
                     OpKind::Call { args, .. }
                         if matches!(
@@ -2727,10 +3271,7 @@ impl<'a> ElisionProgramFacts<'a> {
                             Some(HostIntrinsic::Erase | HostIntrinsic::Read)
                         ) && args.len() == 1 =>
                     {
-                        let st = (fname.clone(), args[0], path);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
+                        push_st(&mut visited, &mut work, (fname.clone(), args[0], path));
                     }
                     _ => return None,
                 }
@@ -2748,10 +3289,9 @@ impl<'a> ElisionProgramFacts<'a> {
                     .get(&fname)
                     .cloned()
                     .unwrap_or_default();
-                if callers.is_empty() && closure_sites.is_empty() {
-                    return None;
-                }
-                if !closure_sites.is_empty() && p_idx != 0 {
+                if (callers.is_empty() && closure_sites.is_empty())
+                    || (!closure_sites.is_empty() && p_idx != 0)
+                {
                     return None;
                 }
                 for (caller_fn, cbi, coi) in callers {
@@ -2759,22 +3299,22 @@ impl<'a> ElisionProgramFacts<'a> {
                     let OpKind::Call { args, .. } = &cf.blocks[cbi].op(coi)?.kind else {
                         return None;
                     };
-                    let &arg = args.get(p_idx)?;
-                    let st = (caller_fn, arg, path);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
-                    }
+                    push_st(
+                        &mut visited,
+                        &mut work,
+                        (caller_fn, *args.get(p_idx)?, path),
+                    );
                 }
                 for site in closure_sites {
                     let cf = self.funcs.get(&site.caller_fn)?.as_ref().ok()?;
                     let OpKind::Call { args, .. } = &cf.blocks[site.bi].op(site.oi)?.kind else {
                         return None;
                     };
-                    let &arg = args.get(site.arg_idx)?;
-                    let st = (site.caller_fn, arg, path);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
-                    }
+                    push_st(
+                        &mut visited,
+                        &mut work,
+                        (site.caller_fn, *args.get(site.arg_idx)?, path),
+                    );
                 }
             } else {
                 let mut found = false;
@@ -2790,10 +3330,11 @@ impl<'a> ElisionProgramFacts<'a> {
                                 if t.block == bbi {
                                     if let Some(&arg) = t.args.get(pos) {
                                         any_edge = true;
-                                        let st = (fname.clone(), arg, path);
-                                        if visited.insert(st.clone()) {
-                                            work.push(st);
-                                        }
+                                        push_st(
+                                            &mut visited,
+                                            &mut work,
+                                            (fname.clone(), arg, path),
+                                        );
                                     }
                                 }
                             });
@@ -2813,6 +3354,52 @@ impl<'a> ElisionProgramFacts<'a> {
         (!roots.is_empty()).then_some(roots)
     }
 
+    fn match_private_cache_root(
+        &self,
+        func: &Func,
+        interns: &Interns,
+        fname: &JsName,
+        v: ValueId,
+        op: &Op,
+    ) -> Option<CacheOrigin> {
+        if is_memo_cache_alloc(op, interns).is_some() {
+            return Some(CacheOrigin::MemoAlloc(fname.clone(), v));
+        }
+        let defs = &self.du_cache[fname].defs;
+        if is_fresh_detached_array_val(func, interns, defs, v) {
+            return Some(CacheOrigin::Detached(fname.clone(), v));
+        }
+        for (owner_fn, pc) in &self.private_caches {
+            if is_retrieved_sub_cache_slot(func, interns, defs, pc, fname, v)
+                || is_entry_inner_cache_helper_call(
+                    self.table,
+                    self.funcs,
+                    InnerCacheCaller {
+                        name: fname,
+                        func,
+                        interns,
+                        defs,
+                    },
+                    pc,
+                    v,
+                )
+            {
+                let kc_slot = pc
+                    .retrieved_entries
+                    .keys()
+                    .next()
+                    .map_or(0, |&(slot, _)| slot);
+                return Some(CacheOrigin::PrivateInner {
+                    owner_fn: owner_fn.clone(),
+                    kc_slot,
+                    root_fn: fname.clone(),
+                    root_val: v,
+                });
+            }
+        }
+        None
+    }
+
     /// Forward interprocedural exclusivity audit proving that for `origin` at `slot_idx`:
     /// - Every `SlotSet(_, slot_idx, _)` is in `allowed_writes`.
     /// - Every `SlotGet(_, slot_idx)` is either in `allowed_reads` OR flows strictly into
@@ -2821,10 +3408,6 @@ impl<'a> ElisionProgramFacts<'a> {
     /// - No dynamic slot index, unknown call, or escape of the cache array exists.
     ///
     /// Sets `*saw_sentinel_or_dep_eq = true` if any `StrictEq` observes `slot_idx`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "context-sensitive interprocedural slot exclusivity and dep-slot audit over private cache arrays"
-    )]
     fn audit_cache_origin_slot_exclusivity(
         &mut self,
         origin: &CacheOrigin,
@@ -2833,636 +3416,15 @@ impl<'a> ElisionProgramFacts<'a> {
         allowed_reads: &BTreeSet<(JsName, RBlockId, usize)>,
         saw_sentinel_or_dep_eq: &mut bool,
     ) -> bool {
-        let (root_fn, root_val, private_owner) = match origin {
-            CacheOrigin::MemoAlloc(f, v) | CacheOrigin::Detached(f, v) => (f.clone(), *v, None),
-            CacheOrigin::PrivateInner {
-                owner_fn,
-                root_fn,
-                root_val,
-                ..
-            } => (root_fn.clone(), *root_val, Some(owner_fn.clone())),
-        };
-
-        // Context-sensitive call frames carrying constant u32 args per call site.
-        #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-        struct SlotFrame {
-            caller_fn: JsName,
-            call_res: Option<ValueId>,
-            const_args: Vec<Option<usize>>,
-        }
-        let mut frame_nodes: Vec<Option<(SlotFrame, u32, u8)>> = vec![None];
-        let mut frame_intern: BTreeMap<(SlotFrame, u32), u32> = BTreeMap::new();
-        let push_frame = |nodes: &mut Vec<Option<(SlotFrame, u32, u8)>>,
-                          intern: &mut BTreeMap<(SlotFrame, u32), u32>,
-                          parent: u32,
-                          frame: SlotFrame|
-         -> Option<u32> {
-            let depth = nodes
-                .get(parent as usize)
-                .and_then(|n| n.as_ref().map(|(_, _, d)| *d))
-                .unwrap_or(0)
-                + 1;
-            if depth > 10 {
-                return None;
-            }
-            let key = (frame.clone(), parent);
-            if let Some(&id) = intern.get(&key) {
-                return Some(id);
-            }
-            let id = u32::try_from(nodes.len()).ok()?;
-            nodes.push(Some((frame, parent, depth)));
-            intern.insert(key, id);
-            Some(id)
-        };
-
-        let mut visited: BTreeSet<(JsName, ValueId, SmallFieldPath, u32)> = BTreeSet::new();
-        let mut visited_cells: BTreeSet<(JsName, CellId, SmallFieldPath, u32)> = BTreeSet::new();
-        let mut work: Vec<(JsName, ValueId, SmallFieldPath, u32)> = Vec::new();
-        let mut slot_gets_by_idx: BTreeMap<usize, Vec<(JsName, ValueId)>> = BTreeMap::new();
-        let mut dep_slots_to_check: BTreeSet<usize> = BTreeSet::new();
-        let mut inner_arr_aliases: BTreeMap<JsName, BTreeSet<ValueId>> = BTreeMap::new();
-
-        let seed = (root_fn, root_val, SmallFieldPath::empty(), 0u32);
-        visited.insert(seed.clone());
-        work.push(seed);
-
-        // Helper: resolve a slot index value in `fname` under `frame_id` to a constant `usize`.
-        let resolve_slot_idx = |func: &Func,
-                                types: &TypeTable,
-                                du: &DefsAndUses,
-                                nodes: &[Option<(SlotFrame, u32, u8)>],
-                                frame_id: u32,
-                                mut idx_v: ValueId|
-         -> Option<usize> {
-            if let Some(c) = const_u32_val(func, types, &du.defs, idx_v) {
-                return Some(c);
-            }
-            for _ in 0..8 {
-                if let Some(p_pos) = func.params().iter().position(|&p| p == idx_v) {
-                    let (frame, _, _) = nodes.get(frame_id as usize)?.as_ref()?;
-                    return frame.const_args.get(p_pos).copied().flatten();
-                }
-                let (bi, oi) = du.defs[idx_v]?;
-                let op = func.blocks[bi].op(oi)?;
-                match &op.kind {
-                    OpKind::Copy(s) | OpKind::Move(s) => idx_v = *s,
-                    OpKind::Aggregate { fields, .. } => {
-                        let (sf, _) = single_non_zst_field(types, func.values[idx_v].ty)?;
-                        idx_v = *fields.get(sf as usize)?;
-                    }
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field,
-                    } if single_non_zst_field(types, func.values[*base].ty)
-                        .is_some_and(|(sf, _)| sf == *field) =>
-                    {
-                        idx_v = *base;
-                    }
-                    _ => return None,
-                }
-            }
-            None
-        };
-
-        while let Some((fname, val, path, fid)) = work.pop() {
-            if visited.len() > MAX_SLOT_EXCLUSIVITY_STATES {
-                return false;
-            }
-            if path.is_empty() {
-                inner_arr_aliases
-                    .entry(fname.clone())
-                    .or_default()
-                    .insert(val);
-            }
-            let (Some(Ok(func)), Some(interns)) = (
-                self.funcs.get(&fname),
-                self.table.get(&fname).and_then(|it| it.jir.interns()),
-            ) else {
-                return false;
-            };
-            let types = &interns.types;
-            let Some(du) = self.du(&fname) else {
-                return false;
-            };
-            let term_used = du.term_uses[val];
-            let uses_copy = du.uses[val].clone();
-
-            if term_used {
-                for blk in &func.blocks {
-                    match &blk.term {
-                        RTerm::Return(Some(rv)) if *rv == val => {
-                            if let Some((frame, parent_fid, _)) =
-                                frame_nodes.get(fid as usize).and_then(|n| n.as_ref())
-                            {
-                                if let Some(call_res) = frame.call_res {
-                                    let st = (frame.caller_fn.clone(), call_res, path, *parent_fid);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                }
-                            } else {
-                                return false;
-                            }
-                        }
-                        RTerm::Throw(Some(rv)) if *rv == val => return false,
-                        RTerm::Switch { scrut, .. } if *scrut == val => return false,
-                        _ => {}
-                    }
-                    let mut edge_ok = true;
-                    blk.term.for_each_target(|t| {
-                        for (pos, &arg) in t.args.iter().enumerate() {
-                            if arg == val {
-                                if let Some(&param) = func.blocks[t.block].params.get(pos) {
-                                    let st = (fname.clone(), param, path, fid);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                } else {
-                                    edge_ok = false;
-                                }
-                            }
-                        }
-                    });
-                    if !edge_ok {
-                        return false;
-                    }
-                }
-            }
-
-            for (bi, oi) in uses_copy {
-                let Some(op) = func.blocks[bi].op(oi) else {
-                    return false;
-                };
-                match &op.kind {
-                    OpKind::Copy(s) | OpKind::Move(s) if *s == val => {
-                        let Some(res) = op.result else { return false };
-                        let st = (fname.clone(), res, path, fid);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
-                    OpKind::CellStore { cell, v } if *v == val => {
-                        if !visited_cells.insert((fname.clone(), *cell, path, fid)) {
-                            continue;
-                        }
-                        for cblk in &func.blocks {
-                            for cop in cblk.all_ops() {
-                                match &cop.kind {
-                                    OpKind::CellAlloc(c) if *c == *cell => {}
-                                    OpKind::CellStore { cell: c, v: cv } if *c == *cell => {
-                                        if *cv != val
-                                            && !(!path.is_empty()
-                                                && is_empty_enum_variant_val(
-                                                    func,
-                                                    &self.du_cache[&fname].defs,
-                                                    *cv,
-                                                ))
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    OpKind::CellLoad(c) if *c == *cell => {
-                                        let Some(res) = cop.result else { return false };
-                                        let st = (fname.clone(), res, path, fid);
-                                        if visited.insert(st.clone()) {
-                                            work.push(st);
-                                        }
-                                    }
-                                    OpKind::BorrowView {
-                                        root: Root::Cell(c),
-                                        path: proj,
-                                        ..
-                                    }
-                                    | OpKind::RawView {
-                                        root: Root::Cell(c),
-                                        path: proj,
-                                        ..
-                                    } if *c == *cell => {
-                                        let Some(res) = cop.result else { return false };
-                                        match step_field_path_proj(
-                                            types,
-                                            func.cells[*c].ty,
-                                            proj,
-                                            path,
-                                        ) {
-                                            ProjStepResult::Matched(next_path) => {
-                                                let st = (fname.clone(), res, next_path, fid);
-                                                if visited.insert(st.clone()) {
-                                                    work.push(st);
-                                                }
-                                            }
-                                            ProjStepResult::SiblingField => {}
-                                            ProjStepResult::SubFieldOfTarget
-                                            | ProjStepResult::Unsupported => return false,
-                                        }
-                                    }
-                                    OpKind::Drop {
-                                        root: Root::Cell(c),
-                                        path: dp,
-                                        glue,
-                                    } if *c == *cell
-                                        && !is_effectively_noop_drop(
-                                            func,
-                                            interns,
-                                            self.funcs,
-                                            Some(self.heap),
-                                            Root::Cell(*c),
-                                            dp,
-                                            glue,
-                                        ) =>
-                                    {
-                                        return false;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Aggregate { fields, .. } => {
-                        let Some(res) = op.result else { return false };
-                        if let Some((sf, _)) = single_non_zst_field(types, func.values[res].ty) {
-                            if fields.get(sf as usize) == Some(&val) {
-                                let st = (fname.clone(), res, path, fid);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        } else {
-                            for (fi, &fv) in fields.iter().enumerate() {
-                                if fv == val {
-                                    let Some(next_path) = path.push(fi as u32) else {
-                                        return false;
-                                    };
-                                    let st = (fname.clone(), res, next_path, fid);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Field { base, field, .. } if *base == val => {
-                        let Some(res) = op.result else { return false };
-                        if let Some((sf, _)) = single_non_zst_field(types, func.values[*base].ty) {
-                            if sf == *field {
-                                let st = (fname.clone(), res, path, fid);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        } else if let Some((popped, expected)) = path.pop() {
-                            if expected == *field {
-                                let st = (fname.clone(), res, popped, fid);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        } else {
-                            return false;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Value(v),
-                        path: proj,
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(v),
-                        path: proj,
-                        ..
-                    } if *v == val => {
-                        let Some(res) = op.result else { return false };
-                        match step_field_path_proj(types, func.values[*v].ty, proj, path) {
-                            ProjStepResult::Matched(next_path) => {
-                                let st = (fname.clone(), res, next_path, fid);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            ProjStepResult::SiblingField => {}
-                            ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => {
-                                return false
-                            }
-                        }
-                    }
-                    OpKind::Deref(p) if *p == val => {
-                        let Some(res) = op.result else { return false };
-                        let st = (fname.clone(), res, path, fid);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
-                    OpKind::Discriminant(_) => {}
-                    OpKind::SetField {
-                        base,
-                        variant: None,
-                        field,
-                        v,
-                    } if *base == val
-                        && *v != val
-                        && path.pop().is_some_and(|(_, expected)| expected != *field) => {}
-                    OpKind::StoreThrough { ptr, v }
-                        if !path.is_empty()
-                            && *ptr == val
-                            && *v != val
-                            && is_empty_enum_variant_val(func, &self.du_cache[&fname].defs, *v) => {
-                    }
-                    OpKind::Intrinsic { name, args, .. }
-                        if interns.str(*name) == Some("read_via_copy")
-                            && args.as_slice() == [val] =>
-                    {
-                        let Some(res) = op.result else { return false };
-                        let st = (fname.clone(), res, path, fid);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
-                        v: s,
-                        ..
-                    } if *s == val => {
-                        let Some(res) = op.result else { return false };
-                        let st = (fname.clone(), res, path, fid);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
-                    OpKind::Drop {
-                        root,
-                        path: dp,
-                        glue,
-                    } => {
-                        if !is_effectively_noop_drop(
-                            func,
-                            interns,
-                            self.funcs,
-                            Some(self.heap),
-                            *root,
-                            dp,
-                            glue,
-                        ) {
-                            return false;
-                        }
-                    }
-                    OpKind::Call {
-                        callee,
-                        args,
-                        semantic,
-                        ..
-                    } => {
-                        if let Some(intr) = call_host_intrinsic(op, interns) {
-                            match intr {
-                                HostIntrinsic::Erase | HostIntrinsic::Read
-                                    if path.is_empty() && args.as_slice() == [val] =>
-                                {
-                                    let Some(res) = op.result else { return false };
-                                    let st = (fname.clone(), res, path, fid);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                }
-                                HostIntrinsic::StrictEq
-                                | HostIntrinsic::IsUndefined
-                                | HostIntrinsic::IsNull
-                                    if path.is_empty() => {}
-                                HostIntrinsic::ArrLit if path.is_empty() => {
-                                    // Private `KeyedCache` inner slot array (either retrieved from
-                                    // `private_owner` OR freshly allocated via `Detached`
-                                    // `new Array(N).fill(sentinel)` on a miss branch!) being stored
-                                    // back into a verified private `KeyedCache` entry.
-                                    let Some(res) = op.result else { return false };
-                                    let verified = self.private_caches.iter().any(|(ofn, pc)| {
-                                        private_owner.as_ref().is_none_or(|owner| ofn == owner)
-                                            && verify_entry_stored_only_in_private_cache(
-                                                self.table,
-                                                self.funcs,
-                                                &mut self.du_cache,
-                                                pc,
-                                                &fname,
-                                                res,
-                                            )
-                                    });
-                                    if !verified {
-                                        return false;
-                                    }
-                                }
-                                HostIntrinsic::SlotSet
-                                    if path.is_empty() && args.len() == 3 && args[0] == val =>
-                                {
-                                    if args[2] == val {
-                                        return false;
-                                    }
-                                    let du = &self.du_cache[&fname];
-                                    let Some(resolved) = resolve_slot_idx(
-                                        func,
-                                        types,
-                                        du,
-                                        &frame_nodes,
-                                        fid,
-                                        args[1],
-                                    ) else {
-                                        return false;
-                                    };
-                                    if resolved == slot_idx
-                                        && !allowed_writes.contains(&(fname.clone(), bi, oi))
-                                    {
-                                        return false;
-                                    }
-                                }
-                                HostIntrinsic::SlotGet
-                                    if path.is_empty() && args.len() == 2 && args[0] == val =>
-                                {
-                                    let du = &self.du_cache[&fname];
-                                    let Some(resolved) = resolve_slot_idx(
-                                        func,
-                                        types,
-                                        du,
-                                        &frame_nodes,
-                                        fid,
-                                        args[1],
-                                    ) else {
-                                        return false;
-                                    };
-                                    if let Some(res) = op.result {
-                                        slot_gets_by_idx
-                                            .entry(resolved)
-                                            .or_default()
-                                            .push((fname.clone(), res));
-                                        if resolved == slot_idx
-                                            && !allowed_reads.contains(&(fname.clone(), bi, oi))
-                                        {
-                                            // Must be a strictly read-only dep check (`StrictEq`
-                                            // and/or copying into a constant dep slot != slot_idx).
-                                            if !check_only_strict_eq_or_dep_copy(
-                                                func,
-                                                interns,
-                                                du,
-                                                res,
-                                                slot_idx,
-                                                &mut dep_slots_to_check,
-                                                saw_sentinel_or_dep_eq,
-                                            ) {
-                                                return false;
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    let specs = host_closure_arg_specs(intr, args.len());
-                                    if specs.is_empty() {
-                                        return false;
-                                    }
-                                    for (pos, &a) in args.iter().enumerate() {
-                                        if a == val && !specs.iter().any(|s| s.arg_idx == pos) {
-                                            return false;
-                                        }
-                                    }
-                                    for spec in specs {
-                                        if args[spec.arg_idx] != val {
-                                            continue;
-                                        }
-                                        if spec.needs_no_drop_glue
-                                            && ty_needs_raw_layout_drop(types, func.values[val].ty)
-                                        {
-                                            return false;
-                                        }
-                                        let Some(clos_fn) = resolve_env_closure_fn_name(
-                                            func.values[val].ty,
-                                            interns,
-                                            self.items,
-                                        ) else {
-                                            return false;
-                                        };
-                                        let Some(Ok(cf)) = self.funcs.get(&clos_fn) else {
-                                            return false;
-                                        };
-                                        let Some(&p0) = cf.params().first() else {
-                                            return false;
-                                        };
-                                        let next_fid = match spec.ret_mode {
-                                            HostClosureReturn::ToCallResult => {
-                                                let Some(nfid) = push_frame(
-                                                    &mut frame_nodes,
-                                                    &mut frame_intern,
-                                                    fid,
-                                                    SlotFrame {
-                                                        caller_fn: fname.clone(),
-                                                        call_res: op.result,
-                                                        const_args: Vec::new(),
-                                                    },
-                                                ) else {
-                                                    return false;
-                                                };
-                                                nfid
-                                            }
-                                            HostClosureReturn::EscapesToJs => 0u32,
-                                        };
-                                        let st = (clos_fn, p0, path, next_fid);
-                                        if visited.insert(st.clone()) {
-                                            work.push(st);
-                                        }
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        if path.is_empty()
-                            && args.first() == Some(&val)
-                            && js_arg_method_name(op, interns).as_deref() == Some("fill")
-                        {
-                            // Fresh detached `new Array(N).fill(sentinel)` initialization.
-                            if let Some(res) = op.result {
-                                let st = (fname.clone(), res, path, fid);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            continue;
-                        }
-                        if !matches!(semantic, CallSemantic::Ordinary) {
-                            return false;
-                        }
-                        let RCallee::Direct { link_name, .. } = callee else {
-                            return false;
-                        };
-                        let Some(cs) = interns.str(*link_name) else {
-                            return false;
-                        };
-                        let cname = JsName::new(cs.to_owned());
-                        let Some(Ok(cf)) = self.funcs.get(&cname) else {
-                            return false;
-                        };
-                        if is_empty_noop_fn(cf) {
-                            continue;
-                        }
-                        let du = &self.du_cache[&fname];
-                        let const_args: Vec<Option<usize>> = args
-                            .iter()
-                            .map(|&a| resolve_slot_idx(func, types, du, &frame_nodes, fid, a))
-                            .collect();
-                        let Some(next_fid) = push_frame(
-                            &mut frame_nodes,
-                            &mut frame_intern,
-                            fid,
-                            SlotFrame {
-                                caller_fn: fname.clone(),
-                                call_res: op.result,
-                                const_args,
-                            },
-                        ) else {
-                            return false;
-                        };
-                        for (pos, &arg) in args.iter().enumerate() {
-                            if arg == val {
-                                let Some(&param) = cf.params().get(pos) else {
-                                    return false;
-                                };
-                                let st = (cname.clone(), param, path, next_fid);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-        }
-
-        // Verify every dep slot copied from `slot_idx` (e.g. `e[3] = e[2]`) is ONLY ever read into
-        // `StrictEq` (never `BoxVal`/`BoxRef`/`BoxMut`/escaping).
-        for dep_slot in dep_slots_to_check {
-            if let Some(reads) = slot_gets_by_idx.get(&dep_slot) {
-                for (rf, rv) in reads {
-                    let (Some(Ok(rfunc)), Some(rinterns)) = (
-                        self.funcs.get(rf),
-                        self.table.get(rf).and_then(|it| it.jir.interns()),
-                    ) else {
-                        return false;
-                    };
-                    let Some(rdu) = self.du(rf) else {
-                        return false;
-                    };
-                    let mut dummy_deps = BTreeSet::new();
-                    if !check_only_strict_eq_or_dep_copy(
-                        rfunc,
-                        rinterns,
-                        rdu,
-                        *rv,
-                        dep_slot,
-                        &mut dummy_deps,
-                        saw_sentinel_or_dep_eq,
-                    ) || !dummy_deps.is_empty()
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        let _ = inner_arr_aliases;
-        true
+        SlotExclusivityAuditor::new(
+            self,
+            origin,
+            slot_idx,
+            allowed_writes,
+            allowed_reads,
+            saw_sentinel_or_dep_eq,
+        )
+        .run()
     }
 }
 
@@ -3485,31 +3447,14 @@ pub(super) fn check_only_strict_eq_or_dep_copy(
         if visited.len() > 64 {
             return false;
         }
-        if du.term_uses[v] {
-            for blk in &func.blocks {
-                match &blk.term {
-                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == v => return false,
-                    RTerm::Switch { scrut, .. } if *scrut == v => return false,
-                    _ => {}
+        if du.term_uses[v]
+            && !visit_non_escaping_term_params(func, v, |param| {
+                if visited.insert(param) {
+                    work.push(param);
                 }
-                let mut edge_ok = true;
-                blk.term.for_each_target(|t| {
-                    for (pos, &arg) in t.args.iter().enumerate() {
-                        if arg == v {
-                            if let Some(&param) = func.blocks[t.block].params.get(pos) {
-                                if visited.insert(param) {
-                                    work.push(param);
-                                }
-                            } else {
-                                edge_ok = false;
-                            }
-                        }
-                    }
-                });
-                if !edge_ok {
-                    return false;
-                }
-            }
+            })
+        {
+            return false;
         }
         for &(bi, oi) in &du.uses[v] {
             let Some(op) = func.blocks[bi].op(oi) else {
@@ -3783,404 +3728,364 @@ pub(super) fn trace_slot_set_box_new(
     None
 }
 
-/// Audits all uses of a `raw_slot_val = SlotGet(cache, slot)` inside `func`, classifying every
-/// terminal consumer as a hit-branch recovery (`BoxVal`/`BoxRef(clone)`/`get_cloned`), a
-/// `PartialEq` `BoxRef(prev, eq_clos)`, or a `StrictEq` sentinel/dep check. Returns `false` (fail
-/// closed) on any `BoxMut`/`BoxTake`/`BoxDrop`/`BoxAlive` or escaping use.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fail-closed forward classifier for SlotGet consumers covering BoxVal, BoxRef clone, PartialEq BoxRef, get_cloned, and StrictEq"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "classifies SlotGet consumers against program purity sets and appends planned rewrites"
-)]
-pub(super) fn classify_slot_get_consumers(
-    func: &Func,
-    interns: &Interns,
-    du: &DefsAndUses,
-    doms: &Dominators,
-    facts: &ElisionProgramFacts<'_>,
+struct SlotGetConsumerClassifier<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    du: &'a DefsAndUses,
+    doms: &'a Dominators,
+    facts: &'a ElisionProgramFacts<'a>,
     slot_get_block: RBlockId,
     raw_slot_val: ValueId,
     payload_ty: TypeId,
     allow_dep_copy_for_slot: Option<usize>,
-    hit_reads_out: &mut Vec<HitReadRewrite>,
-    eq_boxrefs_out: &mut Vec<EqBoxRefRewrite>,
-    dead_out: &mut DeadClonePlan,
-    saw_sentinel_eq: &mut bool,
-) -> bool {
-    let types = &interns.types;
-    if is_any_ref_or_ptr(types, func.values[raw_slot_val].ty) {
-        return false;
+    hit_reads_out: &'a mut Vec<HitReadRewrite>,
+    eq_boxrefs_out: &'a mut Vec<EqBoxRefRewrite>,
+    saw_sentinel_eq: &'a mut bool,
+    visited: BTreeSet<ValueId>,
+    visited_cells: BTreeSet<CellId>,
+    work: Vec<ValueId>,
+}
+
+impl SlotGetConsumerClassifier<'_> {
+    fn push_val(&mut self, res: ValueId) {
+        if self.visited.insert(res) {
+            self.work.push(res);
+        }
     }
 
-    let mut visited = BTreeSet::from([raw_slot_val]);
-    let mut visited_cells = BTreeSet::new();
-    let mut work = vec![raw_slot_val];
-
-    while let Some(v) = work.pop() {
-        if visited.len() > 64 {
+    fn run(mut self) -> bool {
+        if is_any_ref_or_ptr(&self.interns.types, self.func.values[self.raw_slot_val].ty) {
             return false;
         }
-        if du.term_uses[v] {
-            for blk in &func.blocks {
-                match &blk.term {
-                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == v => return false,
-                    RTerm::Switch { scrut, .. } if *scrut == v => return false,
-                    _ => {}
+        while let Some(v) = self.work.pop() {
+            if self.visited.len() > 64 {
+                return false;
+            }
+            if self.du.term_uses[v] {
+                let mut params = Vec::new();
+                if !visit_non_escaping_term_params(self.func, v, |p| params.push(p)) {
+                    return false;
                 }
-                let mut ok = true;
-                blk.term.for_each_target(|t| {
-                    for (pos, &arg) in t.args.iter().enumerate() {
-                        if arg == v {
-                            if let Some(&param) = func.blocks[t.block].params.get(pos) {
-                                if visited.insert(param) {
-                                    work.push(param);
-                                }
-                            } else {
-                                ok = false;
-                            }
-                        }
-                    }
-                });
-                if !ok {
+                for p in params {
+                    self.push_val(p);
+                }
+            }
+            for &(bi, oi) in &self.du.uses[v] {
+                if !self.audit_op_use(v, bi, oi) {
                     return false;
                 }
             }
         }
-        for &(bi, oi) in &du.uses[v] {
-            let Some(op) = func.blocks[bi].op(oi) else {
-                return false;
-            };
-            match &op.kind {
-                OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) if *s == v => {
-                    let Some(res) = op.result else { return false };
-                    if visited.insert(res) {
-                        work.push(res);
-                    }
+        true
+    }
+
+    fn audit_op_use(&mut self, v: ValueId, bi: RBlockId, oi: usize) -> bool {
+        let Some(op) = self.func.blocks[bi].op(oi) else {
+            return false;
+        };
+        let types = &self.interns.types;
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) if *s == v => {
+                let Some(res) = op.result else { return false };
+                self.push_val(res);
+                true
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                v: s,
+                to,
+                ..
+            } if *s == v && !is_mut_ref_or_mut_ptr(types, *to) => {
+                let Some(res) = op.result else { return false };
+                self.push_val(res);
+                true
+            }
+            OpKind::Aggregate { fields, .. } => {
+                let Some(res) = op.result else { return false };
+                if single_non_zst_field(types, self.func.values[res].ty)
+                    .and_then(|(sf, _)| fields.get(sf as usize))
+                    .is_some_and(|&fv| fv == v)
+                {
+                    self.push_val(res);
+                    true
+                } else {
+                    false
                 }
-                OpKind::Cast {
-                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
-                    v: s,
-                    to,
-                    ..
-                } if *s == v && !is_mut_ref_or_mut_ptr(types, *to) => {
-                    let Some(res) = op.result else { return false };
-                    if visited.insert(res) {
-                        work.push(res);
-                    }
-                }
-                OpKind::Aggregate { fields, .. } => {
-                    let Some(res) = op.result else { return false };
-                    if single_non_zst_field(types, func.values[res].ty)
-                        .and_then(|(sf, _)| fields.get(sf as usize))
-                        .is_some_and(|&fv| fv == v)
-                    {
-                        if visited.insert(res) {
-                            work.push(res);
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } if *base == v
+                && single_non_zst_field(types, self.func.values[*base].ty)
+                    .is_some_and(|(sf, _)| sf == *field) =>
+            {
+                let Some(res) = op.result else { return false };
+                self.push_val(res);
+                true
+            }
+            OpKind::BorrowView {
+                root: Root::Value(s),
+                path,
+                mutable: false,
+            }
+            | OpKind::RawView {
+                root: Root::Value(s),
+                path,
+                mutable: false,
+            } if *s == v && is_single_field_proj_path(types, self.func.values[*s].ty, path) => {
+                let Some(res) = op.result else { return false };
+                self.push_val(res);
+                true
+            }
+            OpKind::CellStore { cell, v: cv } if *cv == v => self.audit_cell_store(v, *cell),
+            OpKind::Drop {
+                root,
+                path: dp,
+                glue,
+            } => is_effectively_noop_drop(
+                self.func,
+                self.interns,
+                self.facts.funcs,
+                Some(self.facts.heap),
+                *root,
+                dp,
+                glue,
+            ),
+            OpKind::Call { .. } => self.audit_call_op(v, bi, oi, op),
+            _ => false,
+        }
+    }
+
+    fn audit_cell_store(&mut self, v: ValueId, cell: CellId) -> bool {
+        if !self.visited_cells.insert(cell) {
+            return true;
+        }
+        let types = &self.interns.types;
+        for cblk in &self.func.blocks {
+            for cop in cblk.all_ops() {
+                match &cop.kind {
+                    OpKind::CellAlloc(c) if *c == cell => {}
+                    OpKind::CellStore { cell: c, v: sv } if *c == cell => {
+                        if *sv != v {
+                            return false;
                         }
-                    } else {
+                    }
+                    OpKind::CellLoad(c) if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        self.push_val(res);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: false,
+                    } if *c == cell => {
+                        if !is_single_field_proj_path(types, self.func.cells[*c].ty, path) {
+                            return false;
+                        }
+                        let Some(res) = cop.result else { return false };
+                        self.push_val(res);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        mutable: true,
+                        ..
+                    } if *c == cell => return false,
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        path: dp,
+                        glue,
+                    } if *c == cell
+                        && !is_effectively_noop_drop(
+                            self.func,
+                            self.interns,
+                            self.facts.funcs,
+                            Some(self.facts.heap),
+                            Root::Cell(*c),
+                            dp,
+                            glue,
+                        ) =>
+                    {
                         return false;
                     }
+                    _ => {}
                 }
-                OpKind::Field {
-                    base,
-                    variant: None,
-                    field,
-                } if *base == v
-                    && single_non_zst_field(types, func.values[*base].ty)
-                        .is_some_and(|(sf, _)| sf == *field) =>
+            }
+        }
+        true
+    }
+
+    fn audit_call_op(&mut self, v: ValueId, bi: RBlockId, oi: usize, op: &Op) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        let types = &self.interns.types;
+        if let Some(intr) = call_host_intrinsic(op, self.interns) {
+            return match intr {
+                HostIntrinsic::Erase | HostIntrinsic::Read if args.as_slice() == [v] => {
+                    let Some(res) = op.result else { return false };
+                    self.push_val(res);
+                    true
+                }
+                HostIntrinsic::StrictEq | HostIntrinsic::IsUndefined | HostIntrinsic::IsNull => {
+                    *self.saw_sentinel_eq = true;
+                    true
+                }
+                HostIntrinsic::SlotSet
+                    if self.allow_dep_copy_for_slot.is_some()
+                        && args.len() == 3
+                        && args[2] == v
+                        && args[0] != v =>
                 {
-                    let Some(res) = op.result else { return false };
-                    if visited.insert(res) {
-                        work.push(res);
+                    let Some(dep_idx) = const_u32_val(self.func, types, &self.du.defs, args[1])
+                    else {
+                        return false;
+                    };
+                    if Some(dep_idx) == self.allow_dep_copy_for_slot {
+                        return false;
                     }
+                    *self.saw_sentinel_eq = true;
+                    true
                 }
-                OpKind::BorrowView {
-                    root: Root::Value(s),
-                    path,
-                    mutable: false,
-                }
-                | OpKind::RawView {
-                    root: Root::Value(s),
-                    path,
-                    mutable: false,
-                } if *s == v && is_single_field_proj_path(types, func.values[*s].ty, path) => {
-                    let Some(res) = op.result else { return false };
-                    if visited.insert(res) {
-                        work.push(res);
+                HostIntrinsic::BoxVal if args.as_slice() == [v] => {
+                    let Some(loaded_val) = op.result else {
+                        return false;
+                    };
+                    if self.func.values[loaded_val].ty != self.payload_ty
+                        || !self.doms.dominates(self.slot_get_block, bi)
+                    {
+                        return false;
                     }
-                }
-                OpKind::CellStore { cell, v: cv } if *cv == v => {
-                    if !visited_cells.insert(*cell) {
-                        continue;
-                    }
-                    let mut cell_sites = Vec::new();
-                    for (cbi, cblk) in func.blocks.iter_enumerated() {
-                        for (coi, cop) in cblk.all_ops().enumerate() {
-                            match &cop.kind {
-                                OpKind::CellAlloc(c) if *c == *cell => {
-                                    cell_sites.push((cbi, coi));
-                                }
-                                OpKind::CellStore { cell: c, v: sv } if *c == *cell => {
-                                    if *sv != v {
-                                        return false;
-                                    }
-                                    cell_sites.push((cbi, coi));
-                                }
-                                OpKind::CellLoad(c) if *c == *cell => {
-                                    let Some(res) = cop.result else { return false };
-                                    if visited.insert(res) {
-                                        work.push(res);
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Cell(c),
-                                    path,
-                                    mutable: false,
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(c),
-                                    path,
-                                    mutable: false,
-                                } if *c == *cell => {
-                                    if !is_single_field_proj_path(types, func.cells[*c].ty, path) {
-                                        return false;
-                                    }
-                                    let Some(res) = cop.result else { return false };
-                                    if visited.insert(res) {
-                                        work.push(res);
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Cell(c),
-                                    mutable: true,
-                                    ..
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(c),
-                                    mutable: true,
-                                    ..
-                                } if *c == *cell => return false,
-                                OpKind::Drop {
-                                    root: Root::Cell(c),
-                                    path: dp,
-                                    glue,
-                                } if *c == *cell => {
-                                    if !is_effectively_noop_drop(
-                                        func,
-                                        interns,
-                                        facts.funcs,
-                                        Some(facts.heap),
-                                        Root::Cell(*c),
-                                        dp,
-                                        glue,
-                                    ) {
-                                        return false;
-                                    }
-                                    cell_sites.push((cbi, coi));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    // Defer dead `HostBox` temp-cell cleanup: only record if not read by `StrictEq`
-                    // or `SlotSet` (left for `o_group` / `dce` when shared with sentinel checks).
-                    let _ = cell_sites;
-                    let _ = &dead_out;
-                }
-                OpKind::Drop {
-                    root,
-                    path: dp,
-                    glue,
-                } => {
-                    if !is_effectively_noop_drop(
-                        func,
-                        interns,
-                        facts.funcs,
-                        Some(facts.heap),
-                        *root,
-                        dp,
-                        glue,
+                    if !is_pure_box_val_op(
+                        self.facts.pure_get_cloned_env(),
+                        op,
+                        self.interns,
+                        self.payload_ty,
+                        0,
                     ) {
                         return false;
                     }
+                    self.hit_reads_out.push(HitReadRewrite {
+                        block: bi,
+                        oi,
+                        raw_slot_val: self.raw_slot_val,
+                        loaded_val,
+                    });
+                    true
                 }
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if let Some(intr) = call_host_intrinsic(op, interns) {
-                        match intr {
-                            HostIntrinsic::Erase | HostIntrinsic::Read
-                                if args.as_slice() == [v] =>
-                            {
-                                let Some(res) = op.result else { return false };
-                                if visited.insert(res) {
-                                    work.push(res);
-                                }
-                            }
-                            HostIntrinsic::StrictEq
-                            | HostIntrinsic::IsUndefined
-                            | HostIntrinsic::IsNull => {
-                                *saw_sentinel_eq = true;
-                            }
-                            HostIntrinsic::SlotSet
-                                if allow_dep_copy_for_slot.is_some()
-                                    && args.len() == 3
-                                    && args[2] == v
-                                    && args[0] != v =>
-                            {
-                                let Some(dep_idx) = const_u32_val(func, types, &du.defs, args[1])
-                                else {
-                                    return false;
-                                };
-                                if Some(dep_idx) == allow_dep_copy_for_slot {
-                                    return false;
-                                }
-                                *saw_sentinel_eq = true;
-                            }
-                            HostIntrinsic::BoxVal if args.as_slice() == [v] => {
-                                let Some(loaded_val) = op.result else {
-                                    return false;
-                                };
-                                if func.values[loaded_val].ty != payload_ty
-                                    || !doms.dominates(slot_get_block, bi)
-                                {
-                                    return false;
-                                }
-                                if !is_pure_box_val_op(
-                                    op,
-                                    interns,
-                                    facts.table,
-                                    facts.funcs,
-                                    facts.items,
-                                    facts.heap,
-                                    &facts.identity_clone_fns,
-                                    payload_ty,
-                                    0,
-                                ) {
-                                    return false;
-                                }
-                                hit_reads_out.push(HitReadRewrite {
-                                    block: bi,
-                                    oi,
-                                    raw_slot_val,
-                                    loaded_val,
-                                });
-                            }
-                            HostIntrinsic::BoxRef if args.len() == 2 && args[0] == v => {
-                                let Some(res_val) = op.result else {
-                                    return false;
-                                };
-                                if !doms.dominates(slot_get_block, bi) {
-                                    return false;
-                                }
-                                let eq_clos_val = args[1];
-                                let Some(clos_fn) = resolve_closure_fn_name(
-                                    func.values[eq_clos_val].ty,
-                                    interns,
-                                    facts.items,
-                                ) else {
-                                    return false;
-                                };
-                                if func.values[res_val].ty == payload_ty
-                                    && facts.identity_clone_fns.contains(&clos_fn)
-                                {
-                                    hit_reads_out.push(HitReadRewrite {
-                                        block: bi,
-                                        oi,
-                                        raw_slot_val,
-                                        loaded_val: res_val,
-                                    });
-                                } else {
-                                    // `MemoEvalForPartialEq` `BoxRef(prev, |p| *p == val)` rewrite
-                                    // to direct call on `&RawFromJs(prev)`.
-                                    let Some(eq_edit) = build_eq_boxref_rewrite(
-                                        func,
-                                        interns,
-                                        facts,
-                                        bi,
-                                        oi,
-                                        raw_slot_val,
-                                        eq_clos_val,
-                                        clos_fn,
-                                        payload_ty,
-                                        func.values[res_val].ty,
-                                    ) else {
-                                        return false;
-                                    };
-                                    eq_boxrefs_out.push(eq_edit);
-                                }
-                            }
-                            _ => return false,
-                        }
-                        continue;
+                HostIntrinsic::BoxRef if args.len() == 2 && args[0] == v => {
+                    let Some(res_val) = op.result else {
+                        return false;
+                    };
+                    if !self.doms.dominates(self.slot_get_block, bi) {
+                        return false;
                     }
-                    if matches!(semantic, CallSemantic::Ordinary) && args.as_slice() == [v] {
-                        let Some(loaded_val) = op.result else {
-                            return false;
-                        };
-                        if func.values[loaded_val].ty != payload_ty
-                            || !doms.dominates(slot_get_block, bi)
-                        {
-                            return false;
-                        }
-                        let RCallee::Direct { link_name, .. } = callee else {
-                            return false;
-                        };
-                        let Some(cs) = interns.str(*link_name) else {
-                            return false;
-                        };
-                        let cname = JsName::new(cs.to_owned());
-                        if !is_pure_get_cloned_fn(
-                            &cname,
-                            facts.table,
-                            facts.funcs,
-                            facts.items,
-                            facts.heap,
-                            &facts.identity_clone_fns,
-                            payload_ty,
-                            0,
-                        ) {
-                            return false;
-                        }
-                        hit_reads_out.push(HitReadRewrite {
+                    let eq_clos_val = args[1];
+                    let Some(clos_fn) = resolve_closure_fn_name(
+                        self.func.values[eq_clos_val].ty,
+                        self.interns,
+                        self.facts.items,
+                    ) else {
+                        return false;
+                    };
+                    if self.func.values[res_val].ty == self.payload_ty
+                        && self.facts.identity_clone_fns.contains(&clos_fn)
+                    {
+                        self.hit_reads_out.push(HitReadRewrite {
                             block: bi,
                             oi,
-                            raw_slot_val,
-                            loaded_val,
+                            raw_slot_val: self.raw_slot_val,
+                            loaded_val: res_val,
                         });
-                        continue;
+                    } else {
+                        // `MemoEvalForPartialEq` `BoxRef(prev, |p| *p == val)` rewrite to direct
+                        // call on `&RawFromJs(prev)`.
+                        let Some(eq_edit) = build_eq_boxref_rewrite(
+                            self.func,
+                            self.interns,
+                            self.facts,
+                            EqBoxRefSite {
+                                block: bi,
+                                oi,
+                                prev_slot_val: self.raw_slot_val,
+                                eq_clos_val,
+                                payload_ty: self.payload_ty,
+                                res_ty: self.func.values[res_val].ty,
+                            },
+                            clos_fn,
+                        ) else {
+                            return false;
+                        };
+                        self.eq_boxrefs_out.push(eq_edit);
                     }
-                    return false;
+                    true
                 }
-                _ => return false,
-            }
+                _ => false,
+            };
         }
+        if matches!(semantic, CallSemantic::Ordinary) && args.as_slice() == [v] {
+            let Some(loaded_val) = op.result else {
+                return false;
+            };
+            if self.func.values[loaded_val].ty != self.payload_ty
+                || !self.doms.dominates(self.slot_get_block, bi)
+            {
+                return false;
+            }
+            let RCallee::Direct { link_name, .. } = callee else {
+                return false;
+            };
+            let Some(cs) = self.interns.str(*link_name) else {
+                return false;
+            };
+            let cname = JsName::new(cs.to_owned());
+            if !is_pure_get_cloned_fn(self.facts.pure_get_cloned_env(), &cname, self.payload_ty, 0)
+            {
+                return false;
+            }
+            self.hit_reads_out.push(HitReadRewrite {
+                block: bi,
+                oi,
+                raw_slot_val: self.raw_slot_val,
+                loaded_val,
+            });
+            return true;
+        }
+        false
     }
-
-    true
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "validates PartialEq BoxRef closure signature and constructs direct-call rewrite descriptor"
-)]
-pub(super) fn build_eq_boxref_rewrite(
-    func: &Func,
-    interns: &Interns,
-    facts: &ElisionProgramFacts<'_>,
+struct EqBoxRefSite {
     block: RBlockId,
     oi: usize,
     prev_slot_val: ValueId,
     eq_clos_val: ValueId,
-    eq_clos_fn: JsName,
     payload_ty: TypeId,
     res_ty: TypeId,
+}
+
+fn build_eq_boxref_rewrite(
+    func: &Func,
+    interns: &Interns,
+    facts: &ElisionProgramFacts<'_>,
+    site: EqBoxRefSite,
+    eq_clos_fn: JsName,
 ) -> Option<EqBoxRefRewrite> {
     if !facts.live.contains(&eq_clos_fn) {
         return None;
@@ -4191,10 +4096,10 @@ pub(super) fn build_eq_boxref_rewrite(
     ) else {
         return None;
     };
-    if eq_fn.sig.abi.caller_location || eq_fn.sig.result != res_ty {
+    if eq_fn.sig.abi.caller_location || eq_fn.sig.result != site.res_ty {
         return None;
     }
-    let clos_ty = func.values[eq_clos_val].ty;
+    let clos_ty = func.values[site.eq_clos_val].ty;
     let peeled_clos = interns.types.peeled(clos_ty);
     let is_closure = matches!(
         interns.types.get(peeled_clos).map(|d| &d.kind),
@@ -4241,21 +4146,21 @@ pub(super) fn build_eq_boxref_rewrite(
     else {
         return None;
     };
-    if *pointee != payload_ty {
+    if *pointee != site.payload_ty {
         return None;
     }
 
     Some(EqBoxRefRewrite {
-        block,
-        oi,
-        prev_slot_val,
-        eq_clos_val,
+        block: site.block,
+        oi: site.oi,
+        prev_slot_val: site.prev_slot_val,
+        eq_clos_val: site.eq_clos_val,
         eq_clos_fn,
         eq_item: eq_fn.item,
         env_kind,
         env_param_ty,
         ref_param_ty,
-        payload_ty,
+        payload_ty: site.payload_ty,
         eq_ref_param_val: ref_param,
     })
 }
@@ -4590,12 +4495,362 @@ pub(super) fn func_never_mutates_host_objects(
     true
 }
 
+type SlotAccessSite = (RBlockId, usize, ValueId);
+
+struct PreparedSlotCandidate {
+    payload_ty: TypeId,
+    slot_edits: ZeroCopyFnEdits,
+    ro_seeds: Vec<(JsName, ValueId, bool)>,
+    ignored_box_ops: BTreeSet<(JsName, RBlockId, usize)>,
+    allowed_writes: BTreeSet<(JsName, RBlockId, usize)>,
+    allowed_reads: BTreeSet<(JsName, RBlockId, usize)>,
+    saw_sentinel_eq: bool,
+}
+
+struct SlotPrepareInput<'a> {
+    fname: &'a JsName,
+    func: &'a Func,
+    interns: &'a Interns,
+    du: &'a DefsAndUses,
+    doms: &'a Dominators,
+    allow_dep_copy_for_slot: Option<usize>,
+}
+
+/// Shared local write/read audit for both standalone helper slots (Case A) and inlined constant
+/// slots (Case B): verifies every `SlotSet` traces to a `BoxNew` of a single deeply-`Freeze`
+/// no-drop `T`, classifies every `SlotGet` consumer, and builds the read-only audit seed set.
+fn prepare_slot_elision_candidate(
+    facts: &ElisionProgramFacts<'_>,
+    input: &SlotPrepareInput<'_>,
+    target_writes: &[SlotAccessSite],
+    target_reads: &[SlotAccessSite],
+) -> Option<PreparedSlotCandidate> {
+    let func = input.func;
+    let interns = input.interns;
+    let types = &interns.types;
+    let clone_ctx = CloneAnalysisCtx {
+        func,
+        interns,
+        du: input.du,
+        funcs: facts.funcs,
+        heap: facts.heap,
+        identity_clone_fns: &facts.identity_clone_fns,
+    };
+
+    let mut payload_ty: Option<TypeId> = None;
+    let mut slot_edits = ZeroCopyFnEdits::default();
+    let mut ro_seeds: Vec<(JsName, ValueId, bool)> = Vec::new();
+    let mut ignored_box_ops: BTreeSet<(JsName, RBlockId, usize)> = BTreeSet::new();
+
+    for &(bi, oi, written) in target_writes {
+        let (bbi, boi, _, box_arg) = trace_slot_set_box_new(
+            func,
+            interns,
+            input.du,
+            facts.table,
+            facts.funcs,
+            (bi, oi),
+            written,
+        )?;
+        let bty = func.values[box_arg].ty;
+        if let Some(prev) = payload_ty {
+            if prev != bty {
+                return None;
+            }
+        } else {
+            payload_ty = Some(bty);
+        }
+        let (source_val, dead_plan) =
+            trace_miss_box_arg(&clone_ctx, input.doms, box_arg, (bbi, boi))?;
+        slot_edits.box_news.push(BoxNewRewrite {
+            block: bbi,
+            oi: boi,
+            source_val,
+        });
+        slot_edits.dead.extend(dead_plan);
+        ro_seeds.push((input.fname.clone(), source_val, false));
+        ignored_box_ops.insert((input.fname.clone(), bbi, boi));
+    }
+
+    let pty = payload_ty?;
+    let needs_drop = ty_effectively_needs_drop(
+        types,
+        pty,
+        facts.heap.native_string_enabled(),
+        facts.heap.native_vec_enabled() && !facts.heap.non_rc_raw_alloc_reachable(),
+    );
+    if needs_drop || !is_deeply_freeze_for_memo_elision(types, pty, 6) {
+        return None;
+    }
+
+    let mut saw_sentinel_eq = false;
+    for &(bi, _, raw_val) in target_reads {
+        let ok = SlotGetConsumerClassifier {
+            func,
+            interns,
+            du: input.du,
+            doms: input.doms,
+            facts,
+            slot_get_block: bi,
+            raw_slot_val: raw_val,
+            payload_ty: pty,
+            allow_dep_copy_for_slot: input.allow_dep_copy_for_slot,
+            hit_reads_out: &mut slot_edits.hit_reads,
+            eq_boxrefs_out: &mut slot_edits.eq_boxrefs,
+            saw_sentinel_eq: &mut saw_sentinel_eq,
+            visited: BTreeSet::from([raw_val]),
+            visited_cells: BTreeSet::new(),
+            work: vec![raw_val],
+        }
+        .run();
+        if !ok {
+            return None;
+        }
+    }
+    if slot_edits.hit_reads.is_empty() {
+        return None;
+    }
+    if !slot_edits.eq_boxrefs.is_empty() && is_host_handle_like(types, pty) {
+        return None;
+    }
+    if saw_sentinel_eq
+        && is_host_handle_like(types, pty)
+        && !all_miss_sources_pure(func, interns, input.du, &facts.render_pure, &slot_edits)
+    {
+        return None;
+    }
+    for hr in &slot_edits.hit_reads {
+        ro_seeds.push((input.fname.clone(), hr.loaded_val, false));
+    }
+    for eq in &slot_edits.eq_boxrefs {
+        ro_seeds.push((eq.eq_clos_fn.clone(), eq.eq_ref_param_val, true));
+    }
+    let allowed_writes = target_writes
+        .iter()
+        .map(|&(bi, oi, _)| (input.fname.clone(), bi, oi))
+        .collect();
+    let allowed_reads = target_reads
+        .iter()
+        .map(|&(bi, oi, _)| (input.fname.clone(), bi, oi))
+        .collect();
+    Some(PreparedSlotCandidate {
+        payload_ty: pty,
+        slot_edits,
+        ro_seeds,
+        ignored_box_ops,
+        allowed_writes,
+        allowed_reads,
+        saw_sentinel_eq,
+    })
+}
+
+fn all_miss_sources_pure(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    render_pure: &BTreeSet<JsName>,
+    slot_edits: &ZeroCopyFnEdits,
+) -> bool {
+    slot_edits
+        .box_news
+        .iter()
+        .all(|b| is_pure_miss_value_producer(func, interns, du, render_pure, b.source_val))
+}
+
+fn fn_has_box_new_and_slot_ops(
+    func: &Func,
+    interns: &Interns,
+    facts: &ElisionProgramFacts<'_>,
+) -> bool {
+    let (mut has_box_new, mut has_slot_set, mut has_slot_get) = (false, false, false);
+    for blk in &func.blocks {
+        for op in blk.all_ops() {
+            match call_host_intrinsic(op, interns) {
+                Some(HostIntrinsic::BoxNew) => has_box_new = true,
+                Some(HostIntrinsic::SlotSet) => has_slot_set = true,
+                Some(HostIntrinsic::SlotGet) => has_slot_get = true,
+                None => {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        ..
+                    } = &op.kind
+                    {
+                        if args.len() == 1 {
+                            if let Some(cs) = interns.str(*link_name) {
+                                if let (Some(Ok(cf)), Some(ci)) = (
+                                    facts.funcs.get(cs),
+                                    facts.table.get(cs).and_then(|it| it.jir.interns()),
+                                ) {
+                                    if is_pure_box_new_wrapper(cf, ci) {
+                                        has_box_new = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    has_box_new && has_slot_set && has_slot_get
+}
+
+type CacheSlotOps = (
+    Vec<(RBlockId, usize, ValueId, ValueId)>,
+    Vec<(RBlockId, usize, ValueId, ValueId)>,
+);
+
+/// Verifies every use of `cache_aliases` is strictly a trivial alias op, noop drop, `SlotSet`, or
+/// `SlotGet`, returning `(slot_set_ops, slot_get_ops)`.
+fn collect_clean_cache_slot_ops(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    facts: &ElisionProgramFacts<'_>,
+    cache_aliases: &BTreeSet<ValueId>,
+) -> Option<CacheSlotOps> {
+    let types = &interns.types;
+    let mut slot_set_ops = Vec::new();
+    let mut slot_get_ops = Vec::new();
+    for &av in cache_aliases {
+        if du.term_uses[av] {
+            for blk in &func.blocks {
+                match &blk.term {
+                    RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == av => return None,
+                    RTerm::Switch { scrut, .. } if *scrut == av => return None,
+                    _ => {}
+                }
+            }
+        }
+        for &(bi, oi) in &du.uses[av] {
+            let op = func.blocks[bi].op(oi)?;
+            match &op.kind {
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::Deref(_) | OpKind::CellStore { .. } => {
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                    ..
+                } => {}
+                OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. }
+                    if is_single_field_proj_path(types, func.values[av].ty, path) => {}
+                OpKind::Aggregate { .. } | OpKind::Field { .. }
+                    if op.result.is_some_and(|r| cache_aliases.contains(&r)) => {}
+                OpKind::Drop {
+                    root,
+                    path: dp,
+                    glue,
+                } if is_effectively_noop_drop(
+                    func,
+                    interns,
+                    facts.funcs,
+                    Some(facts.heap),
+                    *root,
+                    dp,
+                    glue,
+                ) => {}
+                OpKind::Call { args, .. } => match call_host_intrinsic(op, interns) {
+                    Some(HostIntrinsic::Erase | HostIntrinsic::Read) if args.as_slice() == [av] => {
+                    }
+                    Some(HostIntrinsic::SlotSet)
+                        if args.len() == 3 && args[0] == av && args[2] != av =>
+                    {
+                        slot_set_ops.push((bi, oi, args[1], args[2]));
+                    }
+                    Some(HostIntrinsic::SlotGet) if args.len() == 2 && args[0] == av => {
+                        let res = op.result?;
+                        slot_get_ops.push((bi, oi, args[1], res));
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+    (!slot_set_ops.is_empty() && !slot_get_ops.is_empty()).then_some((slot_set_ops, slot_get_ops))
+}
+
+struct StandaloneCallerAudit<'a> {
+    hname: &'a JsName,
+    p_cache: usize,
+    p_slot: usize,
+    other_slot_params: &'a BTreeSet<usize>,
+    other_slot_consts: &'a BTreeSet<usize>,
+    payload_is_host_handle: bool,
+}
+
+/// Audits every direct caller of a standalone helper `hname` for constant distinct slot indices,
+/// private cache roots, and whole-program slot exclusivity. Returns `Some(callers_host_immutable)`.
+fn audit_standalone_helper_callers(
+    facts: &mut ElisionProgramFacts<'_>,
+    spec: &StandaloneCallerAudit<'_>,
+    cand: &mut PreparedSlotCandidate,
+) -> Option<bool> {
+    let callers = facts
+        .direct_callers
+        .get(spec.hname)
+        .cloned()
+        .unwrap_or_default();
+    if callers.is_empty() {
+        return None;
+    }
+    let mut callers_host_immutable = true;
+    for (caller_fn, cbi, coi) in callers {
+        let (Some(Ok(cf)), Some(ci)) = (
+            facts.funcs.get(&caller_fn),
+            facts.table.get(&caller_fn).and_then(|it| it.jir.interns()),
+        ) else {
+            return None;
+        };
+        let cdu = facts.du(&caller_fn)?.clone();
+        if callers_host_immutable
+            && spec.payload_is_host_handle
+            && !func_never_mutates_host_objects(
+                cf,
+                ci,
+                &cdu,
+                facts.funcs,
+                &facts.render_pure,
+                Some(spec.hname),
+            )
+        {
+            callers_host_immutable = false;
+        }
+        let OpKind::Call { args, .. } = &cf.blocks[cbi].op(coi)?.kind else {
+            return None;
+        };
+        let (&c_arg, &s_arg) = (args.get(spec.p_cache)?, args.get(spec.p_slot)?);
+        let slot_idx = const_u32_val(cf, &ci.types, &cdu.defs, s_arg)?;
+        if spec.other_slot_consts.contains(&slot_idx) {
+            return None;
+        }
+        for &op_pos in spec.other_slot_params {
+            let &oa = args.get(op_pos)?;
+            let oidx = const_u32_val(cf, &ci.types, &cdu.defs, oa)?;
+            if oidx == slot_idx {
+                return None;
+            }
+        }
+        let origins = facts.find_private_cache_roots(&caller_fn, c_arg)?;
+        for origin in &origins {
+            if !facts.audit_cache_origin_slot_exclusivity(
+                origin,
+                slot_idx,
+                &cand.allowed_writes,
+                &cand.allowed_reads,
+                &mut cand.saw_sentinel_eq,
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(callers_host_immutable)
+}
+
 /// Case A: Plans zero-copy `HostBox` elision for standalone internal memo helpers
 /// (`eval_slot`, `decode_cached`, etc.) parameterized by `(cache_param, slot_param)`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "discovers standalone memo helpers, audits body/callers/exclusivity/read-only invariants, and records edits"
-)]
 pub(super) fn plan_standalone_helper_candidates(
     facts: &mut ElisionProgramFacts<'_>,
     planned: &mut BTreeMap<JsName, ZeroCopyFnEdits>,
@@ -4621,148 +4876,30 @@ pub(super) fn plan_standalone_helper_candidates(
             continue;
         };
         let params = func.params();
-        if params.len() < 2 {
+        if params.len() < 2 || !fn_has_box_new_and_slot_ops(func, interns, facts) {
             continue;
         }
-        // Quick scan: skip helpers that have no `BoxNew` or no `SlotSet`/`SlotGet`.
-        let (mut has_box_new, mut has_slot_set, mut has_slot_get) = (false, false, false);
-        for blk in &func.blocks {
-            for op in blk.all_ops() {
-                match call_host_intrinsic(op, interns) {
-                    Some(HostIntrinsic::BoxNew) => has_box_new = true,
-                    Some(HostIntrinsic::SlotSet) => has_slot_set = true,
-                    Some(HostIntrinsic::SlotGet) => has_slot_get = true,
-                    None => {
-                        if let OpKind::Call {
-                            callee: RCallee::Direct { link_name, .. },
-                            args,
-                            semantic: CallSemantic::Ordinary,
-                            ..
-                        } = &op.kind
-                        {
-                            if args.len() == 1 {
-                                if let Some(cs) = interns.str(*link_name) {
-                                    if let (Some(Ok(cf)), Some(ci)) = (
-                                        facts.funcs.get(cs),
-                                        facts.table.get(cs).and_then(|it| it.jir.interns()),
-                                    ) {
-                                        if is_pure_box_new_wrapper(cf, ci) {
-                                            has_box_new = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !has_box_new || !has_slot_set || !has_slot_get {
-            continue;
-        }
-
         let Some(du) = facts.du(&hname).cloned() else {
             continue;
         };
         let doms = Dominators::of(func);
         let types = &interns.types;
         let n_params = params.len();
-
-        // Precompute per-param alias sets.
-        let mut param_aliases: Vec<Option<BTreeSet<ValueId>>> = Vec::with_capacity(n_params);
-        for &p in params {
-            param_aliases.push(collect_param_forward_aliases(func, interns, &du, p));
-        }
+        let param_aliases: Vec<Option<BTreeSet<ValueId>>> = params
+            .iter()
+            .map(|&p| collect_param_forward_aliases(func, interns, &du, p))
+            .collect();
 
         let mut h_edits = ZeroCopyFnEdits::default();
         for p_cache in 0..n_params {
             let Some(cache_aliases) = param_aliases[p_cache].as_ref() else {
                 continue;
             };
-            // Check every use of `cache_aliases`: must ONLY be trivial alias ops, noop drops,
-            // `SlotSet`, or `SlotGet`.
-            let mut slot_set_ops: Vec<(RBlockId, usize, ValueId, ValueId)> = Vec::new();
-            let mut slot_get_ops: Vec<(RBlockId, usize, ValueId, ValueId)> = Vec::new();
-            let mut cache_clean = true;
-            for &av in cache_aliases {
-                if du.term_uses[av] {
-                    for blk in &func.blocks {
-                        match &blk.term {
-                            RTerm::Return(Some(rv)) | RTerm::Throw(Some(rv)) if *rv == av => {
-                                cache_clean = false;
-                            }
-                            RTerm::Switch { scrut, .. } if *scrut == av => cache_clean = false,
-                            _ => {}
-                        }
-                    }
-                }
-                if !cache_clean {
-                    break;
-                }
-                for &(bi, oi) in &du.uses[av] {
-                    let Some(op) = func.blocks[bi].op(oi) else {
-                        cache_clean = false;
-                        break;
-                    };
-                    match &op.kind {
-                        OpKind::Copy(_)
-                        | OpKind::Move(_)
-                        | OpKind::Deref(_)
-                        | OpKind::CellStore { .. } => {}
-                        OpKind::Cast {
-                            kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
-                            ..
-                        } => {}
-                        OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. }
-                            if is_single_field_proj_path(types, func.values[av].ty, path) => {}
-                        OpKind::Aggregate { .. } | OpKind::Field { .. }
-                            if op.result.is_some_and(|r| cache_aliases.contains(&r)) => {}
-                        OpKind::Drop {
-                            root,
-                            path: dp,
-                            glue,
-                        } if is_effectively_noop_drop(
-                            func,
-                            interns,
-                            facts.funcs,
-                            Some(facts.heap),
-                            *root,
-                            dp,
-                            glue,
-                        ) => {}
-                        OpKind::Call { args, .. } => match call_host_intrinsic(op, interns) {
-                            Some(HostIntrinsic::Erase | HostIntrinsic::Read)
-                                if args.as_slice() == [av] => {}
-                            Some(HostIntrinsic::SlotSet)
-                                if args.len() == 3 && args[0] == av && args[2] != av =>
-                            {
-                                slot_set_ops.push((bi, oi, args[1], args[2]));
-                            }
-                            Some(HostIntrinsic::SlotGet) if args.len() == 2 && args[0] == av => {
-                                if let Some(res) = op.result {
-                                    slot_get_ops.push((bi, oi, args[1], res));
-                                } else {
-                                    cache_clean = false;
-                                }
-                            }
-                            _ => cache_clean = false,
-                        },
-                        _ => cache_clean = false,
-                    }
-                    if !cache_clean {
-                        break;
-                    }
-                }
-                if !cache_clean {
-                    break;
-                }
-            }
-            if !cache_clean || slot_set_ops.is_empty() || slot_get_ops.is_empty() {
+            let Some((slot_set_ops, slot_get_ops)) =
+                collect_clean_cache_slot_ops(func, interns, &du, facts, cache_aliases)
+            else {
                 continue;
-            }
-
-            // Try each `p_slot != p_cache` as the value-slot parameter.
+            };
             for p_slot in 0..n_params {
                 if p_slot == p_cache {
                     continue;
@@ -4774,8 +4911,6 @@ pub(super) fn plan_standalone_helper_candidates(
                 let mut target_reads = Vec::new();
                 let mut other_slot_params: BTreeSet<usize> = BTreeSet::new();
                 let mut other_slot_consts: BTreeSet<usize> = BTreeSet::new();
-                let mut indices_ok = true;
-
                 let mut classify_other_idx = |idx_v: ValueId| -> bool {
                     if let Some(c) = const_u32_val(func, types, &du.defs, idx_v) {
                         other_slot_consts.insert(c);
@@ -4792,277 +4927,78 @@ pub(super) fn plan_standalone_helper_candidates(
                     }
                     false
                 };
-
-                for &(bi, oi, idx_v, written) in &slot_set_ops {
+                let writes_split_ok = slot_set_ops.iter().all(|&(bi, oi, idx_v, written)| {
                     if slot_aliases.contains(&idx_v) {
                         target_writes.push((bi, oi, written));
-                    } else if !classify_other_idx(idx_v) {
-                        indices_ok = false;
-                        break;
-                    }
-                }
-                if !indices_ok || target_writes.is_empty() {
-                    continue;
-                }
-                for &(bi, oi, idx_v, res) in &slot_get_ops {
-                    if slot_aliases.contains(&idx_v) {
-                        target_reads.push((bi, oi, res));
-                    } else if !classify_other_idx(idx_v) {
-                        indices_ok = false;
-                        break;
-                    }
-                }
-                if !indices_ok || target_reads.is_empty() {
-                    continue;
-                }
-
-                // Audit every target write -> `BoxNew` of same eligible `T` + pure clone / direct copy.
-                let mut payload_ty: Option<TypeId> = None;
-                let mut slot_edits = ZeroCopyFnEdits::default();
-                let mut ro_seeds: Vec<(JsName, ValueId, bool)> = Vec::new();
-                let mut ignored_box_ops: BTreeSet<(JsName, RBlockId, usize)> = BTreeSet::new();
-                let mut writes_ok = true;
-
-                for &(bi, oi, written) in &target_writes {
-                    let Some((bbi, boi, _, box_arg)) = trace_slot_set_box_new(
-                        func,
-                        interns,
-                        &du,
-                        facts.table,
-                        facts.funcs,
-                        (bi, oi),
-                        written,
-                    ) else {
-                        writes_ok = false;
-                        break;
-                    };
-                    let bty = func.values[box_arg].ty;
-                    if let Some(prev) = payload_ty {
-                        if prev != bty {
-                            writes_ok = false;
-                            break;
-                        }
+                        true
                     } else {
-                        payload_ty = Some(bty);
+                        classify_other_idx(idx_v)
                     }
-                    let Some((source_val, dead_plan)) = trace_miss_box_arg(
-                        func,
-                        interns,
-                        &du,
-                        &doms,
-                        facts.funcs,
-                        facts.heap,
-                        &facts.identity_clone_fns,
-                        box_arg,
-                        (bbi, boi),
-                    ) else {
-                        writes_ok = false;
-                        break;
-                    };
-                    slot_edits.box_news.push(BoxNewRewrite {
-                        block: bbi,
-                        oi: boi,
-                        source_val,
+                });
+                let reads_split_ok = writes_split_ok
+                    && !target_writes.is_empty()
+                    && slot_get_ops.iter().all(|&(bi, oi, idx_v, res)| {
+                        if slot_aliases.contains(&idx_v) {
+                            target_reads.push((bi, oi, res));
+                            true
+                        } else {
+                            classify_other_idx(idx_v)
+                        }
                     });
-                    slot_edits.dead.extend(dead_plan);
-                    ro_seeds.push((hname.clone(), source_val, false));
-                    ignored_box_ops.insert((hname.clone(), bbi, boi));
+                if !reads_split_ok || target_reads.is_empty() {
+                    continue;
                 }
-                let Some(pty) = payload_ty else {
+
+                let prep_input = SlotPrepareInput {
+                    fname: &hname,
+                    func,
+                    interns,
+                    du: &du,
+                    doms: &doms,
+                    allow_dep_copy_for_slot: None,
+                };
+                let Some(mut cand) = prepare_slot_elision_candidate(
+                    facts,
+                    &prep_input,
+                    &target_writes,
+                    &target_reads,
+                ) else {
                     continue;
                 };
-                let needs_drop = ty_effectively_needs_drop(
-                    types,
-                    pty,
-                    facts.heap.native_string_enabled,
-                    facts.heap.native_vec_enabled && !facts.heap.non_rc_raw_alloc_reachable,
-                );
-                let freeze_ok = is_deeply_freeze_for_memo_elision(types, pty, 6);
-                if !writes_ok || needs_drop || !freeze_ok {
+                let payload_is_host_handle = is_host_handle_like(types, cand.payload_ty);
+                let caller_spec = StandaloneCallerAudit {
+                    hname: &hname,
+                    p_cache,
+                    p_slot,
+                    other_slot_params: &other_slot_params,
+                    other_slot_consts: &other_slot_consts,
+                    payload_is_host_handle,
+                };
+                let Some(callers_host_immutable) =
+                    audit_standalone_helper_callers(facts, &caller_spec, &mut cand)
+                else {
                     continue;
-                }
-
-                // Audit every target read inside `hname`.
-                let mut saw_sentinel_eq = false;
-                let mut reads_ok = true;
-                for &(bi, _, raw_val) in &target_reads {
-                    if !classify_slot_get_consumers(
+                };
+                if cand.saw_sentinel_eq
+                    && payload_is_host_handle
+                    && (!all_miss_sources_pure(
                         func,
                         interns,
                         &du,
-                        &doms,
-                        facts,
-                        bi,
-                        raw_val,
-                        pty,
-                        None,
-                        &mut slot_edits.hit_reads,
-                        &mut slot_edits.eq_boxrefs,
-                        &mut slot_edits.dead,
-                        &mut saw_sentinel_eq,
-                    ) {
-                        reads_ok = false;
-                        break;
-                    }
-                }
-                if !reads_ok || slot_edits.hit_reads.is_empty() {
-                    continue;
-                }
-                if !slot_edits.eq_boxrefs.is_empty() && is_host_handle_like(types, pty) {
-                    continue;
-                }
-                if saw_sentinel_eq
-                    && is_host_handle_like(types, pty)
-                    && !slot_edits.box_news.iter().all(|b| {
-                        is_pure_miss_value_producer(
-                            func,
-                            interns,
-                            &du,
-                            &facts.render_pure,
-                            b.source_val,
-                        )
-                    })
+                        &facts.render_pure,
+                        &cand.slot_edits,
+                    ) || !callers_host_immutable)
                 {
                     continue;
                 }
-                for hr in &slot_edits.hit_reads {
-                    ro_seeds.push((hname.clone(), hr.loaded_val, false));
-                }
-                for eq in &slot_edits.eq_boxrefs {
-                    ro_seeds.push((eq.eq_clos_fn.clone(), eq.eq_ref_param_val, true));
-                }
-
-                // Audit EVERY caller of `hname`: constant `slot_idx`, distinct from all
-                // `other_slot_*`, private cache origin, and whole-program slot exclusivity!
-                let allowed_writes: BTreeSet<(JsName, RBlockId, usize)> = target_writes
-                    .iter()
-                    .map(|&(bi, oi, _)| (hname.clone(), bi, oi))
-                    .collect();
-                let allowed_reads: BTreeSet<(JsName, RBlockId, usize)> = target_reads
-                    .iter()
-                    .map(|&(bi, oi, _)| (hname.clone(), bi, oi))
-                    .collect();
-                let callers = facts
-                    .direct_callers
-                    .get(&hname)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut callers_ok = !callers.is_empty();
-                let mut callers_host_immutable = true;
-                for (caller_fn, cbi, coi) in callers {
-                    let (Some(Ok(cf)), Some(ci)) = (
-                        facts.funcs.get(&caller_fn),
-                        facts.table.get(&caller_fn).and_then(|it| it.jir.interns()),
-                    ) else {
-                        callers_ok = false;
-                        break;
-                    };
-                    let Some(cdu) = facts.du(&caller_fn).cloned() else {
-                        callers_ok = false;
-                        break;
-                    };
-                    if callers_host_immutable
-                        && is_host_handle_like(types, pty)
-                        && !func_never_mutates_host_objects(
-                            cf,
-                            ci,
-                            &cdu,
-                            facts.funcs,
-                            &facts.render_pure,
-                            Some(&hname),
-                        )
-                    {
-                        callers_host_immutable = false;
-                    }
-                    let Some(OpKind::Call { args, .. }) = cf.blocks[cbi].op(coi).map(|o| &o.kind)
-                    else {
-                        callers_ok = false;
-                        break;
-                    };
-                    let (Some(&c_arg), Some(&s_arg)) = (args.get(p_cache), args.get(p_slot)) else {
-                        callers_ok = false;
-                        break;
-                    };
-                    let Some(slot_idx) = const_u32_val(cf, &ci.types, &cdu.defs, s_arg) else {
-                        callers_ok = false;
-                        break;
-                    };
-                    if other_slot_consts.contains(&slot_idx) {
-                        callers_ok = false;
-                        break;
-                    }
-                    let mut distinct_ok = true;
-                    for &op_pos in &other_slot_params {
-                        let Some(&oa) = args.get(op_pos) else {
-                            distinct_ok = false;
-                            break;
-                        };
-                        let Some(oidx) = const_u32_val(cf, &ci.types, &cdu.defs, oa) else {
-                            distinct_ok = false;
-                            break;
-                        };
-                        if oidx == slot_idx {
-                            distinct_ok = false;
-                            break;
-                        }
-                    }
-                    if !distinct_ok {
-                        callers_ok = false;
-                        break;
-                    }
-                    let Some(origins) = facts.find_private_cache_roots(&caller_fn, c_arg) else {
-                        callers_ok = false;
-                        break;
-                    };
-                    for origin in &origins {
-                        if !facts.audit_cache_origin_slot_exclusivity(
-                            origin,
-                            slot_idx,
-                            &allowed_writes,
-                            &allowed_reads,
-                            &mut saw_sentinel_eq,
-                        ) {
-                            callers_ok = false;
-                            break;
-                        }
-                    }
-                    if !callers_ok {
-                        break;
-                    }
-                }
-                if !callers_ok {
-                    continue;
-                }
-                if saw_sentinel_eq && is_host_handle_like(types, pty) {
-                    let pure_miss = slot_edits.box_news.iter().all(|b| {
-                        is_pure_miss_value_producer(
-                            func,
-                            interns,
-                            &du,
-                            &facts.render_pure,
-                            b.source_val,
-                        )
-                    });
-                    if !pure_miss || !callers_host_immutable {
-                        continue;
-                    }
-                }
-
-                // Interprocedural read-only audit on ALL miss/hit values & eq `&T` params!
                 if !are_read_only_gc_values(
-                    facts.table,
-                    facts.funcs,
-                    &facts.reachable_live,
-                    facts.items,
-                    &facts.render_pure,
-                    Some(facts.heap),
-                    &ro_seeds,
-                    &ignored_box_ops,
+                    facts.read_only_audit_env(),
+                    &cand.ro_seeds,
+                    &cand.ignored_box_ops,
                 ) {
                     continue;
                 }
-
-                h_edits.merge_disjoint(slot_edits);
+                h_edits.merge_disjoint(cand.slot_edits);
             }
         }
         if !h_edits.is_empty() {
@@ -5071,19 +5007,103 @@ pub(super) fn plan_standalone_helper_candidates(
     }
 }
 
+type SlotGroupKey = (Vec<CacheOrigin>, usize);
+
+fn collect_inlined_slot_groups(
+    facts: &mut ElisionProgramFacts<'_>,
+    fname: &JsName,
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+) -> (
+    BTreeMap<SlotGroupKey, Vec<SlotAccessSite>>,
+    BTreeMap<SlotGroupKey, Vec<SlotAccessSite>>,
+) {
+    let types = &interns.types;
+    let mut writes_by_group: BTreeMap<SlotGroupKey, Vec<SlotAccessSite>> = BTreeMap::new();
+    let mut reads_by_group: BTreeMap<SlotGroupKey, Vec<SlotAccessSite>> = BTreeMap::new();
+    let mut cache_val_origins: BTreeMap<ValueId, Option<Vec<CacheOrigin>>> = BTreeMap::new();
+
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        for (oi, op) in blk.all_ops().enumerate() {
+            let OpKind::Call { args, .. } = &op.kind else {
+                continue;
+            };
+            if call_host_intrinsic(op, interns) == Some(HostIntrinsic::SlotSet) && args.len() == 3 {
+                let Some(slot_idx) = const_u32_val(func, types, &du.defs, args[1]) else {
+                    continue;
+                };
+                if trace_slot_set_box_new(
+                    func,
+                    interns,
+                    du,
+                    facts.table,
+                    facts.funcs,
+                    (bi, oi),
+                    args[2],
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                let origins = cache_val_origins
+                    .entry(args[0])
+                    .or_insert_with(|| {
+                        facts
+                            .find_private_cache_roots(fname, args[0])
+                            .map(|s| s.into_iter().collect())
+                    })
+                    .clone();
+                if let Some(origs) = origins {
+                    writes_by_group
+                        .entry((origs, slot_idx))
+                        .or_default()
+                        .push((bi, oi, args[2]));
+                }
+            }
+        }
+    }
+    if writes_by_group.is_empty() {
+        return (writes_by_group, reads_by_group);
+    }
+
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        for (oi, op) in blk.all_ops().enumerate() {
+            let OpKind::Call { args, .. } = &op.kind else {
+                continue;
+            };
+            if call_host_intrinsic(op, interns) == Some(HostIntrinsic::SlotGet) && args.len() == 2 {
+                let (Some(slot_idx), Some(res)) =
+                    (const_u32_val(func, types, &du.defs, args[1]), op.result)
+                else {
+                    continue;
+                };
+                let origins = cache_val_origins
+                    .entry(args[0])
+                    .or_insert_with(|| {
+                        facts
+                            .find_private_cache_roots(fname, args[0])
+                            .map(|s| s.into_iter().collect())
+                    })
+                    .clone();
+                if let Some(origs) = origins {
+                    let key = (origs, slot_idx);
+                    if writes_by_group.contains_key(&key) {
+                        reads_by_group.entry(key).or_default().push((bi, oi, res));
+                    }
+                }
+            }
+        }
+    }
+    (writes_by_group, reads_by_group)
+}
+
 /// Case B: Plans zero-copy `HostBox` elision for inlined constant-slot memo caches inside any live
 /// function (components, closures capturing `&c(N)`, `KeyedCache` inner slot arrays, etc.).
-#[expect(
-    clippy::too_many_lines,
-    reason = "plans inlined constant-slot HostBox elision with exclusivity, purity, and read-only audits"
-)]
 pub(super) fn plan_inlined_slot_candidates(
     facts: &mut ElisionProgramFacts<'_>,
     planned: &mut BTreeMap<JsName, ZeroCopyFnEdits>,
 ) {
-    type SlotGroupKey = (Vec<CacheOrigin>, usize);
-    type SlotAccessSite = (RBlockId, usize, ValueId);
-
     let live_names: Vec<JsName> = facts.reachable_live.iter().cloned().collect();
     for fname in live_names {
         let (Some(Ok(func)), Some(interns)) = (
@@ -5095,94 +5115,13 @@ pub(super) fn plan_inlined_slot_candidates(
         let Some(du) = facts.du(&fname).cloned() else {
             continue;
         };
-        let types = &interns.types;
-
-        // Collect all constant-index `SlotSet(cache, slot_idx, val)` and `SlotGet(cache, slot_idx)`
-        // in `fname`, grouped by `(origins, slot_idx)`.
-        let mut writes_by_group: BTreeMap<SlotGroupKey, Vec<SlotAccessSite>> = BTreeMap::new();
-        let mut reads_by_group: BTreeMap<SlotGroupKey, Vec<SlotAccessSite>> = BTreeMap::new();
-        let mut cache_val_origins: BTreeMap<ValueId, Option<Vec<CacheOrigin>>> = BTreeMap::new();
-
-        for (bi, blk) in func.blocks.iter_enumerated() {
-            for (oi, op) in blk.all_ops().enumerate() {
-                let OpKind::Call { args, .. } = &op.kind else {
-                    continue;
-                };
-                match call_host_intrinsic(op, interns) {
-                    Some(HostIntrinsic::SlotSet) if args.len() == 3 => {
-                        let Some(slot_idx) = const_u32_val(func, types, &du.defs, args[1]) else {
-                            continue;
-                        };
-                        // Quick check before running backwards root search: does `args[2]` trace
-                        // to a `BoxNew`?
-                        if trace_slot_set_box_new(
-                            func,
-                            interns,
-                            &du,
-                            facts.table,
-                            facts.funcs,
-                            (bi, oi),
-                            args[2],
-                        )
-                        .is_none()
-                        {
-                            continue;
-                        }
-                        let origins = cache_val_origins
-                            .entry(args[0])
-                            .or_insert_with(|| {
-                                facts
-                                    .find_private_cache_roots(&fname, args[0])
-                                    .map(|s| s.into_iter().collect())
-                            })
-                            .clone();
-                        if let Some(origs) = origins {
-                            writes_by_group
-                                .entry((origs, slot_idx))
-                                .or_default()
-                                .push((bi, oi, args[2]));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let (writes_by_group, reads_by_group) =
+            collect_inlined_slot_groups(facts, &fname, func, interns, &du);
         if writes_by_group.is_empty() {
             continue;
         }
 
-        // Collect all `SlotGet`s matching any candidate `(origs, slot_idx)` in `fname`.
-        for (bi, blk) in func.blocks.iter_enumerated() {
-            for (oi, op) in blk.all_ops().enumerate() {
-                let OpKind::Call { args, .. } = &op.kind else {
-                    continue;
-                };
-                if call_host_intrinsic(op, interns) == Some(HostIntrinsic::SlotGet)
-                    && args.len() == 2
-                {
-                    let (Some(slot_idx), Some(res)) =
-                        (const_u32_val(func, types, &du.defs, args[1]), op.result)
-                    else {
-                        continue;
-                    };
-                    let origins = cache_val_origins
-                        .entry(args[0])
-                        .or_insert_with(|| {
-                            facts
-                                .find_private_cache_roots(&fname, args[0])
-                                .map(|s| s.into_iter().collect())
-                        })
-                        .clone();
-                    if let Some(origs) = origins {
-                        let key = (origs, slot_idx);
-                        if writes_by_group.contains_key(&key) {
-                            reads_by_group.entry(key).or_default().push((bi, oi, res));
-                        }
-                    }
-                }
-            }
-        }
-
+        let types = &interns.types;
         let doms = Dominators::of(func);
         let mut fn_edits = ZeroCopyFnEdits::default();
 
@@ -5193,192 +5132,75 @@ pub(super) fn plan_inlined_slot_candidates(
             if target_reads.is_empty() {
                 continue;
             }
-
-            let mut payload_ty: Option<TypeId> = None;
-            let mut slot_edits = ZeroCopyFnEdits::default();
-            let mut ro_seeds: Vec<(JsName, ValueId, bool)> = Vec::new();
-            let mut ignored_box_ops: BTreeSet<(JsName, RBlockId, usize)> = BTreeSet::new();
-            let mut writes_ok = true;
-
-            for &(bi, oi, written) in &target_writes {
-                let Some((bbi, boi, _, box_arg)) = trace_slot_set_box_new(
-                    func,
-                    interns,
-                    &du,
-                    facts.table,
-                    facts.funcs,
-                    (bi, oi),
-                    written,
-                ) else {
-                    writes_ok = false;
-                    break;
-                };
-                let bty = func.values[box_arg].ty;
-                if let Some(prev) = payload_ty {
-                    if prev != bty {
-                        writes_ok = false;
-                        break;
-                    }
-                } else {
-                    payload_ty = Some(bty);
-                }
-                let Some((source_val, dead_plan)) = trace_miss_box_arg(
-                    func,
-                    interns,
-                    &du,
-                    &doms,
-                    facts.funcs,
-                    facts.heap,
-                    &facts.identity_clone_fns,
-                    box_arg,
-                    (bbi, boi),
-                ) else {
-                    writes_ok = false;
-                    break;
-                };
-                slot_edits.box_news.push(BoxNewRewrite {
-                    block: bbi,
-                    oi: boi,
-                    source_val,
-                });
-                slot_edits.dead.extend(dead_plan);
-                ro_seeds.push((fname.clone(), source_val, false));
-                ignored_box_ops.insert((fname.clone(), bbi, boi));
-            }
-            let Some(pty) = payload_ty else {
+            let prep_input = SlotPrepareInput {
+                fname: &fname,
+                func,
+                interns,
+                du: &du,
+                doms: &doms,
+                allow_dep_copy_for_slot: Some(slot_idx),
+            };
+            let Some(mut cand) =
+                prepare_slot_elision_candidate(facts, &prep_input, &target_writes, target_reads)
+            else {
                 continue;
             };
-            let needs_drop = ty_effectively_needs_drop(
-                types,
-                pty,
-                facts.heap.native_string_enabled,
-                facts.heap.native_vec_enabled && !facts.heap.non_rc_raw_alloc_reachable,
-            );
-            let freeze_ok = is_deeply_freeze_for_memo_elision(types, pty, 6);
-            if !writes_ok || needs_drop || !freeze_ok {
-                continue;
-            }
-
-            let mut saw_sentinel_eq = false;
-            let mut reads_ok = true;
-            for &(bi, _, raw_val) in target_reads {
-                if !classify_slot_get_consumers(
+            let payload_is_host_handle = is_host_handle_like(types, cand.payload_ty);
+            if cand.saw_sentinel_eq
+                && payload_is_host_handle
+                && !func_never_mutates_host_objects(
                     func,
                     interns,
                     &du,
-                    &doms,
-                    facts,
-                    bi,
-                    raw_val,
-                    pty,
-                    Some(slot_idx),
-                    &mut slot_edits.hit_reads,
-                    &mut slot_edits.eq_boxrefs,
-                    &mut slot_edits.dead,
-                    &mut saw_sentinel_eq,
-                ) {
-                    reads_ok = false;
-                    break;
-                }
-            }
-            if !reads_ok || slot_edits.hit_reads.is_empty() {
+                    facts.funcs,
+                    &facts.render_pure,
+                    None,
+                )
+            {
                 continue;
-            }
-            if !slot_edits.eq_boxrefs.is_empty() && is_host_handle_like(types, pty) {
-                continue;
-            }
-            if saw_sentinel_eq && is_host_handle_like(types, pty) {
-                let pure_miss = slot_edits.box_news.iter().all(|b| {
-                    is_pure_miss_value_producer(
-                        func,
-                        interns,
-                        &du,
-                        &facts.render_pure,
-                        b.source_val,
-                    )
-                });
-                if !pure_miss
-                    || !func_never_mutates_host_objects(
-                        func,
-                        interns,
-                        &du,
-                        facts.funcs,
-                        &facts.render_pure,
-                        None,
-                    )
-                {
-                    continue;
-                }
-            }
-            for hr in &slot_edits.hit_reads {
-                ro_seeds.push((fname.clone(), hr.loaded_val, false));
-            }
-            for eq in &slot_edits.eq_boxrefs {
-                ro_seeds.push((eq.eq_clos_fn.clone(), eq.eq_ref_param_val, true));
             }
 
-            let allowed_writes: BTreeSet<(JsName, RBlockId, usize)> = target_writes
-                .iter()
-                .map(|&(bi, oi, _)| (fname.clone(), bi, oi))
-                .collect();
-            let allowed_reads: BTreeSet<(JsName, RBlockId, usize)> = target_reads
-                .iter()
-                .map(|&(bi, oi, _)| (fname.clone(), bi, oi))
-                .collect();
-            let mut excl_ok = true;
-            for origin in &origs {
-                if !facts.audit_cache_origin_slot_exclusivity(
+            let prev_saw = cand.saw_sentinel_eq;
+            let excl_ok = origs.iter().all(|origin| {
+                facts.audit_cache_origin_slot_exclusivity(
                     origin,
                     slot_idx,
-                    &allowed_writes,
-                    &allowed_reads,
-                    &mut saw_sentinel_eq,
-                ) {
-                    excl_ok = false;
-                    break;
-                }
-            }
+                    &cand.allowed_writes,
+                    &cand.allowed_reads,
+                    &mut cand.saw_sentinel_eq,
+                )
+            });
             if !excl_ok {
                 continue;
             }
-            if saw_sentinel_eq && is_host_handle_like(types, pty) {
-                let pure_miss = slot_edits.box_news.iter().all(|b| {
-                    is_pure_miss_value_producer(
-                        func,
-                        interns,
-                        &du,
-                        &facts.render_pure,
-                        b.source_val,
-                    )
-                });
-                if !pure_miss
-                    || !func_never_mutates_host_objects(
-                        func,
-                        interns,
-                        &du,
-                        facts.funcs,
-                        &facts.render_pure,
-                        None,
-                    )
-                {
-                    continue;
-                }
+            if !prev_saw
+                && cand.saw_sentinel_eq
+                && payload_is_host_handle
+                && (!all_miss_sources_pure(
+                    func,
+                    interns,
+                    &du,
+                    &facts.render_pure,
+                    &cand.slot_edits,
+                ) || !func_never_mutates_host_objects(
+                    func,
+                    interns,
+                    &du,
+                    facts.funcs,
+                    &facts.render_pure,
+                    None,
+                ))
+            {
+                continue;
             }
-
             if !are_read_only_gc_values(
-                facts.table,
-                facts.funcs,
-                &facts.reachable_live,
-                facts.items,
-                &facts.render_pure,
-                Some(facts.heap),
-                &ro_seeds,
-                &ignored_box_ops,
+                facts.read_only_audit_env(),
+                &cand.ro_seeds,
+                &cand.ignored_box_ops,
             ) {
                 continue;
             }
-
-            fn_edits.merge_disjoint(slot_edits);
+            fn_edits.merge_disjoint(cand.slot_edits);
         }
 
         if !fn_edits.is_empty() {
@@ -5410,6 +5232,56 @@ pub(super) fn ensure_ref_ty_in_interns(
     true
 }
 
+/// Emits a `BorrowView` of `val` (allocating a boxed local cell when `val_ty` is not already
+/// indirect), returning the resulting reference `ValueId`.
+fn emit_borrow_of_val(
+    candidate: &mut Func,
+    types: &TypeTable,
+    prefix: &mut Vec<Op>,
+    (val, val_ty, ref_ty): (ValueId, TypeId, TypeId),
+    mutable: bool,
+    origin: OriginId,
+) -> ValueId {
+    let ref_val = candidate.push_value(ref_ty, Carrier::Baseline, origin);
+    if types.is_indirect(val_ty) {
+        prefix.push(Op {
+            result: Some(ref_val),
+            origin,
+            kind: OpKind::BorrowView {
+                root: Root::Value(val),
+                path: Vec::new(),
+                mutable,
+            },
+        });
+    } else {
+        let cell = candidate.cells.push(CellDef {
+            ty: val_ty,
+            boxed: !types.is_zst(val_ty),
+            origin,
+        });
+        prefix.push(Op {
+            result: None,
+            origin,
+            kind: OpKind::CellAlloc(cell),
+        });
+        prefix.push(Op {
+            result: None,
+            origin,
+            kind: OpKind::CellStore { cell, v: val },
+        });
+        prefix.push(Op {
+            result: Some(ref_val),
+            origin,
+            kind: OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable,
+            },
+        });
+    }
+    ref_val
+}
+
 /// Emits the ops needed to replace a `PartialEq` `BoxRef(prev, eq_clos)` with `rawfromjs(prev)` +
 /// `&T` borrow + direct call to `eq_clos_fn`, returning `(prefix_ops, call_op)`.
 pub(super) fn build_eq_direct_call_ops(
@@ -5432,43 +5304,14 @@ pub(super) fn build_eq_direct_call_ops(
         10,
     ));
 
-    let ref_prev = candidate.push_value(edit.ref_param_ty, Carrier::Baseline, origin);
-    if types.is_indirect(edit.payload_ty) {
-        prefix.push(Op {
-            result: Some(ref_prev),
-            origin,
-            kind: OpKind::BorrowView {
-                root: Root::Value(unpacked),
-                path: Vec::new(),
-                mutable: false,
-            },
-        });
-    } else {
-        let cell = candidate.cells.push(CellDef {
-            ty: edit.payload_ty,
-            boxed: !types.is_zst(edit.payload_ty),
-            origin,
-        });
-        prefix.push(Op {
-            result: None,
-            origin,
-            kind: OpKind::CellAlloc(cell),
-        });
-        prefix.push(Op {
-            result: None,
-            origin,
-            kind: OpKind::CellStore { cell, v: unpacked },
-        });
-        prefix.push(Op {
-            result: Some(ref_prev),
-            origin,
-            kind: OpKind::BorrowView {
-                root: Root::Cell(cell),
-                path: Vec::new(),
-                mutable: false,
-            },
-        });
-    }
+    let ref_prev = emit_borrow_of_val(
+        candidate,
+        types,
+        &mut prefix,
+        (unpacked, edit.payload_ty, edit.ref_param_ty),
+        false,
+        origin,
+    );
 
     let mut call_args = Vec::with_capacity(2);
     match edit.env_kind {
@@ -5479,46 +5322,14 @@ pub(super) fn build_eq_direct_call_ops(
                 .env_param_ty
                 .expect("invariant: ByRef eq closure records env_param_ty");
             let clos_ty = candidate.values[edit.eq_clos_val].ty;
-            let env_ref = candidate.push_value(env_ty, Carrier::Baseline, origin);
-            if types.is_indirect(clos_ty) {
-                prefix.push(Op {
-                    result: Some(env_ref),
-                    origin,
-                    kind: OpKind::BorrowView {
-                        root: Root::Value(edit.eq_clos_val),
-                        path: Vec::new(),
-                        mutable,
-                    },
-                });
-            } else {
-                let c = candidate.cells.push(CellDef {
-                    ty: clos_ty,
-                    boxed: !types.is_zst(clos_ty),
-                    origin,
-                });
-                prefix.push(Op {
-                    result: None,
-                    origin,
-                    kind: OpKind::CellAlloc(c),
-                });
-                prefix.push(Op {
-                    result: None,
-                    origin,
-                    kind: OpKind::CellStore {
-                        cell: c,
-                        v: edit.eq_clos_val,
-                    },
-                });
-                prefix.push(Op {
-                    result: Some(env_ref),
-                    origin,
-                    kind: OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        path: Vec::new(),
-                        mutable,
-                    },
-                });
-            }
+            let env_ref = emit_borrow_of_val(
+                candidate,
+                types,
+                &mut prefix,
+                (edit.eq_clos_val, clos_ty, env_ty),
+                mutable,
+                origin,
+            );
             call_args.push(env_ref);
         }
     }
@@ -5551,10 +5362,320 @@ pub(super) fn elide_memo_host_box_clones(
     elide_memo_host_box_clones_with_count(table, funcs, live, items, heap).0
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "rewrites planned zero-copy HostBox slots with pre-DCE clone sweep, DCE, and witness check"
-)]
+fn intern_eq_rewrite_types(
+    table: &BTreeMap<JsName, LinkItem>,
+    next_interns: &mut Interns,
+    eq_boxrefs: &[EqBoxRefRewrite],
+) -> Option<Vec<StrId>> {
+    let mut eq_link_names: Vec<StrId> = Vec::with_capacity(eq_boxrefs.len());
+    for eq in eq_boxrefs {
+        let eq_interns = table.get(&eq.eq_clos_fn)?.jir.interns()?;
+        if !ensure_ref_ty_in_interns(next_interns, eq_interns, eq.ref_param_ty) {
+            return None;
+        }
+        if let Some(env_ty) = eq.env_param_ty {
+            if matches!(eq.env_kind, EqEnvArgKind::ByRef { .. })
+                && !ensure_ref_ty_in_interns(next_interns, eq_interns, env_ty)
+            {
+                return None;
+            }
+        }
+        eq_link_names.push(next_interns.intern_str(eq.eq_clos_fn.as_str()));
+    }
+    Some(eq_link_names)
+}
+
+fn count_ssa_uses(candidate: &Func) -> IndexVec<ValueId, u32> {
+    let mut use_counts = IndexVec::from_elem(0u32, candidate.values.len());
+    for blk in &candidate.blocks {
+        for op in blk.all_ops() {
+            op.kind.for_each_use(|v| use_counts[v] += 1);
+        }
+        blk.term.for_each_use(|v| use_counts[v] += 1);
+    }
+    use_counts
+}
+
+fn resolve_empty_goto(
+    blocks: &IndexVec<RBlockId, RBlock>,
+    cur: RBlockId,
+    t: &BlockTarget,
+) -> BlockTarget {
+    let mut out = t.clone();
+    let mut hop_seen = BTreeSet::from([cur]);
+    for _ in 0..6 {
+        if !out.args.is_empty() || !hop_seen.insert(out.block) {
+            break;
+        }
+        let b = &blocks[out.block];
+        if b.params.is_empty() && b.plain_ops.is_empty() {
+            if let RTerm::Goto(next) = &b.term {
+                if next.block != cur {
+                    out = next.clone();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    out
+}
+
+/// Sweeps dead clone value producers (`NativeVecAsMutPtr`, `NativeVecWithCapacity`,
+/// `NativeVecAsSlice`, pure `Clone::clone`, etc.) BEFORE `dce::run_with_interns` runs, because
+/// `dce` strips `op.result = None` from unused non-pure calls without deleting them.
+fn sweep_dead_clone_values(candidate: &mut Func, dead_values: &BTreeSet<ValueId>) {
+    if dead_values.is_empty() {
+        return;
+    }
+    for _ in 0..12 {
+        let mut changed = false;
+        // 1. Fold trivial diamond `Switch`es whose every arm reaches the exact same target
+        // (possibly via an empty 0-param `Goto` block) — e.g. empty `if (len > 0) {}` left after
+        // deleting `copy_nonoverlapping`.
+        let mut switch_folds: Vec<(RBlockId, BlockTarget)> = Vec::new();
+        for (bi, blk) in candidate.blocks.iter_enumerated() {
+            if let RTerm::Switch { cases, default, .. } = &blk.term {
+                let d = resolve_empty_goto(&candidate.blocks, bi, default);
+                if cases
+                    .iter()
+                    .all(|c| resolve_empty_goto(&candidate.blocks, bi, &c.target) == d)
+                {
+                    switch_folds.push((bi, d));
+                }
+            }
+        }
+        for (bi, tgt) in switch_folds {
+            candidate.blocks[bi].term = RTerm::Goto(tgt);
+            changed = true;
+        }
+
+        // 2. Count SSA uses and prune unused non-entry block parameters.
+        let mut use_counts = count_ssa_uses(candidate);
+        let mut pruned_params = false;
+        for bi_raw in 1..candidate.blocks.len() {
+            let bi = RBlockId(bi_raw as u32);
+            let drop_pos: Vec<usize> = candidate.blocks[bi]
+                .params
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &p)| (use_counts[p] == 0).then_some(pos))
+                .collect();
+            if !drop_pos.is_empty() {
+                for &pos in drop_pos.iter().rev() {
+                    candidate.blocks[bi].params.remove(pos);
+                }
+                for pblk in &mut candidate.blocks {
+                    pblk.term.for_each_target_mut(|t| {
+                        if t.block == bi {
+                            for &pos in drop_pos.iter().rev() {
+                                if pos < t.args.len() {
+                                    t.args.remove(pos);
+                                }
+                            }
+                        }
+                    });
+                }
+                pruned_params = true;
+                changed = true;
+            }
+        }
+        if pruned_params {
+            use_counts = count_ssa_uses(candidate);
+        }
+
+        // 3. Sweep dead values in `dead_values` and trivially pure non-trapping bridge ops
+        // (`Copy`/`Move`/`Cast`/`BorrowView`/`Field`/`Aggregate`/cmp) that connect dead clone ops.
+        for blk in &mut candidate.blocks {
+            let before = blk.plain_ops.len();
+            blk.plain_ops.retain(|op| {
+                let Some(r) = op.result else { return true };
+                if use_counts[r] != 0 {
+                    return true;
+                }
+                if dead_values.contains(&r) {
+                    return false;
+                }
+                !matches!(
+                    op.kind,
+                    OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            ..
+                        }
+                        | OpKind::Cast {
+                            kind: CastKind::PtrToPtr
+                                | CastKind::Subtype
+                                | CastKind::PointerCoercion,
+                            ..
+                        }
+                        | OpKind::Binary {
+                            op: BinaryOp::Eq
+                                | BinaryOp::Ne
+                                | BinaryOp::Lt
+                                | BinaryOp::Le
+                                | BinaryOp::Gt
+                                | BinaryOp::Ge,
+                            ..
+                        }
+                )
+            });
+            if blk.plain_ops.len() != before {
+                changed = true;
+            }
+            if let RTerm::Invoke {
+                op: inv, normal, ..
+            } = &blk.term
+            {
+                if inv
+                    .result
+                    .is_some_and(|r| dead_values.contains(&r) && use_counts[r] == 0)
+                {
+                    blk.term = RTerm::Goto(normal.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn rewrite_zero_copy_blocks(
+    candidate: &mut Func,
+    types: &TypeTable,
+    ids: MemoInternIds,
+    edits: &ZeroCopyFnEdits,
+    eq_link_names: &[StrId],
+) -> Option<()> {
+    let mut box_map: BTreeMap<(RBlockId, usize), ValueId> = BTreeMap::new();
+    for b in &edits.box_news {
+        box_map.insert((b.block, b.oi), b.source_val);
+    }
+    let mut hit_map: BTreeMap<(RBlockId, usize), ValueId> = BTreeMap::new();
+    for h in &edits.hit_reads {
+        hit_map.insert((h.block, h.oi), h.raw_slot_val);
+    }
+    let mut eq_map: BTreeMap<(RBlockId, usize), usize> = BTreeMap::new();
+    for (idx, e) in edits.eq_boxrefs.iter().enumerate() {
+        eq_map.insert((e.block, e.oi), idx);
+    }
+
+    let n_blocks = candidate.blocks.len();
+    for bi_raw in 0..n_blocks {
+        let bi = RBlockId(bi_raw as u32);
+        let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
+        let inv_oi = old_ops.len();
+        let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
+
+        for (oi, op) in old_ops.into_iter().enumerate() {
+            if edits.dead.effect_ops.contains(&(bi, oi)) {
+                continue;
+            }
+            if let Some(&source_val) = box_map.get(&(bi, oi)) {
+                new_ops.push(host_marker_op(
+                    op.result,
+                    op.origin,
+                    ids.s_rawtojs,
+                    ids.s_memo_synth,
+                    vec![source_val],
+                    9,
+                ));
+            } else if let Some(&raw_slot_val) = hit_map.get(&(bi, oi)) {
+                new_ops.push(host_marker_op(
+                    op.result,
+                    op.origin,
+                    ids.s_rawfromjs,
+                    ids.s_memo_synth,
+                    vec![raw_slot_val],
+                    10,
+                ));
+            } else if let Some(&eq_idx) = eq_map.get(&(bi, oi)) {
+                let (prefix, call_op) = build_eq_direct_call_ops(
+                    candidate,
+                    types,
+                    ids,
+                    &edits.eq_boxrefs[eq_idx],
+                    eq_link_names[eq_idx],
+                    op.result,
+                    op.origin,
+                );
+                new_ops.extend(prefix);
+                new_ops.push(call_op);
+            } else {
+                new_ops.push(op);
+            }
+        }
+
+        // Handle `RTerm::Invoke` rewrites or deletions at `oi == inv_oi`.
+        if edits.dead.dead_invokes.contains(&bi) {
+            if let RTerm::Invoke { normal, .. } = &candidate.blocks[bi].term {
+                candidate.blocks[bi].term = RTerm::Goto(normal.clone());
+            }
+        } else if let Some(&source_val) = box_map.get(&(bi, inv_oi)) {
+            if let RTerm::Invoke {
+                op: inv, normal, ..
+            } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
+            {
+                new_ops.push(host_marker_op(
+                    inv.result,
+                    inv.origin,
+                    ids.s_rawtojs,
+                    ids.s_memo_synth,
+                    vec![source_val],
+                    9,
+                ));
+                candidate.blocks[bi].term = RTerm::Goto(normal);
+            }
+        } else if let Some(&raw_slot_val) = hit_map.get(&(bi, inv_oi)) {
+            if let RTerm::Invoke {
+                op: inv, normal, ..
+            } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
+            {
+                new_ops.push(host_marker_op(
+                    inv.result,
+                    inv.origin,
+                    ids.s_rawfromjs,
+                    ids.s_memo_synth,
+                    vec![raw_slot_val],
+                    10,
+                ));
+                candidate.blocks[bi].term = RTerm::Goto(normal);
+            }
+        } else if let Some(&eq_idx) = eq_map.get(&(bi, inv_oi)) {
+            let inv_info = candidate.blocks[bi]
+                .invoke_op()
+                .map(|inv| (inv.result, inv.origin));
+            if let Some((res, origin)) = inv_info {
+                let (prefix, call_op) = build_eq_direct_call_ops(
+                    candidate,
+                    types,
+                    ids,
+                    &edits.eq_boxrefs[eq_idx],
+                    eq_link_names[eq_idx],
+                    res,
+                    origin,
+                );
+                new_ops.extend(prefix);
+                let next_inv = InvokeOp::try_from_op(call_op).ok()?;
+                if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
+                    **inv = next_inv;
+                }
+            }
+        }
+
+        candidate.blocks[bi].plain_ops = new_ops;
+    }
+    Some(())
+}
+
 pub(super) fn elide_memo_host_box_clones_with_count(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -5581,316 +5702,18 @@ pub(super) fn elide_memo_host_box_clones_with_count(
         };
         let mut next_interns = orig_interns.clone();
         let ids = ensure_memo_interns(&mut next_interns);
-
-        // Intern callee link names and `&T`/`&Clos` type descriptors for any `PartialEq` rewrites.
-        let mut eq_link_names: Vec<StrId> = Vec::with_capacity(edits.eq_boxrefs.len());
-        let mut interns_ok = true;
-        for eq in &edits.eq_boxrefs {
-            let Some(eq_interns) = table.get(&eq.eq_clos_fn).and_then(|it| it.jir.interns()) else {
-                interns_ok = false;
-                break;
-            };
-            if !ensure_ref_ty_in_interns(&mut next_interns, eq_interns, eq.ref_param_ty) {
-                interns_ok = false;
-                break;
-            }
-            if let Some(env_ty) = eq.env_param_ty {
-                if matches!(eq.env_kind, EqEnvArgKind::ByRef { .. })
-                    && !ensure_ref_ty_in_interns(&mut next_interns, eq_interns, env_ty)
-                {
-                    interns_ok = false;
-                    break;
-                }
-            }
-            eq_link_names.push(next_interns.intern_str(eq.eq_clos_fn.as_str()));
-        }
-        if !interns_ok {
+        let Some(eq_link_names) =
+            intern_eq_rewrite_types(table, &mut next_interns, &edits.eq_boxrefs)
+        else {
             continue;
-        }
-
+        };
         let Some(Ok(func)) = funcs.get_mut(&fname) else {
             continue;
         };
 
-        let mut box_map: BTreeMap<(RBlockId, usize), ValueId> = BTreeMap::new();
-        for b in &edits.box_news {
-            box_map.insert((b.block, b.oi), b.source_val);
-        }
-        let mut hit_map: BTreeMap<(RBlockId, usize), ValueId> = BTreeMap::new();
-        for h in &edits.hit_reads {
-            hit_map.insert((h.block, h.oi), h.raw_slot_val);
-        }
-        let mut eq_map: BTreeMap<(RBlockId, usize), usize> = BTreeMap::new();
-        for (idx, e) in edits.eq_boxrefs.iter().enumerate() {
-            eq_map.insert((e.block, e.oi), idx);
-        }
-
-        let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
-            let n_blocks = candidate.blocks.len();
-            for bi_raw in 0..n_blocks {
-                let bi = RBlockId(bi_raw as u32);
-                let old_ops = std::mem::take(&mut candidate.blocks[bi].plain_ops);
-                let inv_oi = old_ops.len();
-                let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
-
-                for (oi, op) in old_ops.into_iter().enumerate() {
-                    if edits.dead.effect_ops.contains(&(bi, oi)) {
-                        continue;
-                    }
-                    if let Some(&source_val) = box_map.get(&(bi, oi)) {
-                        new_ops.push(host_marker_op(
-                            op.result,
-                            op.origin,
-                            ids.s_rawtojs,
-                            ids.s_memo_synth,
-                            vec![source_val],
-                            9,
-                        ));
-                    } else if let Some(&raw_slot_val) = hit_map.get(&(bi, oi)) {
-                        new_ops.push(host_marker_op(
-                            op.result,
-                            op.origin,
-                            ids.s_rawfromjs,
-                            ids.s_memo_synth,
-                            vec![raw_slot_val],
-                            10,
-                        ));
-                    } else if let Some(&eq_idx) = eq_map.get(&(bi, oi)) {
-                        let (prefix, call_op) = build_eq_direct_call_ops(
-                            candidate,
-                            &next_interns.types,
-                            ids,
-                            &edits.eq_boxrefs[eq_idx],
-                            eq_link_names[eq_idx],
-                            op.result,
-                            op.origin,
-                        );
-                        new_ops.extend(prefix);
-                        new_ops.push(call_op);
-                    } else {
-                        new_ops.push(op);
-                    }
-                }
-
-                // Handle `RTerm::Invoke` rewrites or deletions at `oi == inv_oi`.
-                if edits.dead.dead_invokes.contains(&bi) {
-                    if let RTerm::Invoke { normal, .. } = &candidate.blocks[bi].term {
-                        candidate.blocks[bi].term = RTerm::Goto(normal.clone());
-                    }
-                } else if let Some(&source_val) = box_map.get(&(bi, inv_oi)) {
-                    if let RTerm::Invoke {
-                        op: inv, normal, ..
-                    } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
-                    {
-                        new_ops.push(host_marker_op(
-                            inv.result,
-                            inv.origin,
-                            ids.s_rawtojs,
-                            ids.s_memo_synth,
-                            vec![source_val],
-                            9,
-                        ));
-                        candidate.blocks[bi].term = RTerm::Goto(normal);
-                    }
-                } else if let Some(&raw_slot_val) = hit_map.get(&(bi, inv_oi)) {
-                    if let RTerm::Invoke {
-                        op: inv, normal, ..
-                    } = std::mem::replace(&mut candidate.blocks[bi].term, RTerm::Unreachable)
-                    {
-                        new_ops.push(host_marker_op(
-                            inv.result,
-                            inv.origin,
-                            ids.s_rawfromjs,
-                            ids.s_memo_synth,
-                            vec![raw_slot_val],
-                            10,
-                        ));
-                        candidate.blocks[bi].term = RTerm::Goto(normal);
-                    }
-                } else if let Some(&eq_idx) = eq_map.get(&(bi, inv_oi)) {
-                    let inv_info = candidate.blocks[bi]
-                        .invoke_op()
-                        .map(|inv| (inv.result, inv.origin));
-                    if let Some((res, origin)) = inv_info {
-                        let (prefix, call_op) = build_eq_direct_call_ops(
-                            candidate,
-                            &next_interns.types,
-                            ids,
-                            &edits.eq_boxrefs[eq_idx],
-                            eq_link_names[eq_idx],
-                            res,
-                            origin,
-                        );
-                        new_ops.extend(prefix);
-                        let next_inv = InvokeOp::try_from_op(call_op).ok()?;
-                        if let RTerm::Invoke { op: inv, .. } = &mut candidate.blocks[bi].term {
-                            **inv = next_inv;
-                        }
-                    }
-                }
-
-                candidate.blocks[bi].plain_ops = new_ops;
-            }
-
-            // Sweep dead clone value producers (`NativeVecAsMutPtr`, `NativeVecWithCapacity`,
-            // `NativeVecAsSlice`, pure `Clone::clone`, etc.) BEFORE `dce::run_with_interns`
-            // runs, because `dce` strips `op.result = None` from unused non-pure calls without
-            // deleting them.
-            if !edits.dead.dead_values.is_empty() {
-                for _ in 0..12 {
-                    let mut changed = false;
-                    // 1. Fold trivial diamond `Switch`es whose every arm reaches the exact
-                    // same target (possibly via an empty 0-param `Goto` block) — e.g. empty
-                    // `if (len > 0) {}` left after deleting `copy_nonoverlapping`.
-                    let resolve_empty_goto = |blocks: &IndexVec<RBlockId, RBlock>,
-                                              cur: RBlockId,
-                                              t: &BlockTarget|
-                     -> BlockTarget {
-                        let mut out = t.clone();
-                        let mut hop_seen = BTreeSet::from([cur]);
-                        for _ in 0..6 {
-                            if !out.args.is_empty() || !hop_seen.insert(out.block) {
-                                break;
-                            }
-                            let b = &blocks[out.block];
-                            if b.params.is_empty() && b.plain_ops.is_empty() {
-                                if let RTerm::Goto(next) = &b.term {
-                                    if next.block != cur {
-                                        out = next.clone();
-                                        continue;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        out
-                    };
-                    let mut switch_folds: Vec<(RBlockId, BlockTarget)> = Vec::new();
-                    for (bi, blk) in candidate.blocks.iter_enumerated() {
-                        if let RTerm::Switch { cases, default, .. } = &blk.term {
-                            let d = resolve_empty_goto(&candidate.blocks, bi, default);
-                            if cases
-                                .iter()
-                                .all(|c| resolve_empty_goto(&candidate.blocks, bi, &c.target) == d)
-                            {
-                                switch_folds.push((bi, d));
-                            }
-                        }
-                    }
-                    for (bi, tgt) in switch_folds {
-                        candidate.blocks[bi].term = RTerm::Goto(tgt);
-                        changed = true;
-                    }
-
-                    // 2. Count SSA uses and prune unused non-entry block parameters.
-                    let mut use_counts = IndexVec::from_elem(0u32, candidate.values.len());
-                    for blk in &candidate.blocks {
-                        for op in blk.all_ops() {
-                            op.kind.for_each_use(|v| use_counts[v] += 1);
-                        }
-                        blk.term.for_each_use(|v| use_counts[v] += 1);
-                    }
-                    let mut pruned_params = false;
-                    for bi_raw in 1..candidate.blocks.len() {
-                        let bi = RBlockId(bi_raw as u32);
-                        let drop_pos: Vec<usize> = candidate.blocks[bi]
-                            .params
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(pos, &p)| (use_counts[p] == 0).then_some(pos))
-                            .collect();
-                        if !drop_pos.is_empty() {
-                            for &pos in drop_pos.iter().rev() {
-                                candidate.blocks[bi].params.remove(pos);
-                            }
-                            for pblk in &mut candidate.blocks {
-                                pblk.term.for_each_target_mut(|t| {
-                                    if t.block == bi {
-                                        for &pos in drop_pos.iter().rev() {
-                                            if pos < t.args.len() {
-                                                t.args.remove(pos);
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            pruned_params = true;
-                            changed = true;
-                        }
-                    }
-                    if pruned_params {
-                        use_counts = IndexVec::from_elem(0u32, candidate.values.len());
-                        for blk in &candidate.blocks {
-                            for op in blk.all_ops() {
-                                op.kind.for_each_use(|v| use_counts[v] += 1);
-                            }
-                            blk.term.for_each_use(|v| use_counts[v] += 1);
-                        }
-                    }
-
-                    // 3. Sweep dead values in `dead_values` and trivially pure non-trapping
-                    // bridge ops (`Copy`/`Move`/`Cast`/`BorrowView`/`Field`/`Aggregate`/cmp)
-                    // that connect dead clone ops.
-                    for blk in &mut candidate.blocks {
-                        let before = blk.plain_ops.len();
-                        blk.plain_ops.retain(|op| {
-                            let Some(r) = op.result else { return true };
-                            if use_counts[r] != 0 {
-                                return true;
-                            }
-                            if edits.dead.dead_values.contains(&r) {
-                                return false;
-                            }
-                            !matches!(
-                                op.kind,
-                                OpKind::Const(_)
-                                    | OpKind::Copy(_)
-                                    | OpKind::Move(_)
-                                    | OpKind::BorrowView { .. }
-                                    | OpKind::RawView { .. }
-                                    | OpKind::Field { .. }
-                                    | OpKind::Aggregate { .. }
-                                    | OpKind::Unary {
-                                        op: UnaryOp::PtrMetadata,
-                                        ..
-                                    }
-                                    | OpKind::Cast {
-                                        kind: CastKind::PtrToPtr
-                                            | CastKind::Subtype
-                                            | CastKind::PointerCoercion,
-                                        ..
-                                    }
-                                    | OpKind::Binary {
-                                        op: BinaryOp::Eq
-                                            | BinaryOp::Ne
-                                            | BinaryOp::Lt
-                                            | BinaryOp::Le
-                                            | BinaryOp::Gt
-                                            | BinaryOp::Ge,
-                                        ..
-                                    }
-                            )
-                        });
-                        if blk.plain_ops.len() != before {
-                            changed = true;
-                        }
-                        if let RTerm::Invoke {
-                            op: inv, normal, ..
-                        } = &blk.term
-                        {
-                            if inv.result.is_some_and(|r| {
-                                edits.dead.dead_values.contains(&r) && use_counts[r] == 0
-                            }) {
-                                blk.term = RTerm::Goto(normal.clone());
-                                changed = true;
-                            }
-                        }
-                    }
-                    if !changed {
-                        break;
-                    }
-                }
-            }
+        let outcome = try_rewrite_func_with_interns(func, &next_interns, |candidate| {
+            rewrite_zero_copy_blocks(candidate, &next_interns.types, ids, &edits, &eq_link_names)?;
+            sweep_dead_clone_values(candidate, &edits.dead.dead_values);
             let mut witnesses = Vec::new();
             let dce_opts = crate::opt::dce::Options::default();
             crate::opt::dce::run_with_interns(

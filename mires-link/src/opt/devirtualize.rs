@@ -17,7 +17,8 @@
 //!   original virtual/dynamic dispatch in `default` when open (`complete == false`).
 //!
 //! Every CHA/PIC rewrite records [`VtablePicGuard`] entries verified against `Body::Vtable`
-//! when `MIRES_WITNESS_CHECK` is active, and applies transactionally via [`try_rewrite_func`].
+//! when `MIRES_WITNESS_CHECK` is active, and applies transactionally via
+//! [`VerifiedFunc::apply_checked_with_interns`] and [`WitnessedPass`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,20 +29,21 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, InvokeOp, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root,
-    SwitchCase, ThrowingOpKind, ThrowingOpMut, ValueId, VerifiedFunc,
+    BlockTarget, CallLikeThrowingOpKind, Carrier, Decision, Func, FuncStage, InvokeOp, Op, OpKind,
+    Proj, RBlock, RBlockId, RCallee, RTerm, Root, SwitchCase, ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
     HostPayload, ItemId, TypeId, UnaryOp, VtableMethod,
 };
-use crate::jir::types::{AdtKind, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, FieldIdx, TypeKind, TypeTable};
+use crate::jir::NonEmpty;
 use crate::lower::js::unsize::VtableIndex;
 use crate::ptr_key::{InternsKey, TypeTableKey};
 
 use super::cfg::{Cfg, DefUse};
-use super::tx::{try_rewrite_func, Evidence, TxOutcome};
-use super::witness::VtablePicGuard;
+use super::tx::{Evidence, WitnessProof};
+use super::witness::{self, VtablePicGuard, WitnessedPass};
 
 /// Maximum number of distinct live vtables emitted as guarded PIC arms at one call/drop site.
 pub(crate) const MAX_PIC_TARGETS: usize = 4;
@@ -98,6 +100,84 @@ enum ReceiverRewrite {
     DerefDyn { fat: ValueId, dyn_ty: TypeId },
 }
 
+/// Sequence guaranteed at compile time to carry at least two elements (`first`, `second`, and
+/// zero or more `rest`), eliminating `len >= 2` guards and `.last().expect(...)` indexing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AtLeastTwo<T> {
+    first: T,
+    second: T,
+    rest: Vec<T>,
+}
+
+impl<T> AtLeastTwo<T> {
+    fn from_vec(vec: Vec<T>) -> Option<Self> {
+        let mut iter = vec.into_iter();
+        let first = iter.next()?;
+        let second = iter.next()?;
+        Some(Self {
+            first,
+            second,
+            rest: iter.collect(),
+        })
+    }
+
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> AtLeastTwo<U> {
+        AtLeastTwo {
+            first: f(self.first),
+            second: f(self.second),
+            rest: self.rest.into_iter().map(f).collect(),
+        }
+    }
+
+    fn map_ref<U>(&self, mut f: impl FnMut(&T) -> U) -> AtLeastTwo<U> {
+        AtLeastTwo {
+            first: f(&self.first),
+            second: f(&self.second),
+            rest: self.rest.iter().map(f).collect(),
+        }
+    }
+
+    /// Splits into `(checked_prefix, last_default)` where `checked_prefix` yields at least one
+    /// element and `last_default` is the final element.
+    fn split_last(&self) -> (impl Iterator<Item = &T>, &T) {
+        match self.rest.split_last() {
+            Some((last, middle)) => (
+                Some(&self.first)
+                    .into_iter()
+                    .chain(Some(&self.second))
+                    .chain(middle.iter()),
+                last,
+            ),
+            None => (
+                Some(&self.first).into_iter().chain(None).chain([].iter()),
+                &self.second,
+            ),
+        }
+    }
+}
+
+/// Dispatch mode and arm sequence for an SSA PIC rewrite.
+///
+/// Couples exhaustiveness with arm-count proof: exhaustive PICs carry [`AtLeastTwo`] arms (the
+/// last arm becomes the unconditional `default`), while open-world guarded PICs carry [`NonEmpty`]
+/// arms (every arm is checked before falling back to the original virtual/dynamic dispatch).
+enum PicArms<A> {
+    Exhaustive(AtLeastTwo<A>),
+    Open(NonEmpty<A>),
+}
+
+impl<A> PicArms<A> {
+    fn map<B>(self, mut f: impl FnMut(A) -> B) -> PicArms<B> {
+        match self {
+            Self::Exhaustive(arms) => PicArms::Exhaustive(arms.map(f)),
+            Self::Open(arms) => PicArms::Open(NonEmpty::new(
+                f(arms.first),
+                arms.rest.into_iter().map(f).collect(),
+            )),
+        }
+    }
+}
+
 /// One grouped dispatch arm in a virtual-call SSA PIC.
 struct PicVirtualArm<N> {
     vtables: Vec<N>,
@@ -142,8 +222,7 @@ enum DevirtRewrite<N> {
         fat: ValueId,
         dyn_ty: TypeId,
         bool_ty: TypeId,
-        arms: Vec<PicVirtualArm<N>>,
-        exhaustive: bool,
+        arms: PicArms<PicVirtualArm<N>>,
         witnesses: Vec<VtablePicGuard>,
     },
     PicDynamicDrop {
@@ -152,8 +231,7 @@ enum DevirtRewrite<N> {
         fat: ValueId,
         dyn_ty: TypeId,
         bool_ty: TypeId,
-        arms: Vec<PicDropArm<N>>,
-        exhaustive: bool,
+        arms: PicArms<PicDropArm<N>>,
         witnesses: Vec<VtablePicGuard>,
     },
 }
@@ -209,7 +287,6 @@ impl<N> DevirtRewrite<N> {
                 dyn_ty,
                 bool_ty,
                 arms,
-                exhaustive,
                 witnesses,
             } => DevirtRewrite::PicVirtual {
                 block,
@@ -217,15 +294,11 @@ impl<N> DevirtRewrite<N> {
                 fat,
                 dyn_ty,
                 bool_ty,
-                arms: arms
-                    .into_iter()
-                    .map(|arm| PicVirtualArm {
-                        vtables: arm.vtables.into_iter().map(&mut f).collect(),
-                        item: arm.item,
-                        target: f(arm.target),
-                    })
-                    .collect(),
-                exhaustive,
+                arms: arms.map(|arm| PicVirtualArm {
+                    vtables: arm.vtables.into_iter().map(&mut f).collect(),
+                    item: arm.item,
+                    target: f(arm.target),
+                }),
                 witnesses,
             },
             Self::PicDynamicDrop {
@@ -235,7 +308,6 @@ impl<N> DevirtRewrite<N> {
                 dyn_ty,
                 bool_ty,
                 arms,
-                exhaustive,
                 witnesses,
             } => DevirtRewrite::PicDynamicDrop {
                 block,
@@ -243,14 +315,10 @@ impl<N> DevirtRewrite<N> {
                 fat,
                 dyn_ty,
                 bool_ty,
-                arms: arms
-                    .into_iter()
-                    .map(|arm| PicDropArm {
-                        vtables: arm.vtables.into_iter().map(&mut f).collect(),
-                        target: arm.target.map(|(item, sym)| (item, f(sym))),
-                    })
-                    .collect(),
-                exhaustive,
+                arms: arms.map(|arm| PicDropArm {
+                    vtables: arm.vtables.into_iter().map(&mut f).collect(),
+                    target: arm.target.map(|(item, sym)| (item, f(sym))),
+                }),
                 witnesses,
             },
         }
@@ -753,7 +821,7 @@ fn unsized_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<DefinitionId> 
             } if !desc.layout.is_sized() => {
                 cur = desc
                     .js
-                    .unsized_tail
+                    .unsized_tail()
                     .map(|tf| tf.ty)
                     .or_else(|| fields.last().map(|f| f.ty))?;
             }
@@ -781,13 +849,13 @@ fn unsized_non_tail_carries_dyn(types: &TypeTable, ty: TypeId) -> bool {
             } if !desc.layout.is_sized() => {
                 let tail_idx = desc
                     .js
-                    .unsized_tail
-                    .map(|tf| tf.field as usize)
-                    .or_else(|| fields.len().checked_sub(1));
+                    .unsized_tail()
+                    .map(|tf| tf.field)
+                    .or_else(|| fields.len().checked_sub(1).map(|i| FieldIdx(i as u32)));
                 let Some(tail_idx) = tail_idx else {
                     return true;
                 };
-                for (i, field) in fields.iter().enumerate() {
+                for (i, field) in fields.iter_enumerated() {
                     if i != tail_idx && type_carries_any_dyn(types, field.ty) {
                         return true;
                     }
@@ -1382,7 +1450,7 @@ fn func_has_virtual_candidate(func: &Func) -> bool {
     not(test),
     expect(dead_code, reason = "default-config entry point used by unit tests")
 )]
-pub fn run<S>(
+pub fn run<S: FuncStage>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &mut BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
@@ -1392,7 +1460,7 @@ pub fn run<S>(
 }
 
 /// Runs the pass over every `Ok` func with explicit [`DevirtConfig`].
-pub(crate) fn run_with_config<S>(
+pub(crate) fn run_with_config<S: FuncStage>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &mut BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
@@ -1419,7 +1487,7 @@ pub(crate) fn run_with_config<S>(
         reason = "default-config wrapper kept for direct callers and tests"
     )
 )]
-pub(crate) fn run_with_world<S>(
+pub(crate) fn run_with_world<S: FuncStage>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &mut BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
@@ -1436,9 +1504,58 @@ pub(crate) fn run_with_world<S>(
     )
 }
 
+fn check_devirt_witness_epoch<S: FuncStage>(
+    verified: VerifiedFunc<S>,
+    caller_witnesses: Vec<VtablePicGuard>,
+    items: &BTreeMap<JsName, LinkItem>,
+    name: &JsName,
+) -> Option<VerifiedFunc<S>> {
+    let epoch = WitnessedPass::begin(verified);
+    let evidence = Evidence::vtable_pic_or_structural(
+        caller_witnesses,
+        items,
+        name.as_str(),
+        "intra-function vtable origin devirtualization",
+    );
+    match evidence {
+        Evidence::StructuralOnly(reason) => {
+            debug_assert!(
+                !reason.trim().is_empty(),
+                "Evidence::StructuralOnly requires a non-empty justification"
+            );
+            Some(epoch.finish_unchanged())
+        }
+        Evidence::Witnessed(WitnessProof::VtablePic {
+            witnesses,
+            items: witness_items,
+            caller,
+        }) => {
+            if !witness::enabled() {
+                Some(epoch.finish_unchanged())
+            } else {
+                let guards: Vec<VtablePicGuard> = witnesses.into_iter().collect();
+                epoch
+                    .finish_and_check(|_, _| {
+                        witness::check_vtable_pic_witnesses(&guards, witness_items)
+                    })
+                    .map_err(|err| {
+                        if witness::strict_zero_failures() {
+                            eprintln!("[witness] devirt failure ({caller}): {err}");
+                        }
+                        err
+                    })
+                    .ok()
+            }
+        }
+        Evidence::Witnessed(_) => {
+            unreachable!("vtable_pic_or_structural only produces WitnessProof::VtablePic")
+        }
+    }
+}
+
 /// Runs devirtualization using a precomputed [`WorldClosure`] and [`DevirtConfig`], restricted to
 /// `target_callers` when `Some` (for Stage 2 ThinLTO partitions).
-pub(crate) fn run_with_world_and_config<S>(
+pub(crate) fn run_with_world_and_config<S: FuncStage>(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &mut BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
@@ -1505,15 +1622,22 @@ pub(crate) fn run_with_world_and_config<S>(
         return stats;
     }
 
-    // 1–4a. Plan, resolve cross-crate symbols, apply/verify in parallel, and identify which
-    //       `items` positions need updated `Arc<Interns>` handles — all while `items` stays
-    //       immutably borrowed so every `InternsKey<'_>` is dropped before `items` is mutated.
+    // 1–4a. Plan read-only (`Decision`), resolve cross-crate symbols, apply/verify in parallel
+    //       via `apply_checked_with_interns` + `WitnessedPass`, and identify which `items`
+    //       positions need updated `Arc<Interns>` handles — all while `items` stays immutably
+    //       borrowed so every `InternsKey<'_>` is dropped before `items` is mutated.
     let (committed_funcs, universe_updates) = {
-        let planned_by_caller: Vec<(JsName, InternsKey<'_>, Vec<PlannedRewrite>)> =
+        let planned_by_caller: Vec<(JsName, InternsKey<'_>, &Interns, NonEmpty<PlannedRewrite>)> =
             crate::par::map(&candidates, |&(name, func, caller_interns)| {
-                let rewrites = plan(func, caller_interns, funcs, items, vtables, world, config);
-                (!rewrites.is_empty())
-                    .then(|| (name.clone(), InternsKey::of(caller_interns), rewrites))
+                match plan(func, caller_interns, funcs, items, vtables, world, config) {
+                    Decision::Skip(()) => None,
+                    Decision::Rewrite(rewrites) => Some((
+                        name.clone(),
+                        InternsKey::of(caller_interns),
+                        caller_interns,
+                        rewrites,
+                    )),
+                }
             })
             .into_iter()
             .flatten()
@@ -1525,31 +1649,36 @@ pub(crate) fn run_with_world_and_config<S>(
         // 2. Resolve any cross-crate target/vtable symbol names sequentially in canonical caller
         //    order by cloning each affected `Interns` universe once and appending missing strings.
         let mut pending_interns: BTreeMap<InternsKey<'_>, Interns> = BTreeMap::new();
-        let mut resolved_by_caller: Vec<(JsName, InternsKey<'_>, bool, Vec<ResolvedRewrite>)> =
+        let mut resolved_by_caller: Vec<(JsName, InternsKey<'_>, bool, NonEmpty<ResolvedRewrite>)> =
             Vec::with_capacity(planned_by_caller.len());
-        for (name, universe_key, planned) in planned_by_caller {
+        for (name, universe_key, base_interns, planned) in planned_by_caller {
             let mut needed_intern = false;
-            let mut resolved = Vec::with_capacity(planned.len());
-            for rewrite in planned {
-                resolved.push(rewrite.map_syms(|sym| match sym {
-                    TargetName::Existing(id) => id,
-                    TargetName::Intern(target) => {
-                        needed_intern = true;
-                        let owned = pending_interns.entry(universe_key).or_insert_with(|| {
-                            items
-                                .get(&name)
-                                .and_then(|item| item.jir.interns())
-                                .expect("planned caller carries interns")
-                                .clone()
-                        });
-                        owned.intern_str(&target)
-                    }
-                }));
-            }
-            resolved_by_caller.push((name, universe_key, needed_intern, resolved));
+            let mut map_sym = |sym: TargetName| match sym {
+                TargetName::Existing(id) => id,
+                TargetName::Intern(target) => {
+                    needed_intern = true;
+                    let owned = pending_interns
+                        .entry(universe_key)
+                        .or_insert_with(|| base_interns.clone());
+                    owned.intern_str(&target)
+                }
+            };
+            let first = planned.first.map_syms(&mut map_sym);
+            let rest = planned
+                .rest
+                .into_iter()
+                .map(|rw| rw.map_syms(&mut map_sym))
+                .collect();
+            resolved_by_caller.push((
+                name,
+                universe_key,
+                needed_intern,
+                NonEmpty::new(first, rest),
+            ));
         }
 
-        // 3. Apply, verify, and witness-check each caller transactionally in parallel.
+        // 3. Apply, verify against full caller `Interns` (preserving `CarrierPolicy` and
+        //    validating `sigs`), and witness-check each caller transactionally in parallel.
         enum CallerOutcome<'a, S> {
             Skipped,
             WitnessFailed {
@@ -1570,10 +1699,9 @@ pub(crate) fn run_with_world_and_config<S>(
                 let Some(func) = funcs.get(name).and_then(|r| r.as_ref().ok()) else {
                     return CallerOutcome::Skipped;
                 };
-                let Some(table) = items
-                    .get(name)
-                    .and_then(|item| item.jir.interns())
-                    .map(|interns| &interns.types)
+                let Some(caller_interns) = pending_interns
+                    .get(universe_key)
+                    .or_else(|| items.get(name).and_then(|item| item.jir.interns()))
                 else {
                     return CallerOutcome::Skipped;
                 };
@@ -1582,26 +1710,24 @@ pub(crate) fn run_with_world_and_config<S>(
                     .flat_map(|rw| rw.witnesses().iter().cloned())
                     .collect();
                 let witnesses_recorded = caller_witnesses.len() as u32;
-                match try_rewrite_func::<_, S>(func, table, |rewritten| {
-                    let applied_count = apply_rewrites(rewritten, rewrites)?;
-                    Some((
-                        applied_count,
-                        Evidence::vtable_pic_or_structural(
-                            caller_witnesses,
-                            items,
-                            name.as_str(),
-                            "intra-function vtable origin devirtualization",
-                        ),
-                    ))
-                }) {
-                    TxOutcome::Unchanged => CallerOutcome::Skipped,
-                    TxOutcome::InvalidIr(_) | TxOutcome::WitnessRejected => {
-                        CallerOutcome::WitnessFailed { witnesses_recorded }
+                let (verified, applied_count) = match func.clone().apply_checked_with_interns(
+                    caller_interns,
+                    rewrites,
+                    apply_rewrites,
+                ) {
+                    Ok((verified, Some(applied_count))) => (verified, applied_count),
+                    Ok((_, None)) => return CallerOutcome::Skipped,
+                    Err(boxed) => {
+                        let (_, err) = *boxed;
+                        if witness::strict_zero_failures() {
+                            eprintln!("[devirt] invalid IR rolled back ({name}): {err}");
+                        }
+                        debug_assert!(false, "devirtualize produced invalid IR for {name}: {err}");
+                        return CallerOutcome::WitnessFailed { witnesses_recorded };
                     }
-                    TxOutcome::Committed {
-                        func: rewritten,
-                        payload: applied_count,
-                    } => CallerOutcome::Committed {
+                };
+                match check_devirt_witness_epoch(verified, caller_witnesses, items, name) {
+                    Some(rewritten) => CallerOutcome::Committed {
                         name: name.clone(),
                         universe_key: *universe_key,
                         needed_intern: *needed_intern,
@@ -1609,6 +1735,7 @@ pub(crate) fn run_with_world_and_config<S>(
                         applied_count,
                         witnesses_recorded,
                     },
+                    None => CallerOutcome::WitnessFailed { witnesses_recorded },
                 }
             },
         );
@@ -1663,8 +1790,7 @@ pub(crate) fn run_with_world_and_config<S>(
     if !universe_updates.is_empty() {
         let mut next = universe_updates.into_iter().peekable();
         for (idx, item) in items.values_mut().enumerate() {
-            if next.peek().is_some_and(|&(target, _)| target == idx) {
-                let (_, updated) = next.next().expect("peeked universe update exists");
+            if let Some((_, updated)) = next.next_if(|&(target, _)| target == idx) {
                 item.jir.use_shared_interns(updated);
             }
         }
@@ -1679,9 +1805,14 @@ pub(crate) fn run_with_world_and_config<S>(
 
 /// Applies `rewrites` in reverse `(block, op)` order so splitting a block or inserting `Deref`
 /// before a site never shifts earlier op indices in the same block.
-fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<u32> {
+fn apply_rewrites(rewritten: &mut Func, rewrites: &NonEmpty<ResolvedRewrite>) -> Option<u32> {
     let mut applied_count = 0u32;
-    for rewrite in rewrites.iter().rev() {
+    for rewrite in rewrites
+        .rest
+        .iter()
+        .rev()
+        .chain(std::iter::once(&rewrites.first))
+    {
         match rewrite {
             DevirtRewrite::DirectCall {
                 block: block_id,
@@ -1818,10 +1949,10 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<
                     let RTerm::Invoke { op, .. } = &mut block.term else {
                         continue;
                     };
-                    **op = InvokeOp::new(
+                    **op = InvokeOp::call_like(
                         None,
                         origin,
-                        ThrowingOpKind::Call {
+                        CallLikeThrowingOpKind::Call {
                             callee: RCallee::Direct {
                                 item: *item,
                                 link_name: *target,
@@ -1857,19 +1988,9 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<
                 dyn_ty,
                 bool_ty,
                 arms,
-                exhaustive,
                 ..
             } => {
-                if apply_pic_virtual(
-                    rewritten,
-                    *block_id,
-                    *op_idx,
-                    *fat,
-                    *dyn_ty,
-                    *bool_ty,
-                    arms,
-                    *exhaustive,
-                ) {
+                if apply_pic_virtual(rewritten, *block_id, *op_idx, *fat, *dyn_ty, *bool_ty, arms) {
                     applied_count += 1;
                 }
             }
@@ -1880,18 +2001,10 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<
                 dyn_ty,
                 bool_ty,
                 arms,
-                exhaustive,
                 ..
             } => {
                 if apply_pic_dynamic_drop(
-                    rewritten,
-                    *block_id,
-                    *op_idx,
-                    *fat,
-                    *dyn_ty,
-                    *bool_ty,
-                    arms,
-                    *exhaustive,
+                    rewritten, *block_id, *op_idx, *fat, *dyn_ty, *bool_ty, arms,
                 ) {
                     applied_count += 1;
                 }
@@ -1901,10 +2014,6 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<
     (applied_count > 0).then_some(applied_count)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SSA PIC virtual-call CFG builder threading target block, receiver, bool type, and grouped arms"
-)]
 fn apply_pic_virtual(
     func: &mut Func,
     block_id: RBlockId,
@@ -1912,12 +2021,8 @@ fn apply_pic_virtual(
     fat: ValueId,
     dyn_ty: TypeId,
     bool_ty: TypeId,
-    arms: &[PicVirtualArm<StrId>],
-    exhaustive: bool,
+    arms: &PicArms<PicVirtualArm<StrId>>,
 ) -> bool {
-    if arms.is_empty() || (exhaustive && arms.len() < 2) {
-        return false;
-    }
     let is_invoke = op_idx == func.blocks[block_id].plain_ops.len();
     let (orig_op, merge_block, orig_unwind) = if is_invoke {
         let old_term = std::mem::replace(&mut func.blocks[block_id].term, RTerm::Unreachable);
@@ -1937,10 +2042,10 @@ fn apply_pic_virtual(
             return false;
         }
         let tail_ops = func.blocks[block_id].plain_ops.split_off(op_idx + 1);
-        let orig_op = func.blocks[block_id]
-            .plain_ops
-            .pop()
-            .expect("op_idx < plain_ops.len()");
+        let Some(orig_op) = func.blocks[block_id].plain_ops.pop() else {
+            func.blocks[block_id].plain_ops.extend(tail_ops);
+            return false;
+        };
         let old_term = std::mem::replace(&mut func.blocks[block_id].term, RTerm::Unreachable);
         let orig_res = orig_op.result;
         let merge_id = func.blocks.push(RBlock {
@@ -1973,12 +2078,11 @@ fn apply_pic_virtual(
         kind: OpKind::Deref(fat),
     });
 
-    let mut arm_blocks: Vec<RBlockId> = Vec::with_capacity(arms.len());
-    for arm in arms {
+    let mut build_arm_block = |arm: &PicVirtualArm<StrId>| -> RBlockId {
         let arm_res = orig_res_def.map(|def| func.push_value(def.ty, def.carrier, origin));
         let mut arm_args = orig_args.clone();
         arm_args[0] = data_val;
-        let arm_block = if let Some(unwind) = orig_unwind.as_ref() {
+        if let Some(unwind) = orig_unwind.as_ref() {
             let arm_normal = func.blocks.push(RBlock {
                 params: Vec::new(),
                 plain_ops: Vec::new(),
@@ -1988,10 +2092,10 @@ fn apply_pic_virtual(
                 params: Vec::new(),
                 plain_ops: Vec::new(),
                 term: RTerm::Invoke {
-                    op: Box::new(InvokeOp::new(
+                    op: Box::new(InvokeOp::call_like(
                         arm_res,
                         origin,
-                        ThrowingOpKind::Call {
+                        CallLikeThrowingOpKind::Call {
                             callee: RCallee::Direct {
                                 item: arm.item,
                                 link_name: arm.target,
@@ -2023,67 +2127,66 @@ fn apply_pic_virtual(
                 }],
                 term: RTerm::Goto(BlockTarget::new(merge_block, arm_res.into_iter().collect())),
             })
-        };
-        arm_blocks.push(arm_block);
-    }
+        }
+    };
 
-    let (checks, final_default) = if exhaustive {
-        let mut checks = Vec::new();
-        for (arm, &arm_blk) in arms[..arms.len() - 1]
-            .iter()
-            .zip(&arm_blocks[..arms.len() - 1])
-        {
-            for &vt in &arm.vtables {
-                checks.push((vt, arm_blk));
+    let (checks, final_default) = match arms {
+        PicArms::Exhaustive(arms) => {
+            let arm_blocks = arms.map_ref(&mut build_arm_block);
+            let (checked_arms, _) = arms.split_last();
+            let (checked_blocks, &final_default) = arm_blocks.split_last();
+            let mut checks = Vec::new();
+            for (arm, &arm_blk) in checked_arms.zip(checked_blocks) {
+                for &vt in &arm.vtables {
+                    checks.push((vt, arm_blk));
+                }
             }
+            (checks, final_default)
         }
-        (checks, *arm_blocks.last().expect("arms.len() >= 2"))
-    } else {
-        let fb_res = orig_res_def.map(|def| func.push_value(def.ty, def.carrier, origin));
-        let mut fb_op = orig_op;
-        fb_op.result = fb_res;
-        let fallback_block = if let Some(unwind) = orig_unwind.as_ref() {
-            let Ok(invoke_op) = InvokeOp::try_from_op(fb_op) else {
-                return false;
+        PicArms::Open(arms) => {
+            let arm_blocks: Vec<RBlockId> = arms.iter().map(&mut build_arm_block).collect();
+            let fb_res = orig_res_def.map(|def| func.push_value(def.ty, def.carrier, origin));
+            let mut fb_op = orig_op;
+            fb_op.result = fb_res;
+            let fallback_block = if let Some(unwind) = orig_unwind.as_ref() {
+                let Ok(invoke_op) = InvokeOp::try_from_op(fb_op) else {
+                    return false;
+                };
+                let fb_normal = func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Goto(BlockTarget::new(merge_block, fb_res.into_iter().collect())),
+                });
+                func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Invoke {
+                        op: Box::new(invoke_op),
+                        normal: BlockTarget::bare(fb_normal),
+                        unwind: unwind.clone(),
+                    },
+                })
+            } else {
+                func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![fb_op],
+                    term: RTerm::Goto(BlockTarget::new(merge_block, fb_res.into_iter().collect())),
+                })
             };
-            let fb_normal = func.blocks.push(RBlock {
-                params: Vec::new(),
-                plain_ops: Vec::new(),
-                term: RTerm::Goto(BlockTarget::new(merge_block, fb_res.into_iter().collect())),
-            });
-            func.blocks.push(RBlock {
-                params: Vec::new(),
-                plain_ops: Vec::new(),
-                term: RTerm::Invoke {
-                    op: Box::new(invoke_op),
-                    normal: BlockTarget::bare(fb_normal),
-                    unwind: unwind.clone(),
-                },
-            })
-        } else {
-            func.blocks.push(RBlock {
-                params: Vec::new(),
-                plain_ops: vec![fb_op],
-                term: RTerm::Goto(BlockTarget::new(merge_block, fb_res.into_iter().collect())),
-            })
-        };
-        let mut checks = Vec::new();
-        for (arm, &arm_blk) in arms.iter().zip(&arm_blocks) {
-            for &vt in &arm.vtables {
-                checks.push((vt, arm_blk));
+            let mut checks = Vec::new();
+            for (arm, &arm_blk) in arms.iter().zip(&arm_blocks) {
+                for &vt in &arm.vtables {
+                    checks.push((vt, arm_blk));
+                }
             }
+            (checks, fallback_block)
         }
-        (checks, fallback_block)
     };
 
     emit_vtable_eq_chain(func, block_id, fat, bool_ty, origin, &checks, final_default);
     true
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SSA PIC dynamic-drop CFG builder threading target block, receiver, bool type, and grouped arms"
-)]
 fn apply_pic_dynamic_drop(
     func: &mut Func,
     block_id: RBlockId,
@@ -2091,12 +2194,8 @@ fn apply_pic_dynamic_drop(
     fat: ValueId,
     dyn_ty: TypeId,
     bool_ty: TypeId,
-    arms: &[PicDropArm<StrId>],
-    exhaustive: bool,
+    arms: &PicArms<PicDropArm<StrId>>,
 ) -> bool {
-    if arms.is_empty() || (exhaustive && arms.len() < 2) {
-        return false;
-    }
     let is_invoke = op_idx == func.blocks[block_id].plain_ops.len();
     let (orig_op, merge_block, orig_unwind) = if is_invoke {
         let old_term = std::mem::replace(&mut func.blocks[block_id].term, RTerm::Unreachable);
@@ -2118,10 +2217,10 @@ fn apply_pic_dynamic_drop(
             return false;
         }
         let tail_ops = func.blocks[block_id].plain_ops.split_off(op_idx + 1);
-        let orig_op = func.blocks[block_id]
-            .plain_ops
-            .pop()
-            .expect("op_idx < plain_ops.len()");
+        let Some(orig_op) = func.blocks[block_id].plain_ops.pop() else {
+            func.blocks[block_id].plain_ops.extend(tail_ops);
+            return false;
+        };
         let old_term = std::mem::replace(&mut func.blocks[block_id].term, RTerm::Unreachable);
         let merge_id = func.blocks.push(RBlock {
             params: Vec::new(),
@@ -2132,9 +2231,8 @@ fn apply_pic_dynamic_drop(
     };
     let origin = orig_op.origin;
 
-    let mut arm_blocks: Vec<RBlockId> = Vec::with_capacity(arms.len());
-    for arm in arms {
-        let arm_block = match arm.target {
+    let mut build_arm_block = |arm: &PicDropArm<StrId>| -> RBlockId {
+        match arm.target {
             None => merge_block,
             Some((item, target)) => {
                 let data_val = func.push_value(dyn_ty, Carrier::Baseline, origin);
@@ -2153,10 +2251,10 @@ fn apply_pic_dynamic_drop(
                         params: Vec::new(),
                         plain_ops: vec![deref_op],
                         term: RTerm::Invoke {
-                            op: Box::new(InvokeOp::new(
+                            op: Box::new(InvokeOp::call_like(
                                 None,
                                 origin,
-                                ThrowingOpKind::Call {
+                                CallLikeThrowingOpKind::Call {
                                     callee: RCallee::Direct {
                                         item,
                                         link_name: target,
@@ -2193,54 +2291,57 @@ fn apply_pic_dynamic_drop(
                     })
                 }
             }
-        };
-        arm_blocks.push(arm_block);
-    }
+        }
+    };
 
-    let (checks, final_default) = if exhaustive {
-        let mut checks = Vec::new();
-        for (arm, &arm_blk) in arms[..arms.len() - 1]
-            .iter()
-            .zip(&arm_blocks[..arms.len() - 1])
-        {
-            for &vt in &arm.vtables {
-                checks.push((vt, arm_blk));
+    let (checks, final_default) = match arms {
+        PicArms::Exhaustive(arms) => {
+            let arm_blocks = arms.map_ref(&mut build_arm_block);
+            let (checked_arms, _) = arms.split_last();
+            let (checked_blocks, &final_default) = arm_blocks.split_last();
+            let mut checks = Vec::new();
+            for (arm, &arm_blk) in checked_arms.zip(checked_blocks) {
+                for &vt in &arm.vtables {
+                    checks.push((vt, arm_blk));
+                }
             }
+            (checks, final_default)
         }
-        (checks, *arm_blocks.last().expect("arms.len() >= 2"))
-    } else {
-        let fallback_block = if let Some(unwind) = orig_unwind.as_ref() {
-            let Ok(invoke_op) = InvokeOp::try_from_op(orig_op) else {
-                return false;
+        PicArms::Open(arms) => {
+            let arm_blocks: Vec<RBlockId> = arms.iter().map(&mut build_arm_block).collect();
+            let fallback_block = if let Some(unwind) = orig_unwind.as_ref() {
+                let Ok(invoke_op) = InvokeOp::try_from_op(orig_op) else {
+                    return false;
+                };
+                let fb_normal = func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Goto(BlockTarget::bare(merge_block)),
+                });
+                func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Invoke {
+                        op: Box::new(invoke_op),
+                        normal: BlockTarget::bare(fb_normal),
+                        unwind: unwind.clone(),
+                    },
+                })
+            } else {
+                func.blocks.push(RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![orig_op],
+                    term: RTerm::Goto(BlockTarget::bare(merge_block)),
+                })
             };
-            let fb_normal = func.blocks.push(RBlock {
-                params: Vec::new(),
-                plain_ops: Vec::new(),
-                term: RTerm::Goto(BlockTarget::bare(merge_block)),
-            });
-            func.blocks.push(RBlock {
-                params: Vec::new(),
-                plain_ops: Vec::new(),
-                term: RTerm::Invoke {
-                    op: Box::new(invoke_op),
-                    normal: BlockTarget::bare(fb_normal),
-                    unwind: unwind.clone(),
-                },
-            })
-        } else {
-            func.blocks.push(RBlock {
-                params: Vec::new(),
-                plain_ops: vec![orig_op],
-                term: RTerm::Goto(BlockTarget::bare(merge_block)),
-            })
-        };
-        let mut checks = Vec::new();
-        for (arm, &arm_blk) in arms.iter().zip(&arm_blocks) {
-            for &vt in &arm.vtables {
-                checks.push((vt, arm_blk));
+            let mut checks = Vec::new();
+            for (arm, &arm_blk) in arms.iter().zip(&arm_blocks) {
+                for &vt in &arm.vtables {
+                    checks.push((vt, arm_blk));
+                }
             }
+            (checks, fallback_block)
         }
-        (checks, fallback_block)
     };
 
     emit_vtable_eq_chain(func, block_id, fat, bool_ty, origin, &checks, final_default);
@@ -2417,91 +2518,6 @@ impl<'a, S> PlanCx<'a, S> {
             .unwrap_or(false)
     }
 
-    fn peel_fat_value(&self, mut v: ValueId) -> ValueId {
-        for _ in 0..64 {
-            if let Some(def) = self.def_use.def_kind(self.func, v) {
-                match def {
-                    OpKind::Copy(inner)
-                    | OpKind::Move(inner)
-                    | OpKind::Cast {
-                        kind: CastKind::Subtype,
-                        v: inner,
-                        ..
-                    } => v = *inner,
-                    _ => break,
-                }
-            } else if let Some(&arg) = self.forwarded.get(&v) {
-                v = arg;
-            } else {
-                break;
-            }
-        }
-        v
-    }
-
-    fn resolve_vtable_eq_scrut(&self, mut v: ValueId) -> Option<(ValueId, StrId, bool)> {
-        let mut negated = false;
-        for _ in 0..16 {
-            if let Some(def) = self.def_use.def_kind(self.func, v) {
-                match def {
-                    OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
-                    OpKind::Unary {
-                        op: UnaryOp::Not,
-                        v: inner,
-                        ..
-                    } => {
-                        negated = !negated;
-                        v = *inner;
-                    }
-                    OpKind::VtableEq { fat, vtable } => return Some((*fat, *vtable, negated)),
-                    _ => return None,
-                }
-            } else if let Some(&arg) = self.forwarded.get(&v) {
-                v = arg;
-            } else {
-                return None;
-            }
-        }
-        None
-    }
-
-    fn switch_false_vtable_eq(&self, pred: RBlockId, cur: RBlockId) -> Option<(ValueId, StrId)> {
-        let RTerm::Switch {
-            scrut,
-            scrut_ty,
-            cases,
-            default,
-        } = &self.func.blocks[pred].term
-        else {
-            return None;
-        };
-        let (eq_fat, vtable, negated) = self.resolve_vtable_eq_scrut(*scrut)?;
-        let (false_val, true_val) = if negated {
-            (1u128, 0u128)
-        } else {
-            (0u128, 1u128)
-        };
-        if cases
-            .iter()
-            .any(|c| c.value != false_val && c.target.block == cur)
-        {
-            return None;
-        }
-        let table = &self.caller_interns.types;
-        let guaranteed_false = if default.block == cur {
-            let is_bool = matches!(
-                table.get(table.peeled(*scrut_ty)).map(|d| &d.kind),
-                Some(TypeKind::Bool)
-            );
-            is_bool && cases.iter().any(|c| c.value == true_val)
-        } else {
-            cases
-                .iter()
-                .any(|c| c.value == false_val && c.target.block == cur)
-        };
-        guaranteed_false.then_some((eq_fat, vtable))
-    }
-
     /// Collects vtable names already proven `fat.$m !== vtable` on dominating single-predecessor
     /// false-arms of `OpKind::VtableEq` switches so repeated devirtualization rounds never nest
     /// duplicate SSA PICs inside an open-world fallback arm.
@@ -2510,21 +2526,24 @@ impl<'a, S> PlanCx<'a, S> {
         if self.existing_vtable_eqs == 0 {
             return excluded;
         }
-        let target_fat = self.peel_fat_value(fat);
-        if self.cfg.is_none() {
-            self.cfg = Some(Cfg::of(self.func));
-        }
-        let cfg = self.cfg.as_ref().expect("initialized above");
+        let target_fat = peel_fat_value(self.func, &self.def_use, &self.forwarded, fat);
+        let func = self.func;
+        let def_use = &self.def_use;
+        let forwarded = &self.forwarded;
+        let caller_interns = self.caller_interns;
+        let cfg = self.cfg.get_or_insert_with(|| Cfg::of(func));
         if !cfg.doms.is_reachable(block) {
             return excluded;
         }
         let mut cur = block;
-        for _ in 0..=self.func.blocks.len() {
+        for _ in 0..=func.blocks.len() {
             let mut preds = cfg.reachable_preds(cur);
             if let (Some(pred), None) = (preds.next(), preds.next()) {
-                if let Some((eq_fat, vt_str)) = self.switch_false_vtable_eq(pred, cur) {
-                    if self.peel_fat_value(eq_fat) == target_fat {
-                        if let Some(vt_name) = self.caller_interns.str(vt_str) {
+                if let Some((eq_fat, vt_str)) =
+                    switch_false_vtable_eq(func, def_use, forwarded, caller_interns, pred, cur)
+                {
+                    if peel_fat_value(func, def_use, forwarded, eq_fat) == target_fat {
+                        if let Some(vt_name) = caller_interns.str(vt_str) {
                             excluded.insert(vt_name);
                         }
                     }
@@ -2892,33 +2911,44 @@ impl<'a, S> PlanCx<'a, S> {
         }
 
         // Multi-target (2..=4) or open-world guarded (1..=4) SSA PIC.
-        if effective_complete {
+        let (checks_needed, arms) = if effective_complete {
             // Place the arm with the most vtables last so `default` skips the most checks.
             grouped.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0[0].cmp(b.0[0])));
-        }
-        let checks_needed: usize = if effective_complete {
-            grouped[..grouped.len() - 1]
-                .iter()
-                .map(|(vts, _, _)| vts.len())
-                .sum()
-        } else {
-            matched_vtables
-        };
-        if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, effective_complete) {
-            return None;
-        }
-        let bool_ty = self.bool_ty?;
-        let arms: Vec<PicVirtualArm<TargetName>> = grouped
-            .into_iter()
-            .map(|(vts, item, target_str)| PicVirtualArm {
+            let grouped = AtLeastTwo::from_vec(grouped)?;
+            let checks_needed: usize = grouped.split_last().0.map(|(vts, _, _)| vts.len()).sum();
+            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, true) {
+                return None;
+            }
+            let arms = grouped.map(|(vts, item, target_str)| PicVirtualArm {
                 vtables: vts
                     .into_iter()
                     .map(|vt| self.resolve_target_name(vt.as_str()))
                     .collect(),
                 item,
                 target: self.resolve_target_name(target_str),
-            })
-            .collect();
+            });
+            (checks_needed, PicArms::Exhaustive(arms))
+        } else {
+            let grouped = NonEmpty::from_vec(grouped)?;
+            let checks_needed = matched_vtables;
+            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, false) {
+                return None;
+            }
+            let map_arm = |(vts, item, target_str): (Vec<&JsName>, ItemId, &str)| PicVirtualArm {
+                vtables: vts
+                    .into_iter()
+                    .map(|vt| self.resolve_target_name(vt.as_str()))
+                    .collect(),
+                item,
+                target: self.resolve_target_name(target_str),
+            };
+            let arms = NonEmpty::new(
+                map_arm(grouped.first),
+                grouped.rest.into_iter().map(map_arm).collect(),
+            );
+            (checks_needed, PicArms::Open(arms))
+        };
+        let bool_ty = self.bool_ty?;
         self.pic_checks_used += checks_needed;
         Some(DevirtRewrite::PicVirtual {
             block,
@@ -2927,7 +2957,6 @@ impl<'a, S> PlanCx<'a, S> {
             dyn_ty,
             bool_ty,
             arms,
-            exhaustive: effective_complete,
             witnesses,
         })
     }
@@ -3093,7 +3122,7 @@ impl<'a, S> PlanCx<'a, S> {
             };
         }
 
-        if effective_complete {
+        let (checks_needed, arms) = if effective_complete {
             // Place the largest arm (preferring no-op drop on tie) last as the unconditional `default`.
             grouped.sort_by(|a, b| {
                 a.0.len()
@@ -3101,29 +3130,39 @@ impl<'a, S> PlanCx<'a, S> {
                     .then_with(|| a.1.is_none().cmp(&b.1.is_none()))
                     .then_with(|| a.0[0].cmp(b.0[0]))
             });
-        }
-        let checks_needed: usize = if effective_complete {
-            grouped[..grouped.len() - 1]
-                .iter()
-                .map(|(vts, _)| vts.len())
-                .sum()
-        } else {
-            matched_vtables
-        };
-        if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, effective_complete) {
-            return None;
-        }
-        let bool_ty = self.bool_ty?;
-        let arms: Vec<PicDropArm<TargetName>> = grouped
-            .into_iter()
-            .map(|(vts, target)| PicDropArm {
+            let grouped = AtLeastTwo::from_vec(grouped)?;
+            let checks_needed: usize = grouped.split_last().0.map(|(vts, _)| vts.len()).sum();
+            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, true) {
+                return None;
+            }
+            let arms = grouped.map(|(vts, target)| PicDropArm {
                 vtables: vts
                     .into_iter()
                     .map(|vt| self.resolve_target_name(vt.as_str()))
                     .collect(),
                 target: target.map(|(item, s)| (item, self.resolve_target_name(s))),
-            })
-            .collect();
+            });
+            (checks_needed, PicArms::Exhaustive(arms))
+        } else {
+            let grouped = NonEmpty::from_vec(grouped)?;
+            let checks_needed = matched_vtables;
+            if !self.can_emit_ssa_pic(block, checks_needed, matched_vtables, false) {
+                return None;
+            }
+            let map_arm = |(vts, target): DropArmGroup<'_>| PicDropArm {
+                vtables: vts
+                    .into_iter()
+                    .map(|vt| self.resolve_target_name(vt.as_str()))
+                    .collect(),
+                target: target.map(|(item, s)| (item, self.resolve_target_name(s))),
+            };
+            let arms = NonEmpty::new(
+                map_arm(grouped.first),
+                grouped.rest.into_iter().map(map_arm).collect(),
+            );
+            (checks_needed, PicArms::Open(arms))
+        };
+        let bool_ty = self.bool_ty?;
         self.pic_checks_used += checks_needed;
         Some(DevirtRewrite::PicDynamicDrop {
             block,
@@ -3132,13 +3171,116 @@ impl<'a, S> PlanCx<'a, S> {
             dyn_ty,
             bool_ty,
             arms,
-            exhaustive: effective_complete,
             witnesses,
         })
     }
 }
 
-/// The rewrites one function admits, in block-and-op order.
+fn peel_fat_value(
+    func: &Func,
+    def_use: &DefUse,
+    forwarded: &HashMap<ValueId, ValueId>,
+    mut v: ValueId,
+) -> ValueId {
+    for _ in 0..64 {
+        if let Some(def) = def_use.def_kind(func, v) {
+            match def {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => v = *inner,
+                _ => break,
+            }
+        } else if let Some(&arg) = forwarded.get(&v) {
+            v = arg;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+fn resolve_vtable_eq_scrut(
+    func: &Func,
+    def_use: &DefUse,
+    forwarded: &HashMap<ValueId, ValueId>,
+    mut v: ValueId,
+) -> Option<(ValueId, StrId, bool)> {
+    let mut negated = false;
+    for _ in 0..16 {
+        if let Some(def) = def_use.def_kind(func, v) {
+            match def {
+                OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v: inner,
+                    ..
+                } => {
+                    negated = !negated;
+                    v = *inner;
+                }
+                OpKind::VtableEq { fat, vtable } => return Some((*fat, *vtable, negated)),
+                _ => return None,
+            }
+        } else if let Some(&arg) = forwarded.get(&v) {
+            v = arg;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn switch_false_vtable_eq(
+    func: &Func,
+    def_use: &DefUse,
+    forwarded: &HashMap<ValueId, ValueId>,
+    caller_interns: &Interns,
+    pred: RBlockId,
+    cur: RBlockId,
+) -> Option<(ValueId, StrId)> {
+    let RTerm::Switch {
+        scrut,
+        scrut_ty,
+        cases,
+        default,
+    } = &func.blocks[pred].term
+    else {
+        return None;
+    };
+    let (eq_fat, vtable, negated) = resolve_vtable_eq_scrut(func, def_use, forwarded, *scrut)?;
+    let (false_val, true_val) = if negated {
+        (1u128, 0u128)
+    } else {
+        (0u128, 1u128)
+    };
+    if cases
+        .iter()
+        .any(|c| c.value != false_val && c.target.block == cur)
+    {
+        return None;
+    }
+    let table = &caller_interns.types;
+    let guaranteed_false = if default.block == cur {
+        let is_bool = matches!(
+            table.get(table.peeled(*scrut_ty)).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        );
+        is_bool && cases.iter().any(|c| c.value == true_val)
+    } else {
+        cases
+            .iter()
+            .any(|c| c.value == false_val && c.target.block == cur)
+    };
+    guaranteed_false.then_some((eq_fat, vtable))
+}
+
+/// Read-only devirtualization analysis over one function, returning [`Decision::Skip`] when no
+/// site qualifies or [`Decision::Rewrite`] carrying the non-empty planned rewrites in block/op
+/// order.
 fn plan<S>(
     func: &Func,
     caller_interns: &Interns,
@@ -3147,7 +3289,7 @@ fn plan<S>(
     vtables: &VtableIndex,
     world: &WorldClosure,
     config: DevirtConfig,
-) -> Vec<PlannedRewrite> {
+) -> Decision<(), NonEmpty<PlannedRewrite>> {
     let mut cx: Option<PlanCx<'_, S>> = None;
     let mut rewrites = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
@@ -3232,7 +3374,10 @@ fn plan<S>(
             }
         }
     }
-    rewrites
+    match NonEmpty::from_vec(rewrites) {
+        Some(plan) => Decision::Rewrite(plan),
+        None => Decision::Skip(()),
+    }
 }
 
 #[cfg(test)]
@@ -3241,8 +3386,12 @@ mod tests {
     use crate::item::{ItemMap, Linkage};
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, Body, DirectItemRef, Signature};
-    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
+    use crate::jir::types::{
+        EnumMeta, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructMeta, TypeDescriptor,
+    };
     use crate::jir::OriginId;
+    use mires_object::index_vec::IndexVec;
 
     const O: OriginId = OriginId(0);
     const I32: TypeId = TypeId(1);
@@ -3284,24 +3433,15 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: true,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(I32)
             },
         });
         interns.intern_type(TypeDescriptor {
@@ -3311,19 +3451,7 @@ mod tests {
                 sig: crate::jir::SigId(0),
             },
             layout: LayoutFacts::unknown(true),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: FN_PTR,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(FN_PTR),
         });
         interns
     }
@@ -3605,19 +3733,7 @@ mod tests {
 
     fn dyn_interns() -> Interns {
         let mut interns = interns();
-        let base_js = |peeled: TypeId| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
+        let base_js = JsFacts::plain;
         interns.intern_type(TypeDescriptor {
             id: REF_I32,
             name: None,
@@ -3653,13 +3769,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
                 ..base_js(U32)
             },
@@ -3939,7 +4055,7 @@ mod tests {
 
     #[test]
     fn cha_disqualify_memo_matches_through_pointers_walk_across_cycles_and_shared_table() {
-        use crate::jir::types::{AdtMeta, FieldDescriptor, FieldKey, TypeWalk, VariantDescriptor};
+        use crate::jir::types::{FieldDescriptor, FieldKey, TypeWalk, VariantDescriptor};
 
         const TRAIT_A: DefinitionId = TRAIT_DEF;
         const TRAIT_B: DefinitionId = DefinitionId {
@@ -3955,19 +4071,7 @@ mod tests {
         const REF_MISSING: TypeId = TypeId(35);
 
         let mut base = dyn_interns();
-        let empty_js = |id: TypeId| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
+        let empty_js = JsFacts::plain;
         let v_rec = base.intern_str("Rec");
         let v_dyn = base.intern_str("Dyn");
         let s_phantom = base.intern_str("Phantom");
@@ -4003,32 +4107,34 @@ mod tests {
                     local_hash: 32,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_rec,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0),
                                 ty: NODE_PTR,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_dyn,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0),
                                 ty: REF_DYN_TRAIT,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: crate::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(12, std::num::NonZeroU64::MIN),
             js: empty_js(NODE_ENUM),
@@ -4043,11 +4149,13 @@ mod tests {
                     local_hash: 33,
                 },
                 args: vec![DYN_B],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_phantom,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::zst(),
             js: empty_js(PHANTOM_B),
@@ -4061,9 +4169,11 @@ mod tests {
                     local_hash: 34,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_outer,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(f0),
                             ty: NODE_PTR,
@@ -4074,9 +4184,9 @@ mod tests {
                             ty: PHANTOM_B,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
             js: empty_js(OUTER_STRUCT),
@@ -4135,7 +4245,7 @@ mod tests {
 
     #[test]
     fn func_has_devirt_candidate_matches_plain_and_invoke_dispatches() {
-        use crate::jir::repr::{BlockTarget, ThrowingOpKind};
+        use crate::jir::repr::{BlockTarget, CallLikeThrowingOpKind};
 
         assert!(!func_has_devirt_candidate(&identity()));
         assert!(!func_has_virtual_candidate(&identity()));
@@ -4183,7 +4293,7 @@ mod tests {
         let unwind = invoke_virt.block();
         let res = invoke_virt.invoke_op(
             FuncBuilder::ENTRY,
-            ThrowingOpKind::Call {
+            CallLikeThrowingOpKind::Call {
                 callee: RCallee::Virtual {
                     slot: 3,
                     receiver: DYN_TRAIT,
@@ -4664,19 +4774,7 @@ mod tests {
         let mut interns = dyn_interns();
         let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
         let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
-        let base_js = |peeled: TypeId| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
+        let base_js = JsFacts::plain;
         interns.intern_type(TypeDescriptor {
             id: BOOL_TY,
             name: None,
@@ -4706,13 +4804,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W64,
+                width: IntWidth::W64,
             },
             layout: LayoutFacts::sized(8, align8),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
-                    width: mires_object::jir::types::IntWidth::W64,
+                    width: IntWidth::W64,
                 }),
                 ..base_js(U64_TY)
             },
@@ -4783,7 +4881,7 @@ mod tests {
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Scalar {
                 bits: ret_val as u32 as u128,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             I32,
             O,
@@ -4883,7 +4981,10 @@ mod tests {
         // Side-effectful store between identical `VtableEq` ops must NOT block GVN CSE.
         let one = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             I32,
             O,
         );
@@ -4973,106 +5074,107 @@ mod tests {
         assert_eq!(eval_vtable(&func, vt_b), mires_interp::Value::Bool(false));
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "multi-scenario unit test covering exhaustive, guarded, Invoke, and witness-fault SSA PIC"
-    )]
-    fn ssa_pic_multi_target_grouped_exhaustive_and_guarded_with_invoke_and_witness_fault() {
-        use crate::jir::repr::{BlockTarget, ThrowingOpKind};
+    type PreAbiTestFuncs =
+        BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>>;
 
-        let make_world = |include_c: bool, use_invoke: bool| {
-            let shared = Arc::new(pic_interns());
-            let mut funcs: BTreeMap<
-                JsName,
-                Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>,
-            > = BTreeMap::new();
-            let caller = if use_invoke {
-                let mut b = FuncBuilder::new(
-                    item(310),
-                    Signature {
-                        arguments: vec![REF_DYN_TRAIT],
-                        result: I32,
-                        abi: AbiSignature {
-                            parameters: 1,
-                            ..AbiSignature::default()
-                        },
+    fn make_ssa_pic_test_world(
+        include_c: bool,
+        use_invoke: bool,
+    ) -> (
+        PreAbiTestFuncs,
+        BTreeMap<JsName, LinkItem>,
+        BTreeSet<JsName>,
+    ) {
+        use crate::jir::repr::{BlockTarget, CallLikeThrowingOpKind};
+
+        let shared = Arc::new(pic_interns());
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        let caller = if use_invoke {
+            let mut b = FuncBuilder::new(
+                item(310),
+                Signature {
+                    arguments: vec![REF_DYN_TRAIT],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
                     },
-                );
-                let fat = b.param(REF_DYN_TRAIT, O);
-                let normal = b.block();
-                let unwind = b.block();
-                let res = b.invoke_op(
-                    FuncBuilder::ENTRY,
-                    ThrowingOpKind::Call {
-                        callee: RCallee::Virtual {
-                            slot: 3,
-                            receiver: DYN_TRAIT,
-                        },
-                        args: vec![fat],
-                        track_caller: CallerLocation::None,
-                        semantic: CallSemantic::Ordinary,
+                },
+            );
+            let fat = b.param(REF_DYN_TRAIT, O);
+            let normal = b.block();
+            let unwind = b.block();
+            let res = b.invoke_op(
+                FuncBuilder::ENTRY,
+                CallLikeThrowingOpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
                     },
-                    I32,
-                    O,
-                    BlockTarget::bare(normal),
-                    BlockTarget::bare(unwind),
-                );
-                b.terminate(normal, RTerm::Return(Some(res)));
-                b.terminate(unwind, RTerm::Throw(None));
-                b.finish()
-            } else {
-                make_cha_caller(310).0
-            };
-
-            funcs.insert(
-                JsName::from("caller"),
-                Ok(caller
-                    .into_verified(&shared.types)
-                    .expect("caller verifies")),
+                    args: vec![fat],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+                BlockTarget::bare(normal),
+                BlockTarget::bare(unwind),
             );
-            funcs.insert(
-                JsName::from("fn_ac"),
-                Ok(make_const_method(311, REF_I32, 11)
-                    .into_verified(&shared.types)
-                    .expect("fn_ac verifies")),
-            );
-            funcs.insert(
-                JsName::from("fn_b"),
-                Ok(make_const_method(312, REF_U32, 22)
-                    .into_verified(&shared.types)
-                    .expect("fn_b verifies")),
-            );
-
-            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-            for name in ["caller", "fn_ac", "fn_b"] {
-                items.insert(
-                    JsName::from(name),
-                    link_item(name, ItemKind::Fn, Arc::clone(&shared)),
-                );
-            }
-            items.insert(
-                JsName::from("vt_a"),
-                make_vtable_item_full("vt_a", 320, I32, Some((item(311), "fn_ac")), None),
-            );
-            items.insert(
-                JsName::from("vt_b"),
-                make_vtable_item_full("vt_b", 321, U32, Some((item(312), "fn_b")), None),
-            );
-            if include_c {
-                // `vt_c` shares `fn_ac` (with concrete `I32` receiver) to test target grouping.
-                items.insert(
-                    JsName::from("vt_c"),
-                    make_vtable_item_full("vt_c", 322, I32, Some((item(311), "fn_ac")), None),
-                );
-            }
-            let live: BTreeSet<JsName> = items.keys().cloned().collect();
-            (funcs, items, live)
+            b.terminate(normal, RTerm::Return(Some(res)));
+            b.terminate(unwind, RTerm::Throw(None));
+            b.finish()
+        } else {
+            make_cha_caller(310).0
         };
 
-        // 1. Closed-world exhaustive 3-vtable PIC: `[vt_a, vt_c] -> fn_ac` becomes the
-        //    unconditional default arm, emitting only 1 `VtableEq(vt_b)` and ZERO virtual calls!
-        let (mut funcs, mut items, live) = make_world(true, false);
+        funcs.insert(
+            JsName::from("caller"),
+            Ok(caller
+                .into_verified(&shared.types)
+                .expect("caller verifies")),
+        );
+        funcs.insert(
+            JsName::from("fn_ac"),
+            Ok(make_const_method(311, REF_I32, 11)
+                .into_verified(&shared.types)
+                .expect("fn_ac verifies")),
+        );
+        funcs.insert(
+            JsName::from("fn_b"),
+            Ok(make_const_method(312, REF_U32, 22)
+                .into_verified(&shared.types)
+                .expect("fn_b verifies")),
+        );
+
+        let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        for name in ["caller", "fn_ac", "fn_b"] {
+            items.insert(
+                JsName::from(name),
+                link_item(name, ItemKind::Fn, Arc::clone(&shared)),
+            );
+        }
+        items.insert(
+            JsName::from("vt_a"),
+            make_vtable_item_full("vt_a", 320, I32, Some((item(311), "fn_ac")), None),
+        );
+        items.insert(
+            JsName::from("vt_b"),
+            make_vtable_item_full("vt_b", 321, U32, Some((item(312), "fn_b")), None),
+        );
+        if include_c {
+            // `vt_c` shares `fn_ac` (with concrete `I32` receiver) to test target grouping.
+            items.insert(
+                JsName::from("vt_c"),
+                make_vtable_item_full("vt_c", 322, I32, Some((item(311), "fn_ac")), None),
+            );
+        }
+        let live: BTreeSet<JsName> = items.keys().cloned().collect();
+        (funcs, items, live)
+    }
+
+    fn verify_exhaustive_grouped_ssa_pic() {
+        let (mut funcs, mut items, live) = make_ssa_pic_test_world(true, false);
         let stats = run_with_config(
             &mut funcs,
             &mut items,
@@ -5157,10 +5259,17 @@ mod tests {
                 mires_interp::Value::from_int(expected, mires_interp::IntWidth::W32, true)
             );
         }
+    }
+
+    #[test]
+    fn ssa_pic_multi_target_grouped_exhaustive_and_guarded_with_invoke_and_witness_fault() {
+        // 1. Closed-world exhaustive 3-vtable PIC: `[vt_a, vt_c] -> fn_ac` becomes the
+        //    unconditional default arm, emitting only 1 `VtableEq(vt_b)` and ZERO virtual calls!
+        verify_exhaustive_grouped_ssa_pic();
 
         // 2. Open-world guarded 3-vtable PIC (`complete == false`): tests all 3 vtables and
         //    retains the original `RCallee::Virtual` fallback in `default`.
-        let (mut funcs_open, mut items_open, _) = make_world(true, false);
+        let (mut funcs_open, mut items_open, _) = make_ssa_pic_test_world(true, false);
         let open_world = WorldClosure::from_cha_targets(BTreeMap::from([(
             TRAIT_DEF,
             ChaTargets::Small {
@@ -5209,7 +5318,7 @@ mod tests {
         );
 
         // 3. `RTerm::Invoke` virtual call with unwind edge + 2 vtables.
-        let (mut funcs_inv, mut items_inv, live_inv) = make_world(false, true);
+        let (mut funcs_inv, mut items_inv, live_inv) = make_ssa_pic_test_world(false, true);
         let inv_stats = run_with_config(
             &mut funcs_inv,
             &mut items_inv,
@@ -5246,7 +5355,7 @@ mod tests {
         );
 
         // 4. Witness fault injection rolls back cleanly with `witnesses_failed == 1`.
-        let (mut funcs_fault, mut items_fault, live_fault) = make_world(false, false);
+        let (mut funcs_fault, mut items_fault, live_fault) = make_ssa_pic_test_world(false, false);
         let caller_before = funcs_fault.get("caller").cloned();
         let _guard = crate::opt::witness::ScopedWitnessFault::new("all");
         let fault_stats = run_with_config(
@@ -5462,60 +5571,53 @@ mod tests {
         }
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "multi-scenario unit test covering closed-world all-noop, prune_drops, and mixed exhaustive/guarded drop PIC"
-    )]
-    fn dynamic_drop_ssa_pic_mixed_noop_and_closed_world_all_noop_with_prune_drops() {
+    fn make_dyn_drop_caller(item_id: u64, use_invoke: bool) -> Func {
         use crate::jir::repr::{BlockTarget, ThrowingOpKind};
 
-        let make_drop_caller = |item_id: u64, use_invoke: bool| -> Func {
-            let mut b = FuncBuilder::new(
-                item(item_id),
-                Signature {
-                    arguments: vec![MUT_PTR_DYN_TRAIT],
-                    result: UNIT_TY,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
+        let mut b = FuncBuilder::new(
+            item(item_id),
+            Signature {
+                arguments: vec![MUT_PTR_DYN_TRAIT],
+                result: UNIT_TY,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
                 },
+            },
+        );
+        let fat = b.param(MUT_PTR_DYN_TRAIT, O);
+        if use_invoke {
+            let normal = b.block();
+            let unwind = b.block();
+            b.invoke_effect(
+                FuncBuilder::ENTRY,
+                ThrowingOpKind::Drop {
+                    root: Root::Value(fat),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Dynamic,
+                },
+                O,
+                BlockTarget::bare(normal),
+                BlockTarget::bare(unwind),
             );
-            let fat = b.param(MUT_PTR_DYN_TRAIT, O);
-            if use_invoke {
-                let normal = b.block();
-                let unwind = b.block();
-                b.invoke_effect(
-                    FuncBuilder::ENTRY,
-                    ThrowingOpKind::Drop {
-                        root: Root::Value(fat),
-                        path: vec![Proj::Deref],
-                        glue: DropGlue::Dynamic,
-                    },
-                    O,
-                    BlockTarget::bare(normal),
-                    BlockTarget::bare(unwind),
-                );
-                b.terminate(normal, RTerm::Return(None));
-                b.terminate(unwind, RTerm::Throw(None));
-            } else {
-                b.effect(
-                    FuncBuilder::ENTRY,
-                    OpKind::Drop {
-                        root: Root::Value(fat),
-                        path: vec![Proj::Deref],
-                        glue: DropGlue::Dynamic,
-                    },
-                    O,
-                );
-                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-            }
-            b.finish()
-        };
+            b.terminate(normal, RTerm::Return(None));
+            b.terminate(unwind, RTerm::Throw(None));
+        } else {
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(fat),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Dynamic,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        }
+        b.finish()
+    }
 
-        // 1. All-`None` closed world: eliminates both plain and Invoke `DropGlue::Dynamic` AND
-        //    integrates cleanly with `prune_drops::run_with_extra_noops_rcfree_and_dyn_noops`!
+    fn verify_closed_world_all_noop_dyn_drops() {
         let shared = Arc::new(pic_interns());
         let mut funcs_noop: BTreeMap<
             JsName,
@@ -5523,13 +5625,13 @@ mod tests {
         > = BTreeMap::new();
         funcs_noop.insert(
             JsName::from("drop_plain"),
-            Ok(make_drop_caller(340, false)
+            Ok(make_dyn_drop_caller(340, false)
                 .into_verified(&shared.types)
                 .expect("drop_plain verifies")),
         );
         funcs_noop.insert(
             JsName::from("drop_invoke"),
-            Ok(make_drop_caller(341, true)
+            Ok(make_dyn_drop_caller(341, true)
                 .into_verified(&shared.types)
                 .expect("drop_invoke verifies")),
         );
@@ -5555,7 +5657,7 @@ mod tests {
         // - `drop_glue_dyn` (`BodySemantic::DropGlue`): entire glue cleared to empty `Return(None)`.
         let mut items_for_prune = items_noop.clone();
         let mut funcs_for_prune = funcs_noop.clone();
-        let dg_func = make_drop_caller(344, false);
+        let dg_func = make_dyn_drop_caller(344, false);
         let dg_body = Body::Function(mires_object::jir::semantic::FnBody {
             item: item(344),
             semantic: mires_object::jir::semantic::BodySemantic::DropGlue {
@@ -5664,6 +5766,13 @@ mod tests {
                 .term,
             RTerm::Goto(_)
         ));
+    }
+
+    #[test]
+    fn dynamic_drop_ssa_pic_mixed_noop_and_closed_world_all_noop_with_prune_drops() {
+        // 1. All-`None` closed world: eliminates both plain and Invoke `DropGlue::Dynamic` AND
+        //    integrates cleanly with `prune_drops::run_with_extra_noops_rcfree_and_dyn_noops`!
+        verify_closed_world_all_noop_dyn_drops();
 
         // 2. Mixed `Some(drop_b)` and `None` (`vt_a`, `vt_c`): exhaustive puts `[vt_a, vt_c]`
         //    (no-op) as default jumping straight to `merge`, emitting only 1 `VtableEq(vt_b)`
@@ -5676,13 +5785,13 @@ mod tests {
             > = BTreeMap::new();
             funcs.insert(
                 JsName::from("drop_plain"),
-                Ok(make_drop_caller(350, false)
+                Ok(make_dyn_drop_caller(350, false)
                     .into_verified(&shared.types)
                     .expect("drop_plain verifies")),
             );
             funcs.insert(
                 JsName::from("drop_invoke"),
-                Ok(make_drop_caller(351, true)
+                Ok(make_dyn_drop_caller(351, true)
                     .into_verified(&shared.types)
                     .expect("drop_invoke verifies")),
             );
@@ -5807,164 +5916,162 @@ mod tests {
         }
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "multi-scenario unit test covering benign CHA preservation and 5 adversarial fail-closed cases"
-    )]
-    fn closed_world_cha_preserves_through_aggregate_ptr_casts_import_and_fails_closed_adversarially(
-    ) {
-        use crate::jir::types::{AdtMeta, FieldDescriptor, FieldKey, TransparentField};
-        use mires_object::jir::semantic::HostPayload;
+    struct ChaAdversarialFixture {
+        shared: Arc<Interns>,
+        copy_intr: StrId,
+        host_sec: StrId,
+    }
 
-        const OTHER_TRAIT: DefinitionId = DefinitionId {
-            crate_id: 7,
-            local_hash: 202,
-        };
-        const DYN_OTHER: TypeId = TypeId(40);
-        const PTR_DYN_OTHER: TypeId = TypeId(41);
-        const PAIR_USIZE: TypeId = TypeId(42);
-        const SUBSCRIBER_STRUCT: TypeId = TypeId(43);
-        const ARC_INNER_DYN: TypeId = TypeId(44);
-        const PTR_ARC_INNER_DYN: TypeId = TypeId(45);
-        const REF_DYN_OTHER: TypeId = TypeId(46);
+    const ADV_OTHER_TRAIT: DefinitionId = DefinitionId {
+        crate_id: 7,
+        local_hash: 202,
+    };
+    const ADV_DYN_OTHER: TypeId = TypeId(40);
+    const ADV_PTR_DYN_OTHER: TypeId = TypeId(41);
+    const ADV_PAIR_USIZE: TypeId = TypeId(42);
+    const ADV_SUBSCRIBER_STRUCT: TypeId = TypeId(43);
+    const ADV_ARC_INNER_DYN: TypeId = TypeId(44);
+    const ADV_PTR_ARC_INNER_DYN: TypeId = TypeId(45);
+    const ADV_REF_DYN_OTHER: TypeId = TypeId(46);
 
-        let mut base = pic_interns();
-        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
-        let base_js = |id: TypeId| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
-        let s_sub = base.intern_str("AnySubscriber");
-        let s_arc_inner = base.intern_str("ArcInner");
-        let f0 = base.intern_str("_0");
-        let f1 = base.intern_str("_1");
-        let copy_intr = base.intern_str("copy_nonoverlapping");
-        let host_sec = base.intern_str("mires.host.test");
+    impl ChaAdversarialFixture {
+        fn new() -> Self {
+            use crate::jir::types::{FieldDescriptor, FieldKey, TransparentField};
 
-        base.intern_type(TypeDescriptor {
-            id: DYN_OTHER,
-            name: None,
-            kind: TypeKind::Dynamic {
-                principal: Some(OTHER_TRAIT),
-                auto: Vec::new(),
-            },
-            layout: LayoutFacts::default(),
-            js: base_js(DYN_OTHER),
-        });
-        base.intern_type(TypeDescriptor {
-            id: PTR_DYN_OTHER,
-            name: None,
-            kind: TypeKind::RawPointer {
-                pointee: DYN_OTHER,
-                mutable: false,
-            },
-            layout: LayoutFacts::sized(8, align4),
-            js: base_js(PTR_DYN_OTHER),
-        });
-        base.intern_type(TypeDescriptor {
-            id: REF_DYN_OTHER,
-            name: None,
-            kind: TypeKind::Reference {
-                pointee: DYN_OTHER,
-                mutable: false,
-            },
-            layout: LayoutFacts::sized(8, align4),
-            js: base_js(REF_DYN_OTHER),
-        });
-        base.intern_type(TypeDescriptor {
-            id: PAIR_USIZE,
-            name: None,
-            kind: TypeKind::Tuple(vec![U32, U32]),
-            layout: LayoutFacts::sized(8, align4),
-            js: base_js(PAIR_USIZE),
-        });
-        base.intern_type(TypeDescriptor {
-            id: SUBSCRIBER_STRUCT,
-            name: None,
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 7,
-                    local_hash: 500,
-                },
-                args: Vec::new(),
-                kind: AdtKind::Struct {
-                    name: s_sub,
-                    fields: vec![
-                        FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: U32,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: FieldKey::Name(f1),
-                            ty: REF_DYN_TRAIT,
-                            offset: 4,
-                        },
-                    ],
-                },
-                meta: AdtMeta::default(),
-            },
-            layout: LayoutFacts::sized(12, align4),
-            js: base_js(SUBSCRIBER_STRUCT),
-        });
-        base.intern_type(TypeDescriptor {
-            id: ARC_INNER_DYN,
-            name: None,
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 7,
-                    local_hash: 501,
-                },
-                args: Vec::new(),
-                kind: AdtKind::Struct {
-                    name: s_arc_inner,
-                    fields: vec![
-                        FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: U32,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: FieldKey::Name(f1),
-                            ty: DYN_TRAIT,
-                            offset: 4,
-                        },
-                    ],
-                },
-                meta: AdtMeta::default(),
-            },
-            layout: LayoutFacts::unknown(false),
-            js: JsFacts {
-                unsized_tail: Some(TransparentField {
-                    field: 1,
-                    ty: DYN_TRAIT,
-                }),
-                ..base_js(ARC_INNER_DYN)
-            },
-        });
-        base.intern_type(TypeDescriptor {
-            id: PTR_ARC_INNER_DYN,
-            name: None,
-            kind: TypeKind::RawPointer {
-                pointee: ARC_INNER_DYN,
-                mutable: false,
-            },
-            layout: LayoutFacts::sized(8, align4),
-            js: base_js(PTR_ARC_INNER_DYN),
-        });
+            let mut base = pic_interns();
+            let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+            let base_js = JsFacts::plain;
+            let s_sub = base.intern_str("AnySubscriber");
+            let s_arc_inner = base.intern_str("ArcInner");
+            let f0 = base.intern_str("_0");
+            let f1 = base.intern_str("_1");
+            let copy_intr = base.intern_str("copy_nonoverlapping");
+            let host_sec = base.intern_str("mires.host.test");
 
-        let shared = Arc::new(base);
-        let build_base_program = |extra_fn: Option<Func>| {
+            base.intern_type(TypeDescriptor {
+                id: ADV_DYN_OTHER,
+                name: None,
+                kind: TypeKind::Dynamic {
+                    principal: Some(ADV_OTHER_TRAIT),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::default(),
+                js: base_js(ADV_DYN_OTHER),
+            });
+            base.intern_type(TypeDescriptor {
+                id: ADV_PTR_DYN_OTHER,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: ADV_DYN_OTHER,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js: base_js(ADV_PTR_DYN_OTHER),
+            });
+            base.intern_type(TypeDescriptor {
+                id: ADV_REF_DYN_OTHER,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: ADV_DYN_OTHER,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js: base_js(ADV_REF_DYN_OTHER),
+            });
+            base.intern_type(TypeDescriptor {
+                id: ADV_PAIR_USIZE,
+                name: None,
+                kind: TypeKind::Tuple(vec![U32, U32]),
+                layout: LayoutFacts::sized(8, align4),
+                js: base_js(ADV_PAIR_USIZE),
+            });
+            base.intern_type(TypeDescriptor {
+                id: ADV_SUBSCRIBER_STRUCT,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 500,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_sub,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: U32,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(f1),
+                                ty: REF_DYN_TRAIT,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(12, align4),
+                js: base_js(ADV_SUBSCRIBER_STRUCT),
+            });
+            base.intern_type(TypeDescriptor {
+                id: ADV_ARC_INNER_DYN,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 501,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_arc_inner,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: U32,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(f1),
+                                ty: DYN_TRAIT,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::unknown(false),
+                js: JsFacts {
+                    shape: JsShape::UnsizedTail(TransparentField {
+                        field: FieldIdx(1),
+                        ty: DYN_TRAIT,
+                    }),
+                    ..base_js(ADV_ARC_INNER_DYN)
+                },
+            });
+            base.intern_type(TypeDescriptor {
+                id: ADV_PTR_ARC_INNER_DYN,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: ADV_ARC_INNER_DYN,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js: base_js(ADV_PTR_ARC_INNER_DYN),
+            });
+
+            Self {
+                shared: Arc::new(base),
+                copy_intr,
+                host_sec,
+            }
+        }
+
+        fn analyze_with(&self, extra_fn: Option<Func>) -> WorldClosure {
             let mut funcs: BTreeMap<
                 JsName,
                 Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>,
@@ -5977,8 +6084,8 @@ mod tests {
             let mut benign = FuncBuilder::new(
                 item(360),
                 Signature {
-                    arguments: vec![U32, REF_DYN_TRAIT, PTR_ARC_INNER_DYN],
-                    result: SUBSCRIBER_STRUCT,
+                    arguments: vec![U32, REF_DYN_TRAIT, ADV_PTR_ARC_INNER_DYN],
+                    result: ADV_SUBSCRIBER_STRUCT,
                     abi: AbiSignature {
                         parameters: 3,
                         ..AbiSignature::default()
@@ -5987,13 +6094,13 @@ mod tests {
             );
             let id_val = benign.param(U32, O);
             let fat_ref = benign.param(REF_DYN_TRAIT, O);
-            let arc_ptr = benign.param(PTR_ARC_INNER_DYN, O);
+            let arc_ptr = benign.param(ADV_PTR_ARC_INNER_DYN, O);
             let dyn_const_ptr = benign.op(
                 FuncBuilder::ENTRY,
                 OpKind::Cast {
                     kind: CastKind::PtrToPtr,
                     v: arc_ptr,
-                    from: PTR_ARC_INNER_DYN,
+                    from: ADV_PTR_ARC_INNER_DYN,
                     to: PTR_DYN_TRAIT,
                 },
                 PTR_DYN_TRAIT,
@@ -6013,7 +6120,7 @@ mod tests {
             benign.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Intrinsic {
-                    name: copy_intr,
+                    name: self.copy_intr,
                     types: vec![U32],
                     args: vec![id_val],
                     fallback: None,
@@ -6024,12 +6131,12 @@ mod tests {
             let agg = benign.op(
                 FuncBuilder::ENTRY,
                 OpKind::Aggregate {
-                    ty: SUBSCRIBER_STRUCT,
+                    ty: ADV_SUBSCRIBER_STRUCT,
                     variant: 0,
                     active_field: None,
                     fields: vec![id_val, fat_ref],
                 },
-                SUBSCRIBER_STRUCT,
+                ADV_SUBSCRIBER_STRUCT,
                 O,
             );
             benign.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg)));
@@ -6038,16 +6145,19 @@ mod tests {
                 JsName::from("benign"),
                 Ok(benign
                     .finish()
-                    .into_verified(&shared.types)
+                    .into_verified(&self.shared.types)
                     .expect("benign verifies")),
             );
             items.insert(
                 JsName::from("benign"),
-                link_item("benign", ItemKind::Fn, Arc::clone(&shared)),
+                link_item("benign", ItemKind::Fn, Arc::clone(&self.shared)),
             );
             // Unrelated JS ESM `ItemKind::Import` must NOT disqualify closed-world CHA!
-            let mut import_item =
-                link_item("js_import_binding", ItemKind::Import, Arc::clone(&shared));
+            let mut import_item = link_item(
+                "js_import_binding",
+                ItemKind::Import,
+                Arc::clone(&self.shared),
+            );
             import_item.synthesized = Some(mires_object::item::SynthesizedItem::ExternImport {
                 exported_name: "foo".to_owned(),
                 module: "js_sys".to_owned(),
@@ -6067,20 +6177,44 @@ mod tests {
             if let Some(f) = extra_fn {
                 funcs.insert(
                     JsName::from("adversary"),
-                    Ok(f.into_verified(&shared.types).expect("adversary verifies")),
+                    Ok(f.into_verified(&self.shared.types)
+                        .expect("adversary verifies")),
                 );
                 items.insert(
                     JsName::from("adversary"),
-                    link_item("adversary", ItemKind::Fn, Arc::clone(&shared)),
+                    link_item("adversary", ItemKind::Fn, Arc::clone(&self.shared)),
                 );
             }
             let live: BTreeSet<JsName> = items.keys().cloned().collect();
             WorldClosure::analyze(&items, &funcs, &live)
-        };
+        }
+
+        fn assert_fails_closed(&self, label: &str, adv: Func) {
+            let world = self.analyze_with(Some(adv));
+            let is_complete = match &world {
+                WorldClosure::Open => false,
+                WorldClosure::Analyzed(cha) => cha
+                    .targets
+                    .get(&TRAIT_DEF)
+                    .is_some_and(|t| matches!(t, ChaTargets::Small { complete: true, .. })),
+            };
+            assert!(
+                !is_complete,
+                "adversarial `{label}` MUST fail closed (complete == false), got {world:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_world_cha_preserves_through_aggregate_ptr_casts_import_and_fails_closed_adversarially(
+    ) {
+        use mires_object::jir::semantic::HostPayload;
+
+        let fx = ChaAdversarialFixture::new();
 
         // 1. Clean baseline with Aggregate + same-principal PtrToPtr + copy_nonoverlapping + Import
         //    MUST preserve closed-world `complete == true`!
-        let clean = build_base_program(None);
+        let clean = fx.analyze_with(None);
         let WorldClosure::Analyzed(clean_cha) = &clean else {
             panic!("expected Analyzed WorldClosure, got {clean:?}");
         };
@@ -6093,111 +6227,54 @@ mod tests {
             "Aggregate, same-principal PtrToPtr, copy_nonoverlapping, and ItemKind::Import must preserve closed-world CHA"
         );
 
-        // Helper asserting that adding an adversarial function forces `complete == false`.
-        let assert_fails_closed = |label: &str, adv: Func| {
-            let world = build_base_program(Some(adv));
-            let is_complete = match &world {
-                WorldClosure::Open => false,
-                WorldClosure::Analyzed(cha) => cha
-                    .targets
-                    .get(&TRAIT_DEF)
-                    .is_some_and(|t| matches!(t, ChaTargets::Small { complete: true, .. })),
-            };
-            assert!(
-                !is_complete,
-                "adversarial `{label}` MUST fail closed (complete == false), got {world:?}"
+        let make_cast_adv = |id: u64, kind: CastKind, from: TypeId, to: TypeId| {
+            let mut b = FuncBuilder::new(
+                item(id),
+                Signature {
+                    arguments: vec![from],
+                    result: to,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
             );
+            let src = b.param(from, O);
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind,
+                    v: src,
+                    from,
+                    to,
+                },
+                to,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
         };
 
         // 2a. Adversarial `CastKind::DynUpcast` targeting `&dyn Trait`.
-        {
-            let mut b = FuncBuilder::new(
-                item(370),
-                Signature {
-                    arguments: vec![REF_DYN_OTHER],
-                    result: REF_DYN_TRAIT,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
-            );
-            let src = b.param(REF_DYN_OTHER, O);
-            let up = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Cast {
-                    kind: CastKind::DynUpcast { slot: Some(3) },
-                    v: src,
-                    from: REF_DYN_OTHER,
-                    to: REF_DYN_TRAIT,
-                },
+        fx.assert_fails_closed(
+            "CastKind::DynUpcast",
+            make_cast_adv(
+                370,
+                CastKind::DynUpcast { slot: Some(3) },
+                ADV_REF_DYN_OTHER,
                 REF_DYN_TRAIT,
-                O,
-            );
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(up)));
-            assert_fails_closed("CastKind::DynUpcast", b.finish());
-        }
-
+            ),
+        );
         // 2b. Adversarial mismatched `Transmute` from `(u32, u32)` to `*const dyn Trait`.
-        {
-            let mut b = FuncBuilder::new(
-                item(371),
-                Signature {
-                    arguments: vec![PAIR_USIZE],
-                    result: PTR_DYN_TRAIT,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
-            );
-            let pair = b.param(PAIR_USIZE, O);
-            let forged = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Cast {
-                    kind: CastKind::Transmute,
-                    v: pair,
-                    from: PAIR_USIZE,
-                    to: PTR_DYN_TRAIT,
-                },
-                PTR_DYN_TRAIT,
-                O,
-            );
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(forged)));
-            assert_fails_closed("Transmute((u32, u32) -> *const dyn Trait)", b.finish());
-        }
-
+        fx.assert_fails_closed(
+            "Transmute((u32, u32) -> *const dyn Trait)",
+            make_cast_adv(371, CastKind::Transmute, ADV_PAIR_USIZE, PTR_DYN_TRAIT),
+        );
         // 2c. Adversarial mismatched `Transmute` from `*const dyn OtherTrait` to `*const dyn Trait`.
-        {
-            let mut b = FuncBuilder::new(
-                item(372),
-                Signature {
-                    arguments: vec![PTR_DYN_OTHER],
-                    result: PTR_DYN_TRAIT,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
-            );
-            let other = b.param(PTR_DYN_OTHER, O);
-            let forged = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Cast {
-                    kind: CastKind::Transmute,
-                    v: other,
-                    from: PTR_DYN_OTHER,
-                    to: PTR_DYN_TRAIT,
-                },
-                PTR_DYN_TRAIT,
-                O,
-            );
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(forged)));
-            assert_fails_closed(
-                "Transmute(*const dyn OtherTrait -> *const dyn Trait)",
-                b.finish(),
-            );
-        }
+        fx.assert_fails_closed(
+            "Transmute(*const dyn OtherTrait -> *const dyn Trait)",
+            make_cast_adv(372, CastKind::Transmute, ADV_PTR_DYN_OTHER, PTR_DYN_TRAIT),
+        );
 
         // 2d. Adversarial `OpKind::Aggregate` of `TypeKind::RawPointer` (`ptr::from_raw_parts`).
         {
@@ -6226,7 +6303,7 @@ mod tests {
                 O,
             );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(raw)));
-            assert_fails_closed("Aggregate(RawPointer<dyn Trait>)", b.finish());
+            fx.assert_fails_closed("Aggregate(RawPointer<dyn Trait>)", b.finish());
         }
 
         // 2e. Adversarial `CallSemantic::Host` returning `&dyn Trait`.
@@ -6244,12 +6321,12 @@ mod tests {
                 OpKind::Call {
                     callee: RCallee::Direct {
                         item: item(375),
-                        link_name: host_sec,
+                        link_name: fx.host_sec,
                     },
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host(HostPayload::Marker {
-                        section: host_sec,
+                        section: fx.host_sec,
                         def: item(375).definition,
                         helpers: Vec::new(),
                     }),
@@ -6258,97 +6335,106 @@ mod tests {
                 O,
             );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(forged)));
-            assert_fails_closed("CallSemantic::Host returning &dyn Trait", b.finish());
+            fx.assert_fails_closed("CallSemantic::Host returning &dyn Trait", b.finish());
         }
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers cumulative VtableEq cap, repeat-round suppression, loop vs non-loop limits, and large-caller open multi-arm skip"
-    )]
-    fn ssa_pic_cumulative_vtable_eq_cap_and_repeat_round_no_double_pic() {
-        let count_vtable_eqs = |f: &Func| -> usize {
-            f.blocks
-                .iter()
-                .flat_map(|blk| blk.plain_ops.iter())
-                .filter(|op| matches!(op.kind, OpKind::VtableEq { .. }))
-                .count()
-        };
+    fn count_plain_vtable_eqs(f: &Func) -> usize {
+        f.blocks
+            .iter()
+            .flat_map(|blk| blk.plain_ops.iter())
+            .filter(|op| matches!(op.kind, OpKind::VtableEq { .. }))
+            .count()
+    }
 
+    fn make_single_vtable_open_pic_world(
+        caller: Func,
+        fn_id: u64,
+        vt_id: u64,
+    ) -> (PreAbiTestFuncs, BTreeMap<JsName, LinkItem>, WorldClosure) {
+        let shared = Arc::new(pic_interns());
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        funcs.insert(
+            JsName::from("caller"),
+            Ok(caller
+                .into_verified(&shared.types)
+                .expect("caller verifies")),
+        );
+        funcs.insert(
+            JsName::from("fn_a"),
+            Ok(make_const_method(fn_id, REF_I32, 10)
+                .into_verified(&shared.types)
+                .expect("fn_a verifies")),
+        );
+        let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        items.insert(
+            JsName::from("caller"),
+            link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
+        );
+        items.insert(
+            JsName::from("fn_a"),
+            link_item("fn_a", ItemKind::Fn, Arc::clone(&shared)),
+        );
+        items.insert(
+            JsName::from("vt_a"),
+            make_vtable_item_full("vt_a", vt_id, I32, Some((item(fn_id), "fn_a")), None),
+        );
+        let open_world = WorldClosure::from_cha_targets(BTreeMap::from([(
+            TRAIT_DEF,
+            ChaTargets::Small {
+                vtables: vec![JsName::from("vt_a")],
+                complete: false,
+            },
+        )]));
+        (funcs, items, open_world)
+    }
+
+    fn make_repeated_virtual_call_caller(item_id: u64, call_count: usize) -> Func {
+        let mut b = FuncBuilder::new(
+            item(item_id),
+            Signature {
+                arguments: vec![REF_DYN_TRAIT],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let fat = b.param(REF_DYN_TRAIT, O);
+        let mut last = fat;
+        for _ in 0..call_count {
+            last = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
+                    },
+                    args: vec![fat],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(last)));
+        b.finish()
+    }
+
+    #[test]
+    fn ssa_pic_cumulative_vtable_eq_cap_and_repeat_round_no_double_pic() {
         // 1. Non-loop caller with 6 open-world virtual calls (1 candidate vtable each):
         //    Round 1 caps at `MAX_NON_LOOP_PIC_CHECKS_PER_CALLER` (4); Round 2 adds 0 checks
         //    both because of the cumulative cap AND because already-PIC'd fallbacks exclude `vt_a`.
         {
-            let shared = Arc::new(pic_interns());
-            let mut b = FuncBuilder::new(
-                item(400),
-                Signature {
-                    arguments: vec![REF_DYN_TRAIT],
-                    result: I32,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
+            let (mut funcs, mut items, open_world) = make_single_vtable_open_pic_world(
+                make_repeated_virtual_call_caller(400, 6),
+                401,
+                402,
             );
-            let fat = b.param(REF_DYN_TRAIT, O);
-            let mut last = fat;
-            for _ in 0..6 {
-                last = b.op(
-                    FuncBuilder::ENTRY,
-                    OpKind::Call {
-                        callee: RCallee::Virtual {
-                            slot: 3,
-                            receiver: DYN_TRAIT,
-                        },
-                        args: vec![fat],
-                        track_caller: CallerLocation::None,
-                        semantic: CallSemantic::Ordinary,
-                    },
-                    I32,
-                    O,
-                );
-            }
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(last)));
-            let caller = b.finish();
-
-            let mut funcs: BTreeMap<
-                JsName,
-                Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>,
-            > = BTreeMap::new();
-            funcs.insert(
-                JsName::from("caller"),
-                Ok(caller
-                    .into_verified(&shared.types)
-                    .expect("caller verifies")),
-            );
-            funcs.insert(
-                JsName::from("fn_a"),
-                Ok(make_const_method(401, REF_I32, 10)
-                    .into_verified(&shared.types)
-                    .expect("fn_a verifies")),
-            );
-            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-            items.insert(
-                JsName::from("caller"),
-                link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
-            );
-            items.insert(
-                JsName::from("fn_a"),
-                link_item("fn_a", ItemKind::Fn, Arc::clone(&shared)),
-            );
-            items.insert(
-                JsName::from("vt_a"),
-                make_vtable_item_full("vt_a", 402, I32, Some((item(401), "fn_a")), None),
-            );
-            let open_world = WorldClosure::from_cha_targets(BTreeMap::from([(
-                TRAIT_DEF,
-                ChaTargets::Small {
-                    vtables: vec![JsName::from("vt_a")],
-                    complete: false,
-                },
-            )]));
 
             let stats1 = run_with_world_and_config(
                 &mut funcs,
@@ -6360,7 +6446,7 @@ mod tests {
             );
             assert_eq!(stats1.applied, MAX_NON_LOOP_PIC_CHECKS_PER_CALLER as u32);
             let eqs_after_r1 =
-                count_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func());
+                count_plain_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func());
             assert_eq!(eqs_after_r1, MAX_NON_LOOP_PIC_CHECKS_PER_CALLER);
 
             let stats2 = run_with_world_and_config(
@@ -6376,7 +6462,7 @@ mod tests {
                 "repeat devirtualize round must not grow PIC checks past cumulative cap"
             );
             assert_eq!(
-                count_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func()),
+                count_plain_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func()),
                 MAX_NON_LOOP_PIC_CHECKS_PER_CALLER
             );
         }
@@ -6384,71 +6470,11 @@ mod tests {
         // 2. Single open-world virtual call in a small caller: Round 1 emits 1 VtableEq, and
         //    Round 2 MUST emit 0 (fallback arm excludes `vt_a` even though budget still has room).
         {
-            let shared = Arc::new(pic_interns());
-            let mut b = FuncBuilder::new(
-                item(410),
-                Signature {
-                    arguments: vec![REF_DYN_TRAIT],
-                    result: I32,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
+            let (mut funcs, mut items, open_world) = make_single_vtable_open_pic_world(
+                make_repeated_virtual_call_caller(410, 1),
+                411,
+                412,
             );
-            let fat = b.param(REF_DYN_TRAIT, O);
-            let res = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Call {
-                    callee: RCallee::Virtual {
-                        slot: 3,
-                        receiver: DYN_TRAIT,
-                    },
-                    args: vec![fat],
-                    track_caller: CallerLocation::None,
-                    semantic: CallSemantic::Ordinary,
-                },
-                I32,
-                O,
-            );
-            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
-
-            let mut funcs: BTreeMap<
-                JsName,
-                Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>,
-            > = BTreeMap::new();
-            funcs.insert(
-                JsName::from("caller"),
-                Ok(b.finish()
-                    .into_verified(&shared.types)
-                    .expect("caller verifies")),
-            );
-            funcs.insert(
-                JsName::from("fn_a"),
-                Ok(make_const_method(411, REF_I32, 10)
-                    .into_verified(&shared.types)
-                    .expect("fn_a verifies")),
-            );
-            let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-            items.insert(
-                JsName::from("caller"),
-                link_item("caller", ItemKind::Fn, Arc::clone(&shared)),
-            );
-            items.insert(
-                JsName::from("fn_a"),
-                link_item("fn_a", ItemKind::Fn, Arc::clone(&shared)),
-            );
-            items.insert(
-                JsName::from("vt_a"),
-                make_vtable_item_full("vt_a", 412, I32, Some((item(411), "fn_a")), None),
-            );
-            let open_world = WorldClosure::from_cha_targets(BTreeMap::from([(
-                TRAIT_DEF,
-                ChaTargets::Small {
-                    vtables: vec![JsName::from("vt_a")],
-                    complete: false,
-                },
-            )]));
 
             let stats1 = run_with_world_and_config(
                 &mut funcs,
@@ -6460,7 +6486,7 @@ mod tests {
             );
             assert_eq!(stats1.applied, 1);
             assert_eq!(
-                count_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func()),
+                count_plain_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func()),
                 1
             );
 
@@ -6477,7 +6503,7 @@ mod tests {
                 "open-world fallback already dominated by VtableEq(vt_a) == false must not double-PIC"
             );
             assert_eq!(
-                count_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func()),
+                count_plain_vtable_eqs(funcs[&JsName::from("caller")].as_ref().unwrap().as_func()),
                 1
             );
         }
@@ -6621,7 +6647,7 @@ mod tests {
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Scalar {
                     bits: ret_val as u32 as u128,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 I32,
                 O,

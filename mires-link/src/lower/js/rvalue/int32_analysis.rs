@@ -231,34 +231,24 @@ fn is_signed_int_le32(table: &TypeTable, ty: TypeId) -> bool {
             .is_some_and(|(signed, bits)| signed && bits <= 32)
 }
 
-/// Identifies element pointers (`&mut u32`) provably indexing a local `[u32; N]` (`N >= 8`)
-/// allocated as a JS TypedArray, AND identifies strictly function-local non-escaping `[u32; N]`
-/// arrays with at least one element read so they can be allocated as signed `Int32Array` instead
-/// of `Uint32Array` (eliminating V8 HeapNumber boxing on loads).
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass TypedArray provenance and non-escaping Int32Array promotion for local [u32; N] arrays"
-)]
-fn collect_local_u32_typed_arrays(
+fn is_ta_u32_array(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    let TypeKind::Array { element, length } = desc.kind else {
+        return false;
+    };
+    (8..=0x7fff_ffff).contains(&length)
+        && !table.needs_clone(element)
+        && super::typed_array_ctor(table, element) == Some(("Uint32Array", false))
+}
+
+fn seed_ta_u32_origins(
     func: &Func,
     table: &TypeTable,
-    interns: &Interns,
-) -> LocalU32TypedArrays {
+) -> Option<(IndexVec<ValueId, bool>, IndexVec<ValueId, bool>)> {
     let n_vals = func.values.len();
-    let n_cells = func.cells.len();
-    let is_ta_u32_array = |ty: TypeId| -> bool {
-        let peeled = table.peeled(ty);
-        let Some(desc) = table.get(peeled) else {
-            return false;
-        };
-        let TypeKind::Array { element, length } = desc.kind else {
-            return false;
-        };
-        (8..=0x7fff_ffff).contains(&length)
-            && !table.needs_clone(element)
-            && super::typed_array_ctor(table, element) == Some(("Uint32Array", false))
-    };
-
     let mut const_zero = IndexVec::from_elem(false, n_vals);
     let mut ta_val = IndexVec::from_elem(false, n_vals);
     let mut ta_origin = IndexVec::from_elem(false, n_vals);
@@ -274,7 +264,7 @@ fn collect_local_u32_typed_arrays(
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
             let res_ty = func.values[res].ty;
-            if !is_ta_u32_array(res_ty) {
+            if !is_ta_u32_array(table, res_ty) {
                 continue;
             }
             let is_ta = match &op.kind {
@@ -302,12 +292,20 @@ fn collect_local_u32_typed_arrays(
             }
         }
     }
-    if !ta_origin.iter().any(|&b| b) {
-        return LocalU32TypedArrays::default();
-    }
+    ta_origin.iter().any(|&b| b).then_some((ta_val, ta_origin))
+}
 
-    // Collect per-cell stores and check whether any cell has a `RawView` or an escaping mutable
-    // whole-array borrow (for `ta_write_ptrs`).
+struct U32TaCellTaint {
+    cell_stores: IndexVec<CellId, Vec<ValueId>>,
+    cell_addr_tainted: IndexVec<CellId, bool>,
+    ref_owner: IndexVec<ValueId, Option<CellId>>,
+}
+
+/// Collects per-cell stores and detects cells tainted by a `RawView` or an escaping mutable
+/// whole-array borrow (for `ta_write_ptrs`).
+fn collect_u32_ta_cell_taint(func: &Func) -> U32TaCellTaint {
+    let n_vals = func.values.len();
+    let n_cells = func.cells.len();
     let mut cell_stores: IndexVec<CellId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_cells);
     let mut cell_addr_tainted = IndexVec::from_elem(false, n_cells);
     let mut whole_cell_borrows: Vec<(ValueId, CellId)> = Vec::new();
@@ -394,9 +392,22 @@ fn collect_local_u32_typed_arrays(
             }
         }
     }
+    U32TaCellTaint {
+        cell_stores,
+        cell_addr_tainted,
+        ref_owner,
+    }
+}
 
-    // Joint fixpoint across `ta_val` and `cell_ta`.
-    let mut cell_ta = IndexVec::from_elem(false, n_cells);
+fn propagate_ta_u32_provenance(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    cell_stores: &IndexVec<CellId, Vec<ValueId>>,
+    cell_addr_tainted: &IndexVec<CellId, bool>,
+    ta_val: &mut IndexVec<ValueId, bool>,
+) -> IndexVec<CellId, bool> {
+    let mut cell_ta = IndexVec::from_elem(false, func.cells.len());
     loop {
         let mut grew = false;
         for (c, stores) in cell_stores.iter_enumerated() {
@@ -414,7 +425,7 @@ fn collect_local_u32_typed_arrays(
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if ta_val[res] || !is_ta_u32_array(func.values[res].ty) {
+                if ta_val[res] || !is_ta_u32_array(table, func.values[res].ty) {
                     continue;
                 }
                 let src_ta = match &op.kind {
@@ -448,6 +459,18 @@ fn collect_local_u32_typed_arrays(
             break;
         }
     }
+    cell_ta
+}
+
+/// Collects mutable element pointers indexing local `[u32; N]` TypedArrays (both `Uint32Array` and
+/// `Int32Array` writes only observe low 32 bits).
+fn collect_ta_u32_write_ptrs(
+    func: &Func,
+    ta_val: &IndexVec<ValueId, bool>,
+    cell_ta: &IndexVec<CellId, bool>,
+    ref_owner: &IndexVec<ValueId, Option<CellId>>,
+) -> IndexVec<ValueId, bool> {
+    let n_vals = func.values.len();
     let mut ta_arr_ref = IndexVec::from_elem(false, n_vals);
     for (v, owner) in ref_owner.iter_enumerated() {
         if let Some(c) = *owner {
@@ -456,9 +479,6 @@ fn collect_local_u32_typed_arrays(
             }
         }
     }
-
-    // 1. Mutable element pointers for `ta_write_ptrs` (both `Uint32Array` and `Int32Array` writes
-    //    only observe low 32 bits).
     let mut ta_write_ptrs = IndexVec::from_elem(false, n_vals);
     let mut has_write_ptr = false;
     for block in &func.blocks {
@@ -510,265 +530,308 @@ fn collect_local_u32_typed_arrays(
             }
         }
     }
+    ta_write_ptrs
+}
 
-    // 2. Strictly function-local non-escaping `[u32; N]` promotion to `Int32Array`.
-    // Track every derived whole-array reference (`&[u32; N]` / `&mut [u32; N]`) and every element
-    // pointer (`&u32` / `&mut u32`), then bidirectionally disqualify any component that escapes or
-    // mixes with non-promoted storage.
-    let i32_val = ta_val;
-    let i32_cell = cell_ta;
-    let mut whole_ref = IndexVec::from_elem(false, n_vals);
-    let mut elem_ptr = IndexVec::from_elem(false, n_vals);
+/// Strictly function-local non-escaping `[u32; N]` promotion to `Int32Array`. Tracks every derived
+/// whole-array reference (`&[u32; N]` / `&mut [u32; N]`) and element pointer (`&u32` / `&mut u32`),
+/// then bidirectionally disqualifies any component that escapes or mixes with non-promoted storage.
+struct LocalI32ArrayPromoter<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    i32_val: IndexVec<ValueId, bool>,
+    i32_cell: IndexVec<CellId, bool>,
+    whole_ref: IndexVec<ValueId, bool>,
+    elem_ptr: IndexVec<ValueId, bool>,
+    bad_val: IndexVec<ValueId, bool>,
+    bad_cell: IndexVec<CellId, bool>,
+}
 
-    // Collect all candidate whole-array borrows and element pointers (both shared and mutable).
-    loop {
-        let mut grew = false;
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                let Some(res) = op.result else { continue };
-                match &op.kind {
-                    OpKind::BorrowView { root, path, .. } => {
-                        let from_arr = match *root {
-                            Root::Value(v) => i32_val[v],
-                            Root::Cell(c) => i32_cell[c],
-                        };
-                        let from_whole = matches!(*root, Root::Value(v) if whole_ref[v]);
-                        let from_elem = matches!(*root, Root::Value(v) if elem_ptr[v]);
-                        if ((from_arr && path.is_empty())
-                            || (from_whole && matches!(path.as_slice(), [Proj::Deref])))
-                            && !whole_ref[res]
-                        {
-                            whole_ref[res] = true;
-                            grew = true;
-                        } else if ((from_arr
-                            && matches!(
-                                path.as_slice(),
-                                [Proj::Index(_) | Proj::ConstantIndex { .. }]
-                            ))
-                            || (from_whole
+impl<'a> LocalI32ArrayPromoter<'a> {
+    fn new(
+        func: &'a Func,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        i32_val: IndexVec<ValueId, bool>,
+        i32_cell: IndexVec<CellId, bool>,
+    ) -> Self {
+        let n_vals = func.values.len();
+        let n_cells = func.cells.len();
+        let mut bad_cell = IndexVec::from_elem(false, n_cells);
+        for (c, &ok) in i32_cell.iter_enumerated() {
+            if !ok {
+                bad_cell[c] = true;
+            }
+        }
+        Self {
+            func,
+            table,
+            interns,
+            i32_val,
+            i32_cell,
+            whole_ref: IndexVec::from_elem(false, n_vals),
+            elem_ptr: IndexVec::from_elem(false, n_vals),
+            bad_val: IndexVec::from_elem(false, n_vals),
+            bad_cell,
+        }
+    }
+
+    fn is_tracked_val(&self, v: ValueId) -> bool {
+        self.i32_val[v] || self.whole_ref[v] || self.elem_ptr[v]
+    }
+
+    fn run(
+        mut self,
+        ta_origin: &IndexVec<ValueId, bool>,
+    ) -> (IndexVec<ValueId, bool>, IndexVec<ValueId, bool>) {
+        self.collect_refs_and_ptrs();
+        self.seed_disqualifications();
+        self.propagate_disqualifications();
+        self.finish(ta_origin)
+    }
+
+    /// Collects all candidate whole-array borrows and element pointers (both shared and mutable).
+    fn collect_refs_and_ptrs(&mut self) {
+        loop {
+            let mut grew = false;
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    match &op.kind {
+                        OpKind::BorrowView { root, path, .. } => {
+                            let from_arr = match *root {
+                                Root::Value(v) => self.i32_val[v],
+                                Root::Cell(c) => self.i32_cell[c],
+                            };
+                            let from_whole = matches!(*root, Root::Value(v) if self.whole_ref[v]);
+                            let from_elem = matches!(*root, Root::Value(v) if self.elem_ptr[v]);
+                            if ((from_arr && path.is_empty())
+                                || (from_whole && matches!(path.as_slice(), [Proj::Deref])))
+                                && !self.whole_ref[res]
+                            {
+                                self.whole_ref[res] = true;
+                                grew = true;
+                            } else if ((from_arr
                                 && matches!(
                                     path.as_slice(),
-                                    [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                                    [Proj::Index(_) | Proj::ConstantIndex { .. }]
                                 ))
-                            || (from_elem && matches!(path.as_slice(), [Proj::Deref])))
-                            && !elem_ptr[res]
-                        {
-                            elem_ptr[res] = true;
-                            grew = true;
-                        }
-                    }
-                    OpKind::Copy(src) | OpKind::Move(src) => {
-                        if whole_ref[*src] && !whole_ref[res] {
-                            whole_ref[res] = true;
-                            grew = true;
-                        }
-                        if elem_ptr[*src] && !elem_ptr[res] {
-                            elem_ptr[res] = true;
-                            grew = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-
-    // Disqualify any value/cell/ref/ptr whose use escapes or crosses an untrusted boundary, and
-    // propagate disqualification bidirectionally across all value/cell/ref/ptr edges.
-    let mut bad_val = IndexVec::from_elem(false, n_vals);
-    let mut bad_cell = IndexVec::from_elem(false, n_cells);
-    for (c, &ok) in i32_cell.iter_enumerated() {
-        if !ok {
-            bad_cell[c] = true;
-        }
-    }
-    for block in &func.blocks {
-        // Any terminator use (Return, Throw, Switch, Branch edge args) disqualifies.
-        block.term.for_each_use(|u| {
-            if i32_val[u] || whole_ref[u] || elem_ptr[u] {
-                bad_val[u] = true;
-            }
-        });
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::CellAlloc(_) => {}
-                OpKind::CellStore { cell, v } => {
-                    if i32_val[*v] && !i32_cell[*cell] {
-                        bad_val[*v] = true;
-                    }
-                    if i32_cell[*cell] && !i32_val[*v] {
-                        bad_cell[*cell] = true;
-                    }
-                    if whole_ref[*v] || elem_ptr[*v] {
-                        bad_val[*v] = true;
-                    }
-                }
-                OpKind::CellLoad(cell) => {
-                    if i32_cell[*cell] && !op.result.is_some_and(|r| i32_val[r]) {
-                        bad_cell[*cell] = true;
-                    }
-                }
-                OpKind::Copy(src) | OpKind::Move(src) => {
-                    if i32_val[*src] && !op.result.is_some_and(|r| i32_val[r]) {
-                        bad_val[*src] = true;
-                    }
-                    if whole_ref[*src] && !op.result.is_some_and(|r| whole_ref[r]) {
-                        bad_val[*src] = true;
-                    }
-                    if elem_ptr[*src] && !op.result.is_some_and(|r| elem_ptr[r]) {
-                        bad_val[*src] = true;
-                    }
-                }
-                OpKind::Cast {
-                    kind: CastKind::Transmute | CastKind::Subtype,
-                    v,
-                    ..
-                } => {
-                    if i32_val[*v] && !op.result.is_some_and(|r| i32_val[r]) {
-                        bad_val[*v] = true;
-                    }
-                    if whole_ref[*v] || elem_ptr[*v] {
-                        bad_val[*v] = true;
-                    }
-                }
-                OpKind::Intrinsic { name, args, .. }
-                    if args.len() == 1
-                        && matches!(
-                            interns.str(*name),
-                            Some("transmute" | "transmute_unchecked")
-                        ) =>
-                {
-                    let src = args[0];
-                    if i32_val[src] && !op.result.is_some_and(|r| i32_val[r]) {
-                        bad_val[src] = true;
-                    }
-                    if whole_ref[src] || elem_ptr[src] {
-                        bad_val[src] = true;
-                    }
-                }
-                OpKind::BorrowView { root, path, .. } => {
-                    // Index operands inside `path` are normal `usize` uses; check them separately.
-                    for proj in path {
-                        if let Proj::Index(idx) = proj {
-                            if i32_val[*idx] || whole_ref[*idx] || elem_ptr[*idx] {
-                                bad_val[*idx] = true;
-                            }
-                        }
-                    }
-                    let res_ok = op.result.is_some();
-                    match *root {
-                        Root::Cell(c) if i32_cell[c] => {
-                            let ok = res_ok
-                                && ((path.is_empty() && op.result.is_some_and(|r| whole_ref[r]))
-                                    || (matches!(
-                                        path.as_slice(),
-                                        [Proj::Index(_) | Proj::ConstantIndex { .. }]
-                                    ) && op.result.is_some_and(|r| elem_ptr[r])));
-                            if !ok {
-                                bad_cell[c] = true;
-                            }
-                        }
-                        Root::Value(v) if i32_val[v] => {
-                            let ok = res_ok
-                                && ((path.is_empty() && op.result.is_some_and(|r| whole_ref[r]))
-                                    || (matches!(
-                                        path.as_slice(),
-                                        [Proj::Index(_) | Proj::ConstantIndex { .. }]
-                                    ) && op.result.is_some_and(|r| elem_ptr[r])));
-                            if !ok {
-                                bad_val[v] = true;
-                            }
-                        }
-                        Root::Value(v) if whole_ref[v] => {
-                            let ok = res_ok
-                                && ((matches!(path.as_slice(), [Proj::Deref])
-                                    && op.result.is_some_and(|r| whole_ref[r]))
-                                    || (matches!(
+                                || (from_whole
+                                    && matches!(
                                         path.as_slice(),
                                         [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
-                                    ) && op.result.is_some_and(|r| elem_ptr[r])));
-                            if !ok {
-                                bad_val[v] = true;
+                                    ))
+                                || (from_elem && matches!(path.as_slice(), [Proj::Deref])))
+                                && !self.elem_ptr[res]
+                            {
+                                self.elem_ptr[res] = true;
+                                grew = true;
                             }
                         }
-                        Root::Value(v) if elem_ptr[v] => {
-                            let ok = res_ok
-                                && matches!(path.as_slice(), [Proj::Deref])
-                                && op.result.is_some_and(|r| elem_ptr[r]);
-                            if !ok {
-                                bad_val[v] = true;
+                        OpKind::Copy(src) | OpKind::Move(src) => {
+                            if self.whole_ref[*src] && !self.whole_ref[res] {
+                                self.whole_ref[res] = true;
+                                grew = true;
+                            }
+                            if self.elem_ptr[*src] && !self.elem_ptr[res] {
+                                self.elem_ptr[res] = true;
+                                grew = true;
                             }
                         }
                         _ => {}
                     }
                 }
-                OpKind::Deref(ptr) => {
-                    if i32_val[*ptr] || whole_ref[*ptr] {
-                        bad_val[*ptr] = true;
-                    }
-                    // `Deref(elem_ptr)` is allowed when reading a `u32`/`usize` element.
-                    if elem_ptr[*ptr]
-                        && !op
-                            .result
-                            .is_some_and(|r| is_u32_num(table, func.values[r].ty))
-                    {
-                        bad_val[*ptr] = true;
-                    }
-                }
-                OpKind::StoreThrough { ptr, v } => {
-                    if i32_val[*ptr] || whole_ref[*ptr] {
-                        bad_val[*ptr] = true;
-                    }
-                    if i32_val[*v] || whole_ref[*v] || elem_ptr[*v] {
-                        bad_val[*v] = true;
-                    }
-                    if elem_ptr[*ptr] && !is_u32_num(table, func.values[*v].ty) {
-                        bad_val[*ptr] = true;
-                    }
-                }
-                OpKind::Drop { root, path, glue } => {
-                    for proj in path {
-                        if let Proj::Index(idx) = proj {
-                            if i32_val[*idx] || whole_ref[*idx] || elem_ptr[*idx] {
-                                bad_val[*idx] = true;
-                            }
-                        }
-                    }
-                    if !matches!(glue, mires_object::jir::semantic::DropGlue::None) {
-                        match *root {
-                            Root::Cell(c) if i32_cell[c] => bad_cell[c] = true,
-                            Root::Value(v) if i32_val[v] || whole_ref[v] || elem_ptr[v] => {
-                                bad_val[v] = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                OpKind::RawView { root, .. } => match *root {
-                    Root::Cell(c) if i32_cell[c] => bad_cell[c] = true,
-                    Root::Value(v) if i32_val[v] || whole_ref[v] || elem_ptr[v] => {
-                        bad_val[v] = true;
-                    }
-                    _ => {}
-                },
-                other => {
-                    other.for_each_use(|u| {
-                        if i32_val[u] || whole_ref[u] || elem_ptr[u] {
-                            bad_val[u] = true;
-                        }
-                    });
-                }
+            }
+            if !grew {
+                break;
             }
         }
     }
 
-    // Bidirectional propagation of `bad_val`/`bad_cell` across every tracked edge so no mixed
-    // `Uint32Array`/`Int32Array` component can survive.
-    loop {
-        let mut grew = false;
+    fn seed_disqualifications(&mut self) {
+        for block in &self.func.blocks {
+            // Any terminator use (Return, Throw, Switch, Branch edge args) disqualifies.
+            block.term.for_each_use(|u| {
+                if self.is_tracked_val(u) {
+                    self.bad_val[u] = true;
+                }
+            });
+            for op in block.all_ops() {
+                self.disqualify_op(op);
+            }
+        }
+    }
+
+    fn disqualify_op(&mut self, op: &Op) {
+        match &op.kind {
+            OpKind::CellAlloc(_) => {}
+            OpKind::CellStore { cell, v } => {
+                if self.i32_val[*v] && !self.i32_cell[*cell] {
+                    self.bad_val[*v] = true;
+                }
+                if self.i32_cell[*cell] && !self.i32_val[*v] {
+                    self.bad_cell[*cell] = true;
+                }
+                if self.whole_ref[*v] || self.elem_ptr[*v] {
+                    self.bad_val[*v] = true;
+                }
+            }
+            OpKind::CellLoad(cell) => {
+                if self.i32_cell[*cell] && !op.result.is_some_and(|r| self.i32_val[r]) {
+                    self.bad_cell[*cell] = true;
+                }
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => {
+                if self.i32_val[*src] && !op.result.is_some_and(|r| self.i32_val[r]) {
+                    self.bad_val[*src] = true;
+                }
+                if self.whole_ref[*src] && !op.result.is_some_and(|r| self.whole_ref[r]) {
+                    self.bad_val[*src] = true;
+                }
+                if self.elem_ptr[*src] && !op.result.is_some_and(|r| self.elem_ptr[r]) {
+                    self.bad_val[*src] = true;
+                }
+            }
+            OpKind::Cast {
+                kind: CastKind::Transmute | CastKind::Subtype,
+                v,
+                ..
+            } => {
+                if self.i32_val[*v] && !op.result.is_some_and(|r| self.i32_val[r]) {
+                    self.bad_val[*v] = true;
+                }
+                if self.whole_ref[*v] || self.elem_ptr[*v] {
+                    self.bad_val[*v] = true;
+                }
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 1
+                    && matches!(
+                        self.interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    ) =>
+            {
+                let src = args[0];
+                if self.i32_val[src] && !op.result.is_some_and(|r| self.i32_val[r]) {
+                    self.bad_val[src] = true;
+                }
+                if self.whole_ref[src] || self.elem_ptr[src] {
+                    self.bad_val[src] = true;
+                }
+            }
+            OpKind::BorrowView { root, path, .. } => self.disqualify_borrow_view(op, *root, path),
+            OpKind::Deref(ptr) => {
+                if self.i32_val[*ptr] || self.whole_ref[*ptr] {
+                    self.bad_val[*ptr] = true;
+                }
+                // `Deref(elem_ptr)` is allowed when reading a `u32`/`usize` element.
+                if self.elem_ptr[*ptr]
+                    && !op
+                        .result
+                        .is_some_and(|r| is_u32_num(self.table, self.func.values[r].ty))
+                {
+                    self.bad_val[*ptr] = true;
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                if self.i32_val[*ptr] || self.whole_ref[*ptr] {
+                    self.bad_val[*ptr] = true;
+                }
+                if self.is_tracked_val(*v) {
+                    self.bad_val[*v] = true;
+                }
+                if self.elem_ptr[*ptr] && !is_u32_num(self.table, self.func.values[*v].ty) {
+                    self.bad_val[*ptr] = true;
+                }
+            }
+            OpKind::Drop { root, path, glue } => {
+                for proj in path {
+                    if let Proj::Index(idx) = proj {
+                        if self.is_tracked_val(*idx) {
+                            self.bad_val[*idx] = true;
+                        }
+                    }
+                }
+                if !matches!(glue, mires_object::jir::semantic::DropGlue::None) {
+                    match *root {
+                        Root::Cell(c) if self.i32_cell[c] => self.bad_cell[c] = true,
+                        Root::Value(v) if self.is_tracked_val(v) => self.bad_val[v] = true,
+                        _ => {}
+                    }
+                }
+            }
+            OpKind::RawView { root, .. } => match *root {
+                Root::Cell(c) if self.i32_cell[c] => self.bad_cell[c] = true,
+                Root::Value(v) if self.is_tracked_val(v) => self.bad_val[v] = true,
+                _ => {}
+            },
+            other => {
+                other.for_each_use(|u| {
+                    if self.is_tracked_val(u) {
+                        self.bad_val[u] = true;
+                    }
+                });
+            }
+        }
+    }
+
+    fn disqualify_borrow_view(&mut self, op: &Op, root: Root, path: &[Proj]) {
+        // Index operands inside `path` are normal `usize` uses; check them separately.
+        for proj in path {
+            if let Proj::Index(idx) = proj {
+                if self.is_tracked_val(*idx) {
+                    self.bad_val[*idx] = true;
+                }
+            }
+        }
+        let res_ok = op.result.is_some();
+        match root {
+            Root::Cell(c) if self.i32_cell[c] => {
+                let ok = res_ok
+                    && ((path.is_empty() && op.result.is_some_and(|r| self.whole_ref[r]))
+                        || (matches!(path, [Proj::Index(_) | Proj::ConstantIndex { .. }])
+                            && op.result.is_some_and(|r| self.elem_ptr[r])));
+                if !ok {
+                    self.bad_cell[c] = true;
+                }
+            }
+            Root::Value(v) if self.i32_val[v] => {
+                let ok = res_ok
+                    && ((path.is_empty() && op.result.is_some_and(|r| self.whole_ref[r]))
+                        || (matches!(path, [Proj::Index(_) | Proj::ConstantIndex { .. }])
+                            && op.result.is_some_and(|r| self.elem_ptr[r])));
+                if !ok {
+                    self.bad_val[v] = true;
+                }
+            }
+            Root::Value(v) if self.whole_ref[v] => {
+                let ok = res_ok
+                    && ((matches!(path, [Proj::Deref])
+                        && op.result.is_some_and(|r| self.whole_ref[r]))
+                        || (matches!(
+                            path,
+                            [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                        ) && op.result.is_some_and(|r| self.elem_ptr[r])));
+                if !ok {
+                    self.bad_val[v] = true;
+                }
+            }
+            Root::Value(v) if self.elem_ptr[v] => {
+                let ok = res_ok
+                    && matches!(path, [Proj::Deref])
+                    && op.result.is_some_and(|r| self.elem_ptr[r]);
+                if !ok {
+                    self.bad_val[v] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Bidirectional propagation of `bad_val`/`bad_cell` across every tracked edge so no mixed
+    /// `Uint32Array`/`Int32Array` component can survive.
+    fn propagate_disqualifications(&mut self) {
         let mark_v = |bv: &mut IndexVec<ValueId, bool>, v: ValueId, g: &mut bool| {
             if !bv[v] {
                 bv[v] = true;
@@ -781,148 +844,179 @@ fn collect_local_u32_typed_arrays(
                 *g = true;
             }
         };
-        for block in &func.blocks {
+        loop {
+            let mut grew = false;
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::CellStore { cell, v } => {
+                            if self.i32_cell[*cell] || self.i32_val[*v] {
+                                if self.bad_cell[*cell] {
+                                    mark_v(&mut self.bad_val, *v, &mut grew);
+                                }
+                                if self.bad_val[*v] {
+                                    mark_c(&mut self.bad_cell, *cell, &mut grew);
+                                }
+                            }
+                        }
+                        OpKind::CellLoad(cell) => {
+                            if let Some(res) = op.result {
+                                if self.i32_cell[*cell] || self.i32_val[res] {
+                                    if self.bad_cell[*cell] {
+                                        mark_v(&mut self.bad_val, res, &mut grew);
+                                    }
+                                    if self.bad_val[res] {
+                                        mark_c(&mut self.bad_cell, *cell, &mut grew);
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::Copy(src) | OpKind::Move(src) => {
+                            if let Some(res) = op.result {
+                                if self.is_tracked_val(*src) || self.is_tracked_val(res) {
+                                    if self.bad_val[*src] {
+                                        mark_v(&mut self.bad_val, res, &mut grew);
+                                    }
+                                    if self.bad_val[res] {
+                                        mark_v(&mut self.bad_val, *src, &mut grew);
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Transmute | CastKind::Subtype,
+                            v,
+                            ..
+                        } => {
+                            if let Some(res) = op.result {
+                                if self.i32_val[*v] || self.i32_val[res] {
+                                    if self.bad_val[*v] {
+                                        mark_v(&mut self.bad_val, res, &mut grew);
+                                    }
+                                    if self.bad_val[res] {
+                                        mark_v(&mut self.bad_val, *v, &mut grew);
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if args.len() == 1
+                                && matches!(
+                                    self.interns.str(*name),
+                                    Some("transmute" | "transmute_unchecked")
+                                ) =>
+                        {
+                            if let Some(res) = op.result {
+                                let src = args[0];
+                                if self.i32_val[src] || self.i32_val[res] {
+                                    if self.bad_val[src] {
+                                        mark_v(&mut self.bad_val, res, &mut grew);
+                                    }
+                                    if self.bad_val[res] {
+                                        mark_v(&mut self.bad_val, src, &mut grew);
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::BorrowView { root, .. } => {
+                            if let Some(res) = op.result {
+                                if self.whole_ref[res] || self.elem_ptr[res] {
+                                    match *root {
+                                        Root::Cell(c) => {
+                                            if self.bad_cell[c] {
+                                                mark_v(&mut self.bad_val, res, &mut grew);
+                                            }
+                                            if self.bad_val[res] {
+                                                mark_c(&mut self.bad_cell, c, &mut grew);
+                                            }
+                                        }
+                                        Root::Value(v) => {
+                                            if self.bad_val[v] {
+                                                mark_v(&mut self.bad_val, res, &mut grew);
+                                            }
+                                            if self.bad_val[res] {
+                                                mark_v(&mut self.bad_val, v, &mut grew);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        ta_origin: &IndexVec<ValueId, bool>,
+    ) -> (IndexVec<ValueId, bool>, IndexVec<ValueId, bool>) {
+        // Require at least one `Deref(elem_ptr)` read on surviving `Int32Array` pointers;
+        // otherwise keep `Uint32Array` so write-only/unused arrays don't change allocation type
+        // needlessly.
+        let mut has_i32_read = false;
+        for block in &self.func.blocks {
             for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::CellStore { cell, v } => {
-                        if i32_cell[*cell] || i32_val[*v] {
-                            if bad_cell[*cell] {
-                                mark_v(&mut bad_val, *v, &mut grew);
-                            }
-                            if bad_val[*v] {
-                                mark_c(&mut bad_cell, *cell, &mut grew);
-                            }
-                        }
+                if let OpKind::Deref(ptr) = &op.kind {
+                    if self.elem_ptr[*ptr] && !self.bad_val[*ptr] {
+                        has_i32_read = true;
+                        break;
                     }
-                    OpKind::CellLoad(cell) => {
-                        if let Some(res) = op.result {
-                            if i32_cell[*cell] || i32_val[res] {
-                                if bad_cell[*cell] {
-                                    mark_v(&mut bad_val, res, &mut grew);
-                                }
-                                if bad_val[res] {
-                                    mark_c(&mut bad_cell, *cell, &mut grew);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Copy(src) | OpKind::Move(src) => {
-                        if let Some(res) = op.result {
-                            if i32_val[*src]
-                                || whole_ref[*src]
-                                || elem_ptr[*src]
-                                || i32_val[res]
-                                || whole_ref[res]
-                                || elem_ptr[res]
-                            {
-                                if bad_val[*src] {
-                                    mark_v(&mut bad_val, res, &mut grew);
-                                }
-                                if bad_val[res] {
-                                    mark_v(&mut bad_val, *src, &mut grew);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::Transmute | CastKind::Subtype,
-                        v,
-                        ..
-                    } => {
-                        if let Some(res) = op.result {
-                            if i32_val[*v] || i32_val[res] {
-                                if bad_val[*v] {
-                                    mark_v(&mut bad_val, res, &mut grew);
-                                }
-                                if bad_val[res] {
-                                    mark_v(&mut bad_val, *v, &mut grew);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Intrinsic { name, args, .. }
-                        if args.len() == 1
-                            && matches!(
-                                interns.str(*name),
-                                Some("transmute" | "transmute_unchecked")
-                            ) =>
-                    {
-                        if let Some(res) = op.result {
-                            let src = args[0];
-                            if i32_val[src] || i32_val[res] {
-                                if bad_val[src] {
-                                    mark_v(&mut bad_val, res, &mut grew);
-                                }
-                                if bad_val[res] {
-                                    mark_v(&mut bad_val, src, &mut grew);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::BorrowView { root, .. } => {
-                        if let Some(res) = op.result {
-                            if whole_ref[res] || elem_ptr[res] {
-                                match *root {
-                                    Root::Cell(c) => {
-                                        if bad_cell[c] {
-                                            mark_v(&mut bad_val, res, &mut grew);
-                                        }
-                                        if bad_val[res] {
-                                            mark_c(&mut bad_cell, c, &mut grew);
-                                        }
-                                    }
-                                    Root::Value(v) => {
-                                        if bad_val[v] {
-                                            mark_v(&mut bad_val, res, &mut grew);
-                                        }
-                                        if bad_val[res] {
-                                            mark_v(&mut bad_val, v, &mut grew);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
+            if has_i32_read {
+                break;
+            }
         }
-        if !grew {
-            break;
-        }
-    }
 
-    // Require at least one `Deref(elem_ptr)` read on surviving `Int32Array` pointers; otherwise
-    // keep `Uint32Array` so write-only/unused arrays don't change allocation type needlessly.
-    let mut has_i32_read = false;
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            if let OpKind::Deref(ptr) = &op.kind {
-                if elem_ptr[*ptr] && !bad_val[*ptr] {
-                    has_i32_read = true;
-                    break;
-                }
-            }
-        }
+        let n_vals = self.func.values.len();
+        let mut i32_array_vals = IndexVec::from_elem(false, n_vals);
+        let mut i32_elem_ptrs = IndexVec::from_elem(false, n_vals);
         if has_i32_read {
-            break;
+            for (v, &ok) in self.i32_val.iter_enumerated() {
+                if ok && !self.bad_val[v] && ta_origin[v] {
+                    i32_array_vals[v] = true;
+                }
+            }
+            for (v, &ok) in self.elem_ptr.iter_enumerated() {
+                if ok && !self.bad_val[v] {
+                    i32_elem_ptrs[v] = true;
+                }
+            }
         }
+        (i32_array_vals, i32_elem_ptrs)
     }
+}
 
-    let mut i32_array_vals = IndexVec::from_elem(false, n_vals);
-    let mut i32_elem_ptrs = IndexVec::from_elem(false, n_vals);
-    if has_i32_read {
-        for (v, &ok) in i32_val.iter_enumerated() {
-            if ok && !bad_val[v] && ta_origin[v] {
-                i32_array_vals[v] = true;
-            }
-        }
-        for (v, &ok) in elem_ptr.iter_enumerated() {
-            if ok && !bad_val[v] {
-                i32_elem_ptrs[v] = true;
-            }
-        }
-    }
+/// Identifies element pointers (`&mut u32`) provably indexing a local `[u32; N]` (`N >= 8`)
+/// allocated as a JS TypedArray, AND identifies strictly function-local non-escaping `[u32; N]`
+/// arrays with at least one element read so they can be allocated as signed `Int32Array` instead
+/// of `Uint32Array` (eliminating V8 HeapNumber boxing on loads).
+fn collect_local_u32_typed_arrays(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> LocalU32TypedArrays {
+    let Some((mut ta_val, ta_origin)) = seed_ta_u32_origins(func, table) else {
+        return LocalU32TypedArrays::default();
+    };
+    let taint = collect_u32_ta_cell_taint(func);
+    let cell_ta = propagate_ta_u32_provenance(
+        func,
+        table,
+        interns,
+        &taint.cell_stores,
+        &taint.cell_addr_tainted,
+        &mut ta_val,
+    );
+    let ta_write_ptrs = collect_ta_u32_write_ptrs(func, &ta_val, &cell_ta, &taint.ref_owner);
+    let (i32_array_vals, i32_elem_ptrs) =
+        LocalI32ArrayPromoter::new(func, table, interns, ta_val, cell_ta).run(&ta_origin);
 
     LocalU32TypedArrays {
         ta_write_ptrs,

@@ -51,6 +51,7 @@
 mod block;
 mod builder;
 mod loc;
+mod native_map;
 mod ops;
 #[cfg(test)]
 mod tests;
@@ -60,14 +61,17 @@ mod verify;
 pub use block::{BlockOps, BlockOpsMut, BlockTarget, OpMut, OpRef, RBlock, RTerm, SwitchCase};
 pub use builder::{Dominators, FuncBuilder};
 pub use loc::{DefSite, Defs, OpLoc, OpSlot, OpSlotKind};
+pub use native_map::{
+    NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    Tier1ArrayField, Tier1KeyKind, Tier1Layout, Tier1ValKind, TypedArrayKind,
+};
 pub use ops::{
-    InvokeOp, NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapKind, NativeMapMeta,
-    NativeMapOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root, ThrowingOpKind, ThrowingOpMut,
-    ThrowingOpRef, Tier1ArrayField,
+    CallLikeThrowingOpKind, InvokeOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root,
+    ThrowingOpKind, ThrowingOpMut, ThrowingOpRef,
 };
 pub use verified::{
-    AbiRewritten, AnyStage, CarrierCommit, Decision, FuncMut, FuncStage, InitialStage, PassResult,
-    PreAbi, RBlockMut, VerifiedFunc,
+    AbiRewritten, AnyStage, CarrierCommit, Decision, FuncMut, FuncStage, InitialStage, PreAbi,
+    RBlockMut, VerifiedFunc,
 };
 
 use std::num::NonZeroU32;

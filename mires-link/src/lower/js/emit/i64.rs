@@ -1273,12 +1273,12 @@ impl<'a> JsCx<'a> {
                         ..
                     }
                 );
-                if is_union && active_field.is_some_and(|a| a != inner.field) {
+                if is_union && active_field.is_some_and(|a| a != inner.field.as_u32()) {
                     let zeros = vec![I64PairExpr::zero(); len];
                     self.emit_pair_array_elems(&mut stmts, info, zeros)?;
                     Ok(stmts)
                 } else {
-                    let idx = if is_union { 0 } else { inner.field as usize };
+                    let idx = if is_union { 0 } else { inner.field.as_usize() };
                     match fields.get(idx) {
                         Some(&inner_v) => self.emit_pair_array_whole_store(info, inner_v),
                         None => {
@@ -1642,7 +1642,7 @@ impl<'a> JsCx<'a> {
     }
 
     pub(super) fn try_i64_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
-        if !self.has_i64_ops {
+        if !self.has_i64_ops() {
             return Ok(None);
         }
         if let OpKind::Drop {
@@ -1737,9 +1737,9 @@ impl<'a> JsCx<'a> {
                         variant,
                         fields,
                     }) => {
-                        if *variant == info.none_variant {
+                        if variant.as_u32() == info.none_variant {
                             I64PairExpr::zero()
-                        } else if *variant == info.some_variant {
+                        } else if variant.as_u32() == info.some_variant {
                             let field = fields.get(info.some_field as usize).ok_or_else(|| {
                                 decline(
                                     OpClass::Constant,
@@ -1762,7 +1762,7 @@ impl<'a> JsCx<'a> {
                     }
                     OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
                         bits,
-                        bytes: 8,
+                        width: mires_object::jir::types::IntWidth::W64,
                     }) => I64PairExpr::literal(*bits),
                     _ => {
                         return Err(decline(
@@ -1931,10 +1931,10 @@ impl<'a> JsCx<'a> {
                         ..
                     }
                 );
-                if is_union && active_field.is_some_and(|active| active != inner.field) {
+                if is_union && active_field.is_some_and(|active| active != inner.field.as_u32()) {
                     I64PairExpr::zero()
                 } else {
-                    let idx = if is_union { 0 } else { inner.field as usize };
+                    let idx = if is_union { 0 } else { inner.field.as_usize() };
                     match fields.get(idx) {
                         Some(field) => self.pair_of(*field)?,
                         None => I64PairExpr::zero(),
@@ -1964,7 +1964,13 @@ impl<'a> JsCx<'a> {
                 && self
                     .ty_of(*base)
                     .ok()
-                    .and_then(|base_ty| self.table.field(base_ty, *variant, *field))
+                    .and_then(|base_ty| {
+                        self.table.field(
+                            base_ty,
+                            variant.map(mires_object::jir::types::VariantIdx),
+                            mires_object::jir::types::FieldIdx(*field),
+                        )
+                    })
                     .is_some_and(|d| matches!(d.key, FieldKey::Transparent)) =>
             {
                 self.pair_of(*base)?
@@ -2289,12 +2295,16 @@ impl<'a> JsCx<'a> {
         } else {
             (lo, hi)
         };
+        let prop_lo =
+            jsast::PropName::try_new(key_lo).expect("split i64 lo field key is never __proto__");
+        let prop_hi =
+            jsast::PropName::try_new(key_hi).expect("split i64 hi field key is never __proto__");
         stmts.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(base_ref.clone(), key_lo),
+            jsast::AssignTarget::member_prop(base_ref.clone(), prop_lo),
             lo_val,
         ));
         stmts.push(jsast::assign_stmt(
-            jsast::AssignTarget::member(base_ref, key_hi),
+            jsast::AssignTarget::member_prop(base_ref, prop_hi),
             hi_val,
         ));
     }

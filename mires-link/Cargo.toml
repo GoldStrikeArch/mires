@@ -28,6 +28,8 @@ mires-runtime = { path = "../mires-runtime" }
 mires-marker-abi = { path = "../mires-marker-abi" }
 # Decoding the manifest the backend hands over.
 postcard.workspace = true
+# Named serde wire schemas for partition caches and daemon IPC frames.
+serde.workspace = true
 # Reading the `ar` archives rustc packs rlibs into.
 object = { workspace = true, features = ["read", "std", "archive"] }
 # Turning the JIR-R control flow graph into loops and branches (`lower/structure.rs`).

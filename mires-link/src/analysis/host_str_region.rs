@@ -14,14 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use mires_jir_ssa::repr::{
-    Carrier, CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::item::JsName;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference,
-    ItemId, StandardOperation, UnaryOp, VtableMethod,
+    HostPayload, ItemId, StandardOperation, UnaryOp, VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable,
@@ -122,7 +122,7 @@ fn is_encode_utf16_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool 
     }
     match table.get(cur).map(|d| &d.kind) {
         Some(TypeKind::Adt {
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         }) => {
             interns.str(*name) == Some("EncodeUtf16")
@@ -149,11 +149,13 @@ fn is_str_chars_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
         matches!(
             table.get(tid).map(|d| &d.kind),
             Some(TypeKind::Adt {
-                kind: AdtKind::Struct { name, fields },
+                kind: AdtKind::Struct { name, fields, .. },
                 ..
             }) if interns.str(*name) == Some("Chars")
                 && fields.len() == 1
-                && value::key_name(interns, fields[0].key).as_deref() == Some("iter")
+                && value::key_name(interns, fields[mires_object::jir::types::FieldIdx(0)].key)
+                    .as_deref()
+                    == Some("iter")
         )
     };
     check(cur) || check(table.peeled(cur))
@@ -279,7 +281,7 @@ pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig(func: &Func, interns: 
             match &op.kind {
                 OpKind::Host { args, .. } if op_carries_str(args, op.result) => return true,
                 OpKind::NativeMap(m)
-                    if !m.meta.is_btree_str && ty_carries_js_str(types, m.meta.map_ty) =>
+                    if !m.meta.is_btree_str() && ty_carries_js_str(types, m.meta.map_ty) =>
                 {
                     return true;
                 }
@@ -434,103 +436,90 @@ enum CallHotness {
     UnconditionalInLoop,
 }
 
-/// Whether `v` is loop-invariant with respect to the natural loop `nat`: either defined outside
-/// `nat`, or computed from loop-invariant operands via pure SSA ops, reads of cells not written
-/// inside `nat`, or shared-reference (`&T`) derefs of loop-invariant pointers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursively inspects SSA def tables and loop-mutated cell sets"
-)]
-fn is_value_loop_invariant(
-    func: &Func,
-    types: &TypeTable,
-    nat: &BTreeSet<RBlockId>,
-    mutated_cells: &BTreeSet<CellId>,
-    def_block: &IndexVec<ValueId, Option<RBlockId>>,
-    def_op: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
-    v: ValueId,
-    depth: u8,
-) -> bool {
-    if depth > 12 {
-        return false;
-    }
-    let Some(db) = def_block.get(v).copied().flatten() else {
-        return false;
-    };
-    if !nat.contains(&db) {
-        return true;
-    }
-    let Some((op_bb, op_idx)) = def_op.get(v).copied().flatten() else {
-        return false;
-    };
-    let Some(op) = func.blocks[op_bb].op(op_idx) else {
-        return false;
-    };
-    let rec = |u: ValueId| {
-        is_value_loop_invariant(
-            func,
-            types,
-            nat,
-            mutated_cells,
-            def_block,
-            def_op,
-            u,
-            depth + 1,
-        )
-    };
-    match &op.kind {
-        OpKind::Const(_) => true,
-        OpKind::Copy(src)
-        | OpKind::Move(src)
-        | OpKind::Unary { v: src, .. }
-        | OpKind::Cast { v: src, .. }
-        | OpKind::Field { base: src, .. }
-        | OpKind::Discriminant(src) => rec(*src),
-        OpKind::Binary { l, r, .. } => rec(*l) && rec(*r),
-        OpKind::CellLoad(cell) => !mutated_cells.contains(cell),
-        OpKind::BorrowView {
-            root,
-            mutable: false,
-            path,
-            ..
-        } => {
-            let root_ok = match root {
-                Root::Value(base) => rec(*base),
-                Root::Cell(cell) => !mutated_cells.contains(cell),
-            };
-            root_ok
-                && path.iter().all(|proj| match proj {
-                    Proj::Index(idx) => rec(*idx),
-                    _ => true,
-                })
+struct LoopInvarianceCx<'a> {
+    func: &'a Func,
+    types: &'a TypeTable,
+    nat: &'a BTreeSet<RBlockId>,
+    mutated_cells: &'a BTreeSet<CellId>,
+    def_block: &'a IndexVec<ValueId, Option<RBlockId>>,
+    def_op: &'a IndexVec<ValueId, Option<(RBlockId, usize)>>,
+}
+
+impl LoopInvarianceCx<'_> {
+    /// Whether `v` is loop-invariant with respect to the natural loop `nat`: either defined outside
+    /// `nat`, or computed from loop-invariant operands via pure SSA ops, reads of cells not written
+    /// inside `nat`, or shared-reference (`&T`) derefs of loop-invariant pointers.
+    fn is_value_loop_invariant(&self, v: ValueId, depth: u8) -> bool {
+        if depth > 12 {
+            return false;
         }
-        OpKind::Deref(ptr) => {
-            if !rec(*ptr) {
-                return false;
-            }
-            let ptr_ty = types.peeled(func.values[*ptr].ty);
-            if matches!(
-                types.get(ptr_ty).map(|d| &d.kind),
-                Some(TypeKind::Reference { mutable: false, .. })
-            ) {
-                return true;
-            }
-            def_op
-                .get(*ptr)
-                .copied()
-                .flatten()
-                .and_then(|(pb, pi)| func.blocks[pb].op(pi))
-                .is_some_and(|pop| {
-                    matches!(
-                        &pop.kind,
-                        OpKind::BorrowView {
-                            root: Root::Cell(cell),
-                            ..
-                        } if !mutated_cells.contains(cell)
-                    )
-                })
+        let Some(db) = self.def_block.get(v).copied().flatten() else {
+            return false;
+        };
+        if !self.nat.contains(&db) {
+            return true;
         }
-        _ => false,
+        let Some((op_bb, op_idx)) = self.def_op.get(v).copied().flatten() else {
+            return false;
+        };
+        let Some(op) = self.func.blocks[op_bb].op(op_idx) else {
+            return false;
+        };
+        let rec = |u: ValueId| self.is_value_loop_invariant(u, depth + 1);
+        match &op.kind {
+            OpKind::Const(_) => true,
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Unary { v: src, .. }
+            | OpKind::Cast { v: src, .. }
+            | OpKind::Field { base: src, .. }
+            | OpKind::Discriminant(src) => rec(*src),
+            OpKind::Binary { l, r, .. } => rec(*l) && rec(*r),
+            OpKind::CellLoad(cell) => !self.mutated_cells.contains(cell),
+            OpKind::BorrowView {
+                root,
+                mutable: false,
+                path,
+                ..
+            } => {
+                let root_ok = match root {
+                    Root::Value(base) => rec(*base),
+                    Root::Cell(cell) => !self.mutated_cells.contains(cell),
+                };
+                root_ok
+                    && path.iter().all(|proj| match proj {
+                        Proj::Index(idx) => rec(*idx),
+                        _ => true,
+                    })
+            }
+            OpKind::Deref(ptr) => {
+                if !rec(*ptr) {
+                    return false;
+                }
+                let ptr_ty = self.types.peeled(self.func.values[*ptr].ty);
+                if matches!(
+                    self.types.get(ptr_ty).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                ) {
+                    return true;
+                }
+                self.def_op
+                    .get(*ptr)
+                    .copied()
+                    .flatten()
+                    .and_then(|(pb, pi)| self.func.blocks[pb].op(pi))
+                    .is_some_and(|pop| {
+                        matches!(
+                            &pop.kind,
+                            OpKind::BorrowView {
+                                root: Root::Cell(cell),
+                                ..
+                            } if !self.mutated_cells.contains(cell)
+                        )
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -669,6 +658,14 @@ fn loop_block_hotness(
                     }
                 }
             }
+            let inv_cx = LoopInvarianceCx {
+                func,
+                types,
+                nat: &nat,
+                mutated_cells: &mutated_cells,
+                def_block: &def_block,
+                def_op: &def_op,
+            };
             loop {
                 let mut changed = false;
                 for &b in &nat {
@@ -692,17 +689,7 @@ fn loop_block_hotness(
                         } => {
                             let reaches_b =
                                 default.block == b || cases.iter().any(|c| c.target.block == b);
-                            reaches_b
-                                && is_value_loop_invariant(
-                                    func,
-                                    types,
-                                    &nat,
-                                    &mutated_cells,
-                                    &def_block,
-                                    &def_op,
-                                    *scrut,
-                                    0,
-                                )
+                            reaches_b && inv_cx.is_value_loop_invariant(*scrut, 0)
                         }
                         _ => false,
                     };
@@ -1134,7 +1121,7 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                         return true;
                     }
                 }
-                OpKind::NativeMap(m) if m.meta.is_btree_str => return true,
+                OpKind::NativeMap(m) if m.meta.is_btree_str() => return true,
                 OpKind::Call {
                     args,
                     semantic: CallSemantic::Standard(std_op),
@@ -1184,10 +1171,405 @@ fn sig_carries_js_str(item: &LinkItem) -> bool {
         })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass scan over all SSA op kinds for HostUtf16 region safety and boundary calls"
-)]
+struct FuncScanCx<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    types: &'a TypeTable,
+    table_map: &'a BTreeMap<JsName, LinkItem>,
+    repr_bodies: &'a BTreeMap<JsName, NativeBody>,
+    item_index: &'a ItemIndex,
+    drop_glue: &'a DropGlueIndex,
+    native_vec_enabled: bool,
+}
+
+impl FuncScanCx<'_> {
+    fn is_bytes_only_aggregate(&self, ty: TypeId) -> bool {
+        is_owned_string(self.types, ty)
+            || is_encode_utf16_ty(self.types, self.interns, ty)
+            || is_str_chars_ty(self.types, self.interns, ty)
+    }
+
+    fn call_carries_js_str(&self, args: &[ValueId], result: Option<ValueId>) -> bool {
+        args.iter()
+            .any(|&a| ty_carries_js_str(self.types, self.func.values[a].ty))
+            || result.is_some_and(|r| ty_carries_js_str(self.types, self.func.values[r].ty))
+    }
+
+    fn scan_host_payload(
+        &self,
+        payload: &HostPayload,
+        args: &[ValueId],
+        result: Option<ValueId>,
+        scan: &mut FuncScan,
+    ) {
+        for (_, helper) in payload.helpers() {
+            if let Some(hname) = self.interns.str(helper.link_name) {
+                scan.coupled_items.insert(JsName::new(hname.to_owned()));
+            }
+        }
+        for &a in args {
+            let raw_ty = self.func.values[a].ty;
+            let peeled = self.types.peeled(raw_ty);
+            let def = match value::kind(self.types, peeled) {
+                Some(TypeKind::Closure { def, .. } | TypeKind::FnDef { def, .. }) => Some(*def),
+                _ => None,
+            };
+            if let Some(definition) = def {
+                let cid = ItemId {
+                    definition,
+                    instantiation: peeled.0,
+                };
+                if let Some(entry) = self.item_index.get(&cid) {
+                    scan.coupled_items.insert(JsName::new(entry.name.clone()));
+                }
+            }
+            if let Some(dg) = self
+                .drop_glue
+                .get(&raw_ty)
+                .or_else(|| self.drop_glue.get(&peeled))
+            {
+                scan.coupled_items.insert(JsName::new(dg.clone()));
+            }
+        }
+        if self.call_carries_js_str(args, result) {
+            scan.touches_str = true;
+            scan.has_host_win = true;
+        }
+    }
+
+    fn scan_repr_body_call(&self, cname: &JsName, target_item: &LinkItem, scan: &mut FuncScan) {
+        let deref_peel = |ci: &crate::jir::interns::Interns, t: TypeId| {
+            let p = ci.types.peeled(t);
+            match ci.types.get(p).map(|d| &d.kind) {
+                Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) => ci.types.peeled(*pointee),
+                _ => p,
+            }
+        };
+        let mut is_btree_str = false;
+        let mut repr_str_adts = Vec::new();
+        if let Some((sig, ci)) = target_item
+            .jir
+            .fn_signature()
+            .zip(target_item.jir.interns())
+        {
+            for &t in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                let p = deref_peel(ci, t);
+                if !ty_carries_js_str(&ci.types, p) {
+                    continue;
+                }
+                if let Some(d) = ci.types.get(p) {
+                    if d.candidate() == RepresentationCandidate::BTreeMap
+                        || matches!(
+                            d.boundary_kind(),
+                            BoundaryKind::BTreeMap | BoundaryKind::BTreeSet
+                        )
+                    {
+                        is_btree_str = true;
+                    }
+                    if matches!(d.kind, TypeKind::Adt { .. }) {
+                        repr_str_adts.push(p);
+                    }
+                }
+            }
+        }
+        if is_btree_str {
+            scan.requires_bytes = true;
+        } else if sig_carries_js_str(target_item) {
+            scan.str_repr_callees.insert(cname.clone());
+            scan.str_repr_types.extend(repr_str_adts);
+        }
+    }
+
+    fn scan_call_op(
+        &self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+        call_hotness: CallHotness,
+        scan: &mut FuncScan,
+    ) {
+        let touches_encode_u16 = args
+            .iter()
+            .any(|&a| is_encode_utf16_ty(self.types, self.interns, self.func.values[a].ty))
+            || op.result.is_some_and(|r| {
+                is_encode_utf16_ty(self.types, self.interns, self.func.values[r].ty)
+            });
+        let is_known_encode_op = matches!(
+            semantic,
+            CallSemantic::Standard(std_op) if is_encode_utf16_op(*std_op)
+        );
+        let touches_chars = args
+            .iter()
+            .any(|&a| is_str_chars_ty(self.types, self.interns, self.func.values[a].ty))
+            || op
+                .result
+                .is_some_and(|r| is_str_chars_ty(self.types, self.interns, self.func.values[r].ty));
+        let is_known_chars_op = matches!(
+            semantic,
+            CallSemantic::Standard(std_op) if is_str_chars_op(*std_op)
+        );
+        if (touches_encode_u16 && !is_known_encode_op) || (touches_chars && !is_known_chars_op) {
+            scan.requires_bytes = true;
+        }
+
+        match callee {
+            RCallee::Direct {
+                item: cid,
+                link_name,
+            } => {
+                let cname = self
+                    .item_index
+                    .get(cid)
+                    .map(|e| JsName::new(e.name.clone()))
+                    .or_else(|| {
+                        self.interns
+                            .str(*link_name)
+                            .map(|s| JsName::new(s.to_owned()))
+                    });
+                let Some(cname) = cname else {
+                    scan.requires_bytes = true;
+                    return;
+                };
+                if let CallSemantic::Standard(std_op) = semantic {
+                    if std_op_requires_bytes(*std_op, args, op.result, self.func, self.types) {
+                        scan.requires_bytes = true;
+                        return;
+                    }
+                    if matches!(
+                        std_op,
+                        StandardOperation::StrToLowercase
+                            | StandardOperation::StrToUppercase
+                            | StandardOperation::StrFromUtf16
+                            | StandardOperation::StrFromUtf16Lossy
+                            | StandardOperation::VecFromEncodeUtf16
+                            | StandardOperation::VecExtendEncodeUtf16
+                            | StandardOperation::StrReplace
+                            | StandardOperation::StrReplacen
+                    ) {
+                        scan.has_host_win = true;
+                        scan.touches_str = true;
+                    }
+                    if is_host_native_intercepted_op(
+                        *std_op,
+                        args,
+                        op.result,
+                        self.func,
+                        self.types,
+                        self.native_vec_enabled,
+                    ) {
+                        return;
+                    }
+                }
+                if let CallSemantic::Host(payload) = semantic {
+                    self.scan_host_payload(payload, args, op.result, scan);
+                    return;
+                }
+                if let Some(target_item) = self.table_map.get(&cname) {
+                    if matches!(
+                        target_item.jir.semantic(),
+                        Some(
+                            BodySemantic::JsExportOut
+                                | BodySemantic::JsMarshalToJs
+                                | BodySemantic::JsMarshalFromJs
+                                | BodySemantic::JsCodecToJs
+                                | BodySemantic::JsCodecFromJs
+                        )
+                    ) && self.call_carries_js_str(args, op.result)
+                    {
+                        scan.has_host_win = true;
+                        scan.touches_str = true;
+                    }
+                    if self.repr_bodies.contains_key(&cname) {
+                        self.scan_repr_body_call(&cname, target_item, scan);
+                        return;
+                    }
+                }
+                scan.direct_calls.push((cname, call_hotness));
+            }
+            RCallee::Virtual { .. } | RCallee::Indirect { .. } | RCallee::Runtime { .. } => {
+                if self.call_carries_js_str(args, op.result) {
+                    scan.requires_bytes = true;
+                }
+            }
+            RCallee::Foreign { .. } => {
+                if self.call_carries_js_str(args, op.result) {
+                    scan.has_host_win = true;
+                    scan.touches_str = true;
+                }
+            }
+            RCallee::Nop => {}
+        }
+    }
+
+    fn scan_op(&self, op: &Op, call_hotness: CallHotness, scan: &mut FuncScan) {
+        match &op.kind {
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } => {
+                let ty = self.func.values[*v].ty;
+                if value::is_const_str_ptr(self.types, ty) || value::is_mut_str_ptr(self.types, ty)
+                {
+                    let empty_only = op
+                        .result
+                        .is_some_and(|r| len_used_only_for_empty_check(self.func, r));
+                    if !empty_only {
+                        scan.requires_bytes = true;
+                    }
+                }
+            }
+            OpKind::Cast {
+                kind, v, from, to, ..
+            } => {
+                if cast_requires_bytes(self.types, *kind, *from, *to) {
+                    scan.requires_bytes = true;
+                }
+                if matches!(kind, CastKind::PointerCoercion) {
+                    let peeled_src = self.types.peeled(self.func.values[*v].ty);
+                    let shim = match self.types.get(peeled_src).map(|d| &d.kind) {
+                        Some(TypeKind::FnDef { instance, .. }) => *instance,
+                        Some(TypeKind::Closure {
+                            fn_pointer_shim, ..
+                        }) => *fn_pointer_shim,
+                        _ => None,
+                    };
+                    if let Some(d) = shim {
+                        if let Some(fname) = self.interns.str(d.link_name) {
+                            let jn = JsName::new(fname.to_owned());
+                            if self.table_map.get(&jn).is_some_and(sig_carries_js_str) {
+                                scan.str_fn_ptrs.insert(jn);
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+                if self.is_bytes_only_aggregate(self.func.values[*base].ty) {
+                    scan.requires_bytes = true;
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(base),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(base),
+                path,
+                ..
+            } => {
+                if self.is_bytes_only_aggregate(self.func.values[*base].ty) && !path.is_empty() {
+                    scan.requires_bytes = true;
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            } => {
+                if self.is_bytes_only_aggregate(self.func.cells[*cell].ty) && !path.is_empty() {
+                    scan.requires_bytes = true;
+                }
+            }
+            OpKind::Const(tree) => {
+                let _ = visit_const_tree_refs(tree, &mut |r| {
+                    match r {
+                        ConstTreeRef::Global(GlobalReference::Static(stat))
+                        | ConstTreeRef::StaticAccess(stat) => {
+                            if let Some(s) = self.interns.str(stat.link_name) {
+                                let sname = JsName::new(s.to_owned());
+                                if self
+                                    .table_map
+                                    .get(&sname)
+                                    .and_then(|si| static_item_ty(si).zip(si.jir.interns()))
+                                    .is_some_and(|(sty, si)| ty_carries_js_str(&si.types, sty))
+                                {
+                                    scan.str_statics.insert(sname);
+                                }
+                            }
+                        }
+                        ConstTreeRef::Global(GlobalReference::Function(target)) => {
+                            if let Some(f) = self.interns.str(target.link_name) {
+                                let fname = JsName::new(f.to_owned());
+                                if self.table_map.get(&fname).is_some_and(sig_carries_js_str) {
+                                    scan.str_fn_ptrs.insert(fname);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+            }
+            OpKind::Host { payload, args, .. } => {
+                self.scan_host_payload(payload, args, op.result, scan);
+            }
+            OpKind::NativeMap(m) => {
+                if m.meta.is_btree_str() {
+                    scan.requires_bytes = true;
+                } else if ty_carries_js_str(self.types, m.meta.map_ty) {
+                    scan.touches_str = true;
+                    scan.str_repr_types.insert(m.meta.map_ty);
+                }
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                self.scan_call_op(op, callee, args, semantic, call_hotness, scan);
+            }
+            OpKind::Intrinsic {
+                name: sym,
+                args,
+                fallback,
+                ..
+            } => {
+                let iname = self.interns.str(*sym).unwrap_or("");
+                if let Some(fb) = fallback {
+                    if !crate::analysis::byte_views::intrinsic_never_uses_fallback(iname) {
+                        if let Some(fname) = self.interns.str(fb.link_name) {
+                            scan.coupled_items.insert(JsName::new(fname.to_owned()));
+                        }
+                    }
+                }
+                let harmless = matches!(
+                    iname,
+                    "needs_drop" | "size_of" | "align_of" | "min_align_of"
+                );
+                if !harmless && self.call_carries_js_str(args, op.result) {
+                    scan.requires_bytes = true;
+                }
+            }
+            OpKind::Drop { glue, .. } => match glue {
+                DropGlue::Direct(target) => {
+                    if let Some(dn) = self.interns.str(target.link_name) {
+                        let dname = JsName::new(dn.to_owned());
+                        if !self.repr_bodies.contains_key(&dname) {
+                            scan.direct_calls.push((dname, call_hotness));
+                        }
+                    }
+                }
+                DropGlue::Dynamic => {
+                    scan.requires_bytes = true;
+                }
+                DropGlue::None => {}
+            },
+            _ => {}
+        }
+    }
+}
+
 fn scan_func(
     item: &LinkItem,
     func: &Func,
@@ -1253,6 +1635,16 @@ fn scan_func(
     let div_blocks = diverging_blocks(func);
     let (in_loop, unconditional_in_loop, unconditional_return) =
         loop_block_hotness(func, types, &div_blocks);
+    let cx = FuncScanCx {
+        func,
+        interns,
+        types,
+        table_map,
+        repr_bodies,
+        item_index,
+        drop_glue,
+        native_vec_enabled,
+    };
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
         let bid = RBlockId::new(b_idx);
@@ -1271,460 +1663,359 @@ fn scan_func(
         };
 
         for op in block.all_ops() {
-            match &op.kind {
-                OpKind::Unary {
-                    op: UnaryOp::PtrMetadata,
-                    v,
-                    ..
-                } => {
-                    let ty = func.values[*v].ty;
-                    if value::is_const_str_ptr(types, ty) || value::is_mut_str_ptr(types, ty) {
-                        let empty_only = op
-                            .result
-                            .is_some_and(|r| len_used_only_for_empty_check(func, r));
-                        if !empty_only {
-                            scan.requires_bytes = true;
-                        }
-                    }
-                }
-                OpKind::Cast {
-                    kind, v, from, to, ..
-                } => {
-                    if cast_requires_bytes(types, *kind, *from, *to) {
-                        scan.requires_bytes = true;
-                    }
-                    if matches!(kind, CastKind::PointerCoercion) {
-                        let peeled_src = types.peeled(func.values[*v].ty);
-                        let shim = match types.get(peeled_src).map(|d| &d.kind) {
-                            Some(TypeKind::FnDef { instance, .. }) => *instance,
-                            Some(TypeKind::Closure {
-                                fn_pointer_shim, ..
-                            }) => *fn_pointer_shim,
-                            _ => None,
-                        };
-                        if let Some(d) = shim {
-                            if let Some(fname) = interns.str(d.link_name) {
-                                let jn = JsName::new(fname.to_owned());
-                                if table_map.get(&jn).is_some_and(sig_carries_js_str) {
-                                    scan.str_fn_ptrs.insert(jn);
-                                }
-                            }
-                        }
-                    }
-                }
-                OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
-                    let base_ty = func.values[*base].ty;
-                    if is_owned_string(types, base_ty)
-                        || is_encode_utf16_ty(types, interns, base_ty)
-                        || is_str_chars_ty(types, interns, base_ty)
-                    {
-                        scan.requires_bytes = true;
-                    }
-                }
-                OpKind::BorrowView {
-                    root: Root::Value(base),
-                    path,
-                    ..
-                }
-                | OpKind::RawView {
-                    root: Root::Value(base),
-                    path,
-                    ..
-                } => {
-                    let base_ty = func.values[*base].ty;
-                    if (is_owned_string(types, base_ty)
-                        || is_encode_utf16_ty(types, interns, base_ty)
-                        || is_str_chars_ty(types, interns, base_ty))
-                        && !path.is_empty()
-                    {
-                        scan.requires_bytes = true;
-                    }
-                }
-                OpKind::BorrowView {
-                    root: Root::Cell(cell),
-                    path,
-                    ..
-                }
-                | OpKind::RawView {
-                    root: Root::Cell(cell),
-                    path,
-                    ..
-                } => {
-                    let cell_ty = func.cells[*cell].ty;
-                    if (is_owned_string(types, cell_ty)
-                        || is_encode_utf16_ty(types, interns, cell_ty)
-                        || is_str_chars_ty(types, interns, cell_ty))
-                        && !path.is_empty()
-                    {
-                        scan.requires_bytes = true;
-                    }
-                }
-                OpKind::Const(tree) => {
-                    let _ = visit_const_tree_refs(tree, &mut |r| {
-                        match r {
-                            ConstTreeRef::Global(GlobalReference::Static(stat))
-                            | ConstTreeRef::StaticAccess(stat) => {
-                                if let Some(s) = interns.str(stat.link_name) {
-                                    let sname = JsName::new(s.to_owned());
-                                    if table_map
-                                        .get(&sname)
-                                        .and_then(|si| static_item_ty(si).zip(si.jir.interns()))
-                                        .is_some_and(|(sty, si)| ty_carries_js_str(&si.types, sty))
-                                    {
-                                        scan.str_statics.insert(sname);
-                                    }
-                                }
-                            }
-                            ConstTreeRef::Global(GlobalReference::Function(target)) => {
-                                if let Some(f) = interns.str(target.link_name) {
-                                    let fname = JsName::new(f.to_owned());
-                                    if table_map.get(&fname).is_some_and(sig_carries_js_str) {
-                                        scan.str_fn_ptrs.insert(fname);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        ControlFlow::<()>::Continue(())
-                    });
-                }
-                OpKind::Host { payload, args, .. } => {
-                    for (_, helper) in payload.helpers() {
-                        if let Some(hname) = interns.str(helper.link_name) {
-                            scan.coupled_items.insert(JsName::new(hname.to_owned()));
-                        }
-                    }
-                    for &a in args {
-                        let raw_ty = func.values[a].ty;
-                        let peeled = types.peeled(raw_ty);
-                        let def = match value::kind(types, peeled) {
-                            Some(TypeKind::Closure { def, .. } | TypeKind::FnDef { def, .. }) => {
-                                Some(*def)
-                            }
-                            _ => None,
-                        };
-                        if let Some(definition) = def {
-                            let cid = ItemId {
-                                definition,
-                                instantiation: peeled.0,
-                            };
-                            if let Some(entry) = item_index.get(&cid) {
-                                scan.coupled_items.insert(JsName::new(entry.name.clone()));
-                            }
-                        }
-                        if let Some(dg) = drop_glue.get(&raw_ty).or_else(|| drop_glue.get(&peeled))
-                        {
-                            scan.coupled_items.insert(JsName::new(dg.clone()));
-                        }
-                    }
-                    if args
-                        .iter()
-                        .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                        || op
-                            .result
-                            .is_some_and(|r| ty_carries_js_str(types, func.values[r].ty))
-                    {
-                        scan.touches_str = true;
-                        scan.has_host_win = true;
-                    }
-                }
-                OpKind::NativeMap(m) => {
-                    if m.meta.is_btree_str {
-                        scan.requires_bytes = true;
-                    } else if ty_carries_js_str(types, m.meta.map_ty) {
-                        scan.touches_str = true;
-                        scan.str_repr_types.insert(m.meta.map_ty);
-                    }
-                }
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    let touches_encode_u16 = args
-                        .iter()
-                        .any(|&a| is_encode_utf16_ty(types, interns, func.values[a].ty))
-                        || op
-                            .result
-                            .is_some_and(|r| is_encode_utf16_ty(types, interns, func.values[r].ty));
-                    let is_known_encode_op = matches!(
-                        semantic,
-                        CallSemantic::Standard(std_op) if is_encode_utf16_op(*std_op)
-                    );
-                    let touches_chars = args
-                        .iter()
-                        .any(|&a| is_str_chars_ty(types, interns, func.values[a].ty))
-                        || op
-                            .result
-                            .is_some_and(|r| is_str_chars_ty(types, interns, func.values[r].ty));
-                    let is_known_chars_op = matches!(
-                        semantic,
-                        CallSemantic::Standard(std_op) if is_str_chars_op(*std_op)
-                    );
-                    if (touches_encode_u16 && !is_known_encode_op)
-                        || (touches_chars && !is_known_chars_op)
-                    {
-                        scan.requires_bytes = true;
-                    }
-
-                    match callee {
-                        RCallee::Direct {
-                            item: cid,
-                            link_name,
-                        } => {
-                            let cname = item_index
-                                .get(cid)
-                                .map(|e| JsName::new(e.name.clone()))
-                                .or_else(|| {
-                                    interns.str(*link_name).map(|s| JsName::new(s.to_owned()))
-                                });
-                            let Some(cname) = cname else {
-                                scan.requires_bytes = true;
-                                continue;
-                            };
-                            if let CallSemantic::Standard(std_op) = semantic {
-                                if std_op_requires_bytes(*std_op, args, op.result, func, types) {
-                                    scan.requires_bytes = true;
-                                    continue;
-                                }
-                                if matches!(
-                                    std_op,
-                                    StandardOperation::StrToLowercase
-                                        | StandardOperation::StrToUppercase
-                                        | StandardOperation::StrFromUtf16
-                                        | StandardOperation::StrFromUtf16Lossy
-                                        | StandardOperation::VecFromEncodeUtf16
-                                        | StandardOperation::VecExtendEncodeUtf16
-                                        | StandardOperation::StrReplace
-                                        | StandardOperation::StrReplacen
-                                ) {
-                                    scan.has_host_win = true;
-                                    scan.touches_str = true;
-                                }
-                                if is_host_native_intercepted_op(
-                                    *std_op,
-                                    args,
-                                    op.result,
-                                    func,
-                                    types,
-                                    native_vec_enabled,
-                                ) {
-                                    continue;
-                                }
-                            }
-                            if let CallSemantic::Host(payload) = semantic {
-                                for (_, helper) in payload.helpers() {
-                                    if let Some(hname) = interns.str(helper.link_name) {
-                                        scan.coupled_items.insert(JsName::new(hname.to_owned()));
-                                    }
-                                }
-                                for &a in args {
-                                    let raw_ty = func.values[a].ty;
-                                    let peeled = types.peeled(raw_ty);
-                                    let def = match value::kind(types, peeled) {
-                                        Some(
-                                            TypeKind::Closure { def, .. }
-                                            | TypeKind::FnDef { def, .. },
-                                        ) => Some(*def),
-                                        _ => None,
-                                    };
-                                    if let Some(definition) = def {
-                                        let cid = ItemId {
-                                            definition,
-                                            instantiation: peeled.0,
-                                        };
-                                        if let Some(entry) = item_index.get(&cid) {
-                                            scan.coupled_items
-                                                .insert(JsName::new(entry.name.clone()));
-                                        }
-                                    }
-                                    if let Some(dg) =
-                                        drop_glue.get(&raw_ty).or_else(|| drop_glue.get(&peeled))
-                                    {
-                                        scan.coupled_items.insert(JsName::new(dg.clone()));
-                                    }
-                                }
-                                if args
-                                    .iter()
-                                    .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                                    || op.result.is_some_and(|r| {
-                                        ty_carries_js_str(types, func.values[r].ty)
-                                    })
-                                {
-                                    scan.has_host_win = true;
-                                    scan.touches_str = true;
-                                }
-                                continue;
-                            }
-                            if let Some(target_item) = table_map.get(&cname) {
-                                if matches!(
-                                    target_item.jir.semantic(),
-                                    Some(
-                                        BodySemantic::JsExportOut
-                                            | BodySemantic::JsMarshalToJs
-                                            | BodySemantic::JsMarshalFromJs
-                                            | BodySemantic::JsCodecToJs
-                                            | BodySemantic::JsCodecFromJs
-                                    )
-                                ) && (args
-                                    .iter()
-                                    .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                                    || op.result.is_some_and(|r| {
-                                        ty_carries_js_str(types, func.values[r].ty)
-                                    }))
-                                {
-                                    scan.has_host_win = true;
-                                    scan.touches_str = true;
-                                }
-                                if repr_bodies.contains_key(&cname) {
-                                    let deref_peel =
-                                        |ci: &crate::jir::interns::Interns, t: TypeId| {
-                                            let p = ci.types.peeled(t);
-                                            match ci.types.get(p).map(|d| &d.kind) {
-                                                Some(
-                                                    TypeKind::Reference { pointee, .. }
-                                                    | TypeKind::RawPointer { pointee, .. },
-                                                ) => ci.types.peeled(*pointee),
-                                                _ => p,
-                                            }
-                                        };
-                                    let mut is_btree_str = false;
-                                    let mut repr_str_adts = Vec::new();
-                                    if let Some((sig, ci)) = target_item
-                                        .jir
-                                        .fn_signature()
-                                        .zip(target_item.jir.interns())
-                                    {
-                                        for &t in
-                                            sig.arguments.iter().chain(std::iter::once(&sig.result))
-                                        {
-                                            let p = deref_peel(ci, t);
-                                            if !ty_carries_js_str(&ci.types, p) {
-                                                continue;
-                                            }
-                                            if let Some(d) = ci.types.get(p) {
-                                                if d.candidate()
-                                                    == RepresentationCandidate::BTreeMap
-                                                    || matches!(
-                                                        d.boundary_kind(),
-                                                        BoundaryKind::BTreeMap
-                                                            | BoundaryKind::BTreeSet
-                                                    )
-                                                {
-                                                    is_btree_str = true;
-                                                }
-                                                if matches!(d.kind, TypeKind::Adt { .. }) {
-                                                    repr_str_adts.push(p);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if is_btree_str {
-                                        scan.requires_bytes = true;
-                                    } else if sig_carries_js_str(target_item) {
-                                        scan.str_repr_callees.insert(cname.clone());
-                                        scan.str_repr_types.extend(repr_str_adts);
-                                    }
-                                    continue;
-                                }
-                            }
-                            scan.direct_calls.push((cname, call_hotness));
-                        }
-                        RCallee::Virtual { .. } | RCallee::Indirect { .. } => {
-                            if args
-                                .iter()
-                                .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                                || op
-                                    .result
-                                    .is_some_and(|r| ty_carries_js_str(types, func.values[r].ty))
-                            {
-                                scan.requires_bytes = true;
-                            }
-                        }
-                        RCallee::Foreign { .. } => {
-                            if args
-                                .iter()
-                                .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                                || op
-                                    .result
-                                    .is_some_and(|r| ty_carries_js_str(types, func.values[r].ty))
-                            {
-                                scan.has_host_win = true;
-                                scan.touches_str = true;
-                            }
-                        }
-                        RCallee::Runtime { .. } => {
-                            if args
-                                .iter()
-                                .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                                || op
-                                    .result
-                                    .is_some_and(|r| ty_carries_js_str(types, func.values[r].ty))
-                            {
-                                scan.requires_bytes = true;
-                            }
-                        }
-                        RCallee::Nop => {}
-                    }
-                }
-                OpKind::Intrinsic {
-                    name: sym,
-                    args,
-                    fallback,
-                    ..
-                } => {
-                    let iname = interns.str(*sym).unwrap_or("");
-                    if let Some(fb) = fallback {
-                        if !crate::analysis::byte_views::intrinsic_never_uses_fallback(iname) {
-                            if let Some(fname) = interns.str(fb.link_name) {
-                                scan.coupled_items.insert(JsName::new(fname.to_owned()));
-                            }
-                        }
-                    }
-                    let harmless = matches!(
-                        iname,
-                        "needs_drop" | "size_of" | "align_of" | "min_align_of"
-                    );
-                    if !harmless
-                        && (args
-                            .iter()
-                            .any(|&a| ty_carries_js_str(types, func.values[a].ty))
-                            || op
-                                .result
-                                .is_some_and(|r| ty_carries_js_str(types, func.values[r].ty)))
-                    {
-                        scan.requires_bytes = true;
-                    }
-                }
-                OpKind::Drop { glue, .. } => match glue {
-                    DropGlue::Direct(target) => {
-                        if let Some(dn) = interns.str(target.link_name) {
-                            let dname = JsName::new(dn.to_owned());
-                            if !repr_bodies.contains_key(&dname) {
-                                scan.direct_calls.push((dname, call_hotness));
-                            }
-                        }
-                    }
-                    DropGlue::Dynamic => {
-                        scan.requires_bytes = true;
-                    }
-                    DropGlue::None => {}
-                },
-                _ => {}
-            }
+            cx.scan_op(op, call_hotness, &mut scan);
         }
     }
 
     scan
 }
 
+struct FixpointOutcome {
+    bytes_items: BTreeSet<JsName>,
+    host_items: BTreeSet<JsName>,
+    has_any_win: bool,
+    any_bytes_marshal: bool,
+    host_wins_preserved: usize,
+}
+
+struct RegionFixpointCx<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    scans: &'a BTreeMap<JsName, FuncScan>,
+    static_str_items: &'a BTreeSet<JsName>,
+    vtable_str_fns: &'a BTreeSet<JsName>,
+}
+
+impl RegionFixpointCx<'_> {
+    fn bridge_spec(&self, callee: &JsName) -> Option<HostToBytesAdapter> {
+        let item = self.table.get(callee)?;
+        let sig = item.jir.fn_signature()?;
+        let interns = item.jir.interns()?;
+        let types = &interns.types;
+        if sig.abi.spread.is_some() {
+            return None;
+        }
+        let mut params = Vec::with_capacity(sig.arguments.len());
+        for &arg_ty in &sig.arguments {
+            params.push(bridge_kind_for_ty(types, arg_ty)?);
+        }
+        let result = bridge_kind_for_ty(types, sig.result)?;
+        Some(HostToBytesAdapter {
+            params,
+            result,
+            caller_location: sig.abi.caller_location,
+        })
+    }
+
+    fn callee_carries_str(&self, callee: &JsName) -> bool {
+        self.table
+            .get(callee)
+            .and_then(|item| item.jir.fn_signature().zip(item.jir.interns()))
+            .is_some_and(|(sig, ci)| {
+                sig.abi.caller_location
+                    || ty_carries_js_str(&ci.types, sig.result)
+                    || sig
+                        .arguments
+                        .iter()
+                        .any(|&a| ty_carries_js_str(&ci.types, a))
+            })
+    }
+
+    /// Keep all `#[js_export]` and marshal/codec items in one uniform `StrWireRepr` so
+    /// `MarshalRecorder` (which keys hoisted helpers on `(TypeId, ConvertMode)`) never mixes
+    /// `Bytes` and `HostUtf16` helpers across the same module.
+    fn is_marshal_or_export(&self, name: &JsName) -> bool {
+        self.table.get(name).is_some_and(|i| {
+            matches!(
+                i.jir.semantic(),
+                Some(
+                    BodySemantic::JsExport
+                        | BodySemantic::JsExportUnchecked
+                        | BodySemantic::JsExportOut
+                        | BodySemantic::JsMarshalToJs
+                        | BodySemantic::JsMarshalFromJs
+                        | BodySemantic::JsCodecToJs
+                        | BodySemantic::JsCodecFromJs
+                )
+            )
+        })
+    }
+
+    /// Propagate hotness across thin HostUtf16 wrappers: if a `HostUtf16` helper `mid`
+    /// unconditionally executes a string-converting `$h2b` call on every invocation, and a
+    /// `HostUtf16` loop calls `mid` unconditionally (or under a loop-invariant guard),
+    /// keeping `mid` in `HostUtf16` still pays the `$h2b` crossing on every loop iteration.
+    fn propagate_unconditional_h2b_helpers(&self, cur_bytes: &mut BTreeSet<JsName>) -> bool {
+        let mut uncond_h2b_helpers: BTreeSet<JsName> = BTreeSet::new();
+        let mut helper_changed = true;
+        while helper_changed {
+            helper_changed = false;
+            for (name, scan) in self.scans {
+                if cur_bytes.contains(name) || uncond_h2b_helpers.contains(name) {
+                    continue;
+                }
+                let hits_h2b = scan.direct_calls.iter().any(|(callee, hotness)| {
+                    matches!(
+                        hotness,
+                        CallHotness::ColdUnconditional | CallHotness::UnconditionalInLoop
+                    ) && ((cur_bytes.contains(callee)
+                        && self.callee_carries_str(callee)
+                        && self.bridge_spec(callee).is_none_or(|spec| {
+                            spec.result != HostBridgeKind::Pass
+                                || spec.params.iter().any(|&p| p != HostBridgeKind::Pass)
+                        }))
+                        || uncond_h2b_helpers.contains(callee))
+                });
+                if hits_h2b {
+                    uncond_h2b_helpers.insert(name.clone());
+                    helper_changed = true;
+                }
+            }
+        }
+        let mut changed = false;
+        if !uncond_h2b_helpers.is_empty() {
+            for (caller, scan) in self.scans {
+                if cur_bytes.contains(caller) {
+                    continue;
+                }
+                for (callee, hotness) in &scan.direct_calls {
+                    if *hotness == CallHotness::UnconditionalInLoop
+                        && uncond_h2b_helpers.contains(callee)
+                    {
+                        cur_bytes.insert(caller.clone());
+                        cur_bytes.insert(callee.clone());
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn run_fixpoint(
+        &self,
+        seed: &BTreeSet<JsName>,
+        taint_conditional_in_loop: bool,
+    ) -> FixpointOutcome {
+        let mut cur_bytes = seed.clone();
+        // Fixpoint closure enforcing one-way `H -> B`, uniform `JsExport`, static/repr sharing,
+        // and non-hot bridgeability.
+        loop {
+            let mut changed = false;
+
+            if !cur_bytes.is_empty() {
+                for vn in self.vtable_str_fns {
+                    if cur_bytes.insert(vn.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+
+            let mut bytes_statics: BTreeSet<JsName> = self.static_str_items.clone();
+            let mut bytes_repr_callees: BTreeSet<JsName> = BTreeSet::new();
+            let mut bytes_repr_types: BTreeSet<TypeId> = BTreeSet::new();
+            for b in &cur_bytes {
+                if let Some(s) = self.scans.get(b) {
+                    bytes_statics.extend(s.str_statics.iter().cloned());
+                    bytes_repr_callees.extend(s.str_repr_callees.iter().cloned());
+                    bytes_repr_types.extend(s.str_repr_types.iter().copied());
+                }
+            }
+
+            for (caller, scan) in self.scans {
+                if !cur_bytes.contains(caller) {
+                    if scan.str_statics.iter().any(|st| bytes_statics.contains(st))
+                        || scan
+                            .str_repr_callees
+                            .iter()
+                            .any(|rc| bytes_repr_callees.contains(rc))
+                        || scan
+                            .str_repr_types
+                            .iter()
+                            .any(|rt| bytes_repr_types.contains(rt))
+                        || scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci))
+                    {
+                        if host_str_debug_verbose() {
+                            eprintln!(
+                                "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={}",
+                                if taint_conditional_in_loop { 1 } else { 2 },
+                                caller.as_str(),
+                                scan.str_statics.iter().any(|st| bytes_statics.contains(st)),
+                                scan.str_repr_callees.iter().any(|rc| bytes_repr_callees.contains(rc)),
+                                scan.str_repr_types.iter().any(|rt| bytes_repr_types.contains(rt)),
+                                scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci)),
+                            );
+                        }
+                        cur_bytes.insert(caller.clone());
+                        changed = true;
+                        continue;
+                    }
+                    for (callee, hotness) in &scan.direct_calls {
+                        if !cur_bytes.contains(callee) || !self.callee_carries_str(callee) {
+                            continue;
+                        }
+                        let hot_taint = match hotness {
+                            CallHotness::Cold | CallHotness::ColdUnconditional => false,
+                            CallHotness::ConditionalInLoop => taint_conditional_in_loop,
+                            CallHotness::UnconditionalInLoop => true,
+                        };
+                        if hot_taint || self.bridge_spec(callee).is_none() {
+                            if host_str_debug_verbose() {
+                                eprintln!(
+                                    "[host-str]   taint(pass={}) {} via callee {} (hot={:?}, bridge={})",
+                                    if taint_conditional_in_loop { 1 } else { 2 },
+                                    caller.as_str(),
+                                    callee.as_str(),
+                                    hotness,
+                                    self.bridge_spec(callee).is_some(),
+                                );
+                            }
+                            cur_bytes.insert(caller.clone());
+                            changed = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for coupled in &scan.coupled_items {
+                        if !cur_bytes.contains(coupled) && self.scans.contains_key(coupled) {
+                            cur_bytes.insert(coupled.clone());
+                            changed = true;
+                        }
+                    }
+                    for (callee, _) in &scan.direct_calls {
+                        if !cur_bytes.contains(callee)
+                            && self.scans.contains_key(callee)
+                            && self.callee_carries_str(callee)
+                        {
+                            cur_bytes.insert(callee.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            if self.propagate_unconditional_h2b_helpers(&mut cur_bytes) {
+                changed = true;
+            }
+
+            let any_bytes_marshal = cur_bytes.iter().any(|n| self.is_marshal_or_export(n));
+            if any_bytes_marshal {
+                for name in self.scans.keys() {
+                    if !cur_bytes.contains(name) && self.is_marshal_or_export(name) {
+                        cur_bytes.insert(name.clone());
+                        changed = true;
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
+        let mut host_items: BTreeSet<JsName> = BTreeSet::new();
+        let mut has_any_win = false;
+        let mut host_wins_preserved = 0usize;
+        for (name, scan) in self.scans {
+            // Only assign `HostUtf16` to items that actually touch strings. String-free `&[u8]`
+            // parsers must remain `Bytes` so `bstr_abi` / `byte_view_analysis` keep firing on them.
+            if scan.touches_str && !cur_bytes.contains(name) {
+                host_items.insert(name.clone());
+                if scan.has_host_win {
+                    has_any_win = true;
+                    host_wins_preserved += 1;
+                }
+            }
+        }
+        let any_bytes_marshal = cur_bytes.iter().any(|n| self.is_marshal_or_export(n));
+        FixpointOutcome {
+            bytes_items: cur_bytes,
+            host_items,
+            has_any_win,
+            any_bytes_marshal,
+            host_wins_preserved,
+        }
+    }
+
+    fn collect_h2b_adapters(
+        &self,
+        host_items: &BTreeSet<JsName>,
+        bytes_items: &BTreeSet<JsName>,
+    ) -> Option<BTreeMap<JsName, HostToBytesAdapter>> {
+        let mut h2b_adapters: BTreeMap<JsName, HostToBytesAdapter> = BTreeMap::new();
+        for name in host_items {
+            let Some(scan) = self.scans.get(name) else {
+                continue;
+            };
+            for (callee, _) in &scan.direct_calls {
+                if bytes_items.contains(callee) && self.callee_carries_str(callee) {
+                    let spec = self.bridge_spec(callee)?;
+                    let needs_conv = spec.caller_location
+                        || spec.result != HostBridgeKind::Pass
+                        || spec.params.iter().any(|&p| p != HostBridgeKind::Pass);
+                    if needs_conv {
+                        h2b_adapters.insert(callee.clone(), spec);
+                    }
+                }
+            }
+        }
+        Some(h2b_adapters)
+    }
+}
+
+fn collect_static_and_vtable_str_items(
+    table: &BTreeMap<JsName, LinkItem>,
+    scans: &BTreeMap<JsName, FuncScan>,
+    bytes_items: &mut BTreeSet<JsName>,
+) -> (BTreeSet<JsName>, BTreeSet<JsName>) {
+    let mut static_str_items: BTreeSet<JsName> = BTreeSet::new();
+    let mut vtable_str_fns: BTreeSet<JsName> = BTreeSet::new();
+    for (name, item) in table {
+        if let Some(sty) = static_item_ty(item) {
+            if item
+                .jir
+                .interns()
+                .is_some_and(|si| ty_carries_js_str(&si.types, sty))
+            {
+                static_str_items.insert(name.clone());
+                bytes_items.insert(name.clone());
+            }
+        }
+        if let Some(Body::Vtable(vt)) = item.jir.body() {
+            if let Some(interns) = item.jir.interns() {
+                let concrete_has_str = ty_carries_js_str(&interns.types, vt.concrete);
+                if let Some(dg) = &vt.drop_in_place {
+                    if let Some(mname) = interns.str(dg.link_name) {
+                        let jn = JsName::new(mname.to_owned());
+                        if concrete_has_str || table.get(&jn).is_some_and(sig_carries_js_str) {
+                            vtable_str_fns.insert(jn);
+                        }
+                    }
+                }
+                for m in &vt.methods {
+                    if let VtableMethod::Method(target) = m {
+                        if let Some(mname) = interns.str(target.link_name) {
+                            let jn = JsName::new(mname.to_owned());
+                            if concrete_has_str || table.get(&jn).is_some_and(sig_carries_js_str) {
+                                vtable_str_fns.insert(jn);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for scan in scans.values() {
+        vtable_str_fns.extend(scan.str_fn_ptrs.iter().cloned());
+    }
+    (static_str_items, vtable_str_fns)
+}
+
 /// Computes whether the program (or a cleanly partitioned region of it) can lower `&str` and
 /// `NativeString.s` as well-formed JS UTF-16 strings (`StrWireRepr::HostUtf16`).
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "matches compute_fat_region signature and runs whole-program HostUtf16 fixpoint"
+    reason = "matches compute_fat_region signature called by compile driver and ThinLTO stage2"
 )]
 pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
@@ -1797,302 +2088,19 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         }
     }
 
-    // Collect string-carrying statics and vtable methods.
-    let mut static_str_items: BTreeSet<JsName> = BTreeSet::new();
-    let mut vtable_str_fns: BTreeSet<JsName> = BTreeSet::new();
-    for (name, item) in table {
-        if let Some(sty) = static_item_ty(item) {
-            if item
-                .jir
-                .interns()
-                .is_some_and(|si| ty_carries_js_str(&si.types, sty))
-            {
-                static_str_items.insert(name.clone());
-                bytes_items.insert(name.clone());
-            }
-        }
-        if let Some(Body::Vtable(vt)) = item.jir.body() {
-            if let Some(interns) = item.jir.interns() {
-                let concrete_has_str = ty_carries_js_str(&interns.types, vt.concrete);
-                if let Some(dg) = &vt.drop_in_place {
-                    if let Some(mname) = interns.str(dg.link_name) {
-                        let jn = JsName::new(mname.to_owned());
-                        if concrete_has_str || table.get(&jn).is_some_and(sig_carries_js_str) {
-                            vtable_str_fns.insert(jn);
-                        }
-                    }
-                }
-                for m in &vt.methods {
-                    if let VtableMethod::Method(target) = m {
-                        if let Some(mname) = interns.str(target.link_name) {
-                            let jn = JsName::new(mname.to_owned());
-                            if concrete_has_str || table.get(&jn).is_some_and(sig_carries_js_str) {
-                                vtable_str_fns.insert(jn);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for scan in scans.values() {
-        vtable_str_fns.extend(scan.str_fn_ptrs.iter().cloned());
-    }
-
-    let bridge_spec = |callee: &JsName| -> Option<HostToBytesAdapter> {
-        let item = table.get(callee)?;
-        let sig = item.jir.fn_signature()?;
-        let interns = item.jir.interns()?;
-        let types = &interns.types;
-        if sig.abi.spread.is_some() {
-            return None;
-        }
-        let mut params = Vec::with_capacity(sig.arguments.len());
-        for &arg_ty in &sig.arguments {
-            params.push(bridge_kind_for_ty(types, arg_ty)?);
-        }
-        let result = bridge_kind_for_ty(types, sig.result)?;
-        Some(HostToBytesAdapter {
-            params,
-            result,
-            caller_location: sig.abi.caller_location,
-        })
-    };
-
-    let callee_carries_str = |callee: &JsName| -> bool {
-        table
-            .get(callee)
-            .and_then(|item| item.jir.fn_signature().zip(item.jir.interns()))
-            .is_some_and(|(sig, ci)| {
-                sig.abi.caller_location
-                    || ty_carries_js_str(&ci.types, sig.result)
-                    || sig
-                        .arguments
-                        .iter()
-                        .any(|&a| ty_carries_js_str(&ci.types, a))
-            })
-    };
-
-    // Keep all `#[js_export]` and marshal/codec items in one uniform `StrWireRepr` so
-    // `MarshalRecorder` (which keys hoisted helpers on `(TypeId, ConvertMode)`) never mixes
-    // `Bytes` and `HostUtf16` helpers across the same module.
-    let is_marshal_or_export = |name: &JsName| {
-        table.get(name).is_some_and(|i| {
-            matches!(
-                i.jir.semantic(),
-                Some(
-                    BodySemantic::JsExport
-                        | BodySemantic::JsExportUnchecked
-                        | BodySemantic::JsExportOut
-                        | BodySemantic::JsMarshalToJs
-                        | BodySemantic::JsMarshalFromJs
-                        | BodySemantic::JsCodecToJs
-                        | BodySemantic::JsCodecFromJs
-                )
-            )
-        })
-    };
-
-    struct FixpointOutcome {
-        bytes_items: BTreeSet<JsName>,
-        host_items: BTreeSet<JsName>,
-        has_any_win: bool,
-        any_bytes_marshal: bool,
-        host_wins_preserved: usize,
-    }
-
-    let run_fixpoint = |seed: &BTreeSet<JsName>,
-                        taint_conditional_in_loop: bool|
-     -> FixpointOutcome {
-        let mut cur_bytes = seed.clone();
-        // Fixpoint closure enforcing one-way `H -> B`, uniform `JsExport`, static/repr sharing,
-        // and non-hot bridgeability.
-        loop {
-            let mut changed = false;
-
-            if !cur_bytes.is_empty() {
-                for vn in &vtable_str_fns {
-                    if cur_bytes.insert(vn.clone()) {
-                        changed = true;
-                    }
-                }
-            }
-
-            let mut bytes_statics: BTreeSet<JsName> = static_str_items.clone();
-            let mut bytes_repr_callees: BTreeSet<JsName> = BTreeSet::new();
-            let mut bytes_repr_types: BTreeSet<TypeId> = BTreeSet::new();
-            for b in &cur_bytes {
-                if let Some(s) = scans.get(b) {
-                    bytes_statics.extend(s.str_statics.iter().cloned());
-                    bytes_repr_callees.extend(s.str_repr_callees.iter().cloned());
-                    bytes_repr_types.extend(s.str_repr_types.iter().copied());
-                }
-            }
-
-            for (caller, scan) in &scans {
-                if !cur_bytes.contains(caller) {
-                    if scan.str_statics.iter().any(|st| bytes_statics.contains(st))
-                        || scan
-                            .str_repr_callees
-                            .iter()
-                            .any(|rc| bytes_repr_callees.contains(rc))
-                        || scan
-                            .str_repr_types
-                            .iter()
-                            .any(|rt| bytes_repr_types.contains(rt))
-                        || scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci))
-                    {
-                        if host_str_debug_verbose() {
-                            eprintln!(
-                                    "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={}",
-                                    if taint_conditional_in_loop { 1 } else { 2 },
-                                    caller.as_str(),
-                                    scan.str_statics.iter().any(|st| bytes_statics.contains(st)),
-                                    scan.str_repr_callees.iter().any(|rc| bytes_repr_callees.contains(rc)),
-                                    scan.str_repr_types.iter().any(|rt| bytes_repr_types.contains(rt)),
-                                    scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci)),
-                                );
-                        }
-                        cur_bytes.insert(caller.clone());
-                        changed = true;
-                        continue;
-                    }
-                    for (callee, hotness) in &scan.direct_calls {
-                        if !cur_bytes.contains(callee) || !callee_carries_str(callee) {
-                            continue;
-                        }
-                        let hot_taint = match hotness {
-                            CallHotness::Cold | CallHotness::ColdUnconditional => false,
-                            CallHotness::ConditionalInLoop => taint_conditional_in_loop,
-                            CallHotness::UnconditionalInLoop => true,
-                        };
-                        if hot_taint || bridge_spec(callee).is_none() {
-                            if host_str_debug_verbose() {
-                                eprintln!(
-                                        "[host-str]   taint(pass={}) {} via callee {} (hot={:?}, bridge={})",
-                                        if taint_conditional_in_loop { 1 } else { 2 },
-                                        caller.as_str(),
-                                        callee.as_str(),
-                                        hotness,
-                                        bridge_spec(callee).is_some(),
-                                    );
-                            }
-                            cur_bytes.insert(caller.clone());
-                            changed = true;
-                            break;
-                        }
-                    }
-                } else {
-                    for coupled in &scan.coupled_items {
-                        if !cur_bytes.contains(coupled) && scans.contains_key(coupled) {
-                            cur_bytes.insert(coupled.clone());
-                            changed = true;
-                        }
-                    }
-                    for (callee, _) in &scan.direct_calls {
-                        if !cur_bytes.contains(callee)
-                            && scans.contains_key(callee)
-                            && callee_carries_str(callee)
-                        {
-                            cur_bytes.insert(callee.clone());
-                            changed = true;
-                        }
-                    }
-                }
-            }
-
-            // Propagate hotness across thin HostUtf16 wrappers: if a `HostUtf16` helper `mid`
-            // unconditionally executes a string-converting `$h2b` call on every invocation, and a
-            // `HostUtf16` loop calls `mid` unconditionally (or under a loop-invariant guard),
-            // keeping `mid` in `HostUtf16` still pays the `$h2b` crossing on every loop iteration.
-            let mut uncond_h2b_helpers: BTreeSet<JsName> = BTreeSet::new();
-            let mut helper_changed = true;
-            while helper_changed {
-                helper_changed = false;
-                for (name, scan) in &scans {
-                    if cur_bytes.contains(name) || uncond_h2b_helpers.contains(name) {
-                        continue;
-                    }
-                    let hits_h2b = scan.direct_calls.iter().any(|(callee, hotness)| {
-                        matches!(
-                            hotness,
-                            CallHotness::ColdUnconditional | CallHotness::UnconditionalInLoop
-                        ) && ((cur_bytes.contains(callee)
-                            && callee_carries_str(callee)
-                            && bridge_spec(callee).is_none_or(|spec| {
-                                spec.result != HostBridgeKind::Pass
-                                    || spec.params.iter().any(|&p| p != HostBridgeKind::Pass)
-                            }))
-                            || uncond_h2b_helpers.contains(callee))
-                    });
-                    if hits_h2b {
-                        uncond_h2b_helpers.insert(name.clone());
-                        helper_changed = true;
-                    }
-                }
-            }
-            if !uncond_h2b_helpers.is_empty() {
-                for (caller, scan) in &scans {
-                    if cur_bytes.contains(caller) {
-                        continue;
-                    }
-                    for (callee, hotness) in &scan.direct_calls {
-                        if *hotness == CallHotness::UnconditionalInLoop
-                            && uncond_h2b_helpers.contains(callee)
-                        {
-                            cur_bytes.insert(caller.clone());
-                            cur_bytes.insert(callee.clone());
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let any_bytes_marshal = cur_bytes.iter().any(&is_marshal_or_export);
-            if any_bytes_marshal {
-                for name in scans.keys() {
-                    if !cur_bytes.contains(name) && is_marshal_or_export(name) {
-                        cur_bytes.insert(name.clone());
-                        changed = true;
-                    }
-                }
-            }
-
-            if !changed {
-                break;
-            }
-        }
-
-        let mut host_items: BTreeSet<JsName> = BTreeSet::new();
-        let mut has_any_win = false;
-        let mut host_wins_preserved = 0usize;
-        for (name, scan) in &scans {
-            // Only assign `HostUtf16` to items that actually touch strings. String-free `&[u8]`
-            // parsers must remain `Bytes` so `bstr_abi` / `byte_view_analysis` keep firing on them.
-            if scan.touches_str && !cur_bytes.contains(name) {
-                host_items.insert(name.clone());
-                if scan.has_host_win {
-                    has_any_win = true;
-                    host_wins_preserved += 1;
-                }
-            }
-        }
-        let any_bytes_marshal = cur_bytes.iter().any(&is_marshal_or_export);
-        FixpointOutcome {
-            bytes_items: cur_bytes,
-            host_items,
-            has_any_win,
-            any_bytes_marshal,
-            host_wins_preserved,
-        }
+    let (static_str_items, vtable_str_fns) =
+        collect_static_and_vtable_str_items(table, &scans, &mut bytes_items);
+    let fp = RegionFixpointCx {
+        table,
+        scans: &scans,
+        static_str_items: &static_str_items,
+        vtable_str_fns: &vtable_str_fns,
     };
 
     // Pass 1: strict non-hot `$h2b` bridging (taints both unconditional and conditional loop
     // calls). If strict taint collapses the host region or poisons `JsExport`/host-win items,
     // retry Pass 2 allowing bridgeable `$h2b` calls inside conditional loop branches.
-    let pass1 = run_fixpoint(&bytes_items, true);
+    let pass1 = fp.run_fixpoint(&bytes_items, true);
     let pass1_poisoned_win = scans
         .iter()
         .any(|(n, s)| s.has_host_win && !s.requires_bytes && pass1.bytes_items.contains(n));
@@ -2101,7 +2109,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         || pass1.any_bytes_marshal
         || pass1_poisoned_win
     {
-        let pass2 = run_fixpoint(&bytes_items, false);
+        let pass2 = fp.run_fixpoint(&bytes_items, false);
         let pass2_improves = pass2.has_any_win
             && !pass2.host_items.is_empty()
             && ((!pass1.has_any_win || pass1.host_items.is_empty())
@@ -2133,25 +2141,9 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         return HostStrRegion::Disabled;
     }
 
-    let mut h2b_adapters: BTreeMap<JsName, HostToBytesAdapter> = BTreeMap::new();
-    for name in &host_items {
-        if let Some(scan) = scans.get(name) {
-            for (callee, _) in &scan.direct_calls {
-                if bytes_items.contains(callee) && callee_carries_str(callee) {
-                    if let Some(spec) = bridge_spec(callee) {
-                        let needs_conv = spec.caller_location
-                            || spec.result != HostBridgeKind::Pass
-                            || spec.params.iter().any(|&p| p != HostBridgeKind::Pass);
-                        if needs_conv {
-                            h2b_adapters.insert(callee.clone(), spec);
-                        }
-                    } else {
-                        return HostStrRegion::Disabled;
-                    }
-                }
-            }
-        }
-    }
+    let Some(h2b_adapters) = fp.collect_h2b_adapters(&host_items, &bytes_items) else {
+        return HostStrRegion::Disabled;
+    };
 
     let any_bytes_str_item = bytes_items.iter().any(|b| {
         scans.get(b).is_some_and(|s| s.touches_str)
@@ -2214,8 +2206,8 @@ mod tests {
     use crate::jir::semantic::{AbiSignature, DefinitionId, FnBody, InlineHint, Signature};
     use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
-        AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        TypeDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor,
     };
     use mires_object::index_vec::IndexVec;
     use std::sync::Arc;
@@ -2244,17 +2236,9 @@ mod tests {
                 kind,
                 layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
                 js: JsFacts {
-                    int,
                     is_indirect: indirect,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: id,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
+                    shape: int.map_or(JsShape::Plain, JsShape::Int),
+                    ..JsFacts::plain(id)
                 },
             }
         };
@@ -2284,7 +2268,7 @@ mod tests {
             8,
             false,
         ));
-        let mut string_d = mk(
+        let string_d = mk(
             t_string,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -2292,20 +2276,24 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_string,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_len),
                         ty: t_u32,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        string_d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
         interns.types.insert(string_d);
         interns.types.insert(mk(
             t_ref_mut_string,
@@ -2408,7 +2396,7 @@ mod tests {
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Scalar {
                     bits: idx_bits,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 t_u32,
                 OriginId(0),
@@ -2466,7 +2454,10 @@ mod tests {
             let rep = b.param(t_ref_str, OriginId(0));
             let c0 = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 t_u32,
                 OriginId(0),
             );
@@ -2474,7 +2465,7 @@ mod tests {
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Scalar {
                     bits: end_bits,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 t_u32,
                 OriginId(0),
@@ -2509,11 +2500,153 @@ mod tests {
         }
     }
 
+    enum CallerBranchMode {
+        LoopVaryingConditional,
+        LoopInvariantConditional,
+        Unconditional,
+    }
+
+    fn build_loop_h2b_caller(
+        export_id: ItemId,
+        helper_id: ItemId,
+        sym_helper: mires_object::jir::interns::StrId,
+        t_u32: TypeId,
+        t_ref_str: TypeId,
+        mode: CallerBranchMode,
+    ) -> Func {
+        let sig = Signature {
+            arguments: vec![t_u32, t_ref_str],
+            result: t_ref_str,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut cb = FuncBuilder::new(export_id, sig);
+        let n = cb.param(t_u32, OriginId(0));
+        let s = cb.param(t_ref_str, OriginId(0));
+        let hdr = cb.block();
+        let iter_v = cb.block_param(hdr, t_u32, OriginId(0));
+        let body = cb.block();
+        let cold = cb.block();
+        let latch = cb.block();
+        let exit = cb.block();
+        cb.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(hdr, vec![n])),
+        );
+        cb.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: iter_v,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let (call_block, guard_scrut) = match mode {
+            CallerBranchMode::LoopVaryingConditional => (cold, iter_v),
+            CallerBranchMode::LoopInvariantConditional => (cold, n),
+            CallerBranchMode::Unconditional => (body, iter_v),
+        };
+        let _res = cb.op(
+            call_block,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: helper_id,
+                    link_name: sym_helper,
+                },
+                args: vec![s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        cb.terminate(
+            body,
+            RTerm::Switch {
+                scrut: guard_scrut,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(1, cold)],
+                default: BlockTarget::bare(latch),
+            },
+        );
+        cb.terminate(cold, RTerm::Goto(BlockTarget::bare(latch)));
+        let one = cb.op(
+            latch,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let next_v = cb.op(
+            latch,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: iter_v,
+                r: one,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        cb.terminate(latch, RTerm::Goto(BlockTarget::new(hdr, vec![next_v])));
+        cb.terminate(exit, RTerm::Return(Some(s)));
+        cb.finish()
+    }
+
+    fn mk_test_str_link_item(
+        name: &str,
+        id: ItemId,
+        sig: Signature,
+        shared: &Arc<Interns>,
+        exported: bool,
+    ) -> LinkItem {
+        let mut it = LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: if exported {
+                Linkage::exported(JsName::new(name.to_owned()))
+            } else {
+                Linkage::internal()
+            },
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: if exported {
+                BodySemantic::JsExport
+            } else {
+                BodySemantic::Ordinary
+            },
+            signature: sig,
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id));
+        it.jir = crate::item::LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+            shared.clone(),
+        );
+        it
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercises loop-varying, loop-invariant, and unconditional loop-call cases over a shared synthetic IR builder"
-    )]
     fn conditional_loop_h2b_fallback_preserves_host_region_while_unconditional_taints() {
         let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, t_string, _t_ref_mut_string) =
             mk_str_interns();
@@ -2556,7 +2689,10 @@ mod tests {
         let hs = hb.param(t_ref_str, OriginId(0));
         let idx = hb.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             t_u32,
             OriginId(0),
         );
@@ -2578,171 +2714,62 @@ mod tests {
         let helper_func = hb.finish();
         assert!(is_sig_h2b_bridgeable(&helper_sig, &interns.types));
 
-        enum CallerBranchMode {
-            LoopVaryingConditional,
-            LoopInvariantConditional,
-            Unconditional,
-        }
-
-        let build_caller = |mode: CallerBranchMode| -> Func {
-            let sig = Signature {
-                arguments: vec![t_u32, t_ref_str],
-                result: t_ref_str,
-                abi: AbiSignature {
-                    parameters: 2,
-                    ..AbiSignature::default()
-                },
-            };
-            let mut cb = FuncBuilder::new(export_id, sig);
-            let n = cb.param(t_u32, OriginId(0));
-            let s = cb.param(t_ref_str, OriginId(0));
-            let hdr = cb.block();
-            let iter_v = cb.block_param(hdr, t_u32, OriginId(0));
-            let body = cb.block();
-            let cold = cb.block();
-            let latch = cb.block();
-            let exit = cb.block();
-            cb.terminate(
-                FuncBuilder::ENTRY,
-                RTerm::Goto(BlockTarget::new(hdr, vec![n])),
-            );
-            cb.terminate(
-                hdr,
-                RTerm::Switch {
-                    scrut: iter_v,
-                    scrut_ty: t_u32,
-                    cases: vec![SwitchCase::bare(0, exit)],
-                    default: BlockTarget::bare(body),
-                },
-            );
-            let (call_block, guard_scrut) = match mode {
-                CallerBranchMode::LoopVaryingConditional => (cold, iter_v),
-                CallerBranchMode::LoopInvariantConditional => (cold, n),
-                CallerBranchMode::Unconditional => (body, iter_v),
-            };
-            let _res = cb.op(
-                call_block,
-                OpKind::Call {
-                    callee: RCallee::Direct {
-                        item: helper_id,
-                        link_name: sym_helper,
-                    },
-                    args: vec![s],
-                    track_caller: CallerLocation::None,
-                    semantic: CallSemantic::Ordinary,
-                },
-                t_ref_str,
-                OriginId(0),
-            );
-            cb.terminate(
-                body,
-                RTerm::Switch {
-                    scrut: guard_scrut,
-                    scrut_ty: t_u32,
-                    cases: vec![SwitchCase::bare(1, cold)],
-                    default: BlockTarget::bare(latch),
-                },
-            );
-            cb.terminate(cold, RTerm::Goto(BlockTarget::bare(latch)));
-            let one = cb.op(
-                latch,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
-                t_u32,
-                OriginId(0),
-            );
-            let next_v = cb.op(
-                latch,
-                OpKind::Binary {
-                    op: BinaryOp::Sub,
-                    l: iter_v,
-                    r: one,
-                    ty: t_u32,
-                },
-                t_u32,
-                OriginId(0),
-            );
-            cb.terminate(latch, RTerm::Goto(BlockTarget::new(hdr, vec![next_v])));
-            cb.terminate(exit, RTerm::Return(Some(s)));
-            cb.finish()
-        };
-
         let shared = Arc::new(interns);
-        let mk_link_item = |name: &str, id: ItemId, sig: Signature, exported: bool| {
-            let mut it = LinkItem {
-                name: JsName::new(name.to_owned()),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                linkage: if exported {
-                    Linkage::exported(JsName::new(name.to_owned()))
-                } else {
-                    Linkage::internal()
-                },
-                debug_path: String::new(),
-                crate_name: "test".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            };
-            let body = Body::Function(FnBody {
-                item: id,
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
-                semantic: if exported {
-                    BodySemantic::JsExport
-                } else {
-                    BodySemantic::Ordinary
-                },
-                signature: sig,
-            });
-            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id));
-            it.jir = crate::item::LinkJir::from_decoded(
-                summary,
-                body,
-                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
-                shared.clone(),
-            );
-            it
-        };
-
         let export_name = JsName::new("export_entry".to_owned());
         let helper_name = JsName::new("bytes_helper".to_owned());
         let _ = t_string;
+        let run_region = |table: &BTreeMap<JsName, LinkItem>, caller: &Func| {
+            let funcs = BTreeMap::from([
+                (export_name.clone(), Ok(caller)),
+                (helper_name.clone(), Ok(&helper_func)),
+            ]);
+            compute_host_str_region(
+                table,
+                &funcs,
+                &BTreeMap::new(),
+                &ItemIndex::new(),
+                &DropGlueIndex::new(),
+                &VtableIndex::new(),
+                &[],
+                true,
+                true,
+                false,
+            )
+        };
 
         // 1. Loop-varying conditional in-loop call to bridgeable `bytes_helper`: Pass 2 keeps
         //    `export_entry` in `HostUtf16` with an `$h2b` adapter on `bytes_helper`!
-        let cond_caller = build_caller(CallerBranchMode::LoopVaryingConditional);
+        let cond_caller = build_loop_h2b_caller(
+            export_id,
+            helper_id,
+            sym_helper,
+            t_u32,
+            t_ref_str,
+            CallerBranchMode::LoopVaryingConditional,
+        );
         let table = BTreeMap::from([
             (
                 export_name.clone(),
-                mk_link_item("export_entry", export_id, cond_caller.sig.clone(), true),
+                mk_test_str_link_item(
+                    "export_entry",
+                    export_id,
+                    cond_caller.sig.clone(),
+                    &shared,
+                    true,
+                ),
             ),
             (
                 helper_name.clone(),
-                mk_link_item("bytes_helper", helper_id, helper_func.sig.clone(), false),
+                mk_test_str_link_item(
+                    "bytes_helper",
+                    helper_id,
+                    helper_func.sig.clone(),
+                    &shared,
+                    false,
+                ),
             ),
         ]);
-        let funcs = BTreeMap::from([
-            (export_name.clone(), Ok(&cond_caller)),
-            (helper_name.clone(), Ok(&helper_func)),
-        ]);
-        let region_cond = compute_host_str_region(
-            &table,
-            &funcs,
-            &BTreeMap::new(),
-            &ItemIndex::new(),
-            &DropGlueIndex::new(),
-            &VtableIndex::new(),
-            &[],
-            true,
-            true,
-            false,
-        );
-        match region_cond {
+        match run_region(&table, &cond_caller) {
             HostStrRegion::Partitioned(active) => {
                 assert!(active.host_items.contains(&export_name));
                 assert!(!active.host_items.contains(&helper_name));
@@ -2754,46 +2781,30 @@ mod tests {
         // 2. Loop-invariant conditional in-loop call (`if n == 1` where `n` is defined outside the
         //    loop): executes on 100% of iterations when taken, so Pass 2 must NOT relax it into a
         //    per-iteration `$h2b` roundtrip -> taints caller back to `Bytes` (Disabled)!
-        let inv_caller = build_caller(CallerBranchMode::LoopInvariantConditional);
-        let funcs_inv = BTreeMap::from([
-            (export_name.clone(), Ok(&inv_caller)),
-            (helper_name.clone(), Ok(&helper_func)),
-        ]);
-        let region_inv = compute_host_str_region(
-            &table,
-            &funcs_inv,
-            &BTreeMap::new(),
-            &ItemIndex::new(),
-            &DropGlueIndex::new(),
-            &VtableIndex::new(),
-            &[],
-            true,
-            true,
-            false,
+        let inv_caller = build_loop_h2b_caller(
+            export_id,
+            helper_id,
+            sym_helper,
+            t_u32,
+            t_ref_str,
+            CallerBranchMode::LoopInvariantConditional,
         );
+        let region_inv = run_region(&table, &inv_caller);
         assert!(
             matches!(region_inv, HostStrRegion::Disabled),
             "loop-invariant guarded in-loop Bytes call must taint caller even in Pass 2, got {region_inv:?}"
         );
 
         // 3. Unconditional in-loop call to `bytes_helper`: still taints `export_entry` -> Disabled!
-        let uncond_caller = build_caller(CallerBranchMode::Unconditional);
-        let funcs_uncond = BTreeMap::from([
-            (export_name, Ok(&uncond_caller)),
-            (helper_name, Ok(&helper_func)),
-        ]);
-        let region_uncond = compute_host_str_region(
-            &table,
-            &funcs_uncond,
-            &BTreeMap::new(),
-            &ItemIndex::new(),
-            &DropGlueIndex::new(),
-            &VtableIndex::new(),
-            &[],
-            true,
-            true,
-            false,
+        let uncond_caller = build_loop_h2b_caller(
+            export_id,
+            helper_id,
+            sym_helper,
+            t_u32,
+            t_ref_str,
+            CallerBranchMode::Unconditional,
         );
+        let region_uncond = run_region(&table, &uncond_caller);
         assert!(
             matches!(region_uncond, HostStrRegion::Disabled),
             "unconditional in-loop Bytes call must still taint caller, got {region_uncond:?}"
@@ -2808,19 +2819,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         };
 
         let def_clos_u32 = DefinitionId {

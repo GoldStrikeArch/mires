@@ -18,8 +18,8 @@ pub mod structure;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{JsName, Zombie};
-use crate::jir::decline::Decline;
-use crate::jir::repr::{PreAbi, VerifiedFunc};
+use crate::jir::decline::{Decline, OpClass};
+use crate::jir::repr::{AbiRewritten, FuncStage, PreAbi, VerifiedFunc};
 use crate::jir::summary::ItemSummary;
 use crate::jir::{Interns, ItemId, OriginTable, TypeTable};
 use crate::jsast;
@@ -27,12 +27,175 @@ use crate::opts::Opts;
 
 /// Whether a function carries a nested native container carrier inside an aggregate, requiring
 /// `clone_expr` to handle native shapes at `OpKind::Copy`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four orthogonal public whole-program nested-carrier clone flags read and constructed directly across modules"
+)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NestedClone {
     pub map: bool,
     pub native_string: bool,
     pub native_vec: bool,
     pub rc_cell: bool,
+}
+
+impl NestedClone {
+    /// Derives nested-container clone requirements from finalized whole-program heap and
+    /// committed representation plans.
+    #[must_use]
+    pub fn from_plans(
+        heap: &crate::analysis::heap::HeapPlan,
+        repr: CommittedReprBundle<'_>,
+    ) -> Self {
+        Self {
+            map: repr.has_native_map,
+            native_string: heap.native_string_enabled(),
+            native_vec: heap.native_vec_enabled(),
+            rc_cell: repr.has_rc_cell,
+        }
+    }
+}
+
+/// Committed whole-program native container and reference-counted cell lowering plans projected
+/// from [`crate::plan::native_types::ReprOutcome`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommittedReprBundle<'a> {
+    /// Committed direct call-site inline lowerings for `rcfree` (`Rc`/`Arc`) and `cell_form`
+    /// (`RefCell`).
+    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
+    /// Committed direct call-site lowering metadata for `StdHashMap::entry` + `OccupiedEntry` /
+    /// `VacantEntry` scalarization.
+    pub(crate) map_inline_ops:
+        Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
+    /// Committed native map iterator/entry `TypeId`s cloned via `shallow_clone`.
+    pub native_map_iters: Option<&'a BTreeSet<mires_object::jir::TypeId>>,
+    /// Whether any `HashMap`/`BTreeMap`/`HashSet`/`BTreeSet` type committed to a native carrier.
+    pub has_native_map: bool,
+    /// Whether any `Rc`/`Arc`/`RefCell` type committed to a native carrier.
+    pub has_rc_cell: bool,
+}
+
+impl<'a> CommittedReprBundle<'a> {
+    /// Empty representation bundle (no committed native maps or `Rc`/`Arc`/`RefCell` carriers).
+    pub const EMPTY: Self = Self {
+        rc_cell_ops: None,
+        map_inline_ops: None,
+        native_map_iters: None,
+        has_native_map: false,
+        has_rc_cell: false,
+    };
+
+    /// Projects the lowering-relevant committed plans out of a whole-program
+    /// [`crate::plan::native_types::ReprOutcome`].
+    #[must_use]
+    pub fn from_outcome(outcome: &'a crate::plan::native_types::ReprOutcome) -> Self {
+        Self {
+            rc_cell_ops: (!outcome.rc_cell_ops.is_empty()).then_some(&outcome.rc_cell_ops),
+            map_inline_ops: (!outcome.map_inline_ops.is_empty()).then_some(&outcome.map_inline_ops),
+            native_map_iters: (!outcome.committed_iter_types.is_empty())
+                .then_some(&outcome.committed_iter_types),
+            has_native_map: outcome.has_native_map(),
+            has_rc_cell: outcome.has_rc_cell(),
+        }
+    }
+}
+
+/// Immutable whole-program indexes, analyses, and committed representation plans shared across
+/// function, static, and vtable lowering.
+///
+/// Embedded directly by reference in [`LowerInput`] and [`js::LowerEnv`] so every lowering path
+/// (including `static` initializers) sees the exact same finalized heap, byte-view, SoA, flat,
+/// and committed representation plans with zero `..default()` divergence.
+#[derive(Clone, Copy)]
+pub struct WholeProgramPlans<'a> {
+    /// Host markers resolve closure bodies by semantic item identity.
+    pub items: &'a js::host::ItemIndex,
+    /// Host markers taking ownership of closures or futures must be able to drop them.
+    pub drop_glue: &'a js::host::DropGlueIndex,
+    /// Unsizing needs the vtable for the concrete type and principal trait.
+    pub vtables: &'a js::unsize::VtableIndex,
+    /// Guarded 1..=4 target polymorphic inline caches by `dyn` principal trait (`ReleaseSpeed`).
+    pub vtable_pics: &'a js::unsize::VtablePicIndex,
+    /// Whole-program byte-view / lazy-proxy analysis plan (`MIRES-008`).
+    pub byte_views: crate::analysis::byte_views::ByteViewPlan,
+    /// Whole-program Tier A typed-heap, `_boxes`, `ptr_world`, and `Utf16StrPlan` plan.
+    pub heap: &'a crate::analysis::heap::HeapPlan,
+    /// Whole-program Structure-of-Arrays (SoA) plan for non-escaping `Vec<FlatStruct, Global>`.
+    pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    /// Whole-program homogeneous-byte POD flattening plan (`Uint8Array` / `Int8Array` carriers).
+    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
+    pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    /// Committed native map, `Rc`/`Arc`, and `RefCell` lowering plans.
+    pub repr: CommittedReprBundle<'a>,
+    /// Per-function bitmask (bits `0..64`) of `&[[E; N]]` / `&mut [[E; N]]` chunk-slice
+    /// parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }` records directly.
+    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
+    /// Whether any reachable code can forge a pointer from an integer (`>= 4096`), requiring
+    /// `NativeStrFromVec` to resolve numeric raw pointers via `__rt.resolve_addr`.
+    pub has_int_to_ptr: bool,
+    /// Functions proven not to write through aliasing slice references (`post_opt`).
+    pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
+    /// Whole-program value-range bounds facts (`opt::range`).
+    pub bounds_facts: Option<&'a crate::analysis::arena::ProgramBoundsFacts>,
+    /// Whole-program ZST-erasure facts (`erased_cast_targets` + `non_arith_zst_erasers`).
+    pub(crate) erased_cast_info: js::ErasedCastInfo<'a>,
+    /// Whether this program links an unwinding panic runtime (`__rt.js_panic_error`), requiring
+    /// emitted cleanup landing pads to bracket `Drop` execution with `__rt.unwind_enter` /
+    /// `__rt.unwind_exit`.
+    pub track_panic_unwind: bool,
+}
+
+/// Conservative default whole-program plans for SSA-only builds and standalone unit tests.
+pub static DEFAULT_WHOLE_PROGRAM_PLANS: WholeProgramPlans<'static> = WholeProgramPlans {
+    items: js::host::EMPTY_ITEMS,
+    drop_glue: js::host::EMPTY_DROP_GLUE,
+    vtables: &js::unsize::EMPTY_VTABLES,
+    vtable_pics: &js::unsize::EMPTY_VTABLE_PICS,
+    byte_views: crate::analysis::byte_views::ByteViewPlan::DirectInline,
+    heap: &crate::analysis::heap::DEFAULT_HEAP_PLAN,
+    soa: None,
+    pod_flat: None,
+    flat_i64_array: None,
+    repr: CommittedReprBundle::EMPTY,
+    windowed_chunk_slice_params: None,
+    has_int_to_ptr: true,
+    readonly_callees: None,
+    bounds_facts: None,
+    erased_cast_info: js::ErasedCastInfo::Conservative,
+    track_panic_unwind: false,
+};
+
+impl Default for WholeProgramPlans<'_> {
+    fn default() -> Self {
+        DEFAULT_WHOLE_PROGRAM_PLANS
+    }
+}
+
+impl<'a> WholeProgramPlans<'a> {
+    /// Active whole-program [`crate::analysis::heap::HeapPlan`].
+    #[must_use]
+    pub const fn heap(&self) -> &'a crate::analysis::heap::HeapPlan {
+        self.heap
+    }
+
+    /// Whole-program connected-component pointer-world analysis, if attached to `heap`.
+    #[must_use]
+    pub fn ptr_world(&self) -> Option<&'a crate::analysis::ptr_world::PtrWorldPlan> {
+        self.heap.ptr_world()
+    }
+
+    /// Whether whole-program lossless UTF-16 JS-string container lowering (`Utf16StrPlan`) is active.
+    #[must_use]
+    pub fn utf16_str_enabled(&self) -> bool {
+        self.heap.utf16_str_enabled()
+    }
+
+    /// Derives [`NestedClone`] from `self.heap` and `self.repr`.
+    #[must_use]
+    pub fn nested_clone(&self) -> NestedClone {
+        NestedClone::from_plans(self.heap, self.repr)
+    }
 }
 
 /// Link-time call-target overrides for one native-version caller.
@@ -96,10 +259,56 @@ impl<'a> ActiveAbi<'a> {
     }
 }
 
-/// Only final emission can rely on module-level bindings and allocated ABI spills.
+/// Final-emission module bindings (`ActiveAbi` + optional hoisted `BigIntNames`) paired with
+/// [`VerifiedFunc<AbiRewritten>`] for final function lowering.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FinalPhase<'a> {
+    pub abi: Option<ActiveAbi<'a>>,
+    pub bigints: Option<&'a bigint::BigIntNames>,
+}
+
+impl<'a> FinalPhase<'a> {
+    #[must_use]
+    pub const fn into_phase(self) -> LoweringPhase<'a> {
+        LoweringPhase::Final {
+            abi: self.abi,
+            bigints: self.bigints,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn for_target(self, name: &JsName, item: ItemId) -> Self {
+        Self {
+            abi: self.abi.map(|abi| abi.for_target(name, item)),
+            bigints: self.bigints,
+        }
+    }
+}
+
+impl<'a> From<FinalPhase<'a>> for LoweringPhase<'a> {
+    fn from(value: FinalPhase<'a>) -> Self {
+        value.into_phase()
+    }
+}
+
+/// Lifecycle phase of a lowering invocation.
+///
+/// - [`Self::BuildOnly`]: SSA construction only (`build_func`); rejects JS emission.
+/// - [`Self::SizeProbe`]: non-final JS lowering for cost probes and pre-ABI tests (generic over
+///   `&VerifiedFunc<S>`).
+/// - [`Self::Final`]: final module emission with optional [`ActiveAbi`] and module-level
+///   [`bigint::BigIntNames`]; function emission requires `&VerifiedFunc<AbiRewritten>`.
 #[derive(Clone, Copy, Debug)]
 pub enum LoweringPhase<'a> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit SSA-only phase token enforced by fail-closed checks and unit tests"
+        )
+    )]
     BuildOnly,
+    SizeProbe,
     Final {
         abi: Option<ActiveAbi<'a>>,
         bigints: Option<&'a bigint::BigIntNames>,
@@ -113,9 +322,14 @@ impl<'a> LoweringPhase<'a> {
     }
 
     #[must_use]
+    pub const fn is_build_only(self) -> bool {
+        matches!(self, Self::BuildOnly)
+    }
+
+    #[must_use]
     pub const fn abi(self) -> Option<ActiveAbi<'a>> {
         match self {
-            Self::BuildOnly => None,
+            Self::BuildOnly | Self::SizeProbe => None,
             Self::Final { abi, .. } => abi,
         }
     }
@@ -129,7 +343,32 @@ impl<'a> LoweringPhase<'a> {
     pub const fn bigints(self) -> Option<&'a bigint::BigIntNames> {
         match self {
             Self::Final { bigints, .. } => bigints,
-            Self::BuildOnly => None,
+            Self::BuildOnly | Self::SizeProbe => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn hoists_bigints(self) -> bool {
+        self.bigints().is_some()
+    }
+
+    #[must_use]
+    pub const fn without_bigints(self) -> Self {
+        match self {
+            Self::Final { abi, .. } => Self::Final { abi, bigints: None },
+            other => other,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_target(self, name: &JsName, item: ItemId) -> Self {
+        match self {
+            Self::Final { abi, bigints } => Self::Final {
+                abi: abi.map(|abi| abi.for_target(name, item)),
+                bigints,
+            },
+            other => other,
         }
     }
 }
@@ -178,6 +417,9 @@ impl StrWireRepr {
 }
 
 /// Resolve interned IDs against the tables belonging to this body's object.
+///
+/// Phase-independent: pass `&LowerInput` to [`build_func`] for SSA construction, or pair it with
+/// an explicit [`LoweringPhase`] / [`FinalPhase`] for JavaScript emission.
 #[derive(Clone, Copy)]
 pub struct LowerInput<'a> {
     /// The item's emitted JavaScript identifier — the name the declaration must bind.
@@ -186,26 +428,20 @@ pub struct LowerInput<'a> {
     pub body: crate::item::BodyRef<'a>,
     /// Origins are positional and must match this revision of the body.
     pub origins: Option<&'a OriginTable>,
+    /// Backing object carrying compressed S5 `OriginTable` bytes for on-demand cold lookups
+    /// (zombies, `core::slice::align_to` casts, untracked `caller_location`) when `OriginPolicy::None`
+    /// skipped eager S5 decoding.
+    pub origin_object: Option<&'a mires_object::object::Object>,
     pub interns: &'a Interns,
     pub table: &'a TypeTable,
     pub opts: &'a Opts,
-    /// Host markers resolve closure bodies by semantic item identity.
-    pub items: &'a js::host::ItemIndex,
-    /// Host markers taking ownership of closures or futures must be able to drop them.
-    pub drop_glue: &'a js::host::DropGlueIndex,
-    /// Unsizing needs the vtable for the concrete type and principal trait.
-    pub vtables: &'a js::unsize::VtableIndex,
-    pub phase: LoweringPhase<'a>,
+    /// Shared whole-program indexes, analyses, and committed representation plans.
+    pub plans: &'a WholeProgramPlans<'a>,
     /// Retarget a private version's calls without changing the shared intern table.
     pub call_retargets: &'a CallRetargets,
-    pub byte_views: crate::analysis::byte_views::ByteViewPlan,
-    pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
-    pub nested_clone: NestedClone,
     pub str_repr: StrWireRepr,
-    /// Whether this program links an unwinding panic runtime (`__rt.js_panic_error`), requiring
-    /// emitted cleanup landing pads to bracket `Drop` execution with `__rt.unwind_enter` /
-    /// `__rt.unwind_exit`.
-    pub track_panic_unwind: bool,
+    /// Per-function ASCII provenance facts (absent under `FatSlice` or unoptimized builds).
+    pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
 }
 
 /// One lowered item, as an AST plus what the printer needs around it.
@@ -235,48 +471,61 @@ pub struct LoweredItem {
     pub hoisted_consts: std::collections::BTreeMap<JsName, jsast::Expr>,
 }
 
+/// Lowers a single JIR-S item (`static`, vtable, or standalone function) under `phase`.
+///
+/// Rejects [`LoweringPhase::BuildOnly`] and rejects ABI-active `Final` function lowering (call
+/// [`lower_func_final`] with a [`VerifiedFunc<AbiRewritten>`] instead).
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "public lowering entrypoint preserved for unit tests without PodFlatPlan"
+        reason = "public lowering entrypoint preserved for unit tests"
     )
 )]
-pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
-    lower_item_with_plans(input, None, None).map(|out| out.item)
+pub fn lower_item(
+    input: &LowerInput<'_>,
+    phase: LoweringPhase<'_>,
+) -> Result<LoweredItem, Decline> {
+    lower_item_verified(input, phase).map(|out| out.item)
 }
 
-pub(crate) fn lower_item_with_plans(
+pub(crate) fn lower_item_verified(
     input: &LowerInput<'_>,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    phase: LoweringPhase<'_>,
 ) -> Result<js::function::LoweredOutput, Decline> {
+    if phase.is_build_only() {
+        return Err(js::decline(
+            OpClass::Other,
+            "cannot emit JavaScript in LoweringPhase::BuildOnly",
+        ));
+    }
     match input.body {
         crate::item::BodyRef::Decoded(crate::jir::Body::Static(_)) => {
-            js::function::lower_static_with_plans(
-                input,
-                &plan::Plan::default(),
-                pod_flat,
-                flat_i64_array,
-            )
+            js::function::lower_static(input, phase)
         }
         crate::item::BodyRef::Decoded(crate::jir::Body::Vtable(_)) => {
-            js::function::lower_vtable_verified(input)
+            js::function::lower_vtable(input, phase)
         }
-        crate::item::BodyRef::Decoded(crate::jir::Body::Function(_)) => {
-            js::function::lower_func_with_flat_and_erased_facts(
-                input,
-                &build_func(input)?,
-                LowerPassPlans {
-                    pod_flat,
-                    ..LowerPassPlans::default()
-                },
-                flat_i64_array,
-                None,
-            )
-        }
+        crate::item::BodyRef::Decoded(crate::jir::Body::Function(_)) => match phase {
+            LoweringPhase::BuildOnly => Err(js::decline(
+                OpClass::Other,
+                "cannot emit JavaScript in LoweringPhase::BuildOnly",
+            )),
+            LoweringPhase::SizeProbe => {
+                let func = build_func(input)?;
+                js::function::lower_probe_verified(input, &func)
+            }
+            LoweringPhase::Final { abi: None, bigints } => {
+                let func = build_func(input)?.into_abi_rewritten_unchanged();
+                js::function::lower_final_verified(input, &func, FinalPhase { abi: None, bigints })
+            }
+            LoweringPhase::Final { abi: Some(_), .. } => Err(js::decline(
+                OpClass::Other,
+                "ABI-active Final function lowering requires VerifiedFunc<AbiRewritten> via lower_func_final",
+            )),
+        },
         crate::item::BodyRef::EvictedFn(_) => Err(js::decline(
-            crate::jir::decline::OpClass::Other,
+            OpClass::Other,
             "cannot lower evicted function without pre-built VerifiedFunc",
         )),
     }
@@ -285,7 +534,7 @@ pub(crate) fn lower_item_with_plans(
 pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Decline> {
     let Some(body) = input.body.as_decoded() else {
         return Err(js::decline(
-            crate::jir::decline::OpClass::Other,
+            OpClass::Other,
             "cannot build SSA Func from evicted function header",
         ));
     };
@@ -300,130 +549,44 @@ pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Declin
     )
 }
 
+/// Lowers a verified post-ABI function ([`VerifiedFunc<AbiRewritten>`]) for final module emission.
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "public lowering entrypoint preserved for unit tests without whole-program plans"
+        reason = "public stage-bound final lowering entrypoint used by tests and external callers"
     )
 )]
-pub fn lower_func<S>(
+pub fn lower_func_final(
     input: &LowerInput<'_>,
-    func: &VerifiedFunc<S>,
+    func: &VerifiedFunc<AbiRewritten>,
+    phase: FinalPhase<'_>,
 ) -> Result<LoweredItem, Decline> {
-    lower_func_with_ascii(input, func, None)
+    lower_func_final_verified(input, func, phase).map(|out| out.item)
 }
 
+pub(crate) fn lower_func_final_verified(
+    input: &LowerInput<'_>,
+    func: &VerifiedFunc<AbiRewritten>,
+    phase: FinalPhase<'_>,
+) -> Result<js::function::LoweredOutput, Decline> {
+    js::function::lower_final_verified(input, func, phase)
+}
+
+/// Lowers a verified function at any stage (`PreAbi`, `AbiRewritten`, `AnyStage`) in
+/// [`LoweringPhase::SizeProbe`] mode (no module-level BigInt hoisting, no ABI spills, no source maps).
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "public lowering entrypoint preserved for ASCII unit tests"
+        reason = "public stage-generic probe lowering entrypoint used by cost probes and tests"
     )
 )]
-pub fn lower_func_with_ascii<S>(
+pub fn lower_func_probe<S: FuncStage>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,
-    ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
 ) -> Result<LoweredItem, Decline> {
-    lower_func_with_plans(input, func, ascii, None)
-}
-
-#[derive(Clone, Copy)]
-pub struct LowerPassPlans<'a> {
-    pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
-    pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
-    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
-    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
-    pub map_inline_ops: Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
-    pub native_map_iters: Option<&'a BTreeSet<mires_object::jir::TypeId>>,
-    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
-    pub has_int_to_ptr: bool,
-    pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
-    pub vtable_pics: Option<&'a js::unsize::VtablePicIndex>,
-    pub bounds_facts: Option<&'a crate::analysis::arena::ProgramBoundsFacts>,
-    /// Backing object carrying compressed S5 `OriginTable` bytes for on-demand cold lookups
-    /// (zombies, `core::slice::align_to` casts, untracked `caller_location`) when `OriginPolicy::None`
-    /// skipped eager S5 decoding.
-    pub origin_object: Option<&'a mires_object::object::Object>,
-}
-
-impl Default for LowerPassPlans<'_> {
-    fn default() -> Self {
-        Self {
-            ascii: None,
-            soa: None,
-            pod_flat: None,
-            rc_cell_ops: None,
-            map_inline_ops: None,
-            native_map_iters: None,
-            windowed_chunk_slice_params: None,
-            has_int_to_ptr: true,
-            readonly_callees: None,
-            vtable_pics: None,
-            bounds_facts: None,
-            origin_object: None,
-        }
-    }
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "public lowering entrypoint preserved for unit tests without LowerPassPlans"
-    )
-)]
-pub fn lower_func_with_plans<S>(
-    input: &LowerInput<'_>,
-    func: &VerifiedFunc<S>,
-    ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
-    soa: Option<&crate::plan::soa_vec::SoaPlan>,
-) -> Result<LoweredItem, Decline> {
-    lower_func_with_pass_plans(
-        input,
-        func,
-        LowerPassPlans {
-            ascii,
-            soa,
-            ..LowerPassPlans::default()
-        },
-    )
-}
-
-pub fn lower_func_with_pass_plans<S>(
-    input: &LowerInput<'_>,
-    func: &VerifiedFunc<S>,
-    pass_plans: LowerPassPlans<'_>,
-) -> Result<LoweredItem, Decline> {
-    if let Some(crate::jir::semantic::BodySemantic::Standard(
-        op @ (crate::jir::semantic::StandardOperation::F64FromStr
-        | crate::jir::semantic::StandardOperation::F32FromStr),
-    )) = input.body.semantic()
-    {
-        if let Some(lowered) = semantic_ops::num::lower_float_from_str(
-            input,
-            op == crate::jir::semantic::StandardOperation::F32FromStr,
-        ) {
-            return lowered;
-        }
-    }
-    let plan = crate::profile::time("lower.fuse", || {
-        fuse::plan_with_utf16_str(
-            func,
-            input.origins,
-            input.table,
-            input.interns,
-            input.opts,
-            input.heap.is_some_and(|h| h.utf16_str_enabled),
-        )
-    });
-    let structured = crate::profile::time("lower.structure", || {
-        structure::structure(func, &plan, input.table)
-    })?;
-    crate::profile::time("lower.js_emit", || {
-        js::function::lower_with_pass_plans(input, func, &plan, structured.region, pass_plans)
-    })
+    js::function::lower_probe_verified(input, func).map(|out| out.item)
 }
 
 #[cfg(test)]
@@ -446,10 +609,18 @@ mod tests {
         use crate::plan::abi_flat::AbiPlan;
 
         let build = LoweringPhase::BuildOnly;
+        assert!(build.is_build_only());
         assert!(!build.is_final());
         assert!(build.abi().is_none());
         assert!(build.spills().is_empty());
         assert!(build.bigints().is_none());
+
+        let probe = LoweringPhase::SizeProbe;
+        assert!(!probe.is_build_only());
+        assert!(!probe.is_final());
+        assert!(probe.abi().is_none());
+        assert!(probe.spills().is_empty());
+        assert!(probe.bigints().is_none());
 
         let abi_plan = AbiPlan::default();
         let active = ActiveAbi::new(&abi_plan);
@@ -457,17 +628,36 @@ mod tests {
         assert_eq!(active.spills(), abi_plan.spill_names());
 
         let names = bigint::BigIntNames::allocate(&BTreeMap::new(), &[]).expect("prefix");
-        let final_phase = LoweringPhase::Final {
+        let final_phase = FinalPhase {
             abi: Some(active),
             bigints: Some(&names),
-        };
+        }
+        .into_phase();
         assert!(final_phase.is_final());
         assert!(final_phase.abi().is_some());
         assert!(final_phase.bigints().is_some());
+        assert!(final_phase.hoists_bigints());
+        assert!(!final_phase.without_bigints().hoists_bigints());
+        assert!(final_phase.without_bigints().abi().is_some());
+
+        let repr = CommittedReprBundle {
+            has_native_map: true,
+            has_rc_cell: true,
+            ..CommittedReprBundle::EMPTY
+        };
+        let plans = WholeProgramPlans {
+            repr,
+            ..WholeProgramPlans::default()
+        };
+        assert!(plans.nested_clone().map);
+        assert!(plans.nested_clone().rc_cell);
+        assert!(!plans.utf16_str_enabled());
+        assert!(plans.ptr_world().is_none());
 
         assert_eq!(StrWireRepr::from_fat(false), StrWireRepr::Bytes);
         assert_eq!(StrWireRepr::from_fat(true), StrWireRepr::FatSlice);
         assert!(StrWireRepr::Bytes.is_bytes() && !StrWireRepr::Bytes.is_fat());
         assert!(!StrWireRepr::FatSlice.is_bytes() && StrWireRepr::FatSlice.is_fat());
+        assert!(StrWireRepr::HostUtf16.is_host_utf16() && StrWireRepr::HostUtf16.is_js_string());
     }
 }

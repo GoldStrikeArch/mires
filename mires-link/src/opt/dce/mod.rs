@@ -15,7 +15,8 @@ use mires_object::index_vec::{Idx, IndexVec};
 
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    Carrier, CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Dominators, Func, FuncMut, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
+    ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp};
 use crate::jir::types::{AdtKind, EnumTagLayout, TypeDescriptor, TypeKind};
@@ -670,6 +671,11 @@ impl RoundCache {
 /// type-specialized branches (`if TypeId::of::<A>() == TypeId::of::<B>()`) are pruned before
 /// lowering and reachability in both `dev` and `release`.
 pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| prune_constant_cfg_tracked(fm, table));
+    changed
+}
+
+fn prune_constant_cfg_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
     let mut changed = false;
     let mut cfg = CfgCache::new();
     let mut cache = RoundCache::new();
@@ -714,7 +720,7 @@ pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
             round |= cache.record_ops(cfg.record(folded), 0);
         }
         if check_unreachable || cfg_mutated {
-            let pruned = cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
+            let pruned = cfg.record(jump_thread::remove_unreachable_blocks_tracked(func, &cfg));
             round |= cache.record_ops(pruned, 0);
             check_unreachable = false;
         }
@@ -757,28 +763,31 @@ pub(crate) fn pre_inline_collapse_atomic_switches(
     interns: &Interns,
     witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
-    if !switch_collapse::func_has_switch_and_atomic_intrinsic(func, interns) {
-        return false;
-    }
-    let mut changed = switch_collapse::canonicalize_atomic_intrinsics(func, interns);
-    let mut cfg = CfgCache::new();
-    for _ in 0..6 {
-        let mut round = false;
-        let collapsed_enum = const_fold::collapse_exhaustive_enum_switches(func, table);
-        round |= cfg.record(collapsed_enum);
-        let collapsed_ident =
-            switch_collapse::collapse_identical_switches(func, table, Some(interns), &mut cfg);
-        round |= cfg.record(collapsed_ident);
-        if round {
-            let _ = cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
-            changed = true;
-        } else {
-            break;
+    let (changed, _) = FuncMut::track(func, |fm| {
+        if !switch_collapse::func_has_switch_and_atomic_intrinsic(fm, interns) {
+            return false;
         }
-    }
-    if changed {
-        let _ = run_with_interns(func, table, interns, &Options::default(), witnesses);
-    }
+        let mut changed = switch_collapse::canonicalize_atomic_intrinsics(fm, interns);
+        let mut cfg = CfgCache::new();
+        for _ in 0..6 {
+            let mut round = false;
+            let collapsed_enum = const_fold::collapse_exhaustive_enum_switches(fm, table);
+            round |= cfg.record(collapsed_enum);
+            let collapsed_ident =
+                switch_collapse::collapse_identical_switches(fm, table, Some(interns), &mut cfg);
+            round |= cfg.record(collapsed_ident);
+            if round {
+                let _ = cfg.record(jump_thread::remove_unreachable_blocks_tracked(fm, &cfg));
+                changed = true;
+            } else {
+                break;
+            }
+        }
+        if changed {
+            let _ = run_tracked_with_interns(fm, table, interns, &Options::default(), witnesses);
+        }
+        changed
+    });
     changed
 }
 
@@ -792,12 +801,13 @@ pub(crate) fn run(func: &mut Func, table: &TypeTable) -> bool {
 /// (`offset`, `arith_offset`, `slice_get_unchecked`, `ptr_metadata`) in `plain_ops` so dead
 /// wrapper structs (such as `core::array::from_fn`'s drop guard) and folded constant-array
 /// pointer chains are swept by `remove_dead_ops` in the same DCE round.
-fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) -> bool {
+fn sweep_pure_intrinsics(func: &mut FuncMut<'_>, table: &TypeTable, interns: &Interns) -> bool {
     let mut has_dead_check = false;
-    let mut changed = false;
-    for block in &mut func.blocks {
+    let mut forget_drops: Vec<(RBlockId, Vec<usize>)> = Vec::new();
+    let mut forget_units: Vec<(RBlockId, usize)> = Vec::new();
+    for (bb, block) in func.blocks.iter_enumerated() {
         let mut drop_indices: Vec<usize> = Vec::new();
-        for (idx, op) in block.plain_ops.iter_mut().enumerate() {
+        for (idx, op) in block.plain_ops.iter().enumerate() {
             let OpKind::Intrinsic { name, .. } = &op.kind else {
                 continue;
             };
@@ -805,13 +815,11 @@ fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) 
                 Some("forget") => match op.result {
                     None => {
                         drop_indices.push(idx);
-                        changed = true;
                     }
                     Some(res) => {
                         let res_def = func.values[res];
                         if res_def.carrier == Carrier::Baseline && table.is_zst(res_def.ty) {
-                            op.kind = OpKind::Const(ConstTree::Unit);
-                            changed = true;
+                            forget_units.push((bb, idx));
                         }
                     }
                 },
@@ -827,8 +835,18 @@ fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) 
                 _ => {}
             }
         }
+        if !drop_indices.is_empty() {
+            forget_drops.push((bb, drop_indices));
+        }
+    }
+    let mut changed = !forget_units.is_empty() || !forget_drops.is_empty();
+    for (bb, idx) in forget_units {
+        func.plain_ops_mut(bb)[idx].kind = OpKind::Const(ConstTree::Unit);
+    }
+    for (bb, drop_indices) in forget_drops {
+        let plain_ops = func.plain_ops_mut(bb);
         for idx in drop_indices.into_iter().rev() {
-            block.plain_ops.remove(idx);
+            plain_ops.remove(idx);
         }
     }
     if !has_dead_check {
@@ -850,9 +868,34 @@ fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) 
             }
         });
     }
-    for block in &mut func.blocks {
-        let before = block.plain_ops.len();
-        block.plain_ops.retain(|op| {
+    let dead_blocks: Vec<RBlockId> = func
+        .blocks
+        .iter_enumerated()
+        .filter_map(|(bb, block)| {
+            let has_dead = block.plain_ops.iter().any(|op| {
+                let OpKind::Intrinsic { name, .. } = &op.kind else {
+                    return false;
+                };
+                matches!(
+                    interns.str(*name),
+                    Some(
+                        "offset"
+                            | "arith_offset"
+                            | "slice_get_unchecked"
+                            | "ptr_metadata"
+                            | "caller_location"
+                    )
+                ) && !op
+                    .result
+                    .is_some_and(|r| used.get(r).copied().unwrap_or(true))
+            });
+            has_dead.then_some(bb)
+        })
+        .collect();
+    for bb in dead_blocks {
+        let plain_ops = func.plain_ops_mut(bb);
+        let before = plain_ops.len();
+        plain_ops.retain(|op| {
             let OpKind::Intrinsic { name, .. } = &op.kind else {
                 return true;
             };
@@ -871,7 +914,7 @@ fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) 
             op.result
                 .is_some_and(|r| used.get(r).copied().unwrap_or(true))
         });
-        changed |= block.plain_ops.len() != before;
+        changed |= plain_ops.len() != before;
     }
     changed
 }
@@ -896,9 +939,23 @@ pub fn run_with_interns(
     options: &Options<'_>,
     witnesses: &mut Vec<ClosedWitness>,
 ) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| {
+        run_tracked_with_interns(fm, table, interns, options, witnesses)
+    });
+    changed
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for `ast-dce` with [`Interns`] access enabled.
+pub(crate) fn run_tracked_with_interns(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    options: &Options<'_>,
+    witnesses: &mut Vec<ClosedWitness>,
+) -> bool {
     let mut workspace = DceWorkspace::default();
     let mut fresh_cache = FreshOwnedTypeCache::default();
-    run_scoped_with_workspace_and_interns(
+    run_scoped_with_workspace_and_interns_tracked(
         func,
         table,
         Some(interns),
@@ -981,7 +1038,7 @@ pub(crate) fn run_scoped_with_workspace(
 }
 
 fn run_pre_comparison_folds(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,
@@ -1071,12 +1128,232 @@ fn run_pre_comparison_folds(
     clippy::too_many_arguments,
     reason = "internal DCE driver threads func, type table, optional interns, options, scope, fresh-type cache, witness log, and scratch workspace"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "fixed-point DCE orchestration loop across pre-comparison folds, jump threading, and cleanup"
-)]
 pub(crate) fn run_scoped_with_workspace_and_interns(
     func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    options: &Options<'_>,
+    scope: DceScope,
+    fresh_cache: &mut FreshOwnedTypeCache,
+    witnesses: &mut Vec<ClosedWitness>,
+    workspace: &mut DceWorkspace,
+) -> DceRunOutcome {
+    let (outcome, _) = FuncMut::track(func, |fm| {
+        run_scoped_with_workspace_and_interns_tracked(
+            fm,
+            table,
+            interns,
+            options,
+            scope,
+            fresh_cache,
+            witnesses,
+            workspace,
+        )
+    });
+    outcome
+}
+
+struct DceRoundState {
+    outcome: DceRunOutcome,
+    check_unreachable: bool,
+    prev_only_dead_ops: bool,
+    all_values_alive: bool,
+}
+
+struct DceRoundCtx<'a> {
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    policy: DcePolicy<'a>,
+    scope: DceScope,
+    fresh_cache: &'a mut FreshOwnedTypeCache,
+    witnesses: &'a mut Vec<ClosedWitness>,
+    cfg: &'a mut CfgCache,
+    cache: &'a mut RoundCache,
+    scratch: &'a mut DceScratch,
+}
+
+fn run_dce_round_folds(
+    func: &mut FuncMut<'_>,
+    ctx: &mut DceRoundCtx<'_>,
+    state: &mut DceRoundState,
+) -> (bool, bool, bool) {
+    let mut round = false;
+    let mut cfg_mutated = false;
+    let mut deleted_any = false;
+    let table = ctx.table;
+    let interns = ctx.interns;
+
+    if ctx.policy.allow_deletions {
+        if let Some(interns) = interns {
+            if ctx.cache.presence(func, table).has(OpPresence::INTRINSIC) {
+                round |= ctx.cache.record_ops(
+                    switch_collapse::canonicalize_atomic_intrinsics(func, interns),
+                    0,
+                );
+            }
+        }
+        round |= run_pre_comparison_folds(
+            func,
+            table,
+            interns,
+            ctx.policy.pure_call,
+            ctx.cfg,
+            ctx.cache,
+            ctx.scratch,
+        );
+    }
+    if !state.prev_only_dead_ops || round {
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::PTR_METADATA) && p.has(OpPresence::PTR_COERCION) {
+            round |= ctx.cache.record_ops(
+                const_fold::fold_array_unsize_ptr_metadata(func, table),
+                OpPresence::SCALAR_CONST,
+            );
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::BINARY) && p.has(OpPresence::SCALAR_CONST | OpPresence::TYPE_ID_CONST)
+        {
+            round |= ctx.cache.record_ops(
+                const_fold::fold_constant_comparisons_with(
+                    func,
+                    table,
+                    ctx.witnesses,
+                    p.has(OpPresence::TYPE_ID_CONST),
+                    ctx.scratch,
+                ),
+                OpPresence::SCALAR_CONST,
+            );
+        }
+    }
+    if ctx.policy.allow_deletions {
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SIGNED_ADD_OVF) && p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
+            round |= ctx.cache.record_ops(
+                checked_arith::fold_signed_lt_step_overflow(func, table, ctx.cfg),
+                OpPresence::SCALAR_CONST,
+            );
+        }
+        if !ctx.scope.skip_copy_elide && p.has(OpPresence::COPY) {
+            let step = copy_elide::elide_redundant_copies_with(
+                func,
+                table,
+                ctx.cfg,
+                ctx.scratch,
+                ctx.fresh_cache,
+            );
+            state.outcome.copy_elide_changed |= step;
+            round |= ctx.cache.record_ops(step, 0);
+        }
+        if p.has(OpPresence::MULTI_PTR_METADATA) {
+            round |= ctx.cache.record_ops(
+                copy_elide::cse_ptr_metadata(func, table, ctx.cfg, ctx.scratch),
+                0,
+            );
+        }
+    }
+    if !state.prev_only_dead_ops || round {
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::ASSERT) && p.has(OpPresence::SCALAR_CONST) {
+            let removed = const_fold::remove_settled_asserts(func, ctx.scratch);
+            deleted_any |= removed;
+            round |= ctx.cache.record_ops(removed, 0);
+        }
+    }
+    {
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH)
+            && (!state.prev_only_dead_ops
+                || round
+                || (p.has(OpPresence::DISCR) && p.has(OpPresence::ENUM_CTOR)))
+        {
+            let folded = const_fold::fold_constant_switches(
+                func,
+                table,
+                ctx.witnesses,
+                ctx.cache,
+                ctx.scratch,
+            );
+            if matches!(folded, CfgMutation::CfgChanged) {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(ctx.cfg.record(folded), 0);
+        }
+    }
+    if ctx.policy.allow_deletions {
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) {
+            let collapsed = const_fold::collapse_exhaustive_enum_switches(func, table);
+            if matches!(collapsed, CfgMutation::CfgChanged) {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(ctx.cfg.record(collapsed), 0);
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH) {
+            let collapsed =
+                switch_collapse::collapse_identical_switches(func, table, interns, ctx.cfg);
+            if matches!(collapsed, CfgMutation::CfgChanged) {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(ctx.cfg.record(collapsed), 0);
+        }
+        let p = ctx.cache.presence(func, table);
+        if p.has(OpPresence::SWITCH)
+            && p.has(OpPresence::NON_ENTRY_PARAMS)
+            && p.has(OpPresence::DISCR)
+            && p.has(OpPresence::ENUM_CTOR)
+        {
+            let step = jump_thread::thread_variant_switches(
+                func,
+                table,
+                ctx.witnesses,
+                ctx.cfg,
+                ctx.cache,
+            );
+            if step {
+                cfg_mutated = true;
+            }
+            round |= ctx.cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
+        }
+        if !ctx.scope.skip_payload_merge {
+            let p = ctx.cache.presence(func, table);
+            if p.has(OpPresence::NON_ENTRY_PARAMS)
+                && p.has(OpPresence::AGGREGATE)
+                && p.has(OpPresence::VARIANT_FIELD)
+            {
+                let step = jump_thread::split_payload_merges(func, table, ctx.cfg, ctx.cache);
+                if step {
+                    cfg_mutated = true;
+                }
+                state.outcome.payload_merge_changed |= step;
+                round |= ctx.cache.record_ops(
+                    step,
+                    OpPresence::NON_ENTRY_PARAMS
+                        | OpPresence::VARIANT_FIELD
+                        | OpPresence::PLAIN_OPS,
+                );
+            }
+        }
+    }
+    if state.check_unreachable || cfg_mutated {
+        let pruned = ctx
+            .cfg
+            .record(jump_thread::remove_unreachable_blocks_tracked(
+                func, ctx.cfg,
+            ));
+        deleted_any |= pruned;
+        round |= ctx.cache.record_ops(pruned, 0);
+        state.check_unreachable = false;
+    }
+    (round, cfg_mutated, deleted_any)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal DCE driver threads func, type table, optional interns, options, scope, fresh-type cache, witness log, and scratch workspace"
+)]
+pub(crate) fn run_scoped_with_workspace_and_interns_tracked(
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     options: &Options<'_>,
@@ -1091,7 +1368,7 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
         scratch,
     } = workspace;
     cache.reset();
-    let mut changed = if policy.allow_deletions
+    let initial_changed = if policy.allow_deletions
         && cache
             .presence(func, table)
             .has(OpPresence::UNSIGNED_ADD_OVF)
@@ -1103,184 +1380,47 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
     } else {
         false
     };
-    let mut copy_elide_changed = false;
-    let mut payload_merge_changed = false;
     let mut cfg = CfgCache::new();
-    let mut check_unreachable = func.blocks.len() > 1;
-    let mut prev_only_dead_ops = false;
-    let mut all_values_alive = false;
+    let mut state = DceRoundState {
+        outcome: DceRunOutcome {
+            changed: initial_changed,
+            copy_elide_changed: false,
+            payload_merge_changed: false,
+        },
+        check_unreachable: func.blocks.len() > 1,
+        prev_only_dead_ops: false,
+        all_values_alive: false,
+    };
+    let mut ctx = DceRoundCtx {
+        table,
+        interns,
+        policy,
+        scope,
+        fresh_cache,
+        witnesses,
+        cfg: &mut cfg,
+        cache,
+        scratch,
+    };
     let max_rounds = scope.max_rounds.unwrap_or(ROUNDS);
     for round_idx in 0..max_rounds {
-        let mut round = false;
-        let mut cfg_mutated = false;
-        let mut deleted_any = false;
-        if policy.allow_deletions {
-            if let Some(interns) = interns {
-                if cache.presence(func, table).has(OpPresence::INTRINSIC) {
-                    round |= cache.record_ops(
-                        switch_collapse::canonicalize_atomic_intrinsics(func, interns),
-                        0,
-                    );
-                }
-            }
-            round |= run_pre_comparison_folds(
-                func,
-                table,
-                interns,
-                policy.pure_call,
-                &mut cfg,
-                cache,
-                scratch,
-            );
-        }
-        if !prev_only_dead_ops || round {
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::PTR_METADATA) && p.has(OpPresence::PTR_COERCION) {
-                round |= cache.record_ops(
-                    const_fold::fold_array_unsize_ptr_metadata(func, table),
-                    OpPresence::SCALAR_CONST,
-                );
-            }
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::BINARY)
-                && p.has(OpPresence::SCALAR_CONST | OpPresence::TYPE_ID_CONST)
-            {
-                round |= cache.record_ops(
-                    const_fold::fold_constant_comparisons_with(
-                        func,
-                        table,
-                        witnesses,
-                        p.has(OpPresence::TYPE_ID_CONST),
-                        scratch,
-                    ),
-                    OpPresence::SCALAR_CONST,
-                );
-            }
-        }
-        if policy.allow_deletions {
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::SIGNED_ADD_OVF)
-                && p.has(OpPresence::SWITCH)
-                && func.blocks.len() > 1
-            {
-                round |= cache.record_ops(
-                    checked_arith::fold_signed_lt_step_overflow(func, table, &mut cfg),
-                    OpPresence::SCALAR_CONST,
-                );
-            }
-            if !scope.skip_copy_elide && p.has(OpPresence::COPY) {
-                let step = copy_elide::elide_redundant_copies_with(
-                    func,
-                    table,
-                    &mut cfg,
-                    scratch,
-                    fresh_cache,
-                );
-                copy_elide_changed |= step;
-                round |= cache.record_ops(step, 0);
-            }
-            if p.has(OpPresence::MULTI_PTR_METADATA) {
-                round |= cache.record_ops(
-                    copy_elide::cse_ptr_metadata(func, table, &mut cfg, scratch),
-                    0,
-                );
-            }
-        }
-        if !prev_only_dead_ops || round {
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::ASSERT) && p.has(OpPresence::SCALAR_CONST) {
-                let removed = const_fold::remove_settled_asserts(func, scratch);
-                deleted_any |= removed;
-                round |= cache.record_ops(removed, 0);
-            }
-        }
-        {
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::SWITCH)
-                && (!prev_only_dead_ops
-                    || round
-                    || (p.has(OpPresence::DISCR) && p.has(OpPresence::ENUM_CTOR)))
-            {
-                let folded =
-                    const_fold::fold_constant_switches(func, table, witnesses, cache, scratch);
-                if matches!(folded, CfgMutation::CfgChanged) {
-                    cfg_mutated = true;
-                }
-                round |= cache.record_ops(cfg.record(folded), 0);
-            }
-        }
-        if policy.allow_deletions {
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) {
-                let collapsed = const_fold::collapse_exhaustive_enum_switches(func, table);
-                if matches!(collapsed, CfgMutation::CfgChanged) {
-                    cfg_mutated = true;
-                }
-                round |= cache.record_ops(cfg.record(collapsed), 0);
-            }
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::SWITCH) {
-                let collapsed =
-                    switch_collapse::collapse_identical_switches(func, table, interns, &mut cfg);
-                if matches!(collapsed, CfgMutation::CfgChanged) {
-                    cfg_mutated = true;
-                }
-                round |= cache.record_ops(cfg.record(collapsed), 0);
-            }
-            let p = cache.presence(func, table);
-            if p.has(OpPresence::SWITCH)
-                && p.has(OpPresence::NON_ENTRY_PARAMS)
-                && p.has(OpPresence::DISCR)
-                && p.has(OpPresence::ENUM_CTOR)
-            {
-                let step =
-                    jump_thread::thread_variant_switches(func, table, witnesses, &mut cfg, cache);
-                if step {
-                    cfg_mutated = true;
-                }
-                round |= cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
-            }
-            if !scope.skip_payload_merge {
-                let p = cache.presence(func, table);
-                if p.has(OpPresence::NON_ENTRY_PARAMS)
-                    && p.has(OpPresence::AGGREGATE)
-                    && p.has(OpPresence::VARIANT_FIELD)
-                {
-                    let step = jump_thread::split_payload_merges(func, table, &mut cfg, cache);
-                    if step {
-                        cfg_mutated = true;
-                    }
-                    payload_merge_changed |= step;
-                    round |= cache.record_ops(
-                        step,
-                        OpPresence::NON_ENTRY_PARAMS
-                            | OpPresence::VARIANT_FIELD
-                            | OpPresence::PLAIN_OPS,
-                    );
-                }
-            }
-        }
-        if check_unreachable || cfg_mutated {
-            let pruned = cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
-            deleted_any |= pruned;
-            round |= cache.record_ops(pruned, 0);
-            check_unreachable = false;
-        }
+        let (mut round, cfg_mutated, mut deleted_any) =
+            run_dce_round_folds(func, &mut ctx, &mut state);
         let changed_before_dead_ops = round;
         // If the prior round only ran `remove_dead_ops` (which already swept to a full fixpoint)
         // and nothing before `remove_dead_ops` fired in this round, neither `remove_dead_ops` nor
         // `remove_trivial_params` can make progress.
-        if prev_only_dead_ops && !changed_before_dead_ops {
+        if state.prev_only_dead_ops && !changed_before_dead_ops {
             break;
         }
         let mut sweep_intrinsics_changed = false;
         let mut dead_ops_changed = false;
         let mut trivial_params_changed = false;
-        all_values_alive = false;
-        if policy.allow_deletions {
-            if let Some(interns) = interns {
-                if cache.presence(func, table).has(OpPresence::INTRINSIC) {
-                    sweep_intrinsics_changed = cache.record_ops(
+        state.all_values_alive = false;
+        if ctx.policy.allow_deletions {
+            if let Some(interns) = ctx.interns {
+                if ctx.cache.presence(func, table).has(OpPresence::INTRINSIC) {
+                    sweep_intrinsics_changed = ctx.cache.record_ops(
                         sweep_pure_intrinsics(func, table, interns),
                         OpPresence::PLAIN_OPS,
                     );
@@ -1288,24 +1428,30 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
                     round |= sweep_intrinsics_changed;
                 }
             }
-            if cache.presence(func, table).has(OpPresence::PLAIN_OPS) {
-                let outcome =
-                    cleanup::remove_dead_ops(func, table, policy.pure_call, interns, scratch);
-                dead_ops_changed = cache.record_ops(outcome.changed, 0);
+            if ctx.cache.presence(func, table).has(OpPresence::PLAIN_OPS) {
+                let outcome = cleanup::remove_dead_ops(
+                    func,
+                    table,
+                    ctx.policy.pure_call,
+                    ctx.interns,
+                    ctx.scratch,
+                );
+                dead_ops_changed = ctx.cache.record_ops(outcome.changed, 0);
                 deleted_any |= dead_ops_changed;
-                all_values_alive = outcome.all_values_alive;
+                state.all_values_alive = outcome.all_values_alive;
                 round |= dead_ops_changed;
             }
-            if cache
+            if ctx
+                .cache
                 .presence(func, table)
                 .has(OpPresence::NON_ENTRY_PARAMS)
             {
-                trivial_params_changed = cache.record_ops(
+                trivial_params_changed = ctx.cache.record_ops(
                     cleanup::remove_trivial_params(
                         func,
                         table,
-                        policy.fold_constant_params,
-                        scratch,
+                        ctx.policy.fold_constant_params,
+                        ctx.scratch,
                     ),
                     OpPresence::SCALAR_CONST
                         | OpPresence::CONST_COMPOUND
@@ -1314,35 +1460,31 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
                         | OpPresence::PLAIN_OPS,
                 );
                 if trivial_params_changed {
-                    all_values_alive = false;
+                    state.all_values_alive = false;
                     deleted_any = true;
                 }
                 round |= trivial_params_changed;
             }
         }
         let may_sweep_intrinsics =
-            interns.is_some() && cache.presence(func, table).has(OpPresence::INTRINSIC);
-        prev_only_dead_ops = !changed_before_dead_ops
+            ctx.interns.is_some() && ctx.cache.presence(func, table).has(OpPresence::INTRINSIC);
+        state.prev_only_dead_ops = !changed_before_dead_ops
             && !sweep_intrinsics_changed
             && dead_ops_changed
             && !trivial_params_changed
             && !may_sweep_intrinsics;
-        changed |= round;
+        state.outcome.changed |= round;
         if !round {
             break;
         }
         if round_idx + 1 < max_rounds && (deleted_any || cfg_mutated) {
-            cache.invalidate_presence();
+            ctx.cache.invalidate_presence();
         }
     }
-    if !all_values_alive {
-        cleanup::compact_values_with_scratch(func, scratch);
+    if !state.all_values_alive {
+        cleanup::compact_values_with_scratch(func, ctx.scratch);
     }
-    DceRunOutcome {
-        changed,
-        copy_elide_changed,
-        payload_merge_changed,
-    }
+    state.outcome
 }
 
 /// `bits` read as a signed integer of `width` bits, sign-extended to `i128`.
@@ -1436,7 +1578,7 @@ fn compute_pinned_and_built(
                     cands.push(CtorCandidate::Direct {
                         result,
                         ty,
-                        variant: *variant,
+                        variant: variant.0,
                         check_transparent: true,
                     });
                 }
@@ -1521,7 +1663,7 @@ fn fill_built_unpinned_from(
                 OpKind::Const(ConstTree::Variant { variant, .. })
                     if table.transparent_field(ty).is_none() =>
                 {
-                    *variant
+                    variant.0
                 }
                 OpKind::Const(ConstTree::Aggregate(_)) => 0,
                 OpKind::Const(ConstTree::Scalar { bits, .. }) => {
@@ -1567,7 +1709,10 @@ fn scalar_variant_from_desc(table: &TypeTable, desc: &TypeDescriptor, bits: u128
     };
     match tag_layout {
         EnumTagLayout::Niche(niche) => Some(crate::lower::js::value::niche_variant(
-            table, variants, niche, bits,
+            table,
+            variants.as_slice(),
+            niche,
+            bits,
         )),
         EnumTagLayout::Direct(width) => variants
             .iter()
@@ -1595,8 +1740,8 @@ mod scoped_tests {
     use mires_object::jir::interns::StrId;
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
     use mires_object::jir::types::{
-        AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        TypeDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta, TypeDescriptor,
     };
 
     use super::*;
@@ -1605,9 +1750,9 @@ mod scoped_tests {
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
-        let int = match kind {
-            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-            _ => None,
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
         };
         let is_indirect = matches!(kind, TypeKind::Array { .. } | TypeKind::Adt { .. });
         let needs_clone = is_indirect;
@@ -1624,17 +1769,11 @@ mod scoped_tests {
             kind,
             layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: tid,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element,
-                fields: Vec::new(),
+                shape,
+                ..JsFacts::plain(tid)
             },
         }
     }
@@ -1701,14 +1840,16 @@ mod scoped_tests {
                     local_hash: 7,
                 },
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: usize_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
             },
             4,
@@ -1775,7 +1916,10 @@ mod scoped_tests {
         assert!(f_run.blocks[FuncBuilder::ENTRY].plain_ops.iter().any(|op| {
             matches!(
                 op.kind,
-                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: IntWidth::W32,
+                })
             )
         }));
 
@@ -1789,7 +1933,10 @@ mod scoped_tests {
             .iter()
             .any(|op| matches!(
                 op.kind,
-                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: IntWidth::W32,
+                })
             )));
 
         // 2. `DceScope::skip_copy_elide` skips copy elision while reusing `FreshOwnedTypeCache`.

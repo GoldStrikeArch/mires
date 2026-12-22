@@ -7,8 +7,10 @@
 
 use std::collections::BTreeMap;
 
+use mires_object::index_vec::IndexVec;
+
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, Root, ValueId};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, TypeId};
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::TypeTable;
@@ -68,13 +70,13 @@ pub(crate) fn propagate_slice_views<T: Copy + Eq>(
     opts: SliceViewPropagation<'_>,
     mut on_slice_view: impl FnMut(ValueId, ValueId, ValueId, &BTreeMap<ValueId, T>) -> Option<T>,
 ) -> BTreeMap<ValueId, T> {
-    let incoming = cfg.reachable_incoming_args(func);
+    let incoming: IndexVec<RBlockId, _> = cfg.reachable_incoming_args(func).into();
     let mut views: BTreeMap<ValueId, T> = BTreeMap::new();
     for _ in 0..4 {
         let before = views.len();
         for &bb in &cfg.doms.rpo {
             if bb.0 != 0 {
-                let edges = &incoming[bb.0 as usize];
+                let edges = &incoming[bb];
                 if !edges.is_empty() {
                     for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
                         if views.contains_key(&param)
@@ -389,19 +391,7 @@ mod tests {
     const O: OriginId = OriginId(0);
 
     fn js(peeled: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(peeled)
     }
 
     fn table() -> TypeTable {
@@ -411,7 +401,7 @@ mod tests {
             (U8, mires_object::jir::types::IntWidth::W8),
         ] {
             let mut facts = js(id);
-            facts.int = Some(IntFacts {
+            facts.shape = crate::jir::types::JsShape::Int(IntFacts {
                 signed: false,
                 width,
             });
@@ -440,7 +430,7 @@ mod tests {
             (REF_U8, U8, PointerForm::Slot, false),
         ] {
             let mut facts = js(id);
-            facts.pointer_form = Some(form);
+            facts.shape = crate::jir::types::JsShape::Pointer(form);
             table.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -486,7 +476,10 @@ mod tests {
         let index = b.param(U32, O);
         let len = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -545,7 +538,7 @@ mod tests {
             js: arr_facts,
         });
         let mut raw_arr_facts = js(RAW_ARR_U8);
-        raw_arr_facts.pointer_form = Some(PointerForm::Slot);
+        raw_arr_facts.shape = crate::jir::types::JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: RAW_ARR_U8,
             name: None,
@@ -579,7 +572,10 @@ mod tests {
         let index = b.param(U32, O);
         let len = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -619,7 +615,7 @@ mod tests {
 
         // 1. Non-Slot pointer form (`PointerForm::Thin`) pointing to `U8`.
         let mut thin_js = js(THIN_U8);
-        thin_js.pointer_form = Some(PointerForm::Thin);
+        thin_js.shape = crate::jir::types::JsShape::Pointer(PointerForm::Thin);
         t.insert(TypeDescriptor {
             id: THIN_U8,
             name: None,
@@ -633,7 +629,7 @@ mod tests {
 
         // 2. Non-pointer kind carrying `PointerForm::Slot` (`table.pointee(OPAQUE_SLOT) == None`).
         let mut opaque_slot_js = js(OPAQUE_SLOT);
-        opaque_slot_js.pointer_form = Some(PointerForm::Slot);
+        opaque_slot_js.shape = crate::jir::types::JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: OPAQUE_SLOT,
             name: None,
@@ -651,7 +647,7 @@ mod tests {
             js: js(STR_TY),
         });
         let mut ref_str_js = js(REF_STR);
-        ref_str_js.pointer_form = Some(PointerForm::FatSlice);
+        ref_str_js.shape = crate::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         t.insert(TypeDescriptor {
             id: REF_STR,
             name: None,
@@ -710,7 +706,10 @@ mod tests {
             let index = b.param(U32, O);
             let len = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -741,7 +740,7 @@ mod tests {
         let mut t = TypeTable::new();
         let align4 = std::num::NonZeroU64::new(4).unwrap();
         let mut u8_js = js(U8);
-        u8_js.int = Some(IntFacts {
+        u8_js.shape = crate::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: mires_object::jir::types::IntWidth::W8,
         });
@@ -757,7 +756,7 @@ mod tests {
             js: u8_js,
         });
         let mut u32_js = js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = crate::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: mires_object::jir::types::IntWidth::W32,
         });
@@ -784,7 +783,7 @@ mod tests {
             (REF_U8, U8, PointerForm::Slot, false),
         ] {
             let mut facts = js(id);
-            facts.pointer_form = Some(form);
+            facts.shape = crate::jir::types::JsShape::Pointer(form);
             t.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -805,7 +804,7 @@ mod tests {
         }
         const RAW_U32: TypeId = TypeId(30);
         let mut raw_u32_js = js(RAW_U32);
-        raw_u32_js.pointer_form = Some(PointerForm::Slot);
+        raw_u32_js.shape = crate::jir::types::JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: RAW_U32,
             name: None,
@@ -826,7 +825,7 @@ mod tests {
             js: js(STR_TY),
         });
         let mut ref_str_js = js(REF_STR);
-        ref_str_js.pointer_form = Some(PointerForm::FatSlice);
+        ref_str_js.shape = crate::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         t.insert(TypeDescriptor {
             id: REF_STR,
             name: None,
@@ -871,7 +870,10 @@ mod tests {
         );
         let len = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 4,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -914,19 +916,7 @@ mod tests {
         let agg = interns.intern_str("aggregate_raw_ptr");
         let align4 = std::num::NonZeroU64::new(4).unwrap();
         let mut t = TypeTable::new();
-        let js = |peeled: TypeId| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
+        let js = |peeled: TypeId| JsFacts::plain(peeled);
         const RAW_U8: TypeId = TypeId(20);
         const RAW_U32: TypeId = TypeId(21);
         const RAW_SLICE: TypeId = TypeId(22);
@@ -941,7 +931,7 @@ mod tests {
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W8,
                 }),
@@ -957,7 +947,7 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, align4),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
@@ -979,7 +969,7 @@ mod tests {
             (REF_U8, U8, PointerForm::Slot, false),
         ] {
             let mut facts = js(id);
-            facts.pointer_form = Some(form);
+            facts.shape = crate::jir::types::JsShape::Pointer(form);
             t.insert(TypeDescriptor {
                 id,
                 name: None,

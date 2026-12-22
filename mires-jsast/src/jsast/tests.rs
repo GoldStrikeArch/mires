@@ -58,7 +58,7 @@ fn float_bits_preserve_non_canonical_nan_payloads_and_signs() {
     );
     let es2018 = expr_to_string_styled_for_target(
         &f64_from_bits(0x7ff8_1234_5678_9abc),
-        Style::Compact,
+        Style::compact(),
         EcmaTarget::Es2018,
     );
     assert_eq!(
@@ -1416,7 +1416,7 @@ fn a_compact_program_keeps_a_newline_after_an_import() {
         function("f", vec![], vec![ret(num(1))]),
     ];
     assert_eq!(
-        program_to_string_styled(&program, Style::Compact),
+        program_to_string_styled(&program, Style::compact()),
         "import*as __rt from\"./shim.js\";\nfunction f(){return 1}\n"
     );
 }
@@ -1465,7 +1465,7 @@ fn an_import_source_is_escaped_like_any_string() {
 // ---------------------------------------------------------------------------------------
 
 fn compact(stmt: &Stmt) -> String {
-    stmt_to_string_styled(stmt, Style::Compact)
+    stmt_to_string_styled(stmt, Style::compact())
 }
 
 #[test]
@@ -1595,7 +1595,7 @@ fn compact_output_keeps_a_newline_per_top_level_item() {
         function("h", vec![], vec![]),
     ];
     assert_eq!(
-        program_to_string_styled(&program, Style::Compact),
+        program_to_string_styled(&program, Style::compact()),
         "function f(){return 1}\nlet g=2;\nfunction h(){}\n"
     );
 }
@@ -1604,7 +1604,7 @@ fn compact_output_keeps_a_newline_per_top_level_item() {
 fn compact_output_omits_comments_entirely() {
     let program = [comment("a header"), function("f", vec![], vec![])];
     assert_eq!(
-        program_to_string_styled(&program, Style::Compact),
+        program_to_string_styled(&program, Style::compact()),
         "function f(){}\n"
     );
 }
@@ -1680,7 +1680,7 @@ fn compact_and_readable_programs_evaluate_the_same() {
     ];
 
     let readable = program_to_string(&program);
-    let compact = program_to_string_styled(&program, Style::Compact);
+    let compact = program_to_string_styled(&program, Style::compact());
     assert!(
         !compact.contains("\n  "),
         "compact output is indented:\n{compact}"
@@ -1805,7 +1805,7 @@ fn visit_block_mut_and_try_visit_cover_nested_blocks_and_short_circuit() {
 fn object_literal_proto_key_uses_computed_property_syntax() {
     let expr = object_of(vec![("__proto__", num(5)), ("other", num(6))]);
     let readable = expr_to_string_styled_for_target(&expr, Style::Readable, EcmaTarget::Es2018);
-    let compact = expr_to_string_styled_for_target(&expr, Style::Compact, EcmaTarget::Es2018);
+    let compact = expr_to_string_styled_for_target(&expr, Style::compact(), EcmaTarget::Es2018);
     assert_eq!(readable, "{ [\"__proto__\"]: 5, other: 6 }");
     assert_eq!(compact, "{[\"__proto__\"]:5,other:6}");
 
@@ -1848,25 +1848,28 @@ fn print_options_from_opts_matches_profile_defaults() {
     assert_eq!(
         PrintOptions::from_opts(&parse("js-profile=release-speed")),
         PrintOptions {
-            style: Style::Compact,
+            style: Style::Compact {
+                emit_noinline: true,
+            },
             target: EcmaTarget::Es2020,
-            emit_noinline: true,
         }
     );
     assert_eq!(
         PrintOptions::from_opts(&parse("js-profile=release-fast")),
         PrintOptions {
-            style: Style::Compact,
+            style: Style::Compact {
+                emit_noinline: false,
+            },
             target: EcmaTarget::Es2020,
-            emit_noinline: false,
         }
     );
     assert_eq!(
         PrintOptions::from_opts(&parse("js-profile=release-size")),
         PrintOptions {
-            style: Style::Compact,
+            style: Style::Compact {
+                emit_noinline: false,
+            },
             target: EcmaTarget::Es2018,
-            emit_noinline: false,
         }
     );
     assert_eq!(
@@ -1874,9 +1877,14 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Readable,
             target: EcmaTarget::Latest,
-            emit_noinline: false,
         }
     );
+    assert!(!Style::Readable.emit_noinline());
+    assert!(!Style::Readable.is_compact());
+    assert!(Style::compact().emit_noinline());
+    assert!(Style::compact().is_compact());
+    assert!(!Style::compact_no_noinline().emit_noinline());
+    assert!(Style::compact_no_noinline().is_compact());
 }
 
 #[test]
@@ -1903,6 +1911,24 @@ fn assign_target_round_trips_and_rejects_non_lvalues() {
     assert!(matches!(non_ident, AssignTarget::Index(..)));
     assert_eq!(p(assign(non_ident, num(7))), "obj[\"a-b\"] = 7");
 
+    // `"__proto__"` never canonicalizes into `AssignTarget::Member`, and `try_from_expr`
+    // rejects `obj.__proto__` as a member assignment target.
+    let proto_idx = AssignTarget::index(id("obj"), string("__proto__"));
+    assert!(matches!(proto_idx, AssignTarget::Index(..)));
+    let proto_member = member(id("obj"), "__proto__");
+    assert_eq!(
+        AssignTarget::try_from_expr(proto_member.clone()),
+        Err(proto_member)
+    );
+    assert_eq!(
+        stmt_to_string(&assign_prop_stmt(id("obj"), "__proto__", num(9))),
+        "Object.defineProperty(obj, \"__proto__\", { value: 9, writable: true, enumerable: true, configurable: true });\n"
+    );
+    assert_eq!(
+        stmt_to_string(&assign_prop_stmt(id("obj"), "ok", num(9))),
+        "obj.ok = 9;\n"
+    );
+
     // Non-lvalue expressions cannot be converted into AssignTarget.
     let sum = binary(BinOp::Add, id("a"), id("b"));
     assert_eq!(AssignTarget::try_from_expr(sum.clone()), Err(sum));
@@ -1924,7 +1950,7 @@ fn arg_or_elem_prints_spreads_in_calls_new_and_arrays_only() {
     let call_expr = call_with_args(id("f"), vec![ArgOrElem::Value(num(1)), spread(id("rest"))]);
     assert_eq!(p(call_expr.clone()), "f(1, ...rest)");
     assert_eq!(
-        expr_to_string_styled(&call_expr, Style::Compact),
+        expr_to_string_styled(&call_expr, Style::compact()),
         "f(1,...rest)"
     );
 
@@ -1973,7 +1999,7 @@ fn switch_case_enum_distinguishes_non_empty_cases_from_default() {
         "switch (x) {\n  case 1:\n    return 10;\n  case 2:\n  case 3:\n  case 4:\n    return 20;\n  default:\n    return 0;\n}\n"
     );
     assert_eq!(
-        stmt_to_string_styled(&sw, Style::Compact),
+        stmt_to_string_styled(&sw, Style::compact()),
         "switch(x){case 1:return 10;case 2:case 3:case 4:return 20;default:return 0}"
     );
 }
@@ -1990,7 +2016,7 @@ fn labeled_loop_forever_uses_single_stmt_labeled_home() {
         "L: for (;;) {\n  break L;\n}\n"
     );
     assert_eq!(
-        stmt_to_string_styled(&labeled_loop, Style::Compact),
+        stmt_to_string_styled(&labeled_loop, Style::compact()),
         "L:for(;;)break L;"
     );
 

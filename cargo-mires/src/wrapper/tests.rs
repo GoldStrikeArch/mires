@@ -1,0 +1,657 @@
+use std::path::PathBuf;
+
+use crate::cli::{CfgSpec, PanicMode, Sha256Hex};
+use crate::sysroot::TargetSpec;
+
+use super::rewrite::{has_cfg, rewrite_args, TEST_MAIN_ROOT_SENTINEL};
+use super::*;
+
+fn sample_codegen() -> CodegenConfig {
+    CodegenConfig {
+        backend: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
+        producer: Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap(),
+        overflow_checks: false,
+        debug_assertions: false,
+        codegen_units: 1,
+        emit_args: vec!["js-profile=release-speed".to_owned()],
+        link_args: vec![
+            "js-modules=esm".to_owned(),
+            "js-runtime=inline".to_owned(),
+            "js-dts=on".to_owned(),
+            "js-source-map=on".to_owned(),
+        ],
+        mires_link: PathBuf::from("/mires/target/release/mires-link"),
+    }
+}
+
+fn sample_config(mode: WrapperMode) -> WrapperConfig {
+    WrapperConfig {
+        mode,
+        target: TargetSpec::Json {
+            spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
+            name: "mires32-unwind".to_owned(),
+        },
+        sysroot: PathBuf::from("/mires/build/sysroots/abc123"),
+        panic: PanicMode::Unwind,
+        cfgs: Vec::new(),
+        verbose: false,
+    }
+}
+
+fn sample_build_config() -> WrapperConfig {
+    sample_config(WrapperMode::Build {
+        codegen: sample_codegen(),
+        record_file: None,
+    })
+}
+
+fn sample_test_config() -> WrapperConfig {
+    sample_config(WrapperMode::Test {
+        codegen: sample_codegen(),
+    })
+}
+
+fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn host_probe_v_version_passes_through_without_backend() {
+    let cfg = sample_build_config();
+    let args = strs(&["-vV"]);
+    let res = rewrite_args(&args, &cfg);
+    assert_eq!(
+        res,
+        RewrittenAction::Passthrough {
+            kind: InvocationKind::Probe {
+                target_matches: false,
+                prints_cfg: false
+            },
+            args,
+        }
+    );
+}
+
+#[test]
+fn target_probe_adds_cfg_mires_and_unstable_options_but_no_backend() {
+    let cfg = sample_build_config();
+    let args = strs(&[
+        "-",
+        "--crate-name",
+        "___",
+        "--print=file-names",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--print=sysroot",
+        "--print=cfg",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    assert!(matches!(
+        res,
+        RewrittenAction::Passthrough {
+            kind: InvocationKind::Probe {
+                target_matches: true,
+                prints_cfg: true
+            },
+            ..
+        }
+    ));
+    assert!(res.args().contains(&"-Zunstable-options".to_owned()));
+    assert!(res.args().windows(2).any(|w| w == ["--cfg", "mires"]));
+    assert!(!res
+        .args()
+        .iter()
+        .any(|a| a.starts_with("-Zcodegen-backend=")));
+    assert!(!res.args().iter().any(|a| a.starts_with("--sysroot")));
+}
+
+#[test]
+fn host_crate_and_proc_macro_compile_completely_unmodified() {
+    let cfg = sample_build_config();
+    let args = strs(&[
+        "--crate-name",
+        "serde_derive",
+        "--crate-type",
+        "proc-macro",
+        "-C",
+        "codegen-units=16",
+        "-C",
+        "debuginfo=2",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    assert_eq!(
+        res,
+        RewrittenAction::Passthrough {
+            kind: InvocationKind::Host,
+            args,
+        }
+    );
+}
+
+#[test]
+fn target_rlib_filters_conflicting_codegen_flags_and_omits_link_only_args() {
+    let cfg = sample_build_config();
+    let args = strs(&[
+        "--crate-name",
+        "my_dep",
+        "--crate-type",
+        "rlib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-C",
+        "codegen-units=16",
+        "-Cdebuginfo=2",
+        "-C",
+        "panic=abort",
+        "-Coverflow-checks=on",
+        "-C",
+        "debug-assertions=on",
+        "-Clto=thin",
+        "-C",
+        "lto",
+        "-C",
+        "metadata=deadbeef",
+        "--cfg",
+        "mires_build_fp=\"1234\"",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    let RewrittenAction::Codegen {
+        kind,
+        args: out_args,
+        link,
+        program_output,
+    } = res
+    else {
+        panic!("expected Codegen action");
+    };
+    assert_eq!(kind, InvocationKind::Target { is_program: false });
+    assert_eq!(
+        link,
+        LinkMode::Direct {
+            mires_link: PathBuf::from("/mires/target/release/mires-link")
+        }
+    );
+    assert_eq!(program_output, None);
+
+    // Conflicting Cargo flags were stripped
+    assert!(!out_args.iter().any(|a| a == "codegen-units=16"));
+    assert!(!out_args.iter().any(|a| a == "-Cdebuginfo=2"));
+    assert!(!out_args.iter().any(|a| a == "panic=abort"));
+    assert!(!out_args.iter().any(|a| a == "-Coverflow-checks=on"));
+    assert!(!out_args.iter().any(|a| a == "debug-assertions=on"));
+    assert!(!out_args.iter().any(|a| a.contains("lto")));
+    assert!(!out_args.iter().any(|a| a.starts_with("mires_build_fp=")));
+
+    // Non-conflicting Cargo metadata preserved
+    assert!(out_args
+        .windows(2)
+        .any(|w| w == ["-C", "metadata=deadbeef"]));
+
+    // Required Mires flags injected
+    assert!(out_args.contains(
+        &"-Zcodegen-backend=/mires/target/release/librustc_codegen_mires.dylib".to_owned()
+    ));
+    assert!(out_args.contains(&"--sysroot=/mires/build/sysroots/abc123".to_owned()));
+    assert!(out_args.contains(&"-Ccodegen-units=1".to_owned()));
+    assert!(out_args.contains(&"-Cpanic=unwind".to_owned()));
+    assert!(out_args.contains(&"-Coverflow-checks=off".to_owned()));
+    assert!(out_args.contains(&"-Cdebug-assertions=off".to_owned()));
+    assert!(out_args.contains(&"-Cdebuginfo=0".to_owned()));
+    assert!(out_args.contains(&"-Cllvm-args=js-profile=release-speed".to_owned()));
+
+    // Link-only args NOT passed to rlib
+    assert!(!out_args.contains(&"-Cllvm-args=js-modules=esm".to_owned()));
+    assert!(!out_args.contains(&"-Cllvm-args=js-runtime=inline".to_owned()));
+}
+
+#[test]
+fn dev_mode_enables_overflow_checks_and_debug_assertions_while_release_disables_them() {
+    let mut dev_cfg = sample_build_config();
+    let dev_cg = dev_cfg.mode.codegen_mut().unwrap();
+    dev_cg.overflow_checks = true;
+    dev_cg.debug_assertions = true;
+    let args = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-Coverflow-checks=off",
+        "-C",
+        "debug-assertions=off",
+        "src/lib.rs",
+    ]);
+    let dev_res = rewrite_args(&args, &dev_cfg);
+    assert!(dev_res.args().contains(&"-Coverflow-checks=on".to_owned()));
+    assert!(dev_res.args().contains(&"-Cdebug-assertions=on".to_owned()));
+    assert!(!dev_res.args().contains(&"-Coverflow-checks=off".to_owned()));
+    assert!(!dev_res
+        .args()
+        .contains(&"-Cdebug-assertions=off".to_owned()));
+
+    let mut rel_cfg = sample_build_config();
+    let rel_cg = rel_cfg.mode.codegen_mut().unwrap();
+    rel_cg.overflow_checks = false;
+    rel_cg.debug_assertions = false;
+    let rel_res = rewrite_args(&args, &rel_cfg);
+    assert!(rel_res.args().contains(&"-Coverflow-checks=off".to_owned()));
+    assert!(rel_res
+        .args()
+        .contains(&"-Cdebug-assertions=off".to_owned()));
+    assert!(!rel_res.args().contains(&"-Coverflow-checks=on".to_owned()));
+    assert!(!rel_res.args().contains(&"-Cdebug-assertions=on".to_owned()));
+}
+
+#[test]
+fn target_cdylib_receives_link_args_and_predicts_output_path() {
+    let cfg = sample_build_config();
+    let args = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--out-dir",
+        "/ws/target/mires32-unwind/release/deps",
+        "-C",
+        "extra-filename=-99aa",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    let RewrittenAction::Codegen {
+        kind,
+        args: out_args,
+        link,
+        program_output,
+    } = res
+    else {
+        panic!("expected Codegen action");
+    };
+    assert_eq!(kind, InvocationKind::Target { is_program: true });
+    assert!(matches!(link, LinkMode::Direct { .. }));
+    assert!(out_args.contains(&"-Cllvm-args=js-modules=esm".to_owned()));
+    assert!(out_args.contains(&"-Cllvm-args=js-runtime=inline".to_owned()));
+    assert!(out_args.contains(&"-Cllvm-args=js-dts=on".to_owned()));
+    assert!(out_args.contains(&"-Cllvm-args=js-source-map=on".to_owned()));
+    assert_eq!(
+        program_output,
+        Some(ProgramOutputPaths {
+            raw_output: PathBuf::from("/ws/target/mires32-unwind/release/deps/my_app-99aa"),
+            cargo_expected: PathBuf::from(
+                "/ws/target/mires32-unwind/release/deps/my_app-99aa.wasm"
+            ),
+        })
+    );
+}
+
+#[test]
+fn test_mode_marks_dash_dash_test_as_program_and_injects_sentinel_root() {
+    let cfg = sample_test_config();
+    let args = strs(&[
+        "--crate-name",
+        "shared",
+        "--test",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--out-dir",
+        "/ws/target/mires32-unwind/debug/deps",
+        "-C",
+        "extra-filename=-1122",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    let RewrittenAction::Codegen {
+        kind,
+        args: out_args,
+        link,
+        ..
+    } = res
+    else {
+        panic!("expected Codegen action");
+    };
+    assert_eq!(kind, InvocationKind::Target { is_program: true });
+    assert_eq!(
+        link,
+        LinkMode::TestWrapper {
+            real_mires_link: PathBuf::from("/mires/target/release/mires-link"),
+            crate_name: Some("shared".to_owned()),
+        }
+    );
+    assert!(out_args.contains(&format!("-Cllvm-args=js-root={TEST_MAIN_ROOT_SENTINEL}")));
+}
+
+#[test]
+fn link_wrapper_forwards_args_and_appends_test_main_flag() {
+    let base = strs(&["--manifest", "/tmp/shared.manifest"]);
+    assert_eq!(
+        build_link_wrapper_args(&base, Some("shared")),
+        strs(&[
+            "--manifest",
+            "/tmp/shared.manifest",
+            "--test-main",
+            "shared"
+        ])
+    );
+    assert_eq!(build_link_wrapper_args(&base, None), base);
+    assert_eq!(build_link_wrapper_args(&base, Some("")), base);
+
+    let already_split = strs(&[
+        "--manifest",
+        "/tmp/shared.manifest",
+        "--test-main",
+        "existing",
+    ]);
+    assert_eq!(
+        build_link_wrapper_args(&already_split, Some("shared")),
+        already_split
+    );
+
+    let already_inline = strs(&["--manifest", "/tmp/shared.manifest", "--test-main=existing"]);
+    assert_eq!(
+        build_link_wrapper_args(&already_inline, Some("shared")),
+        already_inline
+    );
+}
+
+#[test]
+fn check_mode_omits_codegen_backend_and_keeps_sysroot_and_cfg_mires() {
+    let cfg = sample_config(WrapperMode::Check);
+    let args = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "lib",
+        "--emit=dep-info,metadata",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    assert!(matches!(
+        res,
+        RewrittenAction::Passthrough {
+            kind: InvocationKind::Target { is_program: false },
+            ..
+        }
+    ));
+    assert!(!res
+        .args()
+        .iter()
+        .any(|a| a.starts_with("-Zcodegen-backend=")));
+    assert!(res
+        .args()
+        .contains(&"--sysroot=/mires/build/sysroots/abc123".to_owned()));
+    assert!(res.args().contains(&"-Cpanic=unwind".to_owned()));
+    assert!(res.args().windows(2).any(|w| w == ["--cfg", "mires"]));
+    assert!(res.args().contains(&"--check-cfg=cfg(mires)".to_owned()));
+}
+
+#[test]
+fn custom_cfgs_forward_to_probes_check_and_build_without_duplication() {
+    let mut cfg = sample_build_config();
+    cfg.cfgs = vec![
+        CfgSpec::parse("web_client").unwrap(),
+        CfgSpec::parse("mode=\"csr\"").unwrap(),
+    ];
+
+    let probe_args = strs(&[
+        "-",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--print=cfg",
+    ]);
+    let probe_res = rewrite_args(&probe_args, &cfg);
+    assert!(probe_res
+        .args()
+        .windows(2)
+        .any(|w| w == ["--cfg", "web_client"]));
+    assert!(probe_res
+        .args()
+        .windows(2)
+        .any(|w| w == ["--cfg", "mode=\"csr\""]));
+
+    let target_args = strs(&[
+        "--crate-name",
+        "app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--cfg",
+        "web_client",
+        "--check-cfg=cfg(web_client)",
+        "src/lib.rs",
+    ]);
+    let build_res = rewrite_args(&target_args, &cfg);
+    assert_eq!(
+        build_res
+            .args()
+            .windows(2)
+            .filter(|w| *w == ["--cfg", "web_client"])
+            .count(),
+        1
+    );
+    assert!(build_res
+        .args()
+        .windows(2)
+        .any(|w| w == ["--cfg", "mode=\"csr\""]));
+    assert!(build_res
+        .args()
+        .contains(&"--check-cfg=cfg(mode,values(any()))".to_owned()));
+
+    cfg.mode = WrapperMode::Check;
+    let check_res = rewrite_args(&target_args, &cfg);
+    assert!(check_res
+        .args()
+        .windows(2)
+        .any(|w| w == ["--cfg", "mode=\"csr\""]));
+    assert!(check_res
+        .args()
+        .contains(&"--check-cfg=cfg(mode,values(any()))".to_owned()));
+}
+
+#[test]
+fn synthetic_link_and_build_fingerprint_cfgs_are_stripped_in_both_forms() {
+    let cfg = sample_build_config();
+    let args = strs(&[
+        "--crate-name",
+        "app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--cfg",
+        "mires_build_fp=\"1111222233334444\"",
+        "--cfg=mires_build_fp=\"5555666677778888\"",
+        "--cfg",
+        "mires_link_fp=\"aaaabbbbccccdddd\"",
+        "--cfg=mires_link_fp=\"eeeeffff00001111\"",
+        "--cfg",
+        "user_feature",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&args, &cfg);
+    assert_eq!(res.kind(), InvocationKind::Target { is_program: true });
+    assert!(
+        !res.args()
+            .iter()
+            .any(|arg| arg.contains("mires_build_fp") || arg.contains("mires_link_fp")),
+        "synthetic fingerprint cfgs must be stripped before invoking rustc: {:?}",
+        res.args()
+    );
+    assert!(res
+        .args()
+        .windows(2)
+        .any(|window| window == ["--cfg", "user_feature"]));
+}
+
+#[test]
+fn wrapper_config_json_round_trips_special_chars_and_validates_modes() {
+    let mut cfg = sample_build_config();
+    if let WrapperMode::Build {
+        codegen,
+        record_file,
+    } = &mut cfg.mode
+    {
+        codegen.overflow_checks = true;
+        codegen.debug_assertions = true;
+        codegen
+            .link_args
+            .push("js-cache-dir=/tmp/cache\nline2".to_owned());
+        *record_file = Some(PathBuf::from("/tmp/rec file.txt"));
+    }
+    cfg.sysroot = PathBuf::from("/tmp/path with spaces\nand newline/sysroot");
+    cfg.cfgs = vec![
+        CfgSpec::parse("client").unwrap(),
+        CfgSpec::parse("mode=\"csr\"").unwrap(),
+    ];
+    cfg.verbose = true;
+
+    let json = cfg.to_env_json().unwrap();
+    let parsed = WrapperConfig::from_env_json(&json).unwrap();
+    assert_eq!(parsed, cfg);
+
+    // Check mode carries no backend/producer/mires_link fields at all.
+    let check_cfg = WrapperConfig {
+        mode: WrapperMode::Check,
+        target: TargetSpec::Builtin {
+            name: "wasm32-unknown-unknown".to_owned(),
+        },
+        sysroot: PathBuf::from("/mires/sysroot"),
+        panic: PanicMode::Abort,
+        cfgs: vec![CfgSpec::parse("foo").unwrap()],
+        verbose: false,
+    };
+    let check_json = check_cfg.to_env_json().unwrap();
+    assert_eq!(
+        WrapperConfig::from_env_json(&check_json).unwrap(),
+        check_cfg
+    );
+
+    // Build mode rejects empty backend/mires_link.
+    let invalid_build = WrapperConfig {
+        mode: WrapperMode::Build {
+            codegen: CodegenConfig {
+                backend: PathBuf::new(),
+                producer: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+                overflow_checks: false,
+                debug_assertions: false,
+                codegen_units: 1,
+                emit_args: Vec::new(),
+                link_args: Vec::new(),
+                mires_link: PathBuf::new(),
+            },
+            record_file: None,
+        },
+        ..check_cfg
+    };
+    let bad_json = invalid_build.to_env_json().unwrap();
+    assert!(WrapperConfig::from_env_json(&bad_json).is_err());
+
+    // Malformed JSON is rejected cleanly.
+    assert!(WrapperConfig::from_env_json("not-json").is_err());
+}
+
+#[test]
+fn getrandom_wasm_js_feature_stripped_only_under_custom_backend() {
+    let mut custom_cfg = sample_build_config();
+    custom_cfg.cfgs =
+        vec![CfgSpec::parse(crate::build_cmd::DEFAULT_GETRANDOM_BACKEND_CFG).unwrap()];
+
+    let gr_args = strs(&[
+        "--crate-name",
+        "getrandom",
+        "--crate-type",
+        "lib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--cfg",
+        "feature=\"wasm_js\"",
+        "--cfg=feature=\"std\"",
+        "src/lib.rs",
+    ]);
+    let res = rewrite_args(&gr_args, &custom_cfg);
+    assert!(
+        !has_cfg(res.args(), "feature=\"wasm_js\""),
+        "getrandom wasm_js feature must be stripped when getrandom_backend=\"custom\" is active: {:?}",
+        res.args()
+    );
+    assert!(has_cfg(res.args(), "feature=\"std\""));
+    assert!(has_cfg(
+        res.args(),
+        crate::build_cmd::DEFAULT_GETRANDOM_BACKEND_CFG
+    ));
+
+    // Explicit user opt-in to getrandom_backend="wasm_js" keeps feature="wasm_js".
+    let mut wasm_js_cfg = sample_build_config();
+    wasm_js_cfg.cfgs = vec![CfgSpec::parse("getrandom_backend=\"wasm_js\"").unwrap()];
+    let res_opt_in = rewrite_args(&gr_args, &wasm_js_cfg);
+    assert!(has_cfg(res_opt_in.args(), "feature=\"wasm_js\""));
+
+    // Non-getrandom crates keep their own feature="wasm_js" untouched.
+    let other_args = strs(&[
+        "--crate-name",
+        "ahash",
+        "--crate-type",
+        "lib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--cfg",
+        "feature=\"wasm_js\"",
+        "src/lib.rs",
+    ]);
+    let res_other = rewrite_args(&other_args, &custom_cfg);
+    assert!(has_cfg(res_other.args(), "feature=\"wasm_js\""));
+}
+
+#[test]
+fn codegen_units_is_emitted_from_config_and_clamped_to_at_least_one() {
+    let args = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-C",
+        "codegen-units=256",
+        "src/lib.rs",
+    ]);
+
+    let mut dev_cfg = sample_build_config();
+    dev_cfg.mode.codegen_mut().unwrap().codegen_units = 16;
+    let dev_res = rewrite_args(&args, &dev_cfg);
+    assert!(dev_res.args().contains(&"-Ccodegen-units=16".to_owned()));
+    assert!(!dev_res.args().iter().any(|a| a == "codegen-units=256"));
+    assert!(!dev_res.args().contains(&"-Ccodegen-units=1".to_owned()));
+
+    let mut custom_cfg = sample_build_config();
+    custom_cfg.mode.codegen_mut().unwrap().codegen_units = 8;
+    let custom_res = rewrite_args(&args, &custom_cfg);
+    assert!(custom_res.args().contains(&"-Ccodegen-units=8".to_owned()));
+
+    let mut zero_cfg = sample_build_config();
+    zero_cfg.mode.codegen_mut().unwrap().codegen_units = 0;
+    let zero_res = rewrite_args(&args, &zero_cfg);
+    assert!(zero_res.args().contains(&"-Ccodegen-units=1".to_owned()));
+    assert!(!zero_res.args().contains(&"-Ccodegen-units=0".to_owned()));
+}
+
+#[test]
+fn codegen_config_json_defaults_missing_codegen_units_to_one() {
+    let mut cfg = sample_build_config();
+    cfg.mode.codegen_mut().unwrap().codegen_units = 16;
+    let mut value: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(value["mode"]["build"]["codegen"]["codegen_units"], 16);
+
+    value["mode"]["build"]["codegen"]
+        .as_object_mut()
+        .unwrap()
+        .remove("codegen_units");
+    let parsed = WrapperConfig::from_env_json(&value.to_string()).unwrap();
+    assert_eq!(parsed.mode.codegen().unwrap().codegen_units, 1);
+}

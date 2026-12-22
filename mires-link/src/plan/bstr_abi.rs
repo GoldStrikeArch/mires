@@ -294,8 +294,10 @@ struct BstrPlanner<'a, F> {
 
 impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     fn new(cx: BstrAugmentCx<'a, F>, plan: &PlannedAbi) -> Self {
-        let mut probe_opts = cx.opts.clone();
-        probe_opts.optimizer = probe_opts.optimizer.enabled();
+        let probe_opts = cx
+            .opts
+            .clone()
+            .with_optimizer(cx.opts.optimizer().enabled());
         let mut planner = Self {
             cx,
             probe_opts,
@@ -1395,7 +1397,8 @@ fn probe_one_func(
         let _ = stamp_candidate_call_sites(&mut scratch, cands);
         let _ = crate::opt::slice_iter::run(&mut scratch, &interns.types);
     }
-    let probe_plan = crate::lower::fuse::plan(&scratch, None, &interns.types, interns, probe_opts);
+    let probe_plan =
+        crate::lower::fuse::plan_raw(&scratch, None, &interns.types, interns, probe_opts);
     ProbedFunc {
         scratch,
         probe_plan,
@@ -1845,20 +1848,12 @@ mod tests {
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                byte_element: true,
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W8,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_u8,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: true,
-                fields: Vec::new(),
+                ..JsFacts::plain(t_u8)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -1870,20 +1865,11 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_usize,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(t_usize)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -1892,17 +1878,8 @@ mod tests {
             kind: TypeKind::Slice(t_u8),
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_slice_u8,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(t_slice_u8)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -1914,17 +1891,8 @@ mod tests {
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_ref_slice_u8,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::FatSlice),
-                byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(t_ref_slice_u8)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -1933,17 +1901,8 @@ mod tests {
             kind: TypeKind::Str,
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_str,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(t_str)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -1955,17 +1914,8 @@ mod tests {
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_ref_str,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Thin),
-                byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_ref_str)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -1977,17 +1927,8 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: t_ref_u8,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Thin),
-                byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(t_ref_u8)
             },
         });
         TestTypes {
@@ -2229,7 +2170,10 @@ mod tests {
             );
             let z = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
                 tt.t_u8,
                 OriginId(0),
             );
@@ -2322,10 +2266,7 @@ mod tests {
             funcs.insert(JsName::new(name.to_owned()), Ok(func));
         }
 
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_optimized();
         let empty = BTreeSet::new();
         // Exclude `inert_caller` from candidates so it exercises the non-candidate inert caller path.
         let excluded = BTreeSet::from([id_inert_caller]);

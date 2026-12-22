@@ -11,10 +11,11 @@ use mires_jsast::ptr;
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, PointerForm, RepresentationCandidate, TypeDescriptor, TypeId,
-    TypeKind, TypeTable,
+    AdtKind, FieldDescriptor, FieldKey, HeapAllocator, JsShape, NominalAbi, PinnedBoundary,
+    PointerForm, StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use crate::jsast::{self, Expr, Stmt};
+use mires_object::index_vec::IndexVec;
 
 fn rt(member: &str, args: Vec<Expr>) -> Expr {
     jsast::rt_call(member, args)
@@ -36,19 +37,7 @@ fn make_desc(id: u128, kind: TypeKind, zst: bool) -> TypeDescriptor {
         } else {
             LayoutFacts::sized(8, std::num::NonZeroU64::MIN)
         },
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(TypeId(id)),
     };
     if zst {
         d.js.is_indirect = true;
@@ -82,37 +71,40 @@ fn reaches_str_walks_adt_args_closures_and_coroutines_while_excluding_string() {
         },
         false,
     );
-    ref_str.js.pointer_form = Some(PointerForm::Str);
+    ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
 
-    let mut phantom_str = make_desc(
+    let phantom_str = make_desc(
         phantom_str_id.0,
         TypeKind::Adt {
             def,
             args: vec![ref_str_id],
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: interns.intern_str("PhantomData"),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         true,
     );
-    phantom_str.js.fields = Vec::new();
 
     let string_adt = make_desc(
         string_raw_id.0,
         TypeKind::Adt {
             def,
             args: vec![u8_id],
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: interns.intern_str("String"),
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(interns.intern_str("buf")),
                     ty: u8_id,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         false,
     );
@@ -222,7 +214,7 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
         },
         false,
     );
-    ref_str.js.pointer_form = Some(PointerForm::Str);
+    ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
 
     let mut descs = vec![make_desc(str_id.0, TypeKind::Str, false), ref_str];
     let mut cur = ref_str_id;
@@ -235,15 +227,17 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
             TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Struct {
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
                     name: s_name,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(f_name),
                         ty: cur,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             false,
         );
@@ -267,7 +261,7 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
         false,
     ));
     let mut tup_d = make_desc(tup.0, TypeKind::Tuple(vec![ref_str_id, u32_id]), false);
-    tup_d.js.fields = vec![
+    tup_d.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
         FieldDescriptor {
             key: FieldKey::Index(0),
             ty: ref_str_id,
@@ -278,7 +272,7 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
             ty: u32_id,
             offset: 4,
         },
-    ];
+    ]));
     descs.push(tup_d);
     descs.push(make_desc(
         raw_pair.0,
@@ -293,9 +287,11 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
         TypeKind::Adt {
             def,
             args: Vec::new(),
-            kind: mires_object::jir::types::AdtKind::Union {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
                 name: interns.intern_str("U"),
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(interns.intern_str("a")),
                         ty: ref_str_id,
@@ -306,9 +302,9 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
                         ty: u32_id,
                         offset: 0,
                     },
-                ],
+                ]),
+                opaque: false,
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         false,
     ));
@@ -338,7 +334,7 @@ fn slot_pointer_and_slice_pointer_emit_distinct_descriptors() {
         },
         false,
     );
-    ref_str.js.pointer_form = Some(PointerForm::Str);
+    ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
 
     let mut slot_ref = make_desc(
         slot_ref_id.0,
@@ -348,7 +344,7 @@ fn slot_pointer_and_slice_pointer_emit_distinct_descriptors() {
         },
         false,
     );
-    slot_ref.js.pointer_form = Some(PointerForm::Slot);
+    slot_ref.js.shape = JsShape::Pointer(PointerForm::Slot);
 
     let slice_desc = make_desc(slice_id.0, TypeKind::Slice(ref_str_id), false);
 
@@ -360,7 +356,7 @@ fn slot_pointer_and_slice_pointer_emit_distinct_descriptors() {
         },
         false,
     );
-    ref_slice.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_slice.js.shape = JsShape::Pointer(PointerForm::FatSlice);
 
     let table = TypeTable::from(vec![
         make_desc(str_id.0, TypeKind::Str, false),
@@ -417,7 +413,7 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
         },
         false,
     );
-    ref_str.js.pointer_form = Some(PointerForm::Str);
+    ref_str.js.shape = JsShape::Pointer(PointerForm::Str);
 
     let mut mut_str = make_desc(
         mut_str_id.0,
@@ -427,7 +423,7 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
         },
         false,
     );
-    mut_str.js.pointer_form = Some(PointerForm::FatSlice);
+    mut_str.js.shape = JsShape::Pointer(PointerForm::FatSlice);
 
     let mut const_ptr = make_desc(
         const_ptr_id.0,
@@ -437,7 +433,7 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
         },
         false,
     );
-    const_ptr.js.pointer_form = Some(PointerForm::FatSlice);
+    const_ptr.js.shape = JsShape::Pointer(PointerForm::FatSlice);
 
     let mut mut_ptr = make_desc(
         mut_ptr_id.0,
@@ -447,7 +443,7 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
         },
         false,
     );
-    mut_ptr.js.pointer_form = Some(PointerForm::FatSlice);
+    mut_ptr.js.shape = JsShape::Pointer(PointerForm::FatSlice);
 
     let tuple_mut = make_desc(tuple_mut_id.0, TypeKind::Tuple(vec![mut_str_id]), false);
     let box_str_id = TypeId(7);
@@ -459,15 +455,19 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
                 local_hash: 7,
             },
             args: vec![str_id],
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Box(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         false,
     );
-    box_str.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Box;
     box_str.js.peeled = const_ptr_id;
     let tuple_box_id = TypeId(8);
     let tuple_box = make_desc(tuple_box_id.0, TypeKind::Tuple(vec![box_str_id]), false);
@@ -750,10 +750,8 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
         params: vec!["x".to_owned()],
         body: vec![jsast::ret(jsast::id("x"))],
     };
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..Default::default()
-    };
+    let speed_opts =
+        crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     assert!(!rewrite(&mut untouched, &speed_opts));
     let printed = jsast::stmt_to_string(&decl);
     assert!(

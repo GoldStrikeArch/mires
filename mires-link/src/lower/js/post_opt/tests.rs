@@ -2717,7 +2717,7 @@ fn straight_line_outliner_uses_shortened_sizes_and_pre_coalesces_disjoint_locals
     };
 
     let mut medium = mk_long_name_kernel(360);
-    let raw_medium = jsast::stmt_to_string_styled(&medium, jsast::Style::Compact).len();
+    let raw_medium = jsast::stmt_to_string_styled(&medium, jsast::Style::compact()).len();
     assert!(
         raw_medium > 35_000,
         "fixture must exceed 35 KB raw before shortening (got {raw_medium} B)"
@@ -2732,7 +2732,7 @@ fn straight_line_outliner_uses_shortened_sizes_and_pre_coalesces_disjoint_locals
 
     // 2. Large function (~34 KB shortened, > 75 KB raw) must split into 3 chunks (not 6!).
     let mut large = mk_long_name_kernel(750);
-    let raw_large = jsast::stmt_to_string_styled(&large, jsast::Style::Compact).len();
+    let raw_large = jsast::stmt_to_string_styled(&large, jsast::Style::compact()).len();
     assert!(
         raw_large > 75_000,
         "large fixture must exceed 75 KB raw (got {raw_large} B)"

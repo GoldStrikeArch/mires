@@ -1,11 +1,11 @@
 use super::*;
-use crate::jir::repr::{BlockTarget, RCallee, SwitchCase, ThrowingOpKind};
+use crate::jir::repr::{BlockTarget, CallLikeThrowingOpKind, RCallee, SwitchCase, ThrowingOpKind};
 use test_node::Node;
 
 const RUNTIME: &str = include_str!("../../../../../runtime/shim.js");
 
-fn call_throwing(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> ThrowingOpKind {
-    ThrowingOpKind::Call {
+fn call_throwing(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> CallLikeThrowingOpKind {
+    CallLikeThrowingOpKind::Call {
         callee: RCallee::Direct {
             item: item(2),
             link_name: interns.intern_str(name),
@@ -17,7 +17,7 @@ fn call_throwing(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> Throw
 }
 
 fn call(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> OpKind {
-    OpKind::from(call_throwing(interns, name, args))
+    OpKind::from(ThrowingOpKind::from(call_throwing(interns, name, args)))
 }
 
 fn fixture(interns: &mut Interns) -> Func {
@@ -34,19 +34,28 @@ fn fixture(interns: &mut Interns) -> Func {
     let phase = b.block_param(cleanup, I32, NO_ORIGIN);
     let zero = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );
     let one = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );
     let two = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );
@@ -81,7 +90,7 @@ fn fixture(interns: &mut Interns) -> Func {
     let loaded = b.op(cleanup, OpKind::CellLoad(state), I32, NO_ORIGIN);
     b.invoke_effect(
         cleanup,
-        call_throwing(interns, "$exception", vec![phase, loaded]),
+        ThrowingOpKind::from(call_throwing(interns, "$exception", vec![phase, loaded])),
         NO_ORIGIN,
         BlockTarget::bare(cleaned),
         BlockTarget::bare(outer),
@@ -210,15 +219,14 @@ fn check_emission(
     for dispatch in [false, true] {
         for mode in [OptimizerMode::Off, OptimizerMode::On] {
             for rename in [false, true] {
-                for style in [jsast::Style::Readable, jsast::Style::Compact] {
-                    let opts = mires_object::opts::Opts {
-                        optimizer: if mode == OptimizerMode::On {
+                for style in [jsast::Style::Readable, jsast::Style::compact()] {
+                    let opts = mires_object::opts::Opts::default().with_optimizer(
+                        if mode == OptimizerMode::On {
                             mires_object::opts::OptimizerConfig::on()
                         } else {
                             mires_object::opts::OptimizerConfig::default()
                         },
-                        ..mires_object::opts::Opts::default()
-                    };
+                    );
                     let mut optimized = func.clone();
                     crate::opt::optimize(
                         &mut optimized,
@@ -228,11 +236,10 @@ fn check_emission(
                         &mut crate::opt::OptStats::default(),
                     )
                     .unwrap();
-                    optimized
-                        .verify_carriers(&interns.types, crate::opt::observed_carriers(&optimized))
-                        .unwrap();
+                    optimized.verify(&interns.types).unwrap();
                     let func = &optimized;
-                    let plan = crate::lower::fuse::plan(func, None, &interns.types, interns, &opts);
+                    let plan =
+                        crate::lower::fuse::plan_raw(func, None, &interns.types, interns, &opts);
                     if mode != OptimizerMode::On {
                         assert!(plan
                             .inline
@@ -315,7 +322,7 @@ fn check_emission(
                             assert!(!interns.strings.contains(name));
                         }
                     }
-                    let structured = crate::lower::structure::structure_with_dispatch(
+                    let structured = crate::lower::structure::structure_raw_with_dispatch(
                         func,
                         &plan,
                         &interns.types,
@@ -327,21 +334,23 @@ fn check_emission(
                         summary: &summary,
                         body: crate::item::BodyRef::Decoded(body),
                         origins: None,
+                        origin_object: None,
                         interns,
                         table: &interns.types,
                         opts: &opts,
-                        items: super::super::host::EMPTY_ITEMS,
-                        drop_glue: super::super::host::EMPTY_DROP_GLUE,
-                        vtables: &super::super::unsize::EMPTY_VTABLES,
-                        phase: crate::lower::LoweringPhase::BuildOnly,
+                        plans: &crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS,
                         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-                        heap: None,
-                        nested_clone: crate::lower::NestedClone::default(),
                         str_repr: crate::lower::StrWireRepr::Bytes,
-                        track_panic_unwind: false,
+                        ascii: None,
                     };
-                    let lowered = function::lower(&input, func, &plan, structured.region).unwrap();
+                    let lowered = function::lower_raw(
+                        &input,
+                        func,
+                        &plan,
+                        structured.region,
+                        crate::lower::LoweringPhase::SizeProbe,
+                    )
+                    .unwrap();
                     let (decl, _) = optimizer::optimize_tracked(lowered.decl, mode);
                     let (mut decl, _) =
                         sroa::optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, false);
@@ -386,7 +395,10 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
     let mut constant = |bits| {
         b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         )
@@ -472,8 +484,8 @@ for (thrown of [undefined, Symbol('drop')]) for (failAt of [0, 1, 2, 3]) {
 "#;
     for dispatch in [false, true] {
         let plan =
-            crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-        let structured = crate::lower::structure::structure_with_dispatch(
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
+        let structured = crate::lower::structure::structure_raw_with_dispatch(
             &func,
             &plan,
             &interns.types,
@@ -508,7 +520,9 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
 
     // Normal execution path: both `$invoke0` calls succeed and the second's result is returned.
     let normal_hook = |callee: &mires_object::jir::semantic::DirectItemRef, args: Vec<Value>| {
-        let name = interns.str(callee.link_name).unwrap_or("");
+        let name = interns
+            .str(callee.link_name)
+            .expect("test callee link_name must be interned");
         match name {
             "before" => Ok(Value::from_int(
                 (args[0].as_int().unwrap() + 1) as u32 as u128,
@@ -539,7 +553,9 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
     // Unwind execution path: second `$invoke0` unwinds, running `cleanup` (`$exception(2, 51)`)
     // and `outer` (`$caught()`) before `Throw(None)` rethrows `Trap::Unwind`.
     let unwind_hook = |callee: &mires_object::jir::semantic::DirectItemRef, args: Vec<Value>| {
-        let name = interns.str(callee.link_name).unwrap_or("");
+        let name = interns
+            .str(callee.link_name)
+            .expect("test callee link_name must be interned");
         match name {
             "before" => Ok(Value::from_int(
                 (args[0].as_int().unwrap() + 1) as u32 as u128,
@@ -581,14 +597,12 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
         vec!["before", "$invoke0", "$invoke0", "$exception", "$caught"]
     );
     for optimizer in [OptimizerMode::Off, OptimizerMode::On] {
-        let opts = mires_object::opts::Opts {
-            optimizer: if optimizer == OptimizerMode::On {
+        let opts =
+            mires_object::opts::Opts::default().with_optimizer(if optimizer == OptimizerMode::On {
                 mires_object::opts::OptimizerConfig::on()
             } else {
                 mires_object::opts::OptimizerConfig::default()
-            },
-            ..mires_object::opts::Opts::default()
-        };
+            });
         let mut candidate = func.clone();
         let result = crate::opt::optimize(
             &mut candidate,
@@ -623,7 +637,10 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
     };
     let scalar = |bits| Operand {
         ty: I32,
-        kind: OperandKind::Constant(Constant::Scalar { bits, bytes: 4 }),
+        kind: OperandKind::Constant(Constant::Scalar {
+            bits,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
     };
     let assign = |destination, value| Statement {
         kind: StatementKind::Assign { destination, value },
@@ -637,7 +654,10 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
     } else if shape == 4 {
         Place {
             local: LocalId(3),
-            projection: vec![Projection::Field { field: 0, ty: I32 }],
+            projection: vec![Projection::Field {
+                field: mires_object::jir::types::FieldIdx(0),
+                ty: I32,
+            }],
             ty: I32,
         }
     } else {
@@ -654,7 +674,7 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
                 result: POINT,
                 kind: mires_object::jir::semantic::AggregateKind::Adt {
                     definition: def(11),
-                    variant: 0,
+                    variant: mires_object::jir::types::VariantIdx(0),
                     active_field: None,
                 },
                 operands: vec![scalar(7), scalar(99)],
@@ -893,7 +913,17 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
             destination: place(local, ty),
             value: Rvalue::Use(Operand {
                 ty,
-                kind: OperandKind::Constant(Constant::Scalar { bits, bytes }),
+                kind: OperandKind::Constant(Constant::Scalar {
+                    bits,
+                    width: match bytes {
+                        1 => mires_object::jir::types::IntWidth::W8,
+                        2 => mires_object::jir::types::IntWidth::W16,
+                        4 => mires_object::jir::types::IntWidth::W32,
+                        8 => mires_object::jir::types::IntWidth::W64,
+                        16 => mires_object::jir::types::IntWidth::W128,
+                        other => panic!("unexpected scalar byte width {other}"),
+                    },
+                }),
             }),
         },
     };
@@ -1005,8 +1035,7 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
     else {
         unreachable!()
     };
-    fields[0].ty = UNIT;
-    point.js.fields[0].ty = UNIT;
+    fields[mires_object::jir::types::FieldIdx(0)].ty = UNIT;
     point.layout =
         mires_object::jir::types::LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
     interns.types.replace(point);
@@ -1019,7 +1048,13 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
     step.unwind = Unwind::Cleanup(BlockId(2));
     step.destination = Place {
         local: LocalId(1),
-        projection: vec![Projection::Deref, Projection::Field { field: 0, ty: UNIT }],
+        projection: vec![
+            Projection::Deref,
+            Projection::Field {
+                field: mires_object::jir::types::FieldIdx(0),
+                ty: UNIT,
+            },
+        ],
         ty: UNIT,
     };
     let zero_destination = step.destination.clone();
@@ -1242,13 +1277,19 @@ fn goto_chain_in_invoke_function_never_fuses_across_blocks() {
 
     let one = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );
     let two = b.op(
         mid,
-        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );

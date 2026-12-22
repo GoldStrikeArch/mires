@@ -48,6 +48,7 @@ allow_attributes_without_reason = "warn"
 # (thresholds configured in `clippy.toml`).
 too_many_lines = "warn"
 fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
 # Catch stray debug/placeholder code and unnecessary allocations.
 dbg_macro = "warn"
 todo = "warn"

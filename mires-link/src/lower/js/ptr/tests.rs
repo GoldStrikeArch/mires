@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
 use mires_jir_ssa::repr::{Op, OpKind, Proj, RCallee, Root, ValueId};
-use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, DefinitionId, StandardOperation, UnaryOp,
 };
 use mires_object::jir::types::{
-    AdtKind, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId,
-    TypeKind, TypeTable, VariantDescriptor,
+    FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+    TypeTable, VariantDescriptor,
 };
 
 use super::super::shim_call;
@@ -32,25 +32,23 @@ fn make_struct_desc(
                 local_hash: id as u64,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name,
-                fields: fields.clone(),
+                fields: mires_object::index_vec::IndexVec::from(fields),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.min(4)).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields,
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     }
 }
@@ -65,17 +63,13 @@ fn make_usize_desc(id: u128) -> TypeDescriptor {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     }
 }
@@ -444,17 +438,16 @@ fn mk_scalar_type_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         kind,
         layout,
         js: JsFacts {
-            int,
             is_indirect,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element,
-            fields: Vec::new(),
+            shape: match int {
+                Some(i) => mires_object::jir::types::JsShape::Int(i),
+                None => mires_object::jir::types::JsShape::Plain,
+            },
         },
     }
 }
@@ -556,11 +549,9 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
         },
         instantiation: 1,
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let summary = mk_test_summary("chunk_test");
     let plan = Plan::default();
     let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
@@ -631,8 +622,23 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
             term: RTerm::Return(Some(ValueId(3))),
         }]),
     };
-    let mut cx_ok = JsCx::new(&func_ok, &plan, &table, &interns, &opts, &summary, None);
-    cx_ok.env.byte_views = clean_bv;
+    let clean_bv_plans = crate::lower::WholeProgramPlans {
+        byte_views: clean_bv,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let clean_bv_cfg = crate::lower::js::TestLowerConfig {
+        plans: &clean_bv_plans,
+        ..crate::lower::js::TestLowerConfig::default()
+    };
+    let mut cx_ok = JsCx::for_test(
+        &func_ok,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        clean_bv_cfg,
+    );
     let win_data = ptr::window_slot(jsast::id("buf"), jsast::id("off"), 16);
     let fat_ok = cx_ok
         .build_fat(
@@ -673,8 +679,15 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
     let mut func_escape = func_ok.clone();
     func_escape.sig.result = t_ref_slice_arr16;
     func_escape.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(2)));
-    let mut cx_esc = JsCx::new(&func_escape, &plan, &table, &interns, &opts, &summary, None);
-    cx_esc.env.byte_views = clean_bv;
+    let mut cx_esc = JsCx::for_test(
+        &func_escape,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        clean_bv_cfg,
+    );
     let fat_esc = cx_esc
         .build_fat(
             t_slice_arr16,
@@ -699,8 +712,15 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
             mutable: false,
         },
     );
-    let mut cx_idx = JsCx::new(&func_idx, &plan, &table, &interns, &opts, &summary, None);
-    cx_idx.env.byte_views = clean_bv;
+    let mut cx_idx = JsCx::for_test(
+        &func_idx,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        clean_bv_cfg,
+    );
     let fat_idx = cx_idx
         .build_fat(
             t_slice_arr16,
@@ -739,16 +759,15 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
             term: RTerm::Return(None),
         }]),
     };
-    let mut cx_arr = JsCx::new(
+    let mut cx_arr = JsCx::for_test(
         &func_arr_local,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        None,
+        clean_bv_cfg,
     );
-    cx_arr.env.byte_views = clean_bv;
     let ref_fast = cx_arr.raw_array_to_ref(
         t_arr16,
         t_u8,
@@ -777,16 +796,15 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
     let mut func_arr_esc = func_arr_local;
     func_arr_esc.sig.result = t_ref_arr16;
     func_arr_esc.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(1)));
-    let mut cx_arr_esc = JsCx::new(
+    let mut cx_arr_esc = JsCx::for_test(
         &func_arr_esc,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        None,
+        clean_bv_cfg,
     );
-    cx_arr_esc.env.byte_views = clean_bv;
     let ref_esc = cx_arr_esc.raw_array_to_ref(
         t_arr16,
         t_u8,
@@ -907,15 +925,27 @@ fn inline_unscale_scalar_read_write_and_array_overwrite_execute_in_node() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let summary = mk_test_summary("unscale_test");
     let plan = Plan::default();
-    let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
-    cx.env.byte_views = ByteViewPlan::ProxyFreeElideScalar;
+    let proxy_free_plans = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
+        &func,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        crate::lower::js::TestLowerConfig {
+            plans: &proxy_free_plans,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
+    );
 
     let unscale_call = |width: f64, kind: &str| {
         shim_call(
@@ -1099,17 +1129,18 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
         width: mires_object::jir::types::IntWidth::W8,
     };
     u8_desc.layout = LayoutFacts::sized(1, std::num::NonZeroU64::MIN);
-    u8_desc.js.int = Some(mires_object::jir::types::IntFacts {
+    u8_desc.js.shape = mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W8,
     });
     u8_desc.js.byte_element = true;
     interns.types.insert(u8_desc);
     let mut u32_desc = make_usize_desc(2);
-    u32_desc.js.int = Some(mires_object::jir::types::IntFacts {
-        signed: false,
-        width: mires_object::jir::types::IntWidth::W32,
-    });
+    u32_desc.js.shape =
+        mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        });
     interns.types.insert(u32_desc);
     interns.types.insert(TypeDescriptor {
         id: t_unit,
@@ -1117,17 +1148,13 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
         kind: TypeKind::Tuple(vec![]),
         layout: LayoutFacts::zst(),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_unit,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.types.insert(make_struct_desc(
@@ -1156,17 +1183,13 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ptr_u8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -1202,7 +1225,10 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
             plain_ops: vec![Op {
                 result: Some(ValueId(1)),
                 origin: OriginId(0),
-                kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
             }],
             term: RTerm::Return(None),
         }]),
@@ -1210,34 +1236,36 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
     let mut plan = Plan::default();
     plan.names.insert(ValueId(0), "cnt".to_owned());
     plan.names.insert(ValueId(1), "nullp".to_owned());
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let summary = mk_test_summary("ptr_7a");
     let mut raw_field_projected_defs = std::collections::BTreeSet::new();
     raw_field_projected_defs.insert(DefinitionId {
         crate_id: 1,
         local_hash: 4,
     });
-    let heap = HeapPlan {
-        non_rc_raw_alloc_reachable: true,
-        all_adts_boxed: false,
-        raw_field_projected_defs,
-        ..HeapPlan::default()
+    let heap = HeapPlan::default()
+        .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General)
+        .with_boxed_defs(crate::analysis::heap::TrackedSet::empty())
+        .with_raw_field_projected_defs(raw_field_projected_defs);
+    let plans_heap = crate::lower::WholeProgramPlans {
+        heap: &heap,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        ..crate::lower::WholeProgramPlans::default()
     };
-    let mut cx = JsCx::new(
+    let mut cx = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        None,
-    )
-    .with_heap(Some(&heap));
-    cx.env.byte_views = ByteViewPlan::ProxyFreeElideScalar;
+        crate::lower::js::TestLowerConfig {
+            plans: &plans_heap,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
+    );
 
     // 3. `ptr_wrapping_add` folds both literal 0 and proven-zero SSA Ident for u8 (size 1) and u32 (size 4).
     let fold_u8_lit = cx.ptr_wrapping_add(t_u8, jsast::num(0), jsast::id("cnt"));
@@ -1253,7 +1281,7 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
     let slot_stmts = cx
         .write_indirect(
             t_pair,
-            jsast::index(jsast::id("buf"), jsast::id("off")),
+            super::IndirectDest::slot_index(jsast::id("buf"), jsast::id("off")),
             jsast::object_of(vec![("a", jsast::id("va")), ("b", jsast::id("vb"))]),
         )
         .expect("inline slot struct put");
@@ -1359,38 +1387,38 @@ fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
                 local_hash: 88,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: v0_name,
-                        fields: v0_fields,
+                        fields: mires_object::index_vec::IndexVec::from(v0_fields),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v1_name,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(56, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_enum12,
-            unsized_tail: None,
-            enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Enum(
+                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+            ),
         },
     });
     table.set_specialized_enum_repr(
@@ -1419,11 +1447,9 @@ fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let summary = mk_test_summary("overwrite_12");
     let plan = Plan::default();
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
@@ -1599,21 +1625,23 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
                 local_hash: 700,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: wrap_name,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Transparent,
                     ty: t_arr16,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         16,
     );
     wrap_desc.js.peeled = t_arr16;
     wrap_desc.js.transparent = Some(TransparentField {
-        field: 0,
+        field: mires_object::jir::types::FieldIdx(0),
         ty: t_arr16,
     });
     table.insert(wrap_desc);
@@ -1704,11 +1732,9 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
         },
         instantiation: 1,
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let summary = mk_test_summary("phase1d");
     let plan = Plan::default();
     let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
@@ -1729,21 +1755,23 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
             term: RTerm::Return(None),
         }]),
     };
-    let clean_heap = crate::analysis::heap::HeapPlan {
-        non_rc_raw_alloc_reachable: false,
-        ..crate::analysis::heap::HeapPlan::default()
+    let clean_heap = crate::analysis::heap::HeapPlan::default()
+        .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+    let _plans_1 = crate::lower::WholeProgramPlans {
+        byte_views: clean_bv,
+        heap: &clean_heap,
+        ..crate::lower::WholeProgramPlans::default()
     };
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         &dummy_func,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        crate::lower::js::ProgramPlans {
-            byte_views: clean_bv,
-            heap: Some(&clean_heap),
-            ..crate::lower::js::ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_1,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     let win_place = JsPlace::Array {
@@ -1758,8 +1786,22 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
     );
     // OwnedField works even under RawByteDerefs + raw_alloc: small scalar expands for SROA,
     // large returns prop directly.
-    let mut cx_dirty = JsCx::new(&dummy_func, &plan, &table, &interns, &opts, &summary, None);
-    cx_dirty.env.byte_views = ByteViewPlan::RawByteDerefs;
+    let raw_bv_plans = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::RawByteDerefs,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx_dirty = JsCx::for_test(
+        &dummy_func,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        crate::lower::js::TestLowerConfig {
+            plans: &raw_bv_plans,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
+    );
     let owned_small = JsPlace::Array {
         pointer: ptr::owned_field_slot(jsast::id("s"), jsast::string("seeds")),
         element: t_u8,
@@ -1890,16 +1932,23 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
             term: RTerm::Return(Some(ValueId(9))),
         }]),
     };
-    let mut cx_pv = JsCx::new(
+    let clean_bv_plans = crate::lower::WholeProgramPlans {
+        byte_views: clean_bv,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let clean_bv_cfg = crate::lower::js::TestLowerConfig {
+        plans: &clean_bv_plans,
+        ..crate::lower::js::TestLowerConfig::default()
+    };
+    let mut cx_pv = JsCx::for_test(
         &func_per_val,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        None,
+        clean_bv_cfg,
     );
-    cx_pv.env.byte_views = clean_bv;
     let win16 = ptr::window_slot(jsast::id("buf"), jsast::id("off"), 16);
     let fat_v3 = cx_pv
         .build_fat_for_value(
@@ -2044,16 +2093,15 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
             term: RTerm::Return(None),
         }]),
     };
-    let mut cx_if = JsCx::new(
+    let mut cx_if = JsCx::for_test(
         &func_id_free,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        None,
+        clean_bv_cfg,
     );
-    cx_if.env.byte_views = clean_bv;
     let sub_fast = cx_if.raw_array_to_ref(
         t_arr16,
         t_u8,
@@ -2077,16 +2125,15 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
             track_caller: mires_object::jir::origin::CallerLocation::None,
         },
     );
-    let mut cx_ov = JsCx::new(
+    let mut cx_ov = JsCx::for_test(
         &func_overlap,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        None,
+        clean_bv_cfg,
     );
-    cx_ov.env.byte_views = clean_bv;
     let ref_ov = cx_ov.raw_array_to_ref(
         t_arr16,
         t_u8,
@@ -2099,8 +2146,18 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
     );
 
     // 4. Non-byte `slice_from_parts` inlining on proven object slot literals & nested unwrap.
-    let mut cx_sfp = JsCx::new(&dummy_func, &plan, &table, &interns, &opts, &summary, None);
-    cx_sfp.env.byte_views = ByteViewPlan::RawByteDerefs;
+    let mut cx_sfp = JsCx::for_test(
+        &dummy_func,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        crate::lower::js::TestLowerConfig {
+            plans: &raw_bv_plans,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
+    );
     let vec_slot = ptr::slot(jsast::member(jsast::id("v"), "buf"), jsast::num(0));
     let inlined_vec = cx_sfp
         .build_fat(
@@ -2152,7 +2209,6 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
 #[test]
 fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
     use crate::analysis::byte_views::ByteViewPlan;
-    use crate::lower::js::ProgramPlans;
     use crate::lower::plan::Plan;
     use crate::lower::ActiveAbi;
     use crate::opts::Profile;
@@ -2241,11 +2297,9 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
         },
         instantiation: 1,
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let summary = mk_test_summary("chunk_caller");
     let plan = Plan::default();
     let win_data = ptr::window_slot(jsast::id("buf"), jsast::id("off"), 16);
@@ -2292,18 +2346,25 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
 
     let run_case =
         |func: &Func, win_map: Option<&BTreeMap<JsName, u64>>, abi: Option<&AbiPlan>| -> String {
-            let mut cx = JsCx::with_plans(
+            let _plans_2 = crate::lower::WholeProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                windowed_chunk_slice_params: win_map,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = JsCx::for_test(
                 func,
                 &plan,
                 &table,
                 &interns,
                 &opts,
                 &summary,
-                ProgramPlans {
-                    byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                    windowed_chunk_slice_params: win_map,
-                    active_abi: abi.map(ActiveAbi::new),
-                    ..ProgramPlans::for_opts(&opts)
+                crate::lower::js::TestLowerConfig {
+                    plans: &_plans_2,
+                    phase: crate::lower::LoweringPhase::Final {
+                        abi: abi.map(ActiveAbi::new),
+                        bigints: None,
+                    },
+                    ..crate::lower::js::TestLowerConfig::default()
                 },
             );
             let expr = cx
@@ -2401,10 +2462,6 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "positive and negative Pass 4 branch-guarded PtrToInt sinking fixtures"
-)]
 fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases() {
     use mires_jir_ssa::repr::{
         BlockTarget, Carrier, Func, RBlock, RBlockId, RTerm, SwitchCase, ValueDef,
@@ -2419,10 +2476,11 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
     let ptr_u32 = TypeId(2);
     let bool_ty = TypeId(3);
     let mut u32_desc = make_usize_desc(1);
-    u32_desc.js.int = Some(mires_object::jir::types::IntFacts {
-        signed: false,
-        width: IntWidth::W32,
-    });
+    u32_desc.js.shape =
+        mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
     interns.intern_type(u32_desc);
     interns.intern_type(TypeDescriptor {
         id: ptr_u32,
@@ -2433,17 +2491,13 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: ptr_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2452,17 +2506,13 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         kind: TypeKind::Bool,
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: bool_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -2476,7 +2526,12 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         origin: OriginId(0),
         kind,
     };
-    let c_u32 = |v: u128| OpKind::Const(ConstTree::Scalar { bits: v, bytes: 4 });
+    let c_u32 = |v: u128| {
+        OpKind::Const(ConstTree::Scalar {
+            bits: v,
+            width: mires_object::jir::types::IntWidth::W32,
+        })
+    };
     let item = ItemId {
         definition: DefinitionId {
             crate_id: 9,
@@ -2561,13 +2616,11 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         ]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(mires_object::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(mires_object::opts::Profile::ReleaseSpeed));
     let run_p2i = |interns: &Interns, f: &Func| {
-        let plan = crate::lower::fuse::plan(f, None, &interns.types, interns, &opts);
+        let plan = crate::lower::fuse::plan_raw(f, None, &interns.types, interns, &opts);
         let mut defs = IndexVec::from_elem(None, f.values.len());
         for (bi, blk) in f.blocks.iter().enumerate() {
             for (oi, op) in blk.all_ops().enumerate() {
@@ -2578,16 +2631,16 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         }
         let empty_bv = BTreeMap::new();
         let empty_cp = BTreeMap::new();
-        super::ptr_to_int::analyze_ptr_to_int(
-            f,
-            &plan,
-            &interns.types,
+        super::ptr_to_int::analyze_ptr_to_int(&super::ptr_to_int::PtrToIntInputs {
+            func: f,
+            plan: &plan,
+            table: &interns.types,
             interns,
-            &defs,
-            &empty_bv,
-            &empty_cp,
-            crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
-        )
+            defs: &defs,
+            byte_views: &empty_bv,
+            carried_pairs: &empty_cp,
+            byte_views_plan: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+        })
     };
     let analysis = run_p2i(&interns, &f_sink);
     assert!(
@@ -2628,17 +2681,13 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: unit_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     f_mut.blocks[RBlockId(0)].plain_ops.insert(
@@ -2693,17 +2742,13 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: u8_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2715,17 +2760,13 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: arr4,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2737,17 +2778,13 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: arr1_arr4,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     for (id, pt) in [(ptr_arr4, arr4), (ptr_arr1_arr4, arr1_arr4)] {
@@ -2760,17 +2797,13 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
     }
@@ -2780,17 +2813,13 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: unit_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -2815,23 +2844,25 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             term: RTerm::Return(None),
         }]),
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(mires_object::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(mires_object::opts::Profile::ReleaseSpeed));
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
-    let mut cx = super::super::JsCx::with_plans(
+    let _plans_3 = crate::lower::WholeProgramPlans {
+        byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = super::super::JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        super::super::ProgramPlans {
-            byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
-            ..super::super::ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_3,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
 
@@ -2934,17 +2965,13 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: unit_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     for (id, pt) in [
@@ -2961,17 +2988,13 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
     }
@@ -3026,27 +3049,32 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
     assert!(targets.contains(&inner_ty));
     let empty_targets = std::collections::BTreeSet::new();
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&f_with_zst_cast, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan =
+        crate::lower::fuse::plan_raw(&f_with_zst_cast, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
 
     let run = |targets_opt: Option<&std::collections::BTreeSet<TypeId>>| {
-        let mut cx = super::super::JsCx::with_plans(
+        let _plans_4 = crate::lower::WholeProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+            erased_cast_info: (targets_opt).map_or(
+                crate::lower::js::ErasedCastInfo::Conservative,
+                crate::lower::js::ErasedCastInfo::TargetsOnly,
+            ),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = super::super::JsCx::for_test(
             &f_with_zst_cast,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            super::super::ProgramPlans {
-                byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
-                ..super::super::ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_4,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
-        cx.set_erased_cast_targets(targets_opt);
         jsast::expr_to_string(&cx.cast_pointer(outer_ty, unit_ty, jsast::id("p")).unwrap())
     };
 
@@ -3070,7 +3098,7 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
 fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::place::JsPlace;
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
     use mires_jir_ssa::repr::{Carrier, CellDef, CellId, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
@@ -3106,20 +3134,16 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: Some(mires_object::jir::types::IntFacts {
-                signed: false,
-                width: IntWidth::W8,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_u8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
         },
     });
     for (id, len) in [(t_arr3, 3u64), (t_arr12, 12u64), (t_arr16, 16u64)] {
@@ -3132,17 +3156,13 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
             },
             layout: LayoutFacts::sized(len, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
     }
@@ -3195,17 +3215,13 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
             kind: TypeKind::Slice(elem),
             layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
     }
@@ -3218,17 +3234,13 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ref_outer16,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Thin),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
         },
     });
 
@@ -3305,29 +3317,28 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_test"), None);
-    let clean_heap = crate::analysis::heap::HeapPlan {
-        any_boxed: false,
-        non_rc_raw_alloc_reachable: false,
-        ..crate::analysis::heap::HeapPlan::default()
+    let clean_heap = crate::analysis::heap::HeapPlan::default()
+        .with_no_boxes()
+        .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+    let _plans_5 = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: &clean_heap,
+        pod_flat: Some(&pod_flat),
+        ..crate::lower::WholeProgramPlans::default()
     };
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans {
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&clean_heap),
-            pod_flat: Some(&pod_flat),
-            ..ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_5,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
 
@@ -3443,7 +3454,7 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
     reason = "end-to-end fixture contrasting non-arithmetic vs arithmetic offset-0 struct pointer casts"
 )]
 fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keeps_it() {
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
@@ -3483,17 +3494,13 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_unit,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(make_struct_desc(
@@ -3561,17 +3568,13 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
         kind: TypeKind::Slice(t_usize),
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_slice_usize,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     for (id, pt, form) in [
@@ -3594,17 +3597,13 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
                 std::num::NonZeroU64::new(4).unwrap(),
             ),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(form),
             },
         });
     }
@@ -3619,10 +3618,7 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
         carrier: Carrier::Baseline,
         origin: OriginId(0),
     };
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let summary = ItemSummary::synthetic_available(JsName::from("offset0_test"), None);
     let item = ItemId {
         definition: DefinitionId {
@@ -3633,15 +3629,15 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
     };
 
     let lower_cast = |func: &Func, from: TypeId, to: TypeId, val: Expr| {
-        let plan = crate::lower::fuse::plan(func, None, &interns.types, &interns, &opts);
-        let mut cx = JsCx::with_plans(
+        let plan = crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
+        let mut cx = JsCx::for_test(
             func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans::default(),
+            crate::lower::js::TestLowerConfig::default(),
         );
         jsast::expr_to_string(&cx.cast_pointer(from, to, val).unwrap())
     };
@@ -3911,7 +3907,6 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
 #[test]
 fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
     use crate::analysis::byte_views::ByteViewPlan;
-    use crate::lower::js::ProgramPlans;
     use mires_jir_ssa::repr::{
         Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef, ValueId,
     };
@@ -3922,8 +3917,8 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
         AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
     };
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        PointerForm, TransparentField, TypeDescriptor, TypeKind,
+        FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+        TransparentField, TypeDescriptor, TypeKind,
     };
     use mires_object::jir::ItemSummary;
 
@@ -3953,20 +3948,16 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
-                signed: false,
-                width: IntWidth::W8,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_u8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
         },
     });
     interns.intern_type(make_usize_desc(t_usize.0));
@@ -3976,17 +3967,13 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::zst(),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_unit,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let mk_ptr = |id: TypeId, pointee: TypeId| TypeDescriptor {
@@ -3998,17 +3985,13 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     };
     interns.intern_type(mk_ptr(t_ptr_u8, t_u8));
@@ -4041,32 +4024,30 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
                 local_hash: 2,
             },
             args: Vec::new(),
-            kind: AdtKind::Union {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Union {
                 name: s_maybe,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(f_val),
                     ty: t_shared,
                     offset: 0,
-                }],
+                }]),
+                opaque: false,
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: true,
             transparent: Some(TransparentField {
-                field: 0,
+                field: mires_object::jir::types::FieldIdx(0),
                 ty: t_shared,
             }),
             peeled: t_shared,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -4127,22 +4108,23 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
         }]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("dealloc_maybe_shared"), None);
-    let mut cx = JsCx::with_plans(
+    let _plans_7 = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::RawByteDerefs,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans {
-            byte_views: ByteViewPlan::RawByteDerefs,
-            ..ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_7,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     let js = jsast::expr_to_string(
@@ -4162,7 +4144,7 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
 )]
 fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes() {
     use crate::analysis::byte_views::ByteViewPlan;
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
     use mires_jir_ssa::repr::{
         Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RTerm, Root, ValueDef, ValueId,
@@ -4194,20 +4176,16 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
-                signed: false,
-                width: IntWidth::W8,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_u8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -4219,20 +4197,16 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
-                signed: false,
-                width: IntWidth::W32,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_usize,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -4244,17 +4218,13 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         },
         layout: LayoutFacts::sized(256, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_arr256,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let mut bc_desc = make_struct_desc(
@@ -4279,17 +4249,13 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ref_u8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Thin),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
         },
     });
 
@@ -4309,10 +4275,7 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         },
     );
     let pod_flat = PodFlatPlan::from_layouts(layouts);
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let mk_item = |h| ItemId {
         definition: DefinitionId {
             crate_id: 0,
@@ -4321,19 +4284,23 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         instantiation: 0,
     };
     let lower_block_js = |name: &str, func: &Func| -> String {
-        let plan = crate::lower::fuse::plan(func, None, &interns.types, &interns, &opts);
+        let plan = crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_8 = crate::lower::WholeProgramPlans {
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            pod_flat: Some(&pod_flat),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                pod_flat: Some(&pod_flat),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_8,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let mut out = String::new();
@@ -4550,7 +4517,6 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
 fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
-    use crate::lower::js::ProgramPlans;
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
     use mires_jir_ssa::repr::{Carrier, CellDef, CellId, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
@@ -4598,17 +4564,19 @@ fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: is_indirect,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: if let Some(__v) = int {
+                    mires_object::jir::types::JsShape::Int(__v)
+                } else if let Some(__v) = pointer_form {
+                    mires_object::jir::types::JsShape::Pointer(__v)
+                } else {
+                    mires_object::jir::types::JsShape::Plain
+                },
             },
         }
     };
@@ -4815,31 +4783,29 @@ fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
         }]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("unwindow_test"), None);
     let v_name = |i: u32| plan.names[&ValueId(i)].clone();
     let c0_name = plan.cell_names[&CellId(0)].clone();
 
-    let clean_heap = HeapPlan {
-        any_boxed: false,
-        ..HeapPlan::default()
+    let clean_heap = HeapPlan::default().with_no_boxes();
+    let _plans_9 = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: &clean_heap,
+        pod_flat: Some(&pod_flat),
+        ..crate::lower::WholeProgramPlans::default()
     };
-    let cx_clean = JsCx::with_plans(
+    let cx_clean = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans {
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&clean_heap),
-            pod_flat: Some(&pod_flat),
-            ..ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_9,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
 
@@ -4881,22 +4847,23 @@ fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
     }
 
     // 4. Fail-closed: `any_boxed = true` MUST reject bare SSA/cell/ref folding.
-    let boxed_heap = HeapPlan {
-        any_boxed: true,
-        ..HeapPlan::default()
+    let boxed_heap = HeapPlan::default();
+    let _plans_10 = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: &boxed_heap,
+        pod_flat: Some(&pod_flat),
+        ..crate::lower::WholeProgramPlans::default()
     };
-    let cx_boxed = JsCx::with_plans(
+    let cx_boxed = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans {
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&boxed_heap),
-            pod_flat: Some(&pod_flat),
-            ..ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_10,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     for name in [v_name(0), v_name(1), v_name(2), c0_name] {
@@ -4916,7 +4883,6 @@ fn unwindow_cx_folds_ssa_pod_flat_and_safe_ref() {
 fn non_byte_sfp_inlines_offset_subslice_of_safe_pod_flat_ref() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
-    use crate::lower::js::ProgramPlans;
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
@@ -4963,17 +4929,19 @@ fn non_byte_sfp_inlines_offset_subslice_of_safe_pod_flat_ref() {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: is_indirect,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: if let Some(__v) = int {
+                    mires_object::jir::types::JsShape::Int(__v)
+                } else if let Some(__v) = pointer_form {
+                    mires_object::jir::types::JsShape::Pointer(__v)
+                } else {
+                    mires_object::jir::types::JsShape::Plain
+                },
             },
         }
     };
@@ -5200,29 +5168,28 @@ fn non_byte_sfp_inlines_offset_subslice_of_safe_pod_flat_ref() {
         }]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("sfp_pod_flat"), None);
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        any_boxed: false,
-        ..HeapPlan::default()
+    let heap = HeapPlan::default()
+        .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+        .with_no_boxes();
+    let _plans_11 = crate::lower::WholeProgramPlans {
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: &heap,
+        pod_flat: Some(&pod_flat),
+        ..crate::lower::WholeProgramPlans::default()
     };
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans {
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&heap),
-            pod_flat: Some(&pod_flat),
-            ..ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_11,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
 
@@ -5325,7 +5292,6 @@ fn non_byte_sfp_inlines_offset_subslice_of_safe_pod_flat_ref() {
 )]
 fn pod_flat_read_via_copy_and_deref_write_inline_ta_fast_path() {
     use crate::analysis::byte_views::ByteViewPlan;
-    use crate::lower::js::ProgramPlans;
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
@@ -5366,17 +5332,19 @@ fn pod_flat_read_via_copy_and_deref_write_inline_ta_fast_path() {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: is_indirect,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: if let Some(__v) = int {
+                    mires_object::jir::types::JsShape::Int(__v)
+                } else if let Some(__v) = pointer_form {
+                    mires_object::jir::types::JsShape::Pointer(__v)
+                } else {
+                    mires_object::jir::types::JsShape::Plain
+                },
             },
         }
     };
@@ -5528,25 +5496,26 @@ fn pod_flat_read_via_copy_and_deref_write_inline_ta_fast_path() {
         }]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_rw_fast"), None);
 
     let lower_with = |byte_views: ByteViewPlan| -> (Vec<String>, Option<String>) {
-        let mut cx = JsCx::with_plans(
+        let _plans_12 = crate::lower::WholeProgramPlans {
+            byte_views,
+            pod_flat: Some(&pod_flat),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                byte_views,
-                pod_flat: Some(&pod_flat),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_12,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let owned_slot = cx
@@ -5636,7 +5605,7 @@ fn pod_flat_read_via_copy_and_deref_write_inline_ta_fast_path() {
 
 #[test]
 fn element_expr_rereads_non_duplicable_slice_base_once() {
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
@@ -5668,17 +5637,13 @@ fn element_expr_rereads_non_duplicable_slice_base_once() {
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ref_slice_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::FatSlice),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
         },
     });
     table.insert(mk_scalar_type_desc(
@@ -5698,17 +5663,13 @@ fn element_expr_rereads_non_duplicable_slice_base_once() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ptr_arr4,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
     table.insert(mk_scalar_type_desc(
@@ -5744,22 +5705,19 @@ fn element_expr_rereads_non_duplicable_slice_base_once() {
         }]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &table, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &table, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("slice_reread_test"), None);
 
     // 1. Direct `element_expr` on a non-duplicable slice call evaluates the call exactly once.
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         &func,
         &plan,
         &table,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig::default(),
     );
     let impure_slice = jsast::call(jsast::id("get_slice"), Vec::new());
     let elem = cx.element_expr(t_slice_u32, impure_slice.clone(), jsast::id("i"));
@@ -5904,7 +5862,7 @@ fn element_expr_rereads_non_duplicable_slice_base_once() {
 #[test]
 fn raw_view_local_deref_only_skips_pod_elem_view() {
     use crate::lower::js::ptr::cast_aggregate::FieldRawViewMode;
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
@@ -5949,17 +5907,13 @@ fn raw_view_local_deref_only_skips_pod_elem_view() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ref_pair,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Thin),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -5971,17 +5925,13 @@ fn raw_view_local_deref_only_skips_pod_elem_view() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ptr_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
 
@@ -6030,20 +5980,17 @@ fn raw_view_local_deref_only_skips_pod_elem_view() {
         }]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("raw_view_local"), None);
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         &func,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig::default(),
     );
 
     assert_eq!(
@@ -6077,7 +6024,7 @@ fn raw_view_local_deref_only_skips_pod_elem_view() {
 )]
 fn raw_view_with_offset_keeps_pod_elem_view() {
     use crate::lower::js::ptr::cast_aggregate::FieldRawViewMode;
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
@@ -6125,17 +6072,13 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ref_pair,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Thin),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -6147,17 +6090,13 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ptr_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
     interns.intern_type(mk_scalar_type_desc(
@@ -6174,17 +6113,13 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ptr_slice_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::FatSlice),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
         },
     });
     interns.intern_type(mk_scalar_type_desc(t_bool.0, TypeKind::Bool, 1));
@@ -6201,10 +6136,7 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             ty: t_u32,
         },
     ];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let summary = ItemSummary::synthetic_available(JsName::from("raw_view_offset"), None);
     let item = ItemId {
         definition: DefinitionId {
@@ -6245,7 +6177,10 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
                 Op::value(
                     ValueId(2),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(
                     ValueId(3),
@@ -6262,15 +6197,15 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             term: RTerm::Return(Some(ValueId(4))),
         }]),
     };
-    let plan_off = crate::lower::fuse::plan(&f_offset, None, &interns.types, &interns, &opts);
-    let mut cx_off = JsCx::with_plans(
+    let plan_off = crate::lower::fuse::plan_raw(&f_offset, None, &interns.types, &interns, &opts);
+    let mut cx_off = JsCx::for_test(
         &f_offset,
         &plan_off,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig::default(),
     );
     assert_eq!(
         cx_off.field_raw_view_mode(ValueId(1)),
@@ -6316,7 +6251,10 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
                 Op::value(
                     ValueId(2),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 2,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(
                     ValueId(3),
@@ -6330,15 +6268,15 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             term: RTerm::Return(Some(ValueId(3))),
         }]),
     };
-    let plan_slice = crate::lower::fuse::plan(&f_slice, None, &interns.types, &interns, &opts);
-    let mut cx_slice = JsCx::with_plans(
+    let plan_slice = crate::lower::fuse::plan_raw(&f_slice, None, &interns.types, &interns, &opts);
+    let mut cx_slice = JsCx::for_test(
         &f_slice,
         &plan_slice,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig::default(),
     );
     assert_eq!(
         cx_slice.field_raw_view_mode(ValueId(1)),
@@ -6385,15 +6323,15 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
             term: RTerm::Return(Some(ValueId(3))),
         }]),
     };
-    let plan_eq = crate::lower::fuse::plan(&f_eq, None, &interns.types, &interns, &opts);
-    let mut cx_eq = JsCx::with_plans(
+    let plan_eq = crate::lower::fuse::plan_raw(&f_eq, None, &interns.types, &interns, &opts);
+    let mut cx_eq = JsCx::for_test(
         &f_eq,
         &plan_eq,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig::default(),
     );
     assert_eq!(
         cx_eq.field_raw_view_mode(ValueId(2)),
@@ -6409,7 +6347,7 @@ fn raw_view_with_offset_keeps_pod_elem_view() {
 fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::ptr::cast_aggregate::FieldRawViewMode;
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{
         BlockTarget, Carrier, Func, RBlock, RBlockId, RTerm, SwitchCase, ValueDef,
     };
@@ -6476,17 +6414,13 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
     }
@@ -6510,10 +6444,7 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
         },
     ];
     let extra_path = vec![Proj::Deref, Proj::Field { field: 2, ty: t_u8 }];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let summary = ItemSummary::synthetic_available(JsName::from("field_ptr_test"), None);
     let item = ItemId {
         definition: DefinitionId {
@@ -6531,17 +6462,21 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
     };
 
     let lower_raw_view = |func: &Func, rv_val: ValueId, path: &[Proj], bv: ByteViewPlan| {
-        let plan = crate::lower::fuse::plan(func, None, &interns.types, &interns, &opts);
-        let mut cx = JsCx::with_plans(
+        let plan = crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
+        let _plans_18 = crate::lower::WholeProgramPlans {
+            byte_views: bv,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                byte_views: bv,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_18,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let mode = cx.field_raw_view_mode(rv_val);
@@ -6622,7 +6557,10 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
                 Op::value(
                     ValueId(2),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 7,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(ValueId(3), OriginId(0), OpKind::Deref(ValueId(1))),
                 Op::effect(
@@ -6759,7 +6697,10 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
                 plain_ops: vec![Op::value(
                     ValueId(4),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 )],
                 term: RTerm::Return(Some(ValueId(4))),
             },
@@ -6867,7 +6808,7 @@ fn raw_view_non_zero_field_local_deref_elides_field_ptr() {
 )]
 fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
     use crate::lower::js::ptr::cast_aggregate::{compute_erased_cast_facts, FieldRawViewMode};
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
@@ -6925,17 +6866,13 @@ fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(form),
             },
         });
     }
@@ -6949,17 +6886,13 @@ fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
     }
@@ -7129,22 +7062,28 @@ fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
     assert!(disabled.non_arith_zst_erasers.is_empty());
 
     // Lower `f_produce` with `facts` attached: skips `pod_elem_view`, keeps `__rt.erase`.
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&f_produce, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&f_produce, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("zst_erase_test"), None);
-    let mut cx = JsCx::with_plans(
+    let _plans_19 = crate::lower::WholeProgramPlans {
+        erased_cast_info: (Some(&facts)).map_or(
+            crate::lower::js::ErasedCastInfo::Conservative,
+            crate::lower::js::ErasedCastInfo::Facts,
+        ),
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
         &f_produce,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_19,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
     );
-    cx.set_erased_cast_facts(Some(&facts));
     assert_eq!(
         cx.field_raw_view_mode(ValueId(1)),
         FieldRawViewMode::SingleElementOnly {
@@ -7181,7 +7120,7 @@ fn compute_erased_cast_facts_non_arith_zst_elides_pod_elem_view() {
 )]
 fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
     use crate::lower::js::ptr::cast_aggregate::{compute_erased_cast_facts, FieldRawViewMode};
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
@@ -7239,25 +7178,23 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
                 local_hash: 700,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: s_zst2,
-                fields: Vec::new(),
+                fields: mires_object::index_vec::IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::zst(),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_zst2,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     for (id, pt, form) in [
@@ -7273,17 +7210,13 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(form),
             },
         });
     }
@@ -7301,17 +7234,13 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
     }
@@ -7437,7 +7366,10 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
                 Op::value(
                     ValueId(1),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(
                     ValueId(2),
@@ -7498,7 +7430,10 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
                 Op::value(
                     ValueId(2),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(
                     ValueId(3),
@@ -7632,22 +7567,28 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
     );
 
     // 5. Lowering `f_produce` with disqualified facts MUST keep `__rt.pod_elem_view`.
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&f_produce, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&f_produce, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("zst_disqual_test"), None);
-    let mut cx = JsCx::with_plans(
+    let _plans_20 = crate::lower::WholeProgramPlans {
+        erased_cast_info: (Some(&facts_eq)).map_or(
+            crate::lower::js::ErasedCastInfo::Conservative,
+            crate::lower::js::ErasedCastInfo::Facts,
+        ),
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
         &f_produce,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_20,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
     );
-    cx.set_erased_cast_facts(Some(&facts_eq));
     assert_eq!(
         cx.field_raw_view_mode(ValueId(1)),
         FieldRawViewMode::General
@@ -7675,14 +7616,14 @@ fn compute_erased_cast_facts_disqualifies_arith_zst_and_ref_to_arith_raw() {
 fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_disqualified_unit_zst(
 ) {
     use crate::lower::js::ptr::cast_aggregate::{compute_erased_cast_facts, FieldRawViewMode};
-    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::lower::js::JsCx;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RBlockId, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemSummary, JsName};
     use mires_object::jir::origin::{CallerLocation, OriginId};
     use mires_object::jir::semantic::{AbiSignature, ConstTree, DirectItemRef, ItemId, Signature};
     use mires_object::jir::types::{
-        AdtMeta, EnumTagLayout, PointerForm, SigAbi, SigDescriptor, TransparentField, WireEnumRepr,
+        EnumTagLayout, PointerForm, SigAbi, SigDescriptor, TransparentField, WireEnumRepr,
     };
 
     let mut interns = Interns::new();
@@ -7776,17 +7717,13 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(form),
             },
         });
     }
@@ -7804,17 +7741,13 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
     }
@@ -7832,28 +7765,26 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 local_hash: 10,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: s_nonnull,
-                fields: vec![nn_field.clone()],
+                fields: mires_object::index_vec::IndexVec::from(vec![nn_field]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: Some(TransparentField {
-                field: 0,
+                field: mires_object::jir::types::FieldIdx(0),
                 ty: t_ptr_unit,
             }),
             peeled: t_ptr_unit,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: vec![nn_field],
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -7894,17 +7825,13 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
         },
         layout: LayoutFacts::zst(),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_fndef_safe,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -7920,17 +7847,13 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
         },
         layout: LayoutFacts::zst(),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_fndef_arith,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let bound_fields = vec![
@@ -7954,38 +7877,36 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 local_hash: 15,
             },
             args: Vec::new(),
-            kind: AdtKind::Enum {
-                variants: vec![
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: v_bound,
                         logical_discr: 0,
-                        fields: bound_fields,
+                        fields: mires_object::index_vec::IndexVec::from(bound_fields),
                     },
                     VariantDescriptor {
                         name: v_empty,
                         logical_discr: 1,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_carrier,
-            unsized_tail: None,
-            enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
         },
     });
 
@@ -8059,7 +7980,10 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 Op::value(
                     ValueId(2),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(
                     ValueId(3),
@@ -8444,22 +8368,28 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
     );
 
     // Lower `f_produce`: `pod_elem_view` is elided, `__rt.erase(` is preserved.
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&f_produce, None, &interns.types, &interns, &opts);
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&f_produce, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("safe_adt_field_ok"), None);
-    let mut cx = JsCx::with_plans(
+    let _plans_21 = crate::lower::WholeProgramPlans {
+        erased_cast_info: (Some(&facts)).map_or(
+            crate::lower::js::ErasedCastInfo::Conservative,
+            crate::lower::js::ErasedCastInfo::Facts,
+        ),
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
         &f_produce,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_21,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
     );
-    cx.set_erased_cast_facts(Some(&facts));
     assert_eq!(
         cx.field_raw_view_mode(ValueId(1)),
         FieldRawViewMode::SingleElementOnly {
@@ -8497,16 +8427,25 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             !bad.safe_erased_adt_fields.contains(&(t_carrier, 0, 0)),
             "{label}: expected (ErasedCarrier, 0, 0) to be disqualified: {bad:?}"
         );
-        let mut cx_bad = JsCx::with_plans(
+        let _plans_22 = crate::lower::WholeProgramPlans {
+            erased_cast_info: (Some(&bad)).map_or(
+                crate::lower::js::ErasedCastInfo::Conservative,
+                crate::lower::js::ErasedCastInfo::Facts,
+            ),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_bad = JsCx::for_test(
             &f_produce,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans::default(),
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_22,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
         );
-        cx_bad.set_erased_cast_facts(Some(&bad));
         assert_eq!(
             cx_bad.field_raw_view_mode(ValueId(1)),
             FieldRawViewMode::General,
@@ -8680,7 +8619,10 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 Op::value(
                     ValueId(2),
                     OriginId(0),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 Op::value(
                     ValueId(3),
@@ -8771,16 +8713,25 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 .contains(&((t_carrier, 0, 0), item_fmt_safe)),
             "neg_arith_formatter: safe concrete sibling formatter stays isolated: {bad:?}"
         );
-        let mut cx_safe = JsCx::with_plans(
+        let _plans_23 = crate::lower::WholeProgramPlans {
+            erased_cast_info: (Some(&bad)).map_or(
+                crate::lower::js::ErasedCastInfo::Conservative,
+                crate::lower::js::ErasedCastInfo::Facts,
+            ),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_safe = JsCx::for_test(
             &f_produce,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans::default(),
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_23,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
         );
-        cx_safe.set_erased_cast_facts(Some(&bad));
         assert_eq!(
             cx_safe.field_raw_view_mode(ValueId(1)),
             FieldRawViewMode::SingleElementOnly {
@@ -8798,17 +8749,26 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
             *from = t_fndef_arith;
         }
         let plan_arith =
-            crate::lower::fuse::plan(&f_produce_arith, None, &interns.types, &interns, &opts);
-        let mut cx_arith = JsCx::with_plans(
+            crate::lower::fuse::plan_raw(&f_produce_arith, None, &interns.types, &interns, &opts);
+        let _plans_24 = crate::lower::WholeProgramPlans {
+            erased_cast_info: (Some(&bad)).map_or(
+                crate::lower::js::ErasedCastInfo::Conservative,
+                crate::lower::js::ErasedCastInfo::Facts,
+            ),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_arith = JsCx::for_test(
             &f_produce_arith,
             &plan_arith,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans::default(),
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_24,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
         );
-        cx_arith.set_erased_cast_facts(Some(&bad));
         assert_eq!(
             cx_arith.field_raw_view_mode(ValueId(1)),
             FieldRawViewMode::General,
@@ -8916,23 +8876,32 @@ fn compute_erased_cast_facts_safe_erased_adt_field_elides_pod_elem_view_despite_
                 to: t_usize,
             },
         ));
-    let plan_esc = crate::lower::fuse::plan(
+    let plan_esc = crate::lower::fuse::plan_raw(
         &f_produce_local_escape,
         None,
         &interns.types,
         &interns,
         &opts,
     );
-    let mut cx_local_esc = JsCx::with_plans(
+    let _plans_25 = crate::lower::WholeProgramPlans {
+        erased_cast_info: (Some(&facts)).map_or(
+            crate::lower::js::ErasedCastInfo::Conservative,
+            crate::lower::js::ErasedCastInfo::Facts,
+        ),
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx_local_esc = JsCx::for_test(
         &f_produce_local_escape,
         &plan_esc,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_25,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
     );
-    cx_local_esc.set_erased_cast_facts(Some(&facts));
     assert_eq!(
         cx_local_esc.field_raw_view_mode(ValueId(1)),
         FieldRawViewMode::General,
@@ -8958,13 +8927,11 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
     use mires_object::jir::semantic::{
         AbiSignature, Body, BodySemantic, ConstTree, FnBody, ItemId, Signature,
     };
-    use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, PointerForm,
-    };
+    use mires_object::jir::types::{FieldDescriptor, FieldKey, IntFacts, PointerForm};
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{LowerInput, LowerPassPlans, LoweringPhase, StrWireRepr};
+    use crate::lower::{LowerInput, StrWireRepr};
 
     let mut interns = Interns::new();
     let u32_ty = TypeId(1);
@@ -8985,7 +8952,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
     let n_packed = interns.intern_str("Packed2");
 
     let mut u32_desc = make_usize_desc(u32_ty.0);
-    u32_desc.js.int = Some(IntFacts {
+    u32_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: IntWidth::W32,
     });
@@ -8996,7 +8963,7 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         signed: true,
         width: IntWidth::W32,
     };
-    i32_desc.js.int = Some(IntFacts {
+    i32_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: true,
         width: IntWidth::W32,
     });
@@ -9008,17 +8975,13 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         kind: TypeKind::Bool,
         layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: bool_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9030,25 +8993,23 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
                 local_hash: 701,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: n_arg,
-                fields: Vec::new(),
+                fields: mires_object::index_vec::IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: arg_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9060,17 +9021,13 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: ptr_arg_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9082,33 +9039,27 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
                 local_hash: 702,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: n_holder,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(k_args),
                     ty: ptr_arg_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: args_holder_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: vec![FieldDescriptor {
-                key: FieldKey::Name(k_args),
-                ty: ptr_arg_ty,
-                offset: 0,
-            }],
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9120,17 +9071,13 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: ref_holder_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Thin),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Thin),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9142,20 +9089,16 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         },
         layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
-                signed: false,
-                width: IntWidth::W8,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: u8_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9167,17 +9110,13 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: ptr_u8_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9189,25 +9128,23 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
                 local_hash: 703,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: n_packed,
-                fields: Vec::new(),
+                fields: mires_object::index_vec::IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(2, NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: packed2_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9219,17 +9156,13 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: ptr_packed2_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
 
@@ -9243,7 +9176,12 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         origin: OriginId(0),
         kind,
     };
-    let c_u32 = |v: u128| OpKind::Const(ConstTree::Scalar { bits: v, bytes: 4 });
+    let c_u32 = |v: u128| {
+        OpKind::Const(ConstTree::Scalar {
+            bits: v,
+            width: mires_object::jir::types::IntWidth::W32,
+        })
+    };
     let item = ItemId {
         definition: DefinitionId {
             crate_id: 9,
@@ -9350,13 +9288,11 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         ]),
     };
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(mires_object::opts::Profile::ReleaseSize),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(mires_object::opts::Profile::ReleaseSize));
     let run_p2i = |f: &Func, bv: ByteViewPlan| {
-        let plan = crate::lower::fuse::plan(f, None, &interns.types, &interns, &opts);
+        let plan = crate::lower::fuse::plan_raw(f, None, &interns.types, &interns, &opts);
         let mut defs = IndexVec::from_elem(None, f.values.len());
         for (bi, blk) in f.blocks.iter().enumerate() {
             for (oi, op) in blk.all_ops().enumerate() {
@@ -9367,16 +9303,16 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         }
         let empty_bv = BTreeMap::new();
         let empty_cp = BTreeMap::new();
-        super::ptr_to_int::analyze_ptr_to_int(
-            f,
-            &plan,
-            &interns.types,
-            &interns,
-            &defs,
-            &empty_bv,
-            &empty_cp,
-            bv,
-        )
+        super::ptr_to_int::analyze_ptr_to_int(&super::ptr_to_int::PtrToIntInputs {
+            func: f,
+            plan: &plan,
+            table: &interns.types,
+            interns: &interns,
+            defs: &defs,
+            byte_views: &empty_bv,
+            carried_pairs: &empty_cp,
+            byte_views_plan: bv,
+        })
     };
 
     let a_unwind = run_p2i(&f_unwind, ByteViewPlan::ProxyFreeElideScalar);
@@ -9390,9 +9326,9 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
     );
 
     // Lower `f_unwind` end-to-end and verify ZERO `__rt.addr` / `__rt.ptr_align_mask` + Node run.
-    let plan_u = crate::lower::fuse::plan(&f_unwind, None, &interns.types, &interns, &opts);
-    let struct_u =
-        crate::lower::structure::structure(&f_unwind, &plan_u, &interns.types).expect("structure");
+    let plan_u = crate::lower::fuse::plan_raw(&f_unwind, None, &interns.types, &interns, &opts);
+    let struct_u = crate::lower::structure::structure_raw(&f_unwind, &plan_u, &interns.types)
+        .expect("structure");
     let body = Body::Function(FnBody {
         item: f_unwind.item,
         locals: IndexVec::new(),
@@ -9402,6 +9338,14 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
     });
     let js_name = JsName::new("decode_odd_tag".to_owned());
     let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+    let _plans_1 = crate::lower::WholeProgramPlans {
+        items: host::EMPTY_ITEMS,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &unsize::EMPTY_VTABLES,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = LowerInput {
         name: &js_name,
         body: crate::item::BodyRef::Decoded(&body),
@@ -9410,23 +9354,18 @@ fn ptr_to_int_odd_tag_only_eliminates_addr_for_even_aligned_and_fails_closed() {
         opts: &opts,
         summary: &summary,
         origins: None,
-        items: host::EMPTY_ITEMS,
-        drop_glue: host::EMPTY_DROP_GLUE,
-        vtables: &unsize::EMPTY_VTABLES,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        phase: LoweringPhase::BuildOnly,
-        byte_views: ByteViewPlan::ProxyFreeElideScalar,
-        heap: None,
-        nested_clone: crate::lower::NestedClone::default(),
         str_repr: StrWireRepr::default(),
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_1,
+        ascii: None,
     };
-    let lowered = crate::lower::js::function::lower_with_pass_plans(
+    let lowered = crate::lower::js::function::lower_raw(
         &input,
         &f_unwind,
         &plan_u,
         struct_u.region,
-        LowerPassPlans::default(),
+        crate::lower::LoweringPhase::SizeProbe,
     )
     .expect("lower");
     let js = jsast::stmt_to_string(&lowered.decl);
@@ -9617,17 +9556,13 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
         kind: TypeKind::Integer { signed, width },
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts { signed, width }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: size == 1,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
         },
     };
     interns.intern_type(mk_int(t_u8, false, IntWidth::W8, 1));
@@ -9639,17 +9574,13 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
         kind: TypeKind::Str,
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_str,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -9661,17 +9592,13 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_ref_str,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     // `Box<&str>` peels to a thin raw pointer (`*const &str`), 4 bytes, non-indirect.
@@ -9684,17 +9611,13 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_box_ref_str,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
         },
     });
 
@@ -9855,7 +9778,7 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
         }]),
     };
     let opts = crate::opts::Opts::default();
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("weak_raw_cast"), None);
     let mut cx = JsCx::new(
         &func,
@@ -9955,5 +9878,224 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ptr_form_unique_ssa_ident_cache_and_indirect_dest_invariants() {
+    use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef, ValueId};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let t_u32 = TypeId(1);
+    let t_unit = TypeId(2);
+    let t_str = TypeId(3);
+    let t_slice_u32 = TypeId(4);
+    let t_ref_str = TypeId(5);
+    let t_raw_mut_str = TypeId(6);
+    let t_ref_slice = TypeId(7);
+    let t_raw_u32 = TypeId(8);
+    let t_raw_unit = TypeId(9);
+
+    let mk = |id: TypeId, kind: TypeKind, size: u64, form: Option<PointerForm>| {
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).expect("align")),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                peeled: id,
+                transparent: None,
+                crosses_transparent_union: false,
+                byte_element: false,
+                shape: if let Some(__v) = int {
+                    mires_object::jir::types::JsShape::Int(__v)
+                } else if let Some(__v) = form {
+                    mires_object::jir::types::JsShape::Pointer(__v)
+                } else {
+                    mires_object::jir::types::JsShape::Plain
+                },
+            },
+        }
+    };
+    interns.types.insert(mk(
+        t_u32,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        None,
+    ));
+    interns
+        .types
+        .insert(mk(t_unit, TypeKind::Tuple(Vec::new()), 0, None));
+    interns.types.insert(mk(t_str, TypeKind::Str, 0, None));
+    interns
+        .types
+        .insert(mk(t_slice_u32, TypeKind::Slice(t_u32), 0, None));
+    interns.types.insert(mk(
+        t_ref_str,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: t_str,
+        },
+        8,
+        Some(PointerForm::Str),
+    ));
+    interns.types.insert(mk(
+        t_raw_mut_str,
+        TypeKind::RawPointer {
+            mutable: true,
+            pointee: t_str,
+        },
+        8,
+        Some(PointerForm::FatSlice),
+    ));
+    interns.types.insert(mk(
+        t_ref_slice,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: t_slice_u32,
+        },
+        8,
+        Some(PointerForm::FatSlice),
+    ));
+    interns.types.insert(mk(
+        t_raw_u32,
+        TypeKind::RawPointer {
+            mutable: true,
+            pointee: t_u32,
+        },
+        4,
+        Some(PointerForm::Slot),
+    ));
+    interns.types.insert(mk(
+        t_raw_unit,
+        TypeKind::RawPointer {
+            mutable: false,
+            pointee: t_unit,
+        },
+        4,
+        Some(PointerForm::Thin),
+    ));
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        },
+        sig: Signature {
+            arguments: vec![t_raw_u32, t_raw_u32, t_raw_u32],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 3,
+                ..Default::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: t_raw_u32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_raw_u32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_raw_u32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1), ValueId(2)],
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let mut plan = crate::lower::plan::Plan::default();
+    plan.names.insert(ValueId(0), "unique_p".to_owned());
+    plan.names.insert(ValueId(1), "shared_p".to_owned());
+    plan.names.insert(ValueId(2), "shared_p".to_owned());
+    plan.copy_temps.push("copy_tmp".to_owned());
+    let opts = crate::opts::Opts::default();
+    let summary = ItemSummary::synthetic_available(JsName::new("ptr_form_test".to_owned()), None);
+    let cx = JsCx::new(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        None,
+    );
+
+    // 1. PtrForm::of classifies slice, str, thin slot, ZST, and non-pointer types accurately.
+    assert_eq!(
+        super::PtrForm::of(&cx, t_ref_slice),
+        super::PtrForm::FatSlice {
+            elem_ty: Some(t_u32)
+        }
+    );
+    assert!(super::PtrForm::of(&cx, t_ref_slice).is_fat());
+    assert_eq!(super::PtrForm::of(&cx, t_ref_str), super::PtrForm::ThinStr);
+    assert!(!super::PtrForm::of(&cx, t_ref_str).is_fat());
+    assert_eq!(
+        super::PtrForm::of(&cx, t_raw_mut_str),
+        super::PtrForm::FatSlice { elem_ty: None }
+    );
+    assert_eq!(
+        super::PtrForm::of(&cx, t_raw_u32),
+        super::PtrForm::Slot { pointee: t_u32 }
+    );
+    assert_eq!(
+        super::PtrForm::of(&cx, t_raw_unit),
+        super::PtrForm::Zst { pointee: t_unit }
+    );
+    assert_eq!(super::PtrForm::of(&cx, t_u32), super::PtrForm::Opaque);
+
+    // 2. O(1) lazy unique_ssa_ident_value cache rejects coalesced names & copy temps.
+    assert_eq!(cx.unique_ssa_ident_value("unique_p"), Some(ValueId(0)));
+    assert_eq!(cx.unique_ssa_ident_value("shared_p"), None);
+    assert_eq!(cx.unique_ssa_ident_value("copy_tmp"), None);
+    assert_eq!(cx.unique_ssa_ident_value("missing"), None);
+
+    // 3. IndirectDest::from_slot_target preserves Slot vs Field vs InPlace distinctions.
+    assert_eq!(
+        super::IndirectDest::from_slot_target(jsast::AssignTarget::index(
+            jsast::id("b"),
+            jsast::num(0)
+        )),
+        super::IndirectDest::slot_index(jsast::id("b"), jsast::num(0))
+    );
+    assert_eq!(
+        super::IndirectDest::from_slot_target(jsast::AssignTarget::member(jsast::id("h"), "f")),
+        super::IndirectDest::slot_field(jsast::id("h"), "f")
+    );
+    assert_eq!(
+        super::IndirectDest::from_slot_target(jsast::AssignTarget::ident("x")),
+        super::IndirectDest::in_place(jsast::id("x"))
     );
 }

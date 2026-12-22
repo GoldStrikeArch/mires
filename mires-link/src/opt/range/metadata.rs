@@ -11,6 +11,7 @@ use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
+use super::domain::{peel_affine_under, ActiveFacts, UnsignedDomain};
 use super::gvn::LenOrigin;
 use super::iv::{width_max, Iv};
 use super::{peeled_desc, Analysis, RangeInputs};
@@ -99,10 +100,10 @@ impl Analysis {
         let mut lo = u128::MAX;
         let mut hi = 0u128;
         for item in items {
-            let ConstTree::Scalar { bits: val, bytes } = item else {
+            let ConstTree::Scalar { bits: val, width } = item else {
                 return None;
             };
-            let v = mask(*val, *bytes).min(max);
+            let v = mask(*val, width.bytes()).min(max);
             lo = lo.min(v);
             hi = hi.max(v);
         }
@@ -216,10 +217,10 @@ impl Analysis {
                     let mut lo = u128::MAX;
                     let mut hi = 0u128;
                     for item in items {
-                        let ConstTree::Scalar { bits: raw, bytes } = item else {
+                        let ConstTree::Scalar { bits: raw, width } = item else {
                             return None;
                         };
-                        let mv = (mask(*raw, *bytes) & mask_val).min(max);
+                        let mv = (mask(*raw, width.bytes()) & mask_val).min(max);
                         lo = lo.min(mv);
                         hi = hi.max(mv);
                     }
@@ -874,8 +875,8 @@ impl Analysis {
             };
             let max = width_max(bits);
             let constant = |side: ValueId| match self.def_kind(func, self.canon(side)) {
-                Some(OpKind::Const(ConstTree::Scalar { bits: value, bytes })) => {
-                    Some(mask(*value, *bytes).min(max))
+                Some(OpKind::Const(ConstTree::Scalar { bits: value, width })) => {
+                    Some(mask(*value, width.bytes()).min(max))
                 }
                 _ => None,
             };
@@ -926,7 +927,7 @@ impl Analysis {
         (at, offset)
     }
 
-    /// Dominance-safe counterpart of [`Self::peel`] using explicit `facts` and `ne_facts` at
+    /// Dominance-safe counterpart of [`Self::peel`] using explicit `active` facts at
     /// `block`: only inspects values whose defining blocks dominate `block`, and peels `Copy`,
     /// `Move`, same-width unsigned `IntToInt`, and provably non-wrapping `+ k` / `- k` steps.
     pub(super) fn peel_dom_under(
@@ -935,101 +936,11 @@ impl Analysis {
         table: &TypeTable,
         block: RBlockId,
         v: ValueId,
-        facts: &[usize],
-        ne_facts: &[usize],
+        active: ActiveFacts<'_>,
     ) -> (ValueId, i128) {
-        let mut at = v;
-        let mut offset = 0i128;
-        for _ in 0..8 {
-            if self.defs[at].is_none() {
-                let c = self.canon(at);
-                if c != at && self.doms.dominates(self.def_blocks[c], block) {
-                    at = c;
-                }
-            }
-            let Some(kind) = self.def_kind(func, at) else {
-                break;
-            };
-            match kind {
-                OpKind::Copy(src) | OpKind::Move(src) => {
-                    at = *src;
-                }
-                OpKind::Cast {
-                    kind: CastKind::IntToInt,
-                    v: src,
-                    from,
-                    to,
-                } if matches!(
-                    (table.int_info(*from), table.int_info(*to)),
-                    (Some((false, fb)), Some((false, tb))) if fb == tb
-                ) =>
-                {
-                    at = *src;
-                }
-                OpKind::Binary { op, l, r, ty } => {
-                    let Some((false, bits)) = table.int_info(*ty) else {
-                        break;
-                    };
-                    let max = width_max(bits);
-                    let point_of = |side: ValueId| -> Option<u128> {
-                        if let Some(OpKind::Const(ConstTree::Scalar { bits: value, bytes })) =
-                            self.def_kind(func, self.canon(side))
-                        {
-                            return Some(mask(*value, *bytes).min(max));
-                        }
-                        self.interval_under_in(side, block, facts, ne_facts)
-                            .and_then(|iv| (iv.lo() == iv.hi()).then_some(iv.lo()))
-                    };
-                    match op {
-                        BinaryOp::Add | BinaryOp::AddUnchecked => {
-                            let (base, k) = match (point_of(*l), point_of(*r)) {
-                                (None, Some(k)) => (*l, k),
-                                (Some(k), None) => (*r, k),
-                                _ => break,
-                            };
-                            let Some(iv) = self.interval_under_in(base, block, facts, ne_facts)
-                            else {
-                                break;
-                            };
-                            let Some(sum) = iv.hi().checked_add(k) else {
-                                break;
-                            };
-                            if sum > max {
-                                break;
-                            }
-                            let Ok(k_i) = i128::try_from(k) else { break };
-                            let Some(total) = offset.checked_add(k_i) else {
-                                break;
-                            };
-                            offset = total;
-                            at = base;
-                        }
-                        BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                            let Some(k) = point_of(*r) else { break };
-                            if point_of(*l).is_some() {
-                                break;
-                            }
-                            let Some(iv) = self.interval_under_in(*l, block, facts, ne_facts)
-                            else {
-                                break;
-                            };
-                            if iv.lo() < k {
-                                break;
-                            }
-                            let Ok(k_i) = i128::try_from(k) else { break };
-                            let Some(total) = offset.checked_sub(k_i) else {
-                                break;
-                            };
-                            offset = total;
-                            at = *l;
-                        }
-                        _ => break,
-                    }
-                }
-                _ => break,
-            }
-        }
-        (self.canon(at), offset)
+        peel_affine_under::<UnsignedDomain>(func, table, self, block, v, |val| {
+            self.interval_under_in(val, block, active.facts, active.ne_facts)
+        })
     }
 
     pub(super) fn peel_dom(
@@ -1044,8 +955,10 @@ impl Analysis {
             table,
             block,
             v,
-            &self.entry_facts[block],
-            &self.entry_ne_facts[block],
+            ActiveFacts {
+                facts: &self.entry_facts[block],
+                ne_facts: &self.entry_ne_facts[block],
+            },
         )
     }
     fn find_non_entry_param(&self, func: &Func, value: ValueId) -> Option<(RBlockId, usize)> {

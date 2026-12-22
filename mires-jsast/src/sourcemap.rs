@@ -196,14 +196,27 @@ pub fn build_bytes(
     starts: &[u32],
     file: &str,
 ) -> Vec<u8> {
+    let maps: Vec<&ItemMap> = items.iter().map(|item| &item.map).collect();
+    build_bytes_from_maps(sources_text, program, &maps, starts, file)
+}
+
+/// Builds the UTF-8 JSON bytes of the map directly from per-item [`ItemMap`] slices without
+/// requiring full [`LinkItem`] payloads.
+pub fn build_bytes_from_maps(
+    sources_text: &BTreeMap<String, String>,
+    program: &str,
+    maps: &[&ItemMap],
+    starts: &[u32],
+    file: &str,
+) -> Vec<u8> {
     let mut sources = StrInterner::with_capacity(sources_text.len().saturating_add(16));
     sources.intern(GENERATED);
-    let mut names = StrInterner::with_capacity(items.len().min(65_536));
+    let mut names = StrInterner::with_capacity(maps.len().min(65_536));
 
-    let total_segments: usize = items
+    let total_segments: usize = maps
         .iter()
         .zip(starts)
-        .map(|(item, _)| item.map.segments.len())
+        .map(|(map, _)| map.segments.len())
         .sum();
     let mut segments: Vec<MapSegment> = Vec::with_capacity(total_segments);
     let mut source_index: Vec<u32> = Vec::new();
@@ -211,8 +224,7 @@ pub fn build_bytes(
     let mut is_sorted = true;
     let mut prev_pos = (0u32, 0u32);
 
-    for (item, &start) in items.iter().zip(starts) {
-        let map = &item.map;
+    for (map, &start) in maps.iter().zip(starts) {
         if map.segments.is_empty() && map.sources.is_empty() && map.names.is_empty() {
             continue;
         }

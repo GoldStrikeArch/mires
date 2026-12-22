@@ -6,8 +6,8 @@ use mires_object::jir::origin::OriginId;
 use mires_object::jir::semantic::TypeId;
 
 use super::{
-    CellId, InvokeOp, Op, OpKind, OpLoc, OpSlot, OpSlotKind, RBlockId, ThrowingOpKind,
-    ThrowingOpMut, ThrowingOpRef, ValueId,
+    CallLikeThrowingOpKind, CellId, InvokeOp, Op, OpKind, OpLoc, OpSlot, OpSlotKind, RBlockId,
+    ThrowingOpKind, ThrowingOpMut, ThrowingOpRef, ValueId,
 };
 
 /// One block: parameters, straight-line plain ops, and one terminator.
@@ -242,11 +242,7 @@ impl<'a> OpMut<'a> {
     #[inline]
     pub fn call_like_result_mut(&mut self) -> Option<&mut Option<ValueId>> {
         match self {
-            Self::Plain(op) => matches!(
-                op.kind,
-                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-            )
-            .then_some(&mut op.result),
+            Self::Plain(op) => op.kind.is_call_like_throwing().then_some(&mut op.result),
             Self::Invoke(invoke) => invoke.call_like_result_mut(),
         }
     }
@@ -284,13 +280,26 @@ impl<'a> OpMut<'a> {
         }
     }
 
-    /// Replaces the kind of this operation with a [`ThrowingOpKind`] (invariant-preserving for
-    /// both plain and invoke ops).
+    /// Replaces the kind of this operation with a [`CallLikeThrowingOpKind`] (`Call`, `Intrinsic`,
+    /// or `Host`), preserving any existing `result` on both plain and invoke ops.
     #[inline]
-    pub fn set_throwing_kind(&mut self, kind: ThrowingOpKind) {
+    pub fn set_call_like_kind(&mut self, kind: CallLikeThrowingOpKind) {
         match self {
             Self::Plain(op) => op.kind = kind.into(),
-            Self::Invoke(invoke) => invoke.set_kind(kind),
+            Self::Invoke(invoke) => invoke.set_call_like_kind(kind),
+        }
+    }
+
+    /// Replaces the kind of this operation with any [`ThrowingOpKind`] and clears `result` to
+    /// `None`, preserving the invariant that `Drop` and `Assert` never carry a result.
+    #[inline]
+    pub fn set_effect_kind(&mut self, kind: ThrowingOpKind) {
+        match self {
+            Self::Plain(op) => {
+                op.result = None;
+                op.kind = kind.into();
+            }
+            Self::Invoke(invoke) => invoke.set_effect_kind(kind),
         }
     }
 

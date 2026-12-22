@@ -19,13 +19,13 @@ use mires_object::index_vec::IndexVec;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    BlockTarget, Carrier, CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase,
-    ThrowingOpMut, ValueId,
+    BlockTarget, Carrier, CellId, Func, FuncMut, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
+    SwitchCase, ThrowingOpMut, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DirectItemRef, DropGlue, TypeId, UnaryOp,
 };
-use crate::jir::types::{AdtKind, EnumRepr, TypeKind};
+use crate::jir::types::{AdtKind, EnumRepr, TypeKind, WireEnumRepr};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
@@ -92,9 +92,8 @@ pub(crate) fn func_has_switch_and_atomic_intrinsic(func: &Func, interns: &Intern
 
 /// Canonicalizes atomic intrinsic `StrId`s in `func` that differ only in single-threaded-equivalent
 /// memory-ordering suffixes to one canonical `StrId` already present in `interns`.
-pub(super) fn canonicalize_atomic_intrinsics(func: &mut Func, interns: &Interns) -> bool {
+pub(super) fn canonicalize_atomic_intrinsics(func: &mut FuncMut<'_>, interns: &Interns) -> bool {
     let mut observed: BTreeMap<&str, StrId> = BTreeMap::new();
-    let mut needs_rewrite = false;
     for block in &func.blocks {
         for op in block.all_ops() {
             let OpKind::Intrinsic { name, .. } = &op.kind else {
@@ -134,27 +133,42 @@ pub(super) fn canonicalize_atomic_intrinsics(func: &mut Func, interns: &Interns)
         canonical_id.insert(base, preferred.unwrap_or(min_id));
     }
 
-    for block in &mut func.blocks {
+    let has_diff = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            let OpKind::Intrinsic { name, .. } = &op.kind else {
+                return false;
+            };
+            interns
+                .str(*name)
+                .and_then(atomic_intrinsic_base)
+                .and_then(|base| canonical_id.get(base))
+                .is_some_and(|&canon| *name != canon)
+        })
+    });
+    if !has_diff {
+        return false;
+    }
+
+    for block in func.blocks_mut() {
         for mut op in block.all_ops_mut() {
             if let Some(ThrowingOpMut::Intrinsic { name, .. }) = op.as_throwing_mut() {
                 if let Some(base) = interns.str(*name).and_then(atomic_intrinsic_base) {
                     if let Some(&canon) = canonical_id.get(base) {
                         if *name != canon {
                             *name = canon;
-                            needs_rewrite = true;
                         }
                     }
                 }
             }
         }
     }
-    needs_rewrite
+    true
 }
 
 /// Runs identical switch-arm deduplication, empty-forwarder bypass, redundant-case pruning, and
 /// exhaustive majority-enum switch rebalancing on `func`.
 pub(super) fn collapse_identical_switches(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
@@ -196,7 +210,7 @@ fn collect_protected_invoke_blocks(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet
 }
 
 fn bypass_switch_empty_forwarders(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
 ) -> bool {
@@ -270,7 +284,7 @@ fn bypass_switch_empty_forwarders(
             continue;
         }
         if !case_rewrites.is_empty() || default_rewrite.is_some() {
-            if let RTerm::Switch { cases, default, .. } = &mut func.blocks[bid].term {
+            if let RTerm::Switch { cases, default, .. } = func.term_mut(bid) {
                 for (ci, next) in case_rewrites {
                     cases[ci].target = next;
                 }
@@ -508,10 +522,6 @@ struct NormBlock {
 }
 
 impl NormBlock {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exhaustive OpKind/RTerm alpha-normalization for identical-arm switch collapse"
-    )]
     fn from_block(
         func: &Func,
         bid: RBlockId,
@@ -522,212 +532,9 @@ impl NormBlock {
             return None;
         }
         let mut local_map: Vec<(ValueId, u16)> = Vec::new();
-        let norm_v = |local_map: &[(ValueId, u16)], v: ValueId| -> NormVal {
-            for &(lv, idx) in local_map {
-                if lv == v {
-                    return NormVal::Local(idx);
-                }
-            }
-            NormVal::Ext(v)
-        };
-        let norm_root = |local_map: &[(ValueId, u16)], root: Root| -> NormRoot {
-            match root {
-                Root::Value(v) => NormRoot::Value(norm_v(local_map, v)),
-                Root::Cell(c) => NormRoot::Cell(c),
-            }
-        };
-        let norm_path = |local_map: &[(ValueId, u16)], path: &[Proj]| -> Vec<NormProj> {
-            path.iter()
-                .map(|p| match *p {
-                    Proj::Deref => NormProj::Deref,
-                    Proj::Field { field, ty } => NormProj::Field { field, ty },
-                    Proj::Downcast { variant } => NormProj::Downcast { variant },
-                    Proj::Index(v) => NormProj::Index(norm_v(local_map, v)),
-                    Proj::ConstantIndex {
-                        offset,
-                        min_length,
-                        from_end,
-                    } => NormProj::ConstantIndex {
-                        offset,
-                        min_length,
-                        from_end,
-                    },
-                    Proj::Subslice { from, to, from_end } => {
-                        NormProj::Subslice { from, to, from_end }
-                    }
-                })
-                .collect()
-        };
-
         let mut ops = Vec::with_capacity(block.plain_ops.len());
         for op in &block.plain_ops {
-            let kind = match &op.kind {
-                OpKind::Const(c) => NormOpKind::Const(c.clone()),
-                OpKind::Copy(v) => NormOpKind::Copy(norm_v(&local_map, *v)),
-                OpKind::Move(v) => NormOpKind::Move(norm_v(&local_map, *v)),
-                OpKind::Binary { op, l, r, ty } => NormOpKind::Binary {
-                    op: *op,
-                    l: norm_v(&local_map, *l),
-                    r: norm_v(&local_map, *r),
-                    ty: *ty,
-                },
-                OpKind::Unary { op, v, ty } => NormOpKind::Unary {
-                    op: *op,
-                    v: norm_v(&local_map, *v),
-                    ty: *ty,
-                },
-                OpKind::Cast { kind, v, from, to } => NormOpKind::Cast {
-                    kind: *kind,
-                    v: norm_v(&local_map, *v),
-                    from: *from,
-                    to: *to,
-                },
-                OpKind::Aggregate {
-                    ty,
-                    variant,
-                    active_field,
-                    fields,
-                } => NormOpKind::Aggregate {
-                    ty: *ty,
-                    variant: *variant,
-                    active_field: *active_field,
-                    fields: fields.iter().map(|&v| norm_v(&local_map, v)).collect(),
-                },
-                OpKind::Repeat { v, count } => NormOpKind::Repeat {
-                    v: norm_v(&local_map, *v),
-                    len: *count,
-                },
-                OpKind::Field {
-                    base,
-                    variant,
-                    field,
-                } => NormOpKind::Field {
-                    base: norm_v(&local_map, *base),
-                    variant: *variant,
-                    field: *field,
-                },
-                OpKind::SetField {
-                    base,
-                    variant,
-                    field,
-                    v,
-                } => NormOpKind::SetField {
-                    base: norm_v(&local_map, *base),
-                    variant: *variant,
-                    field: *field,
-                    v: norm_v(&local_map, *v),
-                },
-                OpKind::Discriminant(v) => NormOpKind::Discriminant(norm_v(&local_map, *v)),
-                OpKind::SetDiscriminant { base, variant } => NormOpKind::SetDiscriminant {
-                    base: norm_v(&local_map, *base),
-                    variant: *variant,
-                },
-                OpKind::CellLoad(c) => NormOpKind::CellLoad(*c),
-                OpKind::CellStore { cell, v } => NormOpKind::CellStore {
-                    cell: *cell,
-                    v: norm_v(&local_map, *v),
-                },
-                OpKind::BorrowView {
-                    root,
-                    path,
-                    mutable,
-                } => NormOpKind::BorrowView {
-                    root: norm_root(&local_map, *root),
-                    path: norm_path(&local_map, path),
-                    mutable: *mutable,
-                },
-                OpKind::RawView {
-                    root,
-                    path,
-                    mutable,
-                } => NormOpKind::RawView {
-                    root: norm_root(&local_map, *root),
-                    path: norm_path(&local_map, path),
-                    mutable: *mutable,
-                },
-                OpKind::SliceView { ptr, len } => NormOpKind::SliceView {
-                    ptr: norm_v(&local_map, *ptr),
-                    len: norm_v(&local_map, *len),
-                },
-                OpKind::Deref(v) => NormOpKind::Deref(norm_v(&local_map, *v)),
-                OpKind::StoreThrough { ptr, v } => NormOpKind::StoreThrough {
-                    ptr: norm_v(&local_map, *ptr),
-                    v: norm_v(&local_map, *v),
-                },
-                OpKind::Call {
-                    callee,
-                    args,
-                    track_caller,
-                    semantic,
-                } => {
-                    if semantic.is_host() {
-                        return None;
-                    }
-                    let n_callee = match *callee {
-                        RCallee::Direct { item, link_name } => {
-                            NormCallee::Direct { item, link_name }
-                        }
-                        RCallee::Indirect {
-                            function,
-                            signature,
-                        } => NormCallee::Indirect {
-                            function: norm_v(&local_map, function),
-                            signature,
-                        },
-                        RCallee::Virtual { receiver, slot } => {
-                            NormCallee::Virtual { receiver, slot }
-                        }
-                        RCallee::Foreign { definition, symbol } => {
-                            NormCallee::Foreign { definition, symbol }
-                        }
-                        RCallee::Runtime { member, sysroot } => {
-                            NormCallee::Runtime { member, sysroot }
-                        }
-                        RCallee::Nop => NormCallee::Nop,
-                    };
-                    NormOpKind::Call {
-                        callee: n_callee,
-                        args: args.iter().map(|&v| norm_v(&local_map, v)).collect(),
-                        track_caller: *track_caller,
-                        semantic: semantic.clone(),
-                    }
-                }
-                OpKind::Intrinsic {
-                    name,
-                    types,
-                    args,
-                    fallback,
-                    track_caller,
-                } => {
-                    let norm_name = interns
-                        .and_then(|i| i.str(*name))
-                        .and_then(static_atomic_base)
-                        .map_or(NormIntrinsicName::Str(*name), NormIntrinsicName::AtomicBase);
-                    NormOpKind::Intrinsic {
-                        name: norm_name,
-                        types: types.clone(),
-                        args: args.iter().map(|&v| norm_v(&local_map, v)).collect(),
-                        fallback: *fallback,
-                        track_caller: *track_caller,
-                    }
-                }
-                OpKind::Drop { root, path, glue } => NormOpKind::Drop {
-                    root: norm_root(&local_map, *root),
-                    path: norm_path(&local_map, path),
-                    glue: *glue,
-                },
-                OpKind::VtableEq { fat, vtable } => NormOpKind::VtableEq {
-                    fat: norm_v(&local_map, *fat),
-                    vtable: *vtable,
-                },
-                OpKind::CellAlloc(_)
-                | OpKind::Assert { .. }
-                | OpKind::Host { .. }
-                | OpKind::SpillRead(_)
-                | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_) => return None,
-            };
-
+            let kind = normalize_op_kind(&op.kind, &local_map, interns)?;
             let result = if let Some(res) = op.result {
                 let def = func.values[res];
                 let idx = u16::try_from(local_map.len()).ok()?;
@@ -739,56 +546,268 @@ impl NormBlock {
             ops.push(NormOp { result, kind });
         }
 
-        let norm_target = |t: &BlockTarget| NormTarget {
-            block: t.block,
-            args: t.args.iter().map(|&v| norm_v(&local_map, v)).collect(),
-        };
-        let (term_tag, primary, term) = match &block.term {
-            RTerm::Return(v) => {
-                let nv = v.map(|id| norm_v(&local_map, id));
-                (0, u32::from(nv.is_some()), NormTerm::Return(nv))
-            }
-            RTerm::Goto(t) => {
-                if t.block == bid {
-                    return None;
-                }
-                (1, t.block.0, NormTerm::Goto(norm_target(t)))
-            }
-            RTerm::Switch {
-                scrut,
-                scrut_ty,
-                cases,
-                default,
-            } => {
-                if default.block == bid || cases.iter().any(|c| c.target.block == bid) {
-                    return None;
-                }
-                let mut norm_cases: Vec<(u128, NormTarget)> = cases
-                    .iter()
-                    .map(|c| (c.value, norm_target(&c.target)))
-                    .collect();
-                norm_cases.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.block.cmp(&b.1.block)));
-                (
-                    2,
-                    default.block.0,
-                    NormTerm::Switch {
-                        scrut: norm_v(&local_map, *scrut),
-                        scrut_ty: *scrut_ty,
-                        cases: norm_cases,
-                        default: norm_target(default),
-                    },
-                )
-            }
-            RTerm::Unreachable => (3, 0, NormTerm::Unreachable),
-            RTerm::Invoke { .. } | RTerm::Throw(_) => return None,
-        };
-
+        let (term_tag, primary, term) = normalize_term(&block.term, bid, &local_map)?;
         let bucket = BlockBucket {
             op_count: ops.len() as u8,
             term_tag,
             primary,
         };
         Some((bucket, Self { ops, term }))
+    }
+}
+
+fn norm_val(local_map: &[(ValueId, u16)], v: ValueId) -> NormVal {
+    for &(lv, idx) in local_map {
+        if lv == v {
+            return NormVal::Local(idx);
+        }
+    }
+    NormVal::Ext(v)
+}
+
+fn norm_root(local_map: &[(ValueId, u16)], root: Root) -> NormRoot {
+    match root {
+        Root::Value(v) => NormRoot::Value(norm_val(local_map, v)),
+        Root::Cell(c) => NormRoot::Cell(c),
+    }
+}
+
+fn norm_path(local_map: &[(ValueId, u16)], path: &[Proj]) -> Vec<NormProj> {
+    path.iter()
+        .map(|p| match *p {
+            Proj::Deref => NormProj::Deref,
+            Proj::Field { field, ty } => NormProj::Field { field, ty },
+            Proj::Downcast { variant } => NormProj::Downcast { variant },
+            Proj::Index(v) => NormProj::Index(norm_val(local_map, v)),
+            Proj::ConstantIndex {
+                offset,
+                min_length,
+                from_end,
+            } => NormProj::ConstantIndex {
+                offset,
+                min_length,
+                from_end,
+            },
+            Proj::Subslice { from, to, from_end } => NormProj::Subslice { from, to, from_end },
+        })
+        .collect()
+}
+
+fn normalize_op_kind(
+    kind: &OpKind,
+    local_map: &[(ValueId, u16)],
+    interns: Option<&Interns>,
+) -> Option<NormOpKind> {
+    let norm = match kind {
+        OpKind::Const(c) => NormOpKind::Const(c.clone()),
+        OpKind::Copy(v) => NormOpKind::Copy(norm_val(local_map, *v)),
+        OpKind::Move(v) => NormOpKind::Move(norm_val(local_map, *v)),
+        OpKind::Binary { op, l, r, ty } => NormOpKind::Binary {
+            op: *op,
+            l: norm_val(local_map, *l),
+            r: norm_val(local_map, *r),
+            ty: *ty,
+        },
+        OpKind::Unary { op, v, ty } => NormOpKind::Unary {
+            op: *op,
+            v: norm_val(local_map, *v),
+            ty: *ty,
+        },
+        OpKind::Cast { kind, v, from, to } => NormOpKind::Cast {
+            kind: *kind,
+            v: norm_val(local_map, *v),
+            from: *from,
+            to: *to,
+        },
+        OpKind::Aggregate {
+            ty,
+            variant,
+            active_field,
+            fields,
+        } => NormOpKind::Aggregate {
+            ty: *ty,
+            variant: *variant,
+            active_field: *active_field,
+            fields: fields.iter().map(|&v| norm_val(local_map, v)).collect(),
+        },
+        OpKind::Repeat { v, count } => NormOpKind::Repeat {
+            v: norm_val(local_map, *v),
+            len: *count,
+        },
+        OpKind::Field {
+            base,
+            variant,
+            field,
+        } => NormOpKind::Field {
+            base: norm_val(local_map, *base),
+            variant: *variant,
+            field: *field,
+        },
+        OpKind::SetField {
+            base,
+            variant,
+            field,
+            v,
+        } => NormOpKind::SetField {
+            base: norm_val(local_map, *base),
+            variant: *variant,
+            field: *field,
+            v: norm_val(local_map, *v),
+        },
+        OpKind::Discriminant(v) => NormOpKind::Discriminant(norm_val(local_map, *v)),
+        OpKind::SetDiscriminant { base, variant } => NormOpKind::SetDiscriminant {
+            base: norm_val(local_map, *base),
+            variant: *variant,
+        },
+        OpKind::CellLoad(c) => NormOpKind::CellLoad(*c),
+        OpKind::CellStore { cell, v } => NormOpKind::CellStore {
+            cell: *cell,
+            v: norm_val(local_map, *v),
+        },
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable,
+        } => NormOpKind::BorrowView {
+            root: norm_root(local_map, *root),
+            path: norm_path(local_map, path),
+            mutable: *mutable,
+        },
+        OpKind::RawView {
+            root,
+            path,
+            mutable,
+        } => NormOpKind::RawView {
+            root: norm_root(local_map, *root),
+            path: norm_path(local_map, path),
+            mutable: *mutable,
+        },
+        OpKind::SliceView { ptr, len } => NormOpKind::SliceView {
+            ptr: norm_val(local_map, *ptr),
+            len: norm_val(local_map, *len),
+        },
+        OpKind::Deref(v) => NormOpKind::Deref(norm_val(local_map, *v)),
+        OpKind::StoreThrough { ptr, v } => NormOpKind::StoreThrough {
+            ptr: norm_val(local_map, *ptr),
+            v: norm_val(local_map, *v),
+        },
+        OpKind::Call {
+            callee,
+            args,
+            track_caller,
+            semantic,
+        } => {
+            if semantic.is_host() {
+                return None;
+            }
+            let n_callee = match *callee {
+                RCallee::Direct { item, link_name } => NormCallee::Direct { item, link_name },
+                RCallee::Indirect {
+                    function,
+                    signature,
+                } => NormCallee::Indirect {
+                    function: norm_val(local_map, function),
+                    signature,
+                },
+                RCallee::Virtual { receiver, slot } => NormCallee::Virtual { receiver, slot },
+                RCallee::Foreign { definition, symbol } => {
+                    NormCallee::Foreign { definition, symbol }
+                }
+                RCallee::Runtime { member, sysroot } => NormCallee::Runtime { member, sysroot },
+                RCallee::Nop => NormCallee::Nop,
+            };
+            NormOpKind::Call {
+                callee: n_callee,
+                args: args.iter().map(|&v| norm_val(local_map, v)).collect(),
+                track_caller: *track_caller,
+                semantic: semantic.clone(),
+            }
+        }
+        OpKind::Intrinsic {
+            name,
+            types,
+            args,
+            fallback,
+            track_caller,
+        } => {
+            let norm_name = interns
+                .and_then(|i| i.str(*name))
+                .and_then(static_atomic_base)
+                .map_or(NormIntrinsicName::Str(*name), NormIntrinsicName::AtomicBase);
+            NormOpKind::Intrinsic {
+                name: norm_name,
+                types: types.clone(),
+                args: args.iter().map(|&v| norm_val(local_map, v)).collect(),
+                fallback: *fallback,
+                track_caller: *track_caller,
+            }
+        }
+        OpKind::Drop { root, path, glue } => NormOpKind::Drop {
+            root: norm_root(local_map, *root),
+            path: norm_path(local_map, path),
+            glue: *glue,
+        },
+        OpKind::VtableEq { fat, vtable } => NormOpKind::VtableEq {
+            fat: norm_val(local_map, *fat),
+            vtable: *vtable,
+        },
+        OpKind::CellAlloc(_)
+        | OpKind::Assert { .. }
+        | OpKind::Host { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_) => return None,
+    };
+    Some(norm)
+}
+
+fn normalize_term(
+    term: &RTerm,
+    bid: RBlockId,
+    local_map: &[(ValueId, u16)],
+) -> Option<(u8, u32, NormTerm)> {
+    let norm_target = |t: &BlockTarget| NormTarget {
+        block: t.block,
+        args: t.args.iter().map(|&v| norm_val(local_map, v)).collect(),
+    };
+    match term {
+        RTerm::Return(v) => {
+            let nv = v.map(|id| norm_val(local_map, id));
+            Some((0, u32::from(nv.is_some()), NormTerm::Return(nv)))
+        }
+        RTerm::Goto(t) => {
+            if t.block == bid {
+                return None;
+            }
+            Some((1, t.block.0, NormTerm::Goto(norm_target(t))))
+        }
+        RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } => {
+            if default.block == bid || cases.iter().any(|c| c.target.block == bid) {
+                return None;
+            }
+            let mut norm_cases: Vec<(u128, NormTarget)> = cases
+                .iter()
+                .map(|c| (c.value, norm_target(&c.target)))
+                .collect();
+            norm_cases.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.block.cmp(&b.1.block)));
+            Some((
+                2,
+                default.block.0,
+                NormTerm::Switch {
+                    scrut: norm_val(local_map, *scrut),
+                    scrut_ty: *scrut_ty,
+                    cases: norm_cases,
+                    default: norm_target(default),
+                },
+            ))
+        }
+        RTerm::Unreachable => Some((3, 0, NormTerm::Unreachable)),
+        RTerm::Invoke { .. } | RTerm::Throw(_) => None,
     }
 }
 
@@ -806,7 +825,7 @@ fn block_has_atomic_intrinsic(func: &Func, bid: RBlockId, interns: Option<&Inter
 }
 
 fn merge_identical_switch_arms(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
 ) -> bool {
@@ -843,11 +862,11 @@ fn merge_identical_switch_arms(
 
     // Match `Func::verify`'s `check_exception_flow` lattice so normal blocks and unwind cleanup
     // blocks are never merged into the same target.
-    let pending_exc = if invoke_unwinds.is_empty() {
-        vec![false; func.blocks.len()]
+    let pending_exc: IndexVec<RBlockId, bool> = if invoke_unwinds.is_empty() {
+        IndexVec::from_elem(false, func.blocks.len())
     } else {
-        let mut pending = vec![true; func.blocks.len()];
-        pending[0] = false;
+        let mut pending: IndexVec<RBlockId, bool> = IndexVec::from_elem(true, func.blocks.len());
+        pending[RBlockId(0)] = false;
         loop {
             let mut progressed = false;
             for &id in &rpo {
@@ -855,8 +874,8 @@ fn merge_identical_switch_arms(
                 block.term.for_each_succ(|target| {
                     let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
                         if unwind.block == target);
-                    let incoming = pending[id.0 as usize] || caught;
-                    let state = &mut pending[target.0 as usize];
+                    let incoming = pending[id] || caught;
+                    let state = &mut pending[target];
                     if *state && !incoming {
                         *state = false;
                         progressed = true;
@@ -909,9 +928,7 @@ fn merge_identical_switch_arms(
         let Some((bucket, norm)) = NormBlock::from_block(func, bid, interns) else {
             continue;
         };
-        let entries = buckets
-            .entry((bucket, pending_exc[bid.0 as usize]))
-            .or_default();
+        let entries = buckets.entry((bucket, pending_exc[bid])).or_default();
         if let Some((_, canon)) = entries.iter().find(|(existing, _)| *existing == norm) {
             remap.insert(bid, *canon);
         } else {
@@ -924,7 +941,24 @@ fn merge_identical_switch_arms(
 
     let mut changed = false;
     for bid in eligible_switches {
-        if let RTerm::Switch { cases, default, .. } = &mut func.blocks[bid].term {
+        let needs_edit = match &func.blocks[bid].term {
+            RTerm::Switch { cases, default, .. } => {
+                cases.iter().any(|c| {
+                    c.target.args.is_empty()
+                        && remap
+                            .get(&c.target.block)
+                            .is_some_and(|&canon| c.target.block != canon)
+                }) || (default.args.is_empty()
+                    && remap
+                        .get(&default.block)
+                        .is_some_and(|&canon| default.block != canon))
+            }
+            _ => false,
+        };
+        if !needs_edit {
+            continue;
+        }
+        if let RTerm::Switch { cases, default, .. } = func.term_mut(bid) {
             for case in cases {
                 if case.target.args.is_empty() {
                     if let Some(&canon) = remap.get(&case.target.block) {
@@ -949,24 +983,29 @@ fn merge_identical_switch_arms(
 }
 
 /// Removes `Switch` cases whose target matches `default`, turning 0-case switches into `Goto`.
-pub(super) fn prune_redundant_switch_cases(func: &mut Func) -> bool {
+pub(super) fn prune_redundant_switch_cases(func: &mut FuncMut<'_>) -> bool {
     let mut changed = false;
-    for block in &mut func.blocks {
-        let collapse_to = match &mut block.term {
+    for bid in func.blocks.indices() {
+        let needs_edit = match &func.blocks[bid].term {
             RTerm::Switch { cases, default, .. } => {
-                let before = cases.len();
+                cases.is_empty() || cases.iter().any(|c| c.target == *default)
+            }
+            _ => false,
+        };
+        if !needs_edit {
+            continue;
+        }
+        let collapse_to = match func.term_mut(bid) {
+            RTerm::Switch { cases, default, .. } => {
                 cases.retain(|c| c.target != *default);
-                if cases.len() != before {
-                    changed = true;
-                }
                 cases.is_empty().then(|| default.clone())
             }
             _ => None,
         };
         if let Some(target) = collapse_to {
-            block.term = RTerm::Goto(target);
-            changed = true;
+            *func.term_mut(bid) = RTerm::Goto(target);
         }
+        changed = true;
     }
     changed
 }
@@ -974,25 +1013,27 @@ pub(super) fn prune_redundant_switch_cases(func: &mut Func) -> bool {
 /// Rebalances exhaustive enum `Switch`es whose `default` covers fewer inhabited variants than a
 /// repeated explicit `case` target (e.g. `cases: [0 => op, 2 => op, 4 => op], default => panic`
 /// becomes `cases: [1 => panic, 3 => panic], default => op`).
-fn rebalance_majority_enum_switches(func: &mut Func, table: &TypeTable) -> bool {
-    let mut discr_base: Vec<Option<ValueId>> = vec![None; func.values.len()];
-    let mut copy_src: Vec<Option<ValueId>> = vec![None; func.values.len()];
+fn rebalance_majority_enum_switches(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
+    let mut discr_base: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut copy_src: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
     for block in &func.blocks {
         for op in &block.plain_ops {
             let Some(res) = op.result else { continue };
             match &op.kind {
-                OpKind::Discriminant(base) => discr_base[res.0 as usize] = Some(*base),
-                OpKind::Copy(src) | OpKind::Move(src) => copy_src[res.0 as usize] = Some(*src),
+                OpKind::Discriminant(base) => discr_base[res] = Some(*base),
+                OpKind::Copy(src) | OpKind::Move(src) => copy_src[res] = Some(*src),
                 _ => {}
             }
         }
     }
     let resolve_discr_base = |mut v: ValueId| -> Option<ValueId> {
         for _ in 0..8 {
-            if let Some(base) = discr_base[v.0 as usize] {
+            if let Some(base) = discr_base[v] {
                 return Some(base);
             }
-            if let Some(src) = copy_src[v.0 as usize] {
+            if let Some(src) = copy_src[v] {
                 v = src;
             } else {
                 break;
@@ -1002,8 +1043,7 @@ fn rebalance_majority_enum_switches(func: &mut Func, table: &TypeTable) -> bool 
     };
 
     let mut changed = false;
-    for bid in 0..func.blocks.len() {
-        let block_id = RBlockId(bid as u32);
+    for block_id in func.blocks.indices() {
         let rewrite = {
             let RTerm::Switch {
                 scrut,
@@ -1028,7 +1068,7 @@ fn rebalance_majority_enum_switches(func: &mut Func, table: &TypeTable) -> bool 
             let Some(repr) = table.enum_repr(peeled) else {
                 continue;
             };
-            if matches!(repr, EnumRepr::State) {
+            if matches!(repr, EnumRepr::Wire(WireEnumRepr::State)) {
                 continue;
             }
             let Some(TypeKind::Adt {
@@ -1102,7 +1142,7 @@ fn rebalance_majority_enum_switches(func: &mut Func, table: &TypeTable) -> bool 
             Some((new_cases, best_target))
         };
         if let Some((new_cases, new_default)) = rewrite {
-            if let RTerm::Switch { cases, default, .. } = &mut func.blocks[block_id].term {
+            if let RTerm::Switch { cases, default, .. } = func.term_mut(block_id) {
                 *cases = new_cases;
                 *default = new_default;
                 changed = true;
@@ -1116,11 +1156,12 @@ fn rebalance_majority_enum_switches(func: &mut Func, table: &TypeTable) -> bool 
 mod tests {
     use std::num::NonZeroU64;
 
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::origin::OriginId;
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
     use mires_object::jir::types::{
-        AdtMeta, EnumTagLayout, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
-        TypeDescriptor, VariantDescriptor, WireEnumRepr,
+        EnumMeta, EnumTagLayout, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, TypeDescriptor, VariantDescriptor, WireEnumRepr,
     };
 
     use super::*;
@@ -1134,19 +1175,7 @@ mod tests {
     const O: OriginId = OriginId(0);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn atomic_test_interns() -> Interns {
@@ -1154,18 +1183,18 @@ mod tests {
         let align1 = NonZeroU64::new(1).unwrap();
         let align4 = NonZeroU64::new(4).unwrap();
         let names = ["Relaxed", "Release", "Acquire", "AcqRel", "SeqCst"];
-        let variants: Vec<VariantDescriptor> = names
+        let variants: IndexVec<_, VariantDescriptor> = names
             .iter()
             .enumerate()
             .map(|(i, n)| VariantDescriptor {
                 name: interns.intern_str(n),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: i as i128,
             })
             .collect();
 
         let mut u8_js = base_js(U8);
-        u8_js.int = Some(IntFacts {
+        u8_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W8,
         });
@@ -1180,7 +1209,7 @@ mod tests {
             js: u8_js,
         });
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -1195,7 +1224,7 @@ mod tests {
             js: u32_js,
         });
         let mut ptr_js = base_js(PTR_U32);
-        ptr_js.pointer_form = Some(PointerForm::Slot);
+        ptr_js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(TypeDescriptor {
             id: PTR_U32,
             name: None,
@@ -1207,7 +1236,7 @@ mod tests {
             js: ptr_js,
         });
         let mut ord_js = base_js(ORDERING);
-        ord_js.enum_repr = Some(WireEnumRepr::Number {
+        ord_js.shape = JsShape::Enum(WireEnumRepr::Number {
             width: IntWidth::W8,
             signed: false,
         });
@@ -1220,13 +1249,15 @@ mod tests {
                     local_hash: 4,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
                     variants,
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, align1),
             js: ord_js,

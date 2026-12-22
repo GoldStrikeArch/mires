@@ -1,0 +1,1008 @@
+//! Unit tests for `#[component]` expansion and diagnostics.
+
+use proc_macro2::TokenStream;
+use quote::quote;
+
+use super::expand_component;
+
+fn expand_ok(attr: &str, item: &str) -> String {
+    let attr_ts: TokenStream = attr.parse().expect("attr lexes");
+    let item_ts: TokenStream = item.parse().expect("item lexes");
+    let expanded = expand_component(attr_ts, item_ts).expect("component expands");
+    // Verify expansion parses as valid Rust items.
+    syn::parse2::<syn::File>(expanded.clone()).expect("expansion parses as valid Rust");
+    let text = expanded.to_string();
+    assert!(
+        !text.contains("unsafe"),
+        "#[component] expansion must never emit `unsafe`:\n{text}"
+    );
+    // Every emitted #[allow(...)] must carry a `reason = "..."`.
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.find("allow (") {
+        let after = &rest[pos..];
+        let end = after.find(')').expect("closing paren for allow");
+        let allow_body = &after[..=end];
+        assert!(
+            allow_body.contains("reason ="),
+            "found #[allow(...)] without reason: {allow_body}"
+        );
+        rest = &after[end + 1..];
+    }
+    text
+}
+
+fn expand_err(attr: &str, item: &str) -> String {
+    let attr_ts: TokenStream = attr.parse().expect("attr lexes");
+    let item_ts: TokenStream = item.parse().expect("item lexes");
+    expand_component(attr_ts, item_ts)
+        .expect_err("expected #[component] to fail")
+        .to_string()
+}
+
+#[test]
+fn zero_arg_internal_component_skips_host_box_and_emits_marker_struct() {
+    let out = expand_ok("", "pub fn Counter() -> Element { todo!() }");
+    assert!(out.contains("pub fn Counter () -> Element"), "{out}");
+    assert!(out.contains("pub struct Counter { }"), "{out}");
+    assert!(
+        out.contains("pub fn __mires_props_builder () -> __MiresBuilder_Counter"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub fn __mires_component () -> :: mires_react :: __private :: Component < () >"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("js_once (||"), "{out}");
+    assert!(out.contains("register_component :: < () >"), "{out}");
+    assert!(out.contains(r#""Counter""#), "{out}");
+    assert!(
+        out.contains(r#"concat ! (:: core :: module_path ! () , "::Counter")"#),
+        "{out}"
+    );
+    assert!(out.contains("obj0 ()"), "{out}");
+    assert!(out.contains("jsx_component_unkeyed"), "{out}");
+    assert!(out.contains("jsx_component_keyed"), "{out}");
+    assert!(!out.contains("props_new"), "{out}");
+    assert!(!out.contains("pack_rust_props"), "{out}");
+    assert!(!out.contains("unpack_rust_props"), "{out}");
+    assert!(!out.contains("js_export"), "{out}");
+}
+
+#[test]
+fn flattening_ssr_context_and_no_memo_expand_cleanly() {
+    // Pure internal hook-free components flatten in release builds (no `c(0)` in fn body,
+    // `c(0)` only in standalone `__mires_component` closure) and emit direct-to-HTML SSR.
+    let flattened = expand_ok(
+        "",
+        r#"fn StatCard(label: &'static str, value: String, test_id: &'static str) -> Element {
+            bump_counter("StatCard");
+            rsx! {
+                <div class="stat-card" data-testid={test_id}>
+                    <span>{label}</span>
+                    <strong>{value}</strong>
+                </div>
+            }
+        }"#,
+    );
+    let fn_end = flattened
+        .find("fn __mires_ssr_StatCard")
+        .expect("support tokens follow fn");
+    assert!(
+        !flattened[..fn_end].contains("MemoCache :: new"),
+        "{flattened}"
+    );
+    assert!(
+        flattened[fn_end..].contains("MemoCache :: new (0_u32)"),
+        "{flattened}"
+    );
+    assert!(
+        !flattened.contains("__mires_render_keyed_cached"),
+        "{flattened}"
+    );
+    assert!(!flattened.contains("ActiveKeyedList"), "{flattened}");
+    assert!(flattened.contains("set_fresh_element_key"), "{flattened}");
+    assert!(flattened.contains("__mires_ssr_StatCard"), "{flattened}");
+    assert!(flattened.contains("ssr_html_from_str"), "{flattened}");
+    assert!(flattened.contains("SsrHtml"), "{flattened}");
+    assert!(
+        !flattened.contains("ssr_html_element"),
+        "direct-tail SSR companion should return SsrHtml directly without Element wrapper:\n{flattened}"
+    );
+
+    // Exported prop components emit RawExportProps + c(0) anchor for linker SSA memoization.
+    let exported_memo = expand_ok(
+        "export",
+        r#"pub fn StatCardExport(label: &'static str) -> Element {
+            bump_counter("StatCardExport");
+            rsx! { <span>{label}</span> }
+        }"#,
+    );
+    assert!(
+        exported_memo.contains("MemoCache :: new (0_u32)"),
+        "{exported_memo}"
+    );
+    assert!(
+        exported_memo.contains("RawExportProps < StatCardExportProps >"),
+        "{exported_memo}"
+    );
+    assert!(
+        exported_memo.contains("assert_props_object"),
+        "{exported_memo}"
+    );
+
+    // SSR companion fuses static tags and rewrites `ctx.provider(...)` into `ssr_with_context`.
+    let ctx_out = expand_ok(
+        "export",
+        r#"pub fn Checkout() -> Element {
+            let (use_eur, set_use_eur) = use_state(|| false);
+            let (form, _set_form) = use_state(|| 0_i32);
+            let currency = if use_eur.get() { 92_i32 } else { 100_i32 };
+            let ctx = currency_context();
+            ctx.provider(
+                currency,
+                rsx! {
+                    <div>
+                        <h1>"Checkout"</h1>
+                        <span>{form.get()}</span>
+                        <button on_click={move |_| set_use_eur.update(|e| !*e)}>"Toggle"</button>
+                    </div>
+                },
+            )
+        }"#,
+    );
+    assert!(ctx_out.contains("MemoCache :: new (0_u32)"), "{ctx_out}");
+    assert!(ctx_out.contains("ssr_with_context"), "{ctx_out}");
+    assert!(ctx_out.contains("register_component_with_ssr"), "{ctx_out}");
+
+    // `no_memo` opts out of flattening, SSA `c(0)`, and Direct-DOM islands.
+    let opted_out = expand_ok(
+        "no_memo",
+        r#"fn StatCard(label: &'static str, value: String, test_id: &'static str) -> Element {
+            rsx! { <div data-testid={test_id}><span>{label}</span><strong>{value}</strong></div> }
+        }"#,
+    );
+    assert!(!opted_out.contains("MemoCache"), "{opted_out}");
+    assert!(!opted_out.contains("set_fresh_element_key"), "{opted_out}");
+
+    let exported_opted_out = expand_ok(
+        "export, no_memo",
+        r#"pub fn App() -> Element {
+            let (n, set_n) = use_state(|| 0_i32);
+            rsx! { <button on_click={move |_| set_n.set(1)}>{n.get()}</button> }
+        }"#,
+    );
+    assert!(
+        exported_opted_out.contains("js_export"),
+        "{exported_opted_out}"
+    );
+    assert!(
+        !exported_opted_out.contains("MemoCache"),
+        "{exported_opted_out}"
+    );
+    assert!(
+        !exported_opted_out.contains("dom_island_dispatch"),
+        "{exported_opted_out}"
+    );
+    assert!(
+        !exported_opted_out.contains("__mires_island_body_"),
+        "{exported_opted_out}"
+    );
+
+    let exported_props_opted_out = expand_ok(
+        "export, no_memo",
+        r#"pub fn PlainProps(label: String) -> Element {
+            rsx! { <span>{label}</span> }
+        }"#,
+    );
+    assert!(
+        exported_props_opted_out.contains("js_export"),
+        "{exported_props_opted_out}"
+    );
+    assert!(
+        !exported_props_opted_out.contains("MemoCache"),
+        "{exported_props_opted_out}"
+    );
+    assert!(
+        !exported_props_opted_out.contains("dom_island_dispatch"),
+        "{exported_props_opted_out}"
+    );
+    assert!(
+        !exported_props_opted_out.contains("__mires_island_body_"),
+        "{exported_props_opted_out}"
+    );
+
+    assert!(
+        expand_err("no_memo = true", "pub fn A() -> Element { todo!() }")
+            .contains("takes no value")
+    );
+    assert!(
+        expand_err("no_memo, no_memo", "pub fn A() -> Element { todo!() }")
+            .contains("duplicate `no_memo`")
+    );
+}
+
+#[test]
+fn multi_arg_component_supports_typestate_required_and_optional_props_and_mut() {
+    let out = expand_ok(
+        "",
+        "pub fn TodoRow(mut title: String, step: Option<i32>, done: bool, children: core::option::Option<ReactNode>) -> Element { todo!() }",
+    );
+    assert!(out.contains("pub struct __MiresProps_TodoRow"), "{out}");
+    assert!(out.contains("pub struct __MiresMissing_TodoRow"), "{out}");
+    assert!(
+        out.contains("pub struct __MiresSet_TodoRow < __MiresT >"),
+        "{out}"
+    );
+    // Two required params (`title`, `done`), two optional (`step`, `children`).
+    assert!(
+        out.contains("pub struct __MiresBuilder_TodoRow < __MiresReq0 , __MiresReq1 >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("step : :: core :: option :: Option :: None"),
+        "{out}"
+    );
+    assert!(
+        out.contains("children : :: core :: option :: Option :: None"),
+        "{out}"
+    );
+    assert!(out.contains("pub trait __MiresProp_TodoRow_title"), "{out}");
+    assert!(out.contains("pub trait __MiresProp_TodoRow_done"), "{out}");
+    assert!(
+        out.contains("missing required prop `title` on component `<TodoRow />`"),
+        "{out}"
+    );
+    assert!(
+        out.contains("__MiresReq0 : __MiresProp_TodoRow_title"),
+        "{out}"
+    );
+    assert!(out.contains("unpack_rust_props :: < __MiresP"), "{out}");
+    assert!(
+        out.contains(":: core :: clone :: Clone :: clone (__mires_p)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("TodoRow (__mires_owned . title , __mires_owned . step , __mires_owned . done , __mires_owned . children)"),
+        "{out}"
+    );
+    assert!(out.contains("pack_rust_props (props)"), "{out}");
+}
+
+#[test]
+fn all_optional_component_has_zero_builder_generics() {
+    let out = expand_ok(
+        "",
+        "fn Badge(label: Option<String>, count: std::option::Option<i32>) -> Element { todo!() }",
+    );
+    assert!(out.contains("struct __MiresBuilder_Badge {"), "{out}");
+    assert!(!out.contains("__MiresMissing_Badge"), "{out}");
+    assert!(!out.contains("__MiresSet_Badge"), "{out}");
+    assert!(out.contains("impl __MiresBuilder_Badge"), "{out}");
+}
+
+#[test]
+fn prop_doc_comments_into_default_spread_ssr_and_hook_sig_expand_cleanly() {
+    let out = expand_ok(
+        "export",
+        r#"pub fn ProfileCard(
+            /// Visible card heading.
+            #[prop(into)]
+            title: String,
+            /// Optional numeric badge.
+            #[prop(default = 1_i32)]
+            count: i32,
+            #[prop(default)]
+            highlighted: bool,
+            #[prop(into)]
+            subtitle: Option<String>,
+        ) -> Element {
+            let (clicks, _set_clicks) = use_state(|| count);
+            rsx! {
+                <section>
+                    <input read_only />
+                    <span>"Hello " "World"</span>
+                    <span>"Clicks: " {clicks.get()}</span>
+                </section>
+            }
+        }"#,
+    );
+    // Doc comments and #[prop(...)] stripped from inner fn signature, forwarded onto ProfileCardProps.
+    assert!(
+        out.contains("pub fn ProfileCard (title : String , count : i32 , highlighted : bool , subtitle : Option < String > ,)"),
+        "{out}"
+    );
+    assert!(out.contains("Visible card heading"), "{out}");
+    assert!(
+        out.contains("pub count : :: core :: option :: Option < i32 >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub highlighted : :: core :: option :: Option < bool >"),
+        "{out}"
+    );
+    // #[prop(into)] on required & optional props, plus __mires_spread and From<ProfileCardProps>.
+    assert!(
+        out.contains("impl :: core :: convert :: Into < String >"),
+        "{out}"
+    );
+    assert!(out.contains("IntoOptionalPropInto < String"), "{out}");
+    assert!(out.contains("pub fn __mires_spread"), "{out}");
+    assert!(
+        out.contains(
+            "impl :: core :: convert :: From < ProfileCardProps > for __MiresProps_ProfileCard"
+        ),
+        "{out}"
+    );
+    // SSR fixes: `readOnly` -> `readonly=""`, static adjacent text -> `<!-- -->`, dynamic text -> `ssr_join_child`.
+    assert!(out.contains("readonly=\\\"\\\""), "{out}");
+    assert!(out.contains("Hello <!-- -->World"), "{out}");
+    assert!(out.contains("ssr_join_child"), "{out}");
+    // Hook signature registered for both internal & exported Fast Refresh.
+    assert!(out.contains("register_component_sig"), "{out}");
+    assert!(out.contains("mark_hook_sig"), "{out}");
+    assert!(out.contains("__mires_hook_sig:ProfileCard:h:"), "{out}");
+
+    // Invalid #[prop(...)] forms error clearly.
+    assert!(
+        expand_err("", "fn A(#[prop()] x: i32) -> Element { todo!() }")
+            .contains("requires at least one argument")
+    );
+    assert!(
+        expand_err("", "fn A(#[prop(unknown)] x: i32) -> Element { todo!() }")
+            .contains("unknown `#[prop(...)]` argument")
+    );
+}
+
+#[test]
+fn export_variants_emit_js_export_with_name_default_chunk_and_role() {
+    let named = expand_ok("export", "pub fn App() -> Element { todo!() }");
+    assert!(
+        named
+            .contains(r#"js_export (name = "App" , crate = :: mires_react :: __private :: mires)"#),
+        "{named}"
+    );
+    assert!(
+        named.contains(r#"concat ! (:: core :: module_path ! () , "::App")"#),
+        "{named}"
+    );
+
+    let renamed = expand_ok(
+        r#"export = "CustomApp", chunk = "app""#,
+        "pub fn App(title: String, on_click: Option<Callback<String>>) -> Element { todo!() }",
+    );
+    assert!(
+        renamed.contains(
+            r#"js_export (name = "CustomApp" , chunk = "app" , crate = :: mires_react :: __private :: mires)"#
+        ),
+        "{renamed}"
+    );
+    assert!(renamed.contains("pub struct CustomAppProps"), "{renamed}");
+    assert!(renamed.contains(r#"rename_all = "camelCase""#), "{renamed}");
+    assert!(
+        renamed.contains("JsCallback < (String ,) , () >"),
+        "{renamed}"
+    );
+    assert!(renamed.contains("pub fn __mires_export_App"), "{renamed}");
+    assert!(renamed.contains(r#""CustomApp""#), "{renamed}");
+    assert!(
+        renamed.contains(r#"concat ! (:: core :: module_path ! () , "::CustomApp")"#),
+        "{renamed}"
+    );
+
+    let flat_default = expand_ok(
+        r#"export_default, rename_props = "snake_case""#,
+        "pub fn Widget(initial_count: u32, on_close: Callback<()>) -> Element { todo!() }",
+    );
+    assert!(
+        flat_default.contains(
+            r#"js_export (default , name = "Widget" , crate = :: mires_react :: __private :: mires)"#
+        ),
+        "{flat_default}"
+    );
+    assert!(
+        flat_default.contains("pub struct WidgetProps"),
+        "{flat_default}"
+    );
+    assert!(
+        !flat_default.contains(r#"rename_all = "camelCase""#),
+        "{flat_default}"
+    );
+    assert!(
+        flat_default.contains("JsCallback < () , () >"),
+        "{flat_default}"
+    );
+    assert!(
+        flat_default.contains("js_callback0_to_callback"),
+        "{flat_default}"
+    );
+
+    let all_opt = expand_ok(
+        "export",
+        "pub fn Badge(label: Option<String>) -> Element { todo!() }",
+    );
+    assert!(
+        all_opt.contains("props : :: core :: option :: Option < BadgeProps >"),
+        "{all_opt}"
+    );
+
+    let def = expand_ok("export_default", "pub fn Root() -> Element { todo!() }");
+    assert!(
+        def.contains(r#"js_export (default , crate = :: mires_react :: __private :: mires)"#),
+        "{def}"
+    );
+
+    let def_chunk = expand_ok(
+        r#"export_default, chunk = "entry""#,
+        "pub fn Root() -> Element { todo!() }",
+    );
+    assert!(
+        def_chunk.contains(
+            r#"js_export (default , chunk = "entry" , crate = :: mires_react :: __private :: mires)"#
+        ),
+        "{def_chunk}"
+    );
+}
+
+#[test]
+fn option_detection_and_raw_ident_and_cfg_forwarding() {
+    let out = expand_ok(
+        "",
+        r#"#[cfg(feature = "ui")]
+        pub fn Input(
+            r#type: String,
+            custom: my_mod::Option<i32>,
+            opt_a: ::core::option::Option<u8>,
+            opt_b: ::std::option::Option<u16>,
+        ) -> Element { todo!() }"#,
+    );
+    // `r#type` and `my_mod::Option<i32>` are required (2 generic slots); `opt_a` & `opt_b` are optional.
+    assert!(
+        out.contains("pub struct __MiresBuilder_Input < __MiresReq0 , __MiresReq1 >"),
+        "{out}"
+    );
+    assert!(out.contains("pub fn r#type"), "{out}");
+    assert!(
+        out.contains("opt_a : :: core :: option :: Option :: None"),
+        "{out}"
+    );
+    assert!(
+        out.contains("opt_b : :: core :: option :: Option :: None"),
+        "{out}"
+    );
+    // `#[cfg(feature = "ui")]` is forwarded to companion items.
+    assert!(
+        out.matches(r#"# [cfg (feature = "ui")]"#).count() >= 5,
+        "expected #[cfg] forwarded onto generated support items:\n{out}"
+    );
+}
+
+#[test]
+fn component_rejects_invalid_signatures_and_attributes() {
+    assert!(expand_err("", "async fn A() -> Element { todo!() }").contains("async fn"));
+    assert!(expand_err("", "const fn A() -> Element { todo!() }").contains("const fn"));
+    assert!(expand_err("", "unsafe fn A() -> Element { todo!() }").contains("unsafe fn"));
+    assert!(expand_err("", r#"extern "C" fn A() -> Element { todo!() }"#).contains("`extern`"));
+    assert!(expand_err("", "fn A(&self) -> Element { todo!() }").contains("`self` receiver"));
+    assert!(
+        expand_err("", "fn A((a, b): (i32, i32)) -> Element { todo!() }")
+            .contains("simple identifiers")
+    );
+    assert!(
+        expand_err("", "fn A(ref x: i32) -> Element { todo!() }").contains("simple identifiers")
+    );
+    assert!(
+        expand_err("export", "pub fn A<T>(x: T) -> Element { todo!() }")
+            .contains("does not support generic parameters")
+    );
+    assert!(
+        expand_err("", "fn A<'a>(x: &'a str) -> Element { todo!() }")
+            .contains("does not support lifetime parameters")
+    );
+    assert!(
+        expand_err("", "fn A(key: String) -> Element { todo!() }").contains("`key` is reserved")
+    );
+    assert!(expand_err("", "fn A(build: String) -> Element { todo!() }")
+        .contains("`build` is reserved"));
+    assert!(expand_err(
+        r#"rename_props = "camelCase""#,
+        "pub fn A() -> Element { todo!() }"
+    )
+    .contains("requires `export` or `export_default`"));
+    assert!(expand_err(
+        r#"export, rename_props = "bogus""#,
+        "pub fn A() -> Element { todo!() }"
+    )
+    .contains("unknown `rename_props` value"));
+    assert!(expand_err(
+        r#"export, rename_props = "camelCase", rename_props = "none""#,
+        "pub fn A() -> Element { todo!() }"
+    )
+    .contains("duplicate `rename_props`"));
+    assert!(
+        expand_err("export, export", "pub fn A() -> Element { todo!() }")
+            .contains("duplicate `export`")
+    );
+    assert!(expand_err(
+        "export_default, export_default",
+        "pub fn A() -> Element { todo!() }"
+    )
+    .contains("duplicate `export_default`"));
+    assert!(expand_err(
+        "export, export_default",
+        "pub fn A() -> Element { todo!() }"
+    )
+    .contains("cannot combine `export` and `export_default`"));
+    assert!(
+        expand_err(r#"export = """#, "pub fn A() -> Element { todo!() }")
+            .contains("must not be empty")
+    );
+    assert!(
+        expand_err(r#"chunk = "x""#, "pub fn A() -> Element { todo!() }")
+            .contains("requires `export` or `export_default`")
+    );
+    assert!(
+        expand_err(r#"export, chunk = """#, "pub fn A() -> Element { todo!() }")
+            .contains("must not be empty")
+    );
+    assert!(expand_err(
+        r#"export_default = "X""#,
+        "pub fn A() -> Element { todo!() }"
+    )
+    .contains("takes no value"));
+    assert!(
+        expand_err("unknown_flag", "pub fn A() -> Element { todo!() }")
+            .contains("unknown `#[component]` argument")
+    );
+}
+
+#[test]
+fn typestate_builder_pattern_and_namespace_coexistence_compile_and_run() {
+    // Directly compile and exercise the exact struct/fn coexistence and builder typestate
+    // pattern emitted by `#[component]`, including optional prop omission, `T`, `Some(T)`,
+    // and `None`.
+    #[expect(
+        non_snake_case,
+        reason = "verifies PascalCase component function coexists with marker struct"
+    )]
+    fn Sample(title: String, count: Option<i32>) -> (String, Option<i32>) {
+        (title, count)
+    }
+
+    struct Sample {}
+    struct Missing {}
+    struct Set<T>(T);
+    struct Props {
+        title: String,
+        count: Option<i32>,
+    }
+    struct Builder<R0> {
+        title: R0,
+        count: Option<i32>,
+    }
+    impl Builder<Missing> {
+        fn title(self, v: String) -> Builder<Set<String>> {
+            Builder {
+                title: Set(v),
+                count: self.count,
+            }
+        }
+    }
+    impl<R0> Builder<R0> {
+        fn count<V: Into<Option<i32>>>(mut self, v: V) -> Self {
+            self.count = v.into();
+            self
+        }
+    }
+    impl Builder<Set<String>> {
+        fn build(self) -> Props {
+            Props {
+                title: self.title.0,
+                count: self.count,
+            }
+        }
+    }
+    impl Sample {
+        fn builder() -> Builder<Missing> {
+            Builder {
+                title: Missing {},
+                count: None,
+            }
+        }
+    }
+
+    // Omitted optional prop defaults to None; string literal uses Into::into.
+    let p0 = Sample::builder().title(Into::into("hi")).build();
+    assert_eq!(Sample(p0.title, p0.count), (String::from("hi"), None));
+
+    // Direct T, Some(T), and None all work cleanly with Into<Option<i32>>.
+    let p1 = Sample::builder().title(Into::into("a")).count(5).build();
+    assert_eq!(Sample(p1.title, p1.count), (String::from("a"), Some(5)));
+
+    let p2 = Sample::builder()
+        .count(Some(7))
+        .title(Into::into("b"))
+        .build();
+    assert_eq!(Sample(p2.title, p2.count), (String::from("b"), Some(7)));
+
+    let p3 = Sample::builder().count(None).title(Into::into("c")).build();
+    assert_eq!(Sample(p3.title, p3.count), (String::from("c"), None));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies default, island, render=auto, render=react, and error cases together"
+)]
+fn linker_driven_ssa_memo_and_dom_island_dispatch() {
+    // Default `#[component(export)]` uses lean React VDOM + SSA auto-memoization unless
+    // the `direct-dom` feature is enabled.
+    let export_zero_default = expand_ok(
+        "export",
+        r#"pub fn App() -> Element {
+            let (count, _set_count) = use_state(|| 0i32);
+            rsx! { <div>{count.get()}</div> }
+        }"#,
+    );
+    assert!(
+        export_zero_default.contains("MemoCache :: new (0_u32)"),
+        "0-param export must emit c(0) anchor:\n{export_zero_default}"
+    );
+    if cfg!(feature = "direct-dom") {
+        assert!(
+            export_zero_default.contains("fn __mires_island_body_App")
+                && export_zero_default.contains("dom_island_dispatch")
+                && export_zero_default.contains("0u32"),
+            "0-param export with direct-dom feature must emit island dispatch mode 0:\n{export_zero_default}"
+        );
+    } else {
+        assert!(
+            !export_zero_default.contains("dom_island_dispatch")
+                && !export_zero_default.contains("__mires_island_body_App"),
+            "default 0-param export must stay lean React VDOM without dom_island_dispatch:\n{export_zero_default}"
+        );
+    }
+
+    // Explicit `island`, `render = "island"`, and `render = "auto"` opt into Direct-DOM island dispatch.
+    for opt_in_attr in [
+        "export, island",
+        r#"export, render = "island""#,
+        r#"export, render = "auto""#,
+    ] {
+        let export_zero = expand_ok(
+            opt_in_attr,
+            r#"pub fn App() -> Element {
+                let (count, _set_count) = use_state(|| 0i32);
+                rsx! { <div>{count.get()}</div> }
+            }"#,
+        );
+        assert!(
+            export_zero.contains("MemoCache :: new (0_u32)"),
+            "{opt_in_attr} must emit c(0) anchor:\n{export_zero}"
+        );
+        assert!(
+            export_zero.contains("fn __mires_island_body_App")
+                && export_zero.contains("dom_island_dispatch")
+                && export_zero.contains("0u32"),
+            "{opt_in_attr} must emit linker island body fn & mode 0u32:\n{export_zero}"
+        );
+        assert!(
+            !export_zero.contains("dom_island_available")
+                && !export_zero.contains("MIRES_REACT_NO_DOM_ISLAND")
+                && !export_zero.contains("__mires_dom_")
+                && !export_zero.contains("memo_eq_probe"),
+            "{opt_in_attr} must not emit retired syntactic memo or macro dom_island code:\n{export_zero}"
+        );
+    }
+
+    // Default props export stays lean without `dom_island_dispatch` when `direct-dom` is off.
+    let export_props_default = expand_ok(
+        "export",
+        r#"pub fn ParentDefault(items: Vec<i32>, selected: u32) -> Element {
+            rsx! { <div>{selected}</div> }
+        }"#,
+    );
+    assert!(
+        export_props_default.contains("MemoCache :: new (0_u32)"),
+        "default props export must keep SSA MemoCache anchor:\n{export_props_default}"
+    );
+    if !cfg!(feature = "direct-dom") {
+        assert!(
+            !export_props_default.contains("dom_island_dispatch")
+                && !export_props_default.contains("__mires_island_body_ParentDefault"),
+            "default props export must not force dom_island_dispatch:\n{export_props_default}"
+        );
+    }
+
+    // Opt-in `island` props export emits both debug direct wrapper and release island dispatch.
+    let export_props = expand_ok(
+        "export, island",
+        r#"pub fn Parent(items: Vec<i32>, selected: u32) -> Element {
+            rsx! { <div>{selected}</div> }
+        }"#,
+    );
+    let wrapper_start = export_props
+        .find("fn __mires_export_Parent")
+        .expect("emits export wrapper");
+    let island_body_start = export_props
+        .find("fn __mires_island_body_Parent")
+        .expect("emits linker island body fn");
+    let wrapper_slice = &export_props[wrapper_start..island_body_start];
+    let prop_get_pos = wrapper_slice
+        .rfind("js_prop_get")
+        .expect("extracts raw JS props in debug export wrapper");
+    let c0_pos = wrapper_slice
+        .find("MemoCache :: new (0_u32)")
+        .expect("emits c(0) anchor in debug export wrapper");
+    let decode_pos = wrapper_slice
+        .find("export_decode_prop")
+        .expect("decodes props inside debug export wrapper");
+    assert!(
+        prop_get_pos < c0_pos && c0_pos < decode_pos,
+        "c(0) must sit between raw js_prop_get and export_decode_prop:\n{wrapper_slice}"
+    );
+    assert!(
+        wrapper_slice.contains("dom_island_dispatch"),
+        "release props island export wrapper must call dom_island_dispatch:\n{wrapper_slice}"
+    );
+    let island_body_slice = &export_props[island_body_start..];
+    let body_prop_get = island_body_slice
+        .rfind("js_prop_get")
+        .expect("extracts raw JS props inside island body");
+    let body_c0 = island_body_slice
+        .find("MemoCache :: new (0_u32)")
+        .expect("emits c(0) anchor inside island body");
+    let body_decode = island_body_slice
+        .find("export_decode_prop")
+        .expect("decodes props inside island body");
+    assert!(
+        body_prop_get < body_c0 && body_c0 < body_decode,
+        "island body c(0) must sit between raw js_prop_get and export_decode_prop:\n{island_body_slice}"
+    );
+    assert!(
+        !export_props.contains("dom_island_available") && !export_props.contains("__mires_dom_"),
+        "props export must not emit retired macro dom_island code:\n{export_props}"
+    );
+
+    let all_opt_export = expand_ok(
+        "export, island",
+        r#"pub fn OptPanel(title: Option<String>) -> Element {
+            rsx! { <section>{title.unwrap_or_default()}</section> }
+        }"#,
+    );
+    let opt_body_start = all_opt_export
+        .find("fn __mires_island_body_OptPanel")
+        .expect("emits linker island body for all-optional island export");
+    assert!(
+        all_opt_export[opt_body_start..]
+            .contains("let __mires_has_props = ! __mires_raw_props . is_undefined () ;"),
+        "all-optional island body must guard js_prop_get on is_undefined:\n{}",
+        &all_opt_export[opt_body_start..]
+    );
+
+    let flat_row = expand_ok(
+        "",
+        r#"fn Row(label: String) -> Element {
+            rsx! { <li>{label}</li> }
+        }"#,
+    );
+    let fn_end = flat_row
+        .find("fn __mires_ssr_Row")
+        .expect("support tokens follow fn Row");
+    assert!(
+        !flat_row[..fn_end].contains("MemoCache :: new"),
+        "flattened stateless component fn must not emit c(0):\n{flat_row}"
+    );
+    assert!(
+        flat_row[fn_end..].contains("MemoCache :: new (0_u32)"),
+        "flattened component standalone __mires_component closure must emit c(0):\n{flat_row}"
+    );
+    assert!(
+        !flat_row.contains("dom_island_dispatch"),
+        "internal component must not emit export dom_island_dispatch:\n{flat_row}"
+    );
+
+    let stateful_internal = expand_ok(
+        "",
+        r#"fn Counter() -> Element {
+            let (n, _set_n) = use_state(|| 0i32);
+            rsx! { <span>{n.get()}</span> }
+        }"#,
+    );
+    let counter_end = stateful_internal
+        .find("fn __mires_ssr_Counter")
+        .expect("support tokens follow fn Counter");
+    assert!(
+        stateful_internal[..counter_end].contains("MemoCache :: new (0_u32)"),
+        "stateful internal component fn must emit c(0):\n{stateful_internal}"
+    );
+    assert!(
+        !stateful_internal.contains("dom_island_dispatch"),
+        "internal component must not emit export dom_island_dispatch:\n{stateful_internal}"
+    );
+
+    let no_memo = expand_ok(
+        "export, no_memo",
+        r#"pub fn Plain() -> Element {
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        !no_memo.contains("MemoCache :: new")
+            && !no_memo.contains("dom_island_dispatch")
+            && !no_memo.contains("__mires_island_body_"),
+        "no_memo component must skip c(0) and dom_island_dispatch:\n{no_memo}"
+    );
+
+    let exported_react = expand_ok(
+        "export, render = \"react\"",
+        r#"pub fn ReactOnlyCard(label: String) -> Element {
+            rsx! { <section><span>{label}</span></section> }
+        }"#,
+    );
+    assert!(
+        exported_react.contains("MemoCache :: new (0_u32)"),
+        "render=\"react\" export must preserve SSA MemoCache anchor:\n{exported_react}"
+    );
+    if cfg!(feature = "direct-dom") {
+        assert!(
+            exported_react.contains("dom_island_dispatch") && exported_react.contains("5u32"),
+            "render=\"react\" export under direct-dom must pass dispatch mode 5u32:\n{exported_react}"
+        );
+    } else {
+        assert!(
+            !exported_react.contains("dom_island_dispatch"),
+            "render=\"react\" export without direct-dom must avoid dom_island_dispatch:\n{exported_react}"
+        );
+    }
+
+    let zero_param_react = expand_ok(
+        "export, render = \"react\"",
+        r#"pub fn StaticReactBadge() -> Element {
+            rsx! { <span>"ok"</span> }
+        }"#,
+    );
+    assert!(
+        zero_param_react.contains("MemoCache :: new (0_u32)"),
+        "zero-param render=\"react\" export must preserve SSA MemoCache anchor:\n{zero_param_react}"
+    );
+    if cfg!(feature = "direct-dom") {
+        assert!(
+            zero_param_react.contains("5u32"),
+            "zero-param render=\"react\" export under direct-dom must emit mode 5u32:\n{zero_param_react}"
+        );
+    } else {
+        assert!(
+            !zero_param_react.contains("dom_island_dispatch"),
+            "zero-param render=\"react\" export without direct-dom must avoid dom_island_dispatch:\n{zero_param_react}"
+        );
+    }
+
+    let internal_react = expand_ok(
+        "render = \"react\"",
+        r#"fn InnerReactRow(id: i32) -> Element {
+            rsx! { <li>{id}</li> }
+        }"#,
+    );
+    assert!(
+        internal_react.contains("register_component_react")
+            && internal_react.contains("MemoCache :: new (0_u32)"),
+        "internal render=\"react\" component must disable flattening, keep c(0), and use register_component_react:\n{internal_react}"
+    );
+
+    assert!(
+        expand_component(
+            quote! { export, render = "invalid" },
+            quote! { pub fn Bad() -> Element { rsx! { <div /> } } }
+        )
+        .is_err(),
+        "invalid render mode must be rejected"
+    );
+    assert!(
+        expand_component(
+            quote! { render = "react", render = "auto" },
+            quote! { fn Dup() -> Element { rsx! { <div /> } } }
+        )
+        .is_err(),
+        "duplicate render attribute must be rejected"
+    );
+    assert!(
+        expand_component(
+            quote! { export, island, render = "react" },
+            quote! { pub fn Conflict() -> Element { rsx! { <div /> } } }
+        )
+        .is_err(),
+        "conflicting island and render attribute must be rejected"
+    );
+    assert!(
+        expand_component(
+            quote! { export, island = true },
+            quote! { pub fn BadIsland() -> Element { rsx! { <div /> } } }
+        )
+        .is_err(),
+        "island with value must be rejected"
+    );
+}
+
+#[test]
+fn generic_internal_component_supports_type_const_and_where_clauses() {
+    let out = expand_ok(
+        "",
+        r#"pub fn List<T, const N: usize>(
+            items: Vec<T>,
+            render_item: Callback<T>,
+        ) -> Element
+        where
+            T: Clone + 'static,
+        {
+            let _ = (items, render_item, N);
+            rsx! { <ul>"items: {N}"</ul> }
+        }"#,
+    );
+    assert!(
+        out.contains("pub struct __MiresProps_List < T , const N : usize >"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub struct __MiresBuilder_List < T , __MiresReq0 , __MiresReq1 , const N : usize >"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn __mires_props_builder < T , const N : usize > ()"),
+        "{out}"
+    );
+    assert!(out.contains("T : Clone + 'static"), "{out}");
+}
+
+#[test]
+fn exported_component_prop_validation_includes_component_and_js_prop_context() {
+    let out = expand_ok(
+        r#"export = "GreetingCard""#,
+        r#"pub fn Card(user_name: String, #[prop(default = 1_u32)] retry_count: u32, subtitle: Option<String>) -> Element {
+            let _ = (retry_count, subtitle);
+            rsx! { <h1>{user_name}</h1> }
+        }"#,
+    );
+    assert!(
+        out.contains(r#"assert_props_object_named (__mires_raw_props , "GreetingCard" ,)"#),
+        "must pass component display name to assert_props_object_named:\n{out}"
+    );
+    assert!(
+        out.contains(
+            r#"String ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_user_name , "GreetingCard" , "userName" ,"#
+        ),
+        "must pass component and camelCase JS prop name to export_decode_prop_named:\n{out}"
+    );
+    assert!(
+        out.contains(
+            r#":: core :: option :: Option < u32 > ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_retry_count , "GreetingCard" , "retryCount" ,"#
+        ),
+        "default prop decode must carry component and camelCase JS prop name:\n{out}"
+    );
+    assert!(
+        out.contains(
+            r#"Option < String > ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_subtitle , "GreetingCard" , "subtitle" ,"#
+        ),
+        "optional prop decode must carry component and camelCase JS prop name:\n{out}"
+    );
+
+    let snake = expand_ok(
+        r#"export, rename_props = "none""#,
+        r#"pub fn ProfileCard(user_name: Option<String>) -> Element {
+            rsx! { <span>{user_name.unwrap_or_default()}</span> }
+        }"#,
+    );
+    assert!(
+        snake.contains(r#"assert_props_object_named (__mires_v , "ProfileCard" ,)"#),
+        "all-optional export must pass component name to assert_props_object_named:\n{snake}"
+    );
+    assert!(
+        snake.contains(
+            r#"Option < String > ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_user_name , "ProfileCard" , "user_name" ,"#
+        ),
+        "rename_props = none must preserve snake_case prop name in error context:\n{snake}"
+    );
+}

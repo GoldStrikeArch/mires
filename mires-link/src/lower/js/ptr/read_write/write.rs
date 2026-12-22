@@ -1,0 +1,351 @@
+//! Raw pointer dereference writes and World-2 scalar writes.
+
+use mires_jir_ssa::repr::ValueId;
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_object::jir::types::{FloatWidth, IntWidth, TypeId, TypeKind};
+use mires_runtime::rt_helper::ShimHelper;
+
+use super::super::super::value::{self, is_slot_pointee};
+use super::super::super::{shim_call, JsCx, Res};
+use super::super::{unwrap_rt_box, IndirectDest, RawPtrExpr, SlotExpr};
+
+impl<'a> JsCx<'a> {
+    /// The statements that store `value` through `pointer`, a **raw** pointer to `pointee`
+    /// (`ptr.rs::deref_write`).
+    pub fn deref_write(&mut self, pointee: TypeId, pointer: Expr, value: Expr) -> Res<Vec<Stmt>> {
+        self.deref_write_val(pointee, pointer, None, value)
+    }
+
+    /// `ValueId`-preserving variant of [`Self::deref_write`] so expression fusion never loses
+    /// `World2Linear` provenance.
+    pub(in super::super::super) fn deref_write_val(
+        &mut self,
+        pointee: TypeId,
+        pointer: Expr,
+        ptr_val: Option<ValueId>,
+        value: Expr,
+    ) -> Res<Vec<Stmt>> {
+        self.deref_write_raw(pointee, RawPtrExpr::from_expr(pointer), ptr_val, value)
+    }
+
+    /// Emits a direct World-2 linear byte store (`__rt._w2_u8[p & 0x7fffffff] = v`) for
+    /// `place.rs::write_place` (`SlotAccess::DirectByte`) when `pointer` is `World2Linear`.
+    pub(in super::super::super) fn try_emit_world2_byte_store(
+        &mut self,
+        pointer: &Expr,
+        value: &Expr,
+    ) -> Option<Vec<Stmt>> {
+        if !self
+            .ptr_summary_of_val_or_expr(None, pointer)
+            .world
+            .is_world2_linear()
+        {
+            return None;
+        }
+        let byte_off = jsast::binary(BinOp::BitAnd, pointer.clone(), jsast::num(0x7fff_ffff_u32));
+        Some(vec![jsast::assign_stmt(
+            jsast::AssignTarget::index(
+                jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name()),
+                byte_off,
+            ),
+            value.clone(),
+        )])
+    }
+
+    /// Emits a direct (or W2-guarded) World-2 linear scalar store for `place.rs::write_place`
+    /// (`SlotAccess::DirectScalar`) regardless of `js-opt` mode.
+    pub(in super::super::super) fn try_emit_world2_scalar_write(
+        &mut self,
+        pointee: TypeId,
+        pointer: &Expr,
+        value: &Expr,
+    ) -> Option<Vec<Stmt>> {
+        let ptr_world = self.ptr_summary_of_val_or_expr(None, pointer).world;
+        if !(ptr_world.is_world2_linear() || ptr_world.needs_w2_guard()) {
+            return None;
+        }
+        self.try_emit_world2_scalar_write_val(
+            pointee,
+            pointer,
+            None,
+            value,
+            ptr_world.is_world2_linear(),
+        )
+    }
+
+    fn deref_write_raw(
+        &mut self,
+        pointee: TypeId,
+        pointer: RawPtrExpr,
+        ptr_val: Option<ValueId>,
+        value: Expr,
+    ) -> Res<Vec<Stmt>> {
+        let table = self.table;
+        if table.is_zst(pointee) {
+            return Ok(vec![jsast::expr_stmt(value)]);
+        }
+        if let Some(layout) = self.soa_layout(pointee) {
+            let maybe_uninit = table.crosses_transparent_union(pointee);
+            return self.soa_deref_write_maybe_uninit(
+                layout,
+                pointer.into_expr(),
+                value,
+                maybe_uninit,
+            );
+        }
+        if !is_slot_pointee(table, pointee) {
+            let ptr_expr = pointer.into_expr();
+            let mut stmts =
+                super::super::super::emit::places::raw_slot_field_init_guards_expr(&ptr_expr);
+            stmts.extend(self.write_indirect(pointee, IndirectDest::InPlace(ptr_expr), value)?);
+            return Ok(stmts);
+        }
+        let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, pointer.as_expr());
+        if let Some((element, _)) = self.flat_array_shape(pointee) {
+            if self.opts.is_optimized() && !ptr_summary.byte_view.raw_byte_derefs() {
+                if let Some(layout) = self.pod_flat_layout(pointee) {
+                    if layout.len > 0 {
+                        return Ok(self.emit_pod_flat_deref_write(
+                            pointer.into_expr(),
+                            value,
+                            layout.len,
+                            layout.elem,
+                        ));
+                    }
+                }
+            }
+            let indirect = table.is_indirect(element);
+            let direct_plain = indirect && self.can_direct_plain_store(element);
+            return Ok(vec![jsast::expr_stmt(
+                pointer
+                    .into_window_unchecked()
+                    .write_array(value, indirect, direct_plain),
+            )]);
+        }
+        if ptr_summary.world.is_world2_linear() && !table.is_indirect(pointee) {
+            if let Some(stmts) = self.try_emit_world2_scalar_write_val(
+                pointee,
+                pointer.as_expr(),
+                ptr_val,
+                &value,
+                true,
+            ) {
+                return Ok(stmts);
+            }
+        }
+        if !table.is_indirect(pointee) && self.opts.is_optimized() {
+            if let Some(stmts) = self.try_inline_unscale_scalar_write_with_w2(
+                pointee,
+                pointer.as_expr(),
+                ptr_val,
+                &value,
+                ptr_summary.world.needs_w2_guard(),
+            ) {
+                return Ok(stmts);
+            }
+        }
+        if ptr_summary.world.needs_w2_guard() && !table.is_indirect(pointee) {
+            if let Some(stmts) = self.try_emit_world2_scalar_write_val(
+                pointee,
+                pointer.as_expr(),
+                ptr_val,
+                &value,
+                false,
+            ) {
+                return Ok(stmts);
+            }
+        }
+        if ptr_summary.byte_view.raw_byte_derefs()
+            && matches!(
+                value::kind(table, table.peeled(pointee)),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                })
+            )
+        {
+            return Ok(vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByte,
+                vec![pointer.into_expr(), value],
+            ))]);
+        }
+        let slot = pointer.into_slot_unchecked();
+        if table.is_indirect(pointee) {
+            match unwrap_rt_box(slot.into_expr()) {
+                Ok((prefix, inner)) => {
+                    let mut stmts: Vec<Stmt> = prefix.into_iter().map(jsast::expr_stmt).collect();
+                    stmts.extend(self.overwrite_indirect(pointee, inner, value)?);
+                    return Ok(stmts);
+                }
+                Err(raw_slot) => {
+                    let (mut stmts, target) = SlotExpr::from_expr(raw_slot).element_target(self);
+                    if let jsast::AssignTarget::Member { object: parent, .. } = &target {
+                        stmts.extend(
+                            super::super::super::emit::places::raw_slot_parent_init_guards(
+                                parent.as_ref(),
+                            ),
+                        );
+                    }
+                    stmts.extend(self.write_indirect(
+                        pointee,
+                        IndirectDest::from_slot_target(target),
+                        value,
+                    )?);
+                    return Ok(stmts);
+                }
+            }
+        }
+        let (mut stmts, target) = slot.element_target(self);
+        if let jsast::AssignTarget::Member { object: parent, .. } = &target {
+            stmts.extend(
+                super::super::super::emit::places::raw_slot_parent_init_guards(parent.as_ref()),
+            );
+        }
+        stmts.push(super::super::super::place::assign_slot_target_stmt(
+            target, value,
+        ));
+        Ok(stmts)
+    }
+
+    /// Emits an inline World-2 aligned TypedArray store via direct module-level `_w2_*` views
+    /// (with unaligned `_w2_dv` fallback).
+    /// When `unconditional_w2` is `true` (`PtrWorldKind::World2Linear`), emits the `_w2_*` store
+    /// directly with zero world-tag guard; otherwise guards with `typeof p === "number" && (p | 0) < 0`
+    /// and falls back to World-1.
+    pub(super) fn try_emit_world2_scalar_write_val(
+        &mut self,
+        pointee: TypeId,
+        raw_ptr: &Expr,
+        ptr_val: Option<ValueId>,
+        val: &Expr,
+        unconditional_w2: bool,
+    ) -> Option<Vec<Stmt>> {
+        let peeled = self.table.peeled(pointee);
+        let kind = value::kind(self.table, peeled)?.clone();
+        let is_thin_ptr = self.is_thin_raw_ptr_kind(&kind);
+        match &kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+            | TypeKind::Integer {
+                width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                ..
+            } => {}
+            _ if is_thin_ptr => {}
+            _ => return None,
+        }
+        let check_uaf = self.w2_deref_needs_uaf_check(pointee, ptr_val, raw_ptr);
+        let mut stmts = Vec::new();
+        let p = self.bind_atom(&mut stmts, raw_ptr.clone()).into_expr();
+        let v = self.bind_atom(&mut stmts, val.clone()).into_expr();
+        let w2_view = |h: ShimHelper| jsast::member(jsast::id("__rt"), h.name());
+        let byte_off = || jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+        let idx_shift = |shift: u32| {
+            jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+                jsast::num(shift),
+            )
+        };
+        let aligned_or_dv_store = |align_mask: u32, view: ShimHelper, shift: u32, dv_set: &str| {
+            let fast = jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_view(view), idx_shift(shift)),
+                v.clone(),
+            );
+            let slow = jsast::expr_stmt(jsast::method_call(
+                w2_view(ShimHelper::W2Dv),
+                dv_set,
+                vec![byte_off(), v.clone(), Expr::Bool(true)],
+            ));
+            vec![jsast::if_else(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(align_mask)),
+                    jsast::num(0),
+                ),
+                vec![fast],
+                vec![slow],
+            )]
+        };
+        let mut w2_body = Vec::new();
+        if check_uaf {
+            w2_body.push(jsast::expr_stmt(shim_call(
+                ShimHelper::W2CheckLive,
+                vec![p.clone()],
+            )));
+        }
+        let store_stmts = match kind {
+            TypeKind::Bool => vec![jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_view(ShimHelper::W2U8), byte_off()),
+                jsast::cond(v.clone(), jsast::num(1), jsast::num(0)),
+            )],
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            } => vec![jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_view(ShimHelper::W2U8), byte_off()),
+                v.clone(),
+            )],
+            TypeKind::Integer {
+                width: IntWidth::W16,
+                ..
+            } => aligned_or_dv_store(1, ShimHelper::W2U16, 2, "setUint16"),
+            TypeKind::Integer {
+                width: IntWidth::W32,
+                ..
+            }
+            | TypeKind::Char => aligned_or_dv_store(3, ShimHelper::W2U32, 3, "setUint32"),
+            TypeKind::Float(FloatWidth::F32) => {
+                aligned_or_dv_store(3, ShimHelper::W2F32, 3, "setFloat32")
+            }
+            TypeKind::Float(FloatWidth::F64) => {
+                aligned_or_dv_store(7, ShimHelper::W2F64, 4, "setFloat64")
+            }
+            TypeKind::Integer {
+                width: IntWidth::W64,
+                ..
+            } => vec![jsast::expr_stmt(shim_call(
+                ShimHelper::W2StoreI64,
+                vec![p.clone(), v.clone()],
+            ))],
+            _ if is_thin_ptr => aligned_or_dv_store(3, ShimHelper::W2U32, 3, "setUint32"),
+            _ => return None,
+        };
+        w2_body.extend(store_stmts);
+        if unconditional_w2 {
+            stmts.extend(w2_body);
+            return Some(stmts);
+        }
+        let world1_body = if self.ptr_byte_view_of_expr(raw_ptr).raw_byte_derefs()
+            && matches!(
+                kind,
+                TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }
+            ) {
+            vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByte,
+                vec![p.clone(), v.clone()],
+            ))]
+        } else {
+            let (mut w1_stmts, target) = SlotExpr::from_expr(p.clone()).element_target(self);
+            if let jsast::AssignTarget::Member { object: parent, .. } = &target {
+                w1_stmts.extend(
+                    super::super::super::emit::places::raw_slot_parent_init_guards(parent.as_ref()),
+                );
+            }
+            w1_stmts.push(super::super::super::place::assign_slot_target_stmt(
+                target,
+                v.clone(),
+            ));
+            w1_stmts
+        };
+        stmts.push(jsast::if_else(
+            Self::world2_ptr_guard(&p),
+            w2_body,
+            world1_body,
+        ));
+        Some(stmts)
+    }
+}

@@ -8,9 +8,9 @@
 //! ## Wire Protocol
 //!
 //! Clients and server exchange length-prefixed binary frames over a Unix domain socket:
-//! `u32` little-endian byte length (capped at 64 MiB) followed by a postcard-encoded tuple tagged
-//! with [`DAEMON_PROTOCOL_VERSION`]. Non-Unix targets compile cleanly with fail-safe fallback stubs
-//! so `mires-link` executes locally without errors.
+//! `u32` little-endian byte length (capped at 64 MiB) followed by a postcard-encoded versioned
+//! wire struct tagged with [`DAEMON_PROTOCOL_VERSION`]. Non-Unix targets compile cleanly with
+//! fail-safe fallback stubs so `mires-link` executes locally without errors.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -21,12 +21,15 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
+
 use mires_config::{EnvKnob, EnvScope};
-use mires_object::jir::hash::Hash128;
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
 use crate::item::{read_object, Header, LinkItem, ReadObject};
-use crate::link::partition::cache::{CachedPartition, PartitionMeta, ProgramStrProvHint};
+use crate::link::partition::cache::{
+    CachedPartition, ContentKey, FullKey, PartitionMeta, ProgramStrProvHint, StrProvProgramKey,
+};
 use crate::plan_api::ManifestCliArgs;
 
 /// Environment variable pointing client `mires-link` invocations at a running daemon socket.
@@ -36,7 +39,7 @@ pub const ENV_DAEMON_SOCK: &str = crate::env::ENV_DAEMON_SOCK;
 pub const ENV_DAEMON_DISABLE: &str = crate::env::ENV_DAEMON_DISABLE;
 
 /// Wire protocol version checked on every request and response frame.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum accepted frame payload size (64 MiB) to reject corrupt streams before allocating.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -74,7 +77,7 @@ fn sticky_knobs() -> impl Iterator<Item = EnvKnob> {
 }
 
 // -------------------------------------------------------------------------------------------
-// Protocol types & wire encoding (pure postcard tuples, zero direct `serde` dependency)
+// Protocol types & named serde wire encoding
 // -------------------------------------------------------------------------------------------
 
 /// Request sent from a `mires-link` client (or supervisor such as `cargo mires watch`) to the daemon.
@@ -128,53 +131,71 @@ pub enum DaemonAttempt {
     Fallback,
 }
 
-const REQ_TAG_PING: u8 = 0;
-const REQ_TAG_SHUTDOWN: u8 = 1;
-const REQ_TAG_RUN_MANIFEST: u8 = 2;
+#[derive(Serialize, Deserialize)]
+struct WireDaemonRequestFrame {
+    version: u32,
+    payload: WireDaemonRequest,
+}
 
-const RESP_TAG_PONG: u8 = 0;
-const RESP_TAG_SHUTTING_DOWN: u8 = 1;
-const RESP_TAG_LINK_RESULT: u8 = 2;
-const RESP_TAG_FALLBACK_REQUIRED: u8 = 3;
+#[derive(Serialize, Deserialize)]
+enum WireDaemonRequest {
+    Ping,
+    Shutdown,
+    RunManifest {
+        manifest_path: PathBuf,
+        cwd: Option<PathBuf>,
+        test_main: Option<String>,
+        assert_zero_witness_failures: Option<bool>,
+        env: BTreeMap<String, String>,
+    },
+}
 
-type WireRunManifestPayload = (
-    PathBuf,
-    Option<PathBuf>,
-    Option<String>,
-    Option<bool>,
-    Vec<(String, String)>,
-);
-type WireRequest = (u32, u8, Option<WireRunManifestPayload>);
-type WireResponse = (
-    u32,
-    u8,
-    Option<(u32, u64, u64)>,
-    Option<(u8, String, String)>,
-    Option<String>,
-);
+#[derive(Serialize, Deserialize)]
+struct WireDaemonResponseFrame {
+    version: u32,
+    payload: WireDaemonResponse,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireDaemonResponse {
+    Pong {
+        pid: u32,
+        cached_files: u64,
+        cached_partitions: u64,
+    },
+    ShuttingDown,
+    LinkResult {
+        exit_code: u8,
+        stderr: String,
+        stdout: String,
+    },
+    FallbackRequired {
+        reason: String,
+    },
+}
 
 /// Encodes a [`DaemonRequest`] into a postcard payload.
 pub fn encode_request(req: &DaemonRequest) -> io::Result<Vec<u8>> {
-    let wire: WireRequest = match req {
-        DaemonRequest::Ping => (DAEMON_PROTOCOL_VERSION, REQ_TAG_PING, None),
-        DaemonRequest::Shutdown => (DAEMON_PROTOCOL_VERSION, REQ_TAG_SHUTDOWN, None),
+    let payload = match req {
+        DaemonRequest::Ping => WireDaemonRequest::Ping,
+        DaemonRequest::Shutdown => WireDaemonRequest::Shutdown,
         DaemonRequest::RunManifest {
             manifest_path,
             cwd,
             test_main,
             assert_zero_witness_failures,
             env,
-        } => (
-            DAEMON_PROTOCOL_VERSION,
-            REQ_TAG_RUN_MANIFEST,
-            Some((
-                manifest_path.clone(),
-                cwd.clone(),
-                test_main.clone(),
-                *assert_zero_witness_failures,
-                env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            )),
-        ),
+        } => WireDaemonRequest::RunManifest {
+            manifest_path: manifest_path.clone(),
+            cwd: cwd.clone(),
+            test_main: test_main.clone(),
+            assert_zero_witness_failures: *assert_zero_witness_failures,
+            env: env.clone(),
+        },
+    };
+    let wire = WireDaemonRequestFrame {
+        version: DAEMON_PROTOCOL_VERSION,
+        payload,
     };
     postcard::to_allocvec(&wire)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("encode request: {err}")))
@@ -182,8 +203,8 @@ pub fn encode_request(req: &DaemonRequest) -> io::Result<Vec<u8>> {
 
 /// Decodes a [`DaemonRequest`] from a postcard payload, rejecting trailing bytes or mismatches.
 pub fn decode_request(bytes: &[u8]) -> io::Result<DaemonRequest> {
-    let ((version, tag, payload), rest) =
-        postcard::take_from_bytes::<WireRequest>(bytes).map_err(|err| {
+    let (frame, rest) =
+        postcard::take_from_bytes::<WireDaemonRequestFrame>(bytes).map_err(|err| {
             io::Error::new(io::ErrorKind::InvalidData, format!("decode request: {err}"))
         })?;
     if !rest.is_empty() {
@@ -192,73 +213,63 @@ pub fn decode_request(bytes: &[u8]) -> io::Result<DaemonRequest> {
             "trailing bytes in daemon request frame",
         ));
     }
-    if version != DAEMON_PROTOCOL_VERSION {
+    if frame.version != DAEMON_PROTOCOL_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "daemon protocol version mismatch: got {version}, expected {DAEMON_PROTOCOL_VERSION}"
+                "daemon protocol version mismatch: got {}, expected {DAEMON_PROTOCOL_VERSION}",
+                frame.version
             ),
         ));
     }
-    match (tag, payload) {
-        (REQ_TAG_PING, None) => Ok(DaemonRequest::Ping),
-        (REQ_TAG_SHUTDOWN, None) => Ok(DaemonRequest::Shutdown),
-        (
-            REQ_TAG_RUN_MANIFEST,
-            Some((manifest_path, cwd, test_main, assert_zero_witness_failures, env_pairs)),
-        ) => Ok(DaemonRequest::RunManifest {
+    Ok(match frame.payload {
+        WireDaemonRequest::Ping => DaemonRequest::Ping,
+        WireDaemonRequest::Shutdown => DaemonRequest::Shutdown,
+        WireDaemonRequest::RunManifest {
             manifest_path,
             cwd,
             test_main,
             assert_zero_witness_failures,
-            env: env_pairs.into_iter().collect(),
-        }),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid daemon request tag/payload combination (tag={tag})"),
-        )),
-    }
+            env,
+        } => DaemonRequest::RunManifest {
+            manifest_path,
+            cwd,
+            test_main,
+            assert_zero_witness_failures,
+            env,
+        },
+    })
 }
 
 /// Encodes a [`DaemonResponse`] into a postcard payload.
 pub fn encode_response(resp: &DaemonResponse) -> io::Result<Vec<u8>> {
-    let wire: WireResponse = match resp {
+    let payload = match resp {
         DaemonResponse::Pong {
             pid,
             cached_files,
             cached_partitions,
-        } => (
-            DAEMON_PROTOCOL_VERSION,
-            RESP_TAG_PONG,
-            Some((*pid, *cached_files as u64, *cached_partitions as u64)),
-            None,
-            None,
-        ),
-        DaemonResponse::ShuttingDown => (
-            DAEMON_PROTOCOL_VERSION,
-            RESP_TAG_SHUTTING_DOWN,
-            None,
-            None,
-            None,
-        ),
+        } => WireDaemonResponse::Pong {
+            pid: *pid,
+            cached_files: *cached_files as u64,
+            cached_partitions: *cached_partitions as u64,
+        },
+        DaemonResponse::ShuttingDown => WireDaemonResponse::ShuttingDown,
         DaemonResponse::LinkResult {
             exit_code,
             stderr,
             stdout,
-        } => (
-            DAEMON_PROTOCOL_VERSION,
-            RESP_TAG_LINK_RESULT,
-            None,
-            Some((*exit_code, stderr.clone(), stdout.clone())),
-            None,
-        ),
-        DaemonResponse::FallbackRequired { reason } => (
-            DAEMON_PROTOCOL_VERSION,
-            RESP_TAG_FALLBACK_REQUIRED,
-            None,
-            None,
-            Some(reason.clone()),
-        ),
+        } => WireDaemonResponse::LinkResult {
+            exit_code: *exit_code,
+            stderr: stderr.clone(),
+            stdout: stdout.clone(),
+        },
+        DaemonResponse::FallbackRequired { reason } => WireDaemonResponse::FallbackRequired {
+            reason: reason.clone(),
+        },
+    };
+    let wire = WireDaemonResponseFrame {
+        version: DAEMON_PROTOCOL_VERSION,
+        payload,
     };
     postcard::to_allocvec(&wire).map_err(|err| {
         io::Error::new(
@@ -270,8 +281,8 @@ pub fn encode_response(resp: &DaemonResponse) -> io::Result<Vec<u8>> {
 
 /// Decodes a [`DaemonResponse`] from a postcard payload, rejecting trailing bytes or mismatches.
 pub fn decode_response(bytes: &[u8]) -> io::Result<DaemonResponse> {
-    let ((version, tag, pong, link_result, fallback), rest) =
-        postcard::take_from_bytes::<WireResponse>(bytes).map_err(|err| {
+    let (frame, rest) =
+        postcard::take_from_bytes::<WireDaemonResponseFrame>(bytes).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("decode response: {err}"),
@@ -283,38 +294,39 @@ pub fn decode_response(bytes: &[u8]) -> io::Result<DaemonResponse> {
             "trailing bytes in daemon response frame",
         ));
     }
-    if version != DAEMON_PROTOCOL_VERSION {
+    if frame.version != DAEMON_PROTOCOL_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "daemon protocol version mismatch: got {version}, expected {DAEMON_PROTOCOL_VERSION}"
+                "daemon protocol version mismatch: got {}, expected {DAEMON_PROTOCOL_VERSION}",
+                frame.version
             ),
         ));
     }
-    match (tag, pong, link_result, fallback) {
-        (RESP_TAG_PONG, Some((pid, cached_files, cached_partitions)), None, None) => {
-            Ok(DaemonResponse::Pong {
-                pid,
-                cached_files: usize::try_from(cached_files).unwrap_or(usize::MAX),
-                cached_partitions: usize::try_from(cached_partitions).unwrap_or(usize::MAX),
-            })
+    Ok(match frame.payload {
+        WireDaemonResponse::Pong {
+            pid,
+            cached_files,
+            cached_partitions,
+        } => DaemonResponse::Pong {
+            pid,
+            cached_files: usize::try_from(cached_files).unwrap_or(usize::MAX),
+            cached_partitions: usize::try_from(cached_partitions).unwrap_or(usize::MAX),
+        },
+        WireDaemonResponse::ShuttingDown => DaemonResponse::ShuttingDown,
+        WireDaemonResponse::LinkResult {
+            exit_code,
+            stderr,
+            stdout,
+        } => DaemonResponse::LinkResult {
+            exit_code,
+            stderr,
+            stdout,
+        },
+        WireDaemonResponse::FallbackRequired { reason } => {
+            DaemonResponse::FallbackRequired { reason }
         }
-        (RESP_TAG_SHUTTING_DOWN, None, None, None) => Ok(DaemonResponse::ShuttingDown),
-        (RESP_TAG_LINK_RESULT, None, Some((exit_code, stderr, stdout)), None) => {
-            Ok(DaemonResponse::LinkResult {
-                exit_code,
-                stderr,
-                stdout,
-            })
-        }
-        (RESP_TAG_FALLBACK_REQUIRED, None, None, Some(reason)) => {
-            Ok(DaemonResponse::FallbackRequired { reason })
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid daemon response tag/payload combination (tag={tag})"),
-        )),
-    }
+    })
 }
 
 /// Writes one length-prefixed binary frame (`u32` LE byte length followed by payload).
@@ -451,34 +463,40 @@ pub(crate) struct CachedRlib {
     pub(crate) members: Vec<CachedRlibMember>,
 }
 
-#[derive(Clone, Debug)]
-enum CachedFileKind {
-    Object(Option<Arc<CachedObject>>),
-    Rlib(Arc<CachedRlib>),
-}
+// -------------------------------------------------------------------------------------------
+// Generic deterministic weight-bounded LRU cache
+// -------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct ObjectCacheSlot {
-    stamp: FileStamp,
+struct LruSlot<V> {
+    value: V,
+    weight: usize,
     last_used: u64,
-    value: CachedFileKind,
 }
 
+/// Deterministic, weight-bounded LRU cache backed by `BTreeMap` indices (`O(log N)` lookup, touch,
+/// and eviction).
+///
+/// Supports both count-bounded caches (weight = 1 via [`Self::insert_unit`]) and byte-bounded
+/// caches (explicit byte footprint via [`Self::insert`]). Every inserted entry has a minimum
+/// weight of `1` so unbounded zero-weight accumulation is impossible.
 #[derive(Debug)]
-struct ObjectCacheInner {
-    max_entries: usize,
+pub(crate) struct BoundedLru<K, V> {
+    max_weight: usize,
+    total_weight: usize,
     clock: u64,
-    entries: BTreeMap<PathBuf, ObjectCacheSlot>,
-    /// Deterministic reverse LRU index `(last_used_tick, path)` for O(log N) eviction.
-    lru: BTreeMap<(u64, PathBuf), ()>,
+    entries: BTreeMap<K, LruSlot<V>>,
+    /// Deterministic reverse LRU index `(last_used_tick, key)` for O(log N) eviction.
+    lru: BTreeMap<(u64, K), ()>,
     hits: u64,
     misses: u64,
 }
 
-impl ObjectCacheInner {
-    fn new(max_entries: usize) -> Self {
+impl<K: Ord + Clone, V> BoundedLru<K, V> {
+    pub(crate) fn new(max_weight: usize) -> Self {
         Self {
-            max_entries,
+            max_weight,
+            total_weight: 0,
             clock: 0,
             entries: BTreeMap::new(),
             lru: BTreeMap::new(),
@@ -487,15 +505,24 @@ impl ObjectCacheInner {
         }
     }
 
-    fn touch_and_get(&mut self, key: &Path, stamp: FileStamp) -> Option<CachedFileKind> {
-        let old_tick = {
-            let slot = self.entries.get(key)?;
-            if slot.stamp != stamp {
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        self.get_if(key, |_| true)
+    }
+
+    /// Looks up `key`, returning `Some(&V)` and refreshing its LRU recency only when `predicate`
+    /// holds. Counts one hit on success and one miss when absent or rejected by `predicate`.
+    pub(crate) fn get_if<F>(&mut self, key: &K, predicate: F) -> Option<&V>
+    where
+        F: FnOnce(&V) -> bool,
+    {
+        let old_tick = match self.entries.get(key) {
+            Some(slot) if predicate(&slot.value) => slot.last_used,
+            _ => {
+                self.misses = self.misses.saturating_add(1);
                 return None;
             }
-            slot.last_used
         };
-        let owned_key = key.to_path_buf();
+        let owned_key = key.clone();
         self.lru.remove(&(old_tick, owned_key.clone()));
         self.clock = self.clock.saturating_add(1);
         let next_tick = self.clock;
@@ -503,49 +530,108 @@ impl ObjectCacheInner {
         let slot = self
             .entries
             .get_mut(key)
-            .expect("invariant: key present after stamp check");
+            .expect("invariant: entry present after predicate check");
         slot.last_used = next_tick;
         self.hits = self.hits.saturating_add(1);
-        Some(slot.value.clone())
+        Some(&slot.value)
     }
 
-    fn remove(&mut self, key: &Path) {
-        if let Some(old) = self.entries.remove(key) {
-            self.lru.remove(&(old.last_used, key.to_path_buf()));
-        }
-    }
-
-    fn insert(&mut self, key: PathBuf, stamp: FileStamp, value: CachedFileKind) {
-        if self.max_entries == 0 {
-            return;
+    /// Inserts `value` under `key` with `weight` (clamped to `>= 1`), evicting least-recently-used
+    /// entries until `total_weight + weight <= max_weight`.
+    ///
+    /// Returns `false` (and removes any existing entry for `key`) when `weight > max_weight`.
+    pub(crate) fn insert(&mut self, key: K, value: V, weight: usize) -> bool {
+        let weight = weight.max(1);
+        if self.max_weight == 0 || weight > self.max_weight {
+            let _ = self.remove(&key);
+            return false;
         }
         if let Some(old) = self.entries.remove(&key) {
             self.lru.remove(&(old.last_used, key.clone()));
+            self.total_weight = self.total_weight.saturating_sub(old.weight);
         }
-        while self.entries.len() >= self.max_entries {
-            let Some(((_, oldest_path), ())) = self.lru.pop_first() else {
+        while self.total_weight.saturating_add(weight) > self.max_weight {
+            let Some(((_, oldest_key), ())) = self.lru.pop_first() else {
                 break;
             };
-            self.entries.remove(&oldest_path);
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                self.total_weight = self.total_weight.saturating_sub(evicted.weight);
+            }
         }
         self.clock = self.clock.saturating_add(1);
         let tick = self.clock;
         self.lru.insert((tick, key.clone()), ());
+        self.total_weight = self.total_weight.saturating_add(weight);
         self.entries.insert(
             key,
-            ObjectCacheSlot {
-                stamp,
-                last_used: tick,
+            LruSlot {
                 value,
+                weight,
+                last_used: tick,
             },
         );
+        true
     }
+
+    pub(crate) fn insert_unit(&mut self, key: K, value: V) -> bool {
+        self.insert(key, value, 1)
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let old = self.entries.remove(key)?;
+        self.lru.remove(&(old.last_used, key.clone()));
+        self.total_weight = self.total_weight.saturating_sub(old.weight);
+        Some(old.value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_weight = 0;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_weight(&self) -> usize {
+        self.total_weight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn misses(&self) -> u64 {
+        self.misses
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CachedFileKind {
+    Object(Option<Arc<CachedObject>>),
+    Rlib(Arc<CachedRlib>),
+}
+
+#[derive(Debug)]
+struct StampedFile {
+    stamp: FileStamp,
+    value: CachedFileKind,
 }
 
 /// Thread-safe, stamp-validated, bounded in-RAM cache for parsed `.o` files and `.rlib` archives.
 #[derive(Debug)]
 pub(crate) struct ObjectFileCache {
-    inner: Mutex<ObjectCacheInner>,
+    inner: Mutex<BoundedLru<PathBuf, StampedFile>>,
 }
 
 impl Default for ObjectFileCache {
@@ -561,7 +647,7 @@ impl ObjectFileCache {
 
     pub(crate) fn with_max_entries(max_entries: usize) -> Self {
         Self {
-            inner: Mutex::new(ObjectCacheInner::new(max_entries)),
+            inner: Mutex::new(BoundedLru::new(max_entries)),
         }
     }
 
@@ -569,7 +655,6 @@ impl ObjectFileCache {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
             .len()
     }
 
@@ -585,20 +670,18 @@ impl ObjectFileCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CacheStats {
-            entries: guard.entries.len(),
-            hits: guard.hits,
-            misses: guard.misses,
+            entries: guard.len(),
+            hits: guard.hits(),
+            misses: guard.misses(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn clear(&self) {
-        let mut guard = self
-            .inner
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.clear();
-        guard.lru.clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Returns a cached standalone `.o` object when its [`FileStamp`] matches, or reads, decodes,
@@ -614,7 +697,8 @@ impl ObjectFileCache {
         let stamp = match FileStamp::from_path(path) {
             Ok(stamp) => stamp,
             Err(err) => {
-                self.inner
+                let _ = self
+                    .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&key);
@@ -627,7 +711,13 @@ impl ObjectFileCache {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(CachedFileKind::Object(cached)) = guard.touch_and_get(&key, stamp) {
+            if let Some(entry) = guard.get_if(&key, |slot| {
+                slot.stamp == stamp && matches!(slot.value, CachedFileKind::Object(_))
+            }) {
+                let CachedFileKind::Object(cached) = &entry.value else {
+                    unreachable!("predicate verified CachedFileKind::Object");
+                };
+                let cached = cached.clone();
                 drop(guard);
                 if collect_sources {
                     if let Some(obj) = cached.as_ref() {
@@ -636,7 +726,6 @@ impl ObjectFileCache {
                 }
                 return Ok(cached);
             }
-            guard.misses = guard.misses.saturating_add(1);
         }
 
         let bytes =
@@ -657,7 +746,13 @@ impl ObjectFileCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(key, stamp, CachedFileKind::Object(parsed.clone()));
+        guard.insert_unit(
+            key,
+            StampedFile {
+                stamp,
+                value: CachedFileKind::Object(parsed.clone()),
+            },
+        );
         Ok(parsed)
     }
 
@@ -675,7 +770,8 @@ impl ObjectFileCache {
         let stamp = match FileStamp::from_path(path) {
             Ok(stamp) => stamp,
             Err(err) => {
-                self.inner
+                let _ = self
+                    .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&key);
@@ -688,7 +784,13 @@ impl ObjectFileCache {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(CachedFileKind::Rlib(cached)) = guard.touch_and_get(&key, stamp) {
+            if let Some(entry) = guard.get_if(&key, |slot| {
+                slot.stamp == stamp && matches!(slot.value, CachedFileKind::Rlib(_))
+            }) {
+                let CachedFileKind::Rlib(cached) = &entry.value else {
+                    unreachable!("predicate verified CachedFileKind::Rlib");
+                };
+                let cached = Arc::clone(cached);
                 drop(guard);
                 if collect_sources {
                     for member in &cached.members {
@@ -697,7 +799,6 @@ impl ObjectFileCache {
                 }
                 return Ok(cached);
             }
-            guard.misses = guard.misses.saturating_add(1);
         }
 
         let loaded = Arc::new(load_rlib_from_disk(path, collect_sources)?);
@@ -705,7 +806,13 @@ impl ObjectFileCache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(key, stamp, CachedFileKind::Rlib(Arc::clone(&loaded)));
+        guard.insert_unit(
+            key,
+            StampedFile {
+                stamp,
+                value: CachedFileKind::Rlib(Arc::clone(&loaded)),
+            },
+        );
         Ok(loaded)
     }
 }
@@ -811,95 +918,33 @@ fn load_rlib_from_disk(path: &Path, collect_sources: bool) -> Result<CachedRlib,
 // -------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct PartitionSlot {
-    part: Arc<CachedPartition>,
-    bytes: usize,
-    last_used: u64,
-}
-
-#[derive(Debug)]
 struct PartitionMemInner {
-    max_bytes: usize,
-    total_bytes: usize,
-    clock: u64,
-    parts: BTreeMap<Hash128, PartitionSlot>,
-    lru: BTreeMap<(u64, Hash128), ()>,
-    metas: BTreeMap<Hash128, PartitionMeta>,
-    strprov_hints: BTreeMap<Hash128, ProgramStrProvHint>,
-    hits: u64,
-    misses: u64,
+    parts: BoundedLru<FullKey, Arc<CachedPartition>>,
+    metas: BoundedLru<ContentKey, PartitionMeta>,
+    strprov_hints: BoundedLru<StrProvProgramKey, ProgramStrProvHint>,
 }
 
 impl PartitionMemInner {
     fn new(max_bytes: usize) -> Self {
         Self {
-            max_bytes,
-            total_bytes: 0,
-            clock: 0,
-            parts: BTreeMap::new(),
-            lru: BTreeMap::new(),
-            metas: BTreeMap::new(),
-            strprov_hints: BTreeMap::new(),
-            hits: 0,
-            misses: 0,
+            parts: BoundedLru::new(max_bytes),
+            metas: BoundedLru::new(MAX_PARTITION_META_ENTRIES),
+            strprov_hints: BoundedLru::new(MAX_STRPROV_HINT_ENTRIES),
         }
     }
 
-    fn get_partition(&mut self, full_key: Hash128) -> Option<Arc<CachedPartition>> {
-        let old_tick = match self.parts.get(&full_key) {
-            Some(slot) => slot.last_used,
-            None => {
-                self.misses = self.misses.saturating_add(1);
-                return None;
-            }
-        };
-        self.lru.remove(&(old_tick, full_key));
-        self.clock = self.clock.saturating_add(1);
-        let next_tick = self.clock;
-        self.lru.insert((next_tick, full_key), ());
-        let slot = self
-            .parts
-            .get_mut(&full_key)
-            .expect("invariant: partition present after lookup");
-        slot.last_used = next_tick;
-        self.hits = self.hits.saturating_add(1);
-        Some(Arc::clone(&slot.part))
+    fn get_partition(&mut self, full_key: FullKey) -> Option<Arc<CachedPartition>> {
+        self.parts.get(&full_key).map(Arc::clone)
     }
 
     fn insert_partition(&mut self, part: Arc<CachedPartition>) {
         // Fail-closed invariant matching `PartitionCache::write_partition`.
-        if part.declined_any || part.witnesses_failed > 0 || self.max_bytes == 0 {
+        if part.declined_any || part.witnesses_failed > 0 {
             return;
         }
         let bytes = estimate_partition_bytes(&part);
-        if bytes > self.max_bytes {
-            return;
-        }
         let key = part.key;
-        if let Some(old) = self.parts.remove(&key) {
-            self.lru.remove(&(old.last_used, key));
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
-            let Some(((_, oldest_key), ())) = self.lru.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = self.parts.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
-            }
-        }
-        self.clock = self.clock.saturating_add(1);
-        let tick = self.clock;
-        self.lru.insert((tick, key), ());
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.parts.insert(
-            key,
-            PartitionSlot {
-                part,
-                bytes,
-                last_used: tick,
-            },
-        );
+        self.parts.insert(key, part, bytes);
     }
 }
 
@@ -961,7 +1006,7 @@ impl PartitionMemCache {
         }
     }
 
-    pub(crate) fn get_partition(&self, full_key: Hash128) -> Option<Arc<CachedPartition>> {
+    pub(crate) fn get_partition(&self, full_key: FullKey) -> Option<Arc<CachedPartition>> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -975,7 +1020,7 @@ impl PartitionMemCache {
             .insert_partition(part);
     }
 
-    pub(crate) fn get_meta(&self, content_key: Hash128) -> Option<PartitionMeta> {
+    pub(crate) fn get_meta(&self, content_key: ContentKey) -> Option<PartitionMeta> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -985,19 +1030,17 @@ impl PartitionMemCache {
     }
 
     pub(crate) fn insert_meta(&self, meta: PartitionMeta) {
-        let mut guard = self
-            .inner
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.metas.len() >= MAX_PARTITION_META_ENTRIES
-            && !guard.metas.contains_key(&meta.content_key)
-        {
-            guard.metas.pop_first();
-        }
-        guard.metas.insert(meta.content_key, meta);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .metas
+            .insert_unit(meta.content_key, meta);
     }
 
-    pub(crate) fn get_strprov_hint(&self, prog_key: Hash128) -> Option<ProgramStrProvHint> {
+    pub(crate) fn get_strprov_hint(
+        &self,
+        prog_key: StrProvProgramKey,
+    ) -> Option<ProgramStrProvHint> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1007,16 +1050,11 @@ impl PartitionMemCache {
     }
 
     pub(crate) fn insert_strprov_hint(&self, hint: ProgramStrProvHint) {
-        let mut guard = self
-            .inner
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.strprov_hints.len() >= MAX_STRPROV_HINT_ENTRIES
-            && !guard.strprov_hints.contains_key(&hint.key)
-        {
-            guard.strprov_hints.pop_first();
-        }
-        guard.strprov_hints.insert(hint.key, hint);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .strprov_hints
+            .insert_unit(hint.key, hint);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1037,7 +1075,8 @@ impl PartitionMemCache {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .total_bytes
+            .parts
+            .total_weight()
     }
 
     #[cfg(test)]
@@ -1048,8 +1087,8 @@ impl PartitionMemCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CacheStats {
             entries: guard.parts.len(),
-            hits: guard.hits,
-            misses: guard.misses,
+            hits: guard.parts.hits(),
+            misses: guard.parts.misses(),
         }
     }
 
@@ -1060,61 +1099,34 @@ impl PartitionMemCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.parts.clear();
-        guard.lru.clear();
         guard.metas.clear();
         guard.strprov_hints.clear();
-        guard.total_bytes = 0;
     }
 }
 
-/// Combined in-RAM caches owned by a running [`DaemonServer`].
-#[derive(Debug, Default)]
-pub(crate) struct DaemonCaches {
+/// Combined in-RAM caches threaded explicitly into link invocations (owned by a running daemon).
+#[derive(Debug)]
+pub(crate) struct LinkCaches {
     pub(crate) objects: ObjectFileCache,
-    pub(crate) partitions: PartitionMemCache,
+    pub(crate) partitions: Arc<PartitionMemCache>,
 }
 
-impl DaemonCaches {
+impl Default for LinkCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinkCaches {
     pub(crate) fn new() -> Self {
         Self {
             objects: ObjectFileCache::new(),
-            partitions: PartitionMemCache::new(),
+            partitions: Arc::new(PartitionMemCache::new()),
         }
     }
-}
 
-static ACTIVE_CACHES: Mutex<Option<Arc<DaemonCaches>>> = Mutex::new(None);
-
-/// Returns the active daemon's in-RAM caches when executing inside `mires-link --daemon`, or
-/// `None` during one-shot CLI invocations.
-pub(crate) fn active_caches() -> Option<Arc<DaemonCaches>> {
-    ACTIVE_CACHES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-/// Restore the previous active cache on exit, including nested installations.
-struct ActiveCachesGuard {
-    previous: Option<Arc<DaemonCaches>>,
-}
-
-impl ActiveCachesGuard {
-    fn install(caches: Arc<DaemonCaches>) -> Self {
-        let mut guard = ACTIVE_CACHES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = guard.replace(caches);
-        Self { previous }
-    }
-}
-
-impl Drop for ActiveCachesGuard {
-    fn drop(&mut self) {
-        let mut guard = ACTIVE_CACHES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = self.previous.take();
+    pub(crate) fn partitions_arc(&self) -> Arc<PartitionMemCache> {
+        Arc::clone(&self.partitions)
     }
 }
 
@@ -1263,13 +1275,17 @@ fn resolve_manifest_paths(manifest: &mut Manifest, cwd: &Path) {
     for rlib in &mut manifest.rlibs {
         resolve_path(cwd, rlib);
     }
-    if let Some(cache_dir) = manifest.opts.cache_dir.as_mut() {
-        resolve_path(cwd, cache_dir);
+    if let Some(cache_dir) = manifest.opts.cache_dir() {
+        let mut resolved = cache_dir.to_path_buf();
+        resolve_path(cwd, &mut resolved);
+        manifest.opts = std::mem::take(&mut manifest.opts).with_cache_dir(Some(resolved));
     }
-    if let Some(raw) = manifest.opts.optimization_report.as_mut() {
-        let p = Path::new(raw.as_str());
+    if let Some(raw) = manifest.opts.optimization_report() {
+        let p = Path::new(raw);
         if !raw.is_empty() && p.is_relative() {
-            *raw = cwd.join(p).to_string_lossy().into_owned();
+            let resolved = cwd.join(p).to_string_lossy().into_owned();
+            manifest.opts =
+                std::mem::take(&mut manifest.opts).with_optimization_report(Some(resolved));
         }
     }
 }
@@ -1300,12 +1316,12 @@ fn read_manifest_for_daemon(path: &Path) -> Result<Manifest, String> {
 
 /// Stateful daemon request processor holding the shared in-RAM caches and startup environment.
 pub(crate) struct DaemonProcessor {
-    caches: Arc<DaemonCaches>,
+    caches: Arc<LinkCaches>,
     startup_sticky_env: BTreeMap<String, String>,
 }
 
 impl DaemonProcessor {
-    pub(crate) fn new(caches: Arc<DaemonCaches>) -> Self {
+    pub(crate) fn new(caches: Arc<LinkCaches>) -> Self {
         Self {
             caches,
             startup_sticky_env: snapshot_sticky_env(),
@@ -1391,18 +1407,47 @@ impl DaemonProcessor {
             Some(val.is_some_and(|raw| crate::env::is_truthy_or_selector(raw)))
         });
 
-        let _env_guard = ScopedEnvGuard::apply(env);
-        let _caches_guard = ActiveCachesGuard::install(Arc::clone(&self.caches));
-
-        let errors = if let Some(crate_name) = test_main {
-            let mut plan =
-                crate::plan_api::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
-            plan.assert_zero_witness_failures = effective_strict;
-            crate::plan_api::link_plan(&plan).errors
+        let test_main_sym = if let Some(crate_name) = test_main {
+            match crate::plan_api::discover_test_main_symbol(&manifest.objects, &crate_name) {
+                Some(main_sym) => {
+                    let mut roots = manifest.opts.roots().to_vec();
+                    let mut replaced = false;
+                    for root in &mut roots {
+                        if root == crate::plan_api::TEST_MAIN_ROOT_SENTINEL {
+                            main_sym.clone_into(root);
+                            replaced = true;
+                        }
+                    }
+                    if !replaced && !roots.iter().any(|r| r == &main_sym) {
+                        roots.push(main_sym.clone());
+                    }
+                    manifest.opts = std::mem::take(&mut manifest.opts).with_roots(roots);
+                    Some(main_sym)
+                }
+                None => {
+                    let listed = manifest
+                        .objects
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return DaemonResponse::LinkResult {
+                        exit_code: 1,
+                        stderr: format!(
+                            "error: failed to locate test `main` symbol for crate `{crate_name}` in objects ({listed})\n"
+                        ),
+                        stdout: String::new(),
+                    };
+                }
+            }
         } else {
-            let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
-            crate::link::run(&manifest)
+            None
         };
+
+        let _env_guard = ScopedEnvGuard::apply(env);
+        let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
+        let errors =
+            crate::link::run_with_caches(&manifest, test_main_sym.as_deref(), Some(&self.caches));
 
         DaemonResponse::LinkResult {
             exit_code: u8::from(errors > 0),
@@ -1428,7 +1473,7 @@ mod transport {
 
     use super::{
         decode_request, decode_response, encode_request, encode_response, read_frame, write_frame,
-        DaemonCaches, DaemonProcessor, DaemonRequest, DaemonResponse,
+        DaemonProcessor, DaemonRequest, DaemonResponse, LinkCaches,
     };
 
     const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1453,7 +1498,7 @@ mod transport {
     }
 
     impl BoundDaemonServer {
-        pub(crate) fn bind(socket_path: &Path, caches: Arc<DaemonCaches>) -> io::Result<Self> {
+        pub(crate) fn bind(socket_path: &Path, caches: Arc<LinkCaches>) -> io::Result<Self> {
             if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
@@ -1560,7 +1605,7 @@ mod transport {
     }
 
     pub(super) fn serve_daemon(socket_path: &Path) -> io::Result<()> {
-        let server = BoundDaemonServer::bind(socket_path, Arc::new(DaemonCaches::new()))?;
+        let server = BoundDaemonServer::bind(socket_path, Arc::new(LinkCaches::new()))?;
         server.serve()
     }
 }
@@ -1692,12 +1737,14 @@ mod tests {
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use mires_object::jir::hash::Hash128;
+
     use crate::item::{write_object, ItemKind, ItemMap, JsName, Linkage, ObjectIdentity};
     use crate::link::partition::cache::{
         CachedItem, CachedSynthesizedItem, PARTITION_CACHE_SCHEMA,
     };
     use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
-    use crate::opts::{EsmConfig, Opts, RuntimeDelivery};
+    use crate::opts::{Opts, RuntimeDelivery};
 
     use super::*;
 
@@ -1783,7 +1830,7 @@ mod tests {
         out
     }
 
-    fn sample_cached_partition(key: Hash128, js_len: usize) -> CachedPartition {
+    fn sample_cached_partition(key: FullKey, js_len: usize) -> CachedPartition {
         CachedPartition {
             schema: PARTITION_CACHE_SCHEMA,
             key,
@@ -1819,14 +1866,14 @@ mod tests {
 
     #[test]
     fn frame_and_protocol_round_trip_and_reject_corrupt_streams() {
-        // Pin exact Ping / Shutdown payloads consumed by `cargo-mires`'s lightweight probe.
+        // Pin exact Ping / Shutdown v2 payloads consumed by `cargo-mires`'s lightweight probe.
         assert_eq!(
             encode_request(&DaemonRequest::Ping).expect("encode ping"),
-            vec![0x01, 0x00, 0x00]
+            vec![0x02, 0x00]
         );
         assert_eq!(
             encode_request(&DaemonRequest::Shutdown).expect("encode shutdown"),
-            vec![0x01, 0x01, 0x00]
+            vec![0x02, 0x01]
         );
 
         let mut env = BTreeMap::new();
@@ -2070,10 +2117,69 @@ mod tests {
     }
 
     #[test]
+    fn bounded_lru_handles_unit_and_weighted_eviction_replacement_and_predicates() {
+        // 1. Unit-weight LRU eviction, recency refresh, predicate lookup, and removal.
+        let mut unit: BoundedLru<&'static str, u32> = BoundedLru::new(2);
+        assert!(unit.is_empty());
+        assert!(unit.insert_unit("a", 1));
+        assert!(unit.insert_unit("b", 2));
+        assert_eq!(unit.len(), 2);
+        assert_eq!(unit.total_weight(), 2);
+
+        // Predicate miss does not refresh recency and counts as a miss.
+        assert_eq!(unit.get_if(&"a", |&v| v == 99), None);
+        assert_eq!(unit.hits(), 0);
+        assert_eq!(unit.misses(), 1);
+
+        // Touch `"a"` so `"b"` becomes least-recently-used.
+        assert_eq!(unit.get(&"a"), Some(&1));
+        assert_eq!(unit.hits(), 1);
+        assert!(unit.insert_unit("c", 3));
+        assert_eq!(unit.get(&"b"), None);
+        assert_eq!(unit.get(&"a"), Some(&1));
+        assert_eq!(unit.get(&"c"), Some(&3));
+
+        // Removing an existing key frees its weight cleanly.
+        assert_eq!(unit.remove(&"a"), Some(1));
+        assert_eq!(unit.len(), 1);
+        assert_eq!(unit.total_weight(), 1);
+
+        // 2. Weighted eviction, in-place key replacement, oversized rejection, and zero budget.
+        let mut weighted: BoundedLru<u32, &'static str> = BoundedLru::new(10);
+        assert!(weighted.insert(1, "four", 4));
+        assert!(weighted.insert(2, "five", 5));
+        assert_eq!(weighted.total_weight(), 9);
+
+        // Replacing key 1 with a smaller value updates total_weight without evicting key 2.
+        assert!(weighted.insert(1, "two", 2));
+        assert_eq!(weighted.total_weight(), 7);
+        assert_eq!(weighted.get(&2), Some(&"five"));
+
+        // Inserting weight 6 evicts key 1 (weight 2, oldest after touching 2) -> total 11 > 10 ->
+        // evicts key 2 as well so total fits within budget (6 <= 10).
+        assert!(weighted.insert(3, "six", 6));
+        assert_eq!(weighted.len(), 1);
+        assert_eq!(weighted.total_weight(), 6);
+        assert_eq!(weighted.get(&3), Some(&"six"));
+
+        // Oversized entry is rejected and removes any previous value under that key.
+        assert!(!weighted.insert(3, "huge", 11));
+        assert!(weighted.is_empty());
+        assert_eq!(weighted.total_weight(), 0);
+
+        // Zero-budget cache rejects all insertions cleanly.
+        let mut zero: BoundedLru<u32, u32> = BoundedLru::new(0);
+        assert!(!zero.insert_unit(1, 1));
+        assert!(zero.is_empty());
+    }
+
+    #[test]
     fn partition_mem_cache_respects_budget_lru_and_fail_closed_rules() {
-        let k1 = Hash128::of(b"part-1");
-        let k2 = Hash128::of(b"part-2");
-        let k3 = Hash128::of(b"part-3");
+        let k1 = FullKey::from_hash(Hash128::of(b"part-1"));
+        let k2 = FullKey::from_hash(Hash128::of(b"part-2"));
+        let k3 = FullKey::from_hash(Hash128::of(b"part-3"));
+        let c1 = ContentKey::from_hash(Hash128::of(b"content-1"));
+        let sp2 = StrProvProgramKey::from_hash(Hash128::of(b"strprov-2"));
 
         let p1 = Arc::new(sample_cached_partition(k1, 100));
         let p2 = Arc::new(sample_cached_partition(k2, 100));
@@ -2109,20 +2215,22 @@ mod tests {
         );
 
         // Declined or witness-failed partitions must never enter the in-RAM cache.
-        let mut declined = sample_cached_partition(Hash128::of(b"declined"), 32);
+        let declined_key = FullKey::from_hash(Hash128::of(b"declined"));
+        let mut declined = sample_cached_partition(declined_key, 32);
         declined.declined_any = true;
         cache.insert_partition(Arc::new(declined));
-        assert!(cache.get_partition(Hash128::of(b"declined")).is_none());
+        assert!(cache.get_partition(declined_key).is_none());
 
-        let mut witness_failed = sample_cached_partition(Hash128::of(b"wf"), 32);
+        let wf_key = FullKey::from_hash(Hash128::of(b"wf"));
+        let mut witness_failed = sample_cached_partition(wf_key, 32);
         witness_failed.witnesses_failed = 1;
         cache.insert_partition(Arc::new(witness_failed));
-        assert!(cache.get_partition(Hash128::of(b"wf")).is_none());
+        assert!(cache.get_partition(wf_key).is_none());
 
-        // Meta & strprov hints round-trip cleanly.
+        // Meta & strprov hints round-trip cleanly with their typed keys.
         let meta = PartitionMeta {
             schema: PARTITION_CACHE_SCHEMA,
-            content_key: k1,
+            content_key: c1,
             uses_js_panic_error: true,
             has_non_std_str_prov_sink: false,
             direct_str_prov_demand: false,
@@ -2130,36 +2238,21 @@ mod tests {
             has_zero_arg_bool_or_tid: false,
         };
         cache.insert_meta(meta);
-        assert_eq!(cache.get_meta(k1), Some(meta));
+        assert_eq!(cache.get_meta(c1), Some(meta));
 
         let hint = ProgramStrProvHint {
             schema: PARTITION_CACHE_SCHEMA,
-            key: k2,
+            key: sp2,
             fat_str: true,
         };
         cache.insert_strprov_hint(hint);
-        assert_eq!(cache.get_strprov_hint(k2), Some(hint));
+        assert_eq!(cache.get_strprov_hint(sp2), Some(hint));
 
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes(), 0);
-        assert!(cache.get_meta(k1).is_none());
-        assert!(cache.get_strprov_hint(k2).is_none());
-    }
-
-    #[test]
-    fn active_caches_guard_installs_and_restores_cleanly() {
-        let _lock = SERVER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(active_caches().is_none());
-        let installed = Arc::new(DaemonCaches::new());
-        {
-            let _guard = ActiveCachesGuard::install(Arc::clone(&installed));
-            let active = active_caches().expect("active daemon caches installed");
-            assert!(Arc::ptr_eq(&active, &installed));
-        }
-        assert!(active_caches().is_none());
+        assert!(cache.get_meta(c1).is_none());
+        assert!(cache.get_strprov_hint(sp2).is_none());
     }
 
     #[cfg(unix)]
@@ -2188,12 +2281,12 @@ mod tests {
         // Stale non-listening socket file at `sock` must be cleaned up automatically on bind.
         fs::write(&sock, b"stale").expect("create stale socket placeholder");
 
-        let server = transport::BoundDaemonServer::bind(&sock, Arc::new(DaemonCaches::new()))
+        let server = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()))
             .expect("bind daemon socket over stale file");
         let handle = std::thread::spawn(move || server.serve());
 
         // Binding a second daemon onto a live socket must fail closed with AddrInUse.
-        let second_bind = transport::BoundDaemonServer::bind(&sock, Arc::new(DaemonCaches::new()));
+        let second_bind = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()));
         assert!(
             second_bind.is_err(),
             "live socket must refuse duplicate bind"
@@ -2227,11 +2320,7 @@ mod tests {
 
         let manifest = Manifest {
             version: MANIFEST_VERSION,
-            opts: Opts {
-                module: EsmConfig::default(),
-                runtime: RuntimeDelivery::Inline,
-                ..Opts::default()
-            },
+            opts: Opts::default().with_runtime(RuntimeDelivery::Inline),
             crate_name: "demo".to_owned(),
             crate_type: "cdylib".to_owned(),
             output: Some(out_path.clone()),
@@ -2375,7 +2464,7 @@ mod tests {
             assert!(sticky.contains(&knob), "{knob} must be ProcessSticky");
         }
 
-        let processor = DaemonProcessor::new(Arc::new(DaemonCaches::new()));
+        let processor = DaemonProcessor::new(Arc::new(LinkCaches::new()));
         for knob in [
             EnvKnob::DisableRcCell,
             EnvKnob::DynamicWitness,

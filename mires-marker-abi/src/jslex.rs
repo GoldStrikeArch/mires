@@ -240,14 +240,20 @@ enum ParenKind {
     ControlHeader,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrevToken {
+    Other,
+    Dot,
+    ControlKeyword,
+}
+
 /// Streaming ES2018+ JavaScript lexical scanner over a UTF-8 source slice.
 pub struct Lexer<'a> {
     source: &'a str,
     bytes: &'a [u8],
     i: usize,
     allow_regex: bool,
-    prev_was_dot: bool,
-    prev_was_control_kw: bool,
+    prev_token: PrevToken,
     last_terminated: bool,
     paren_stack: Vec<ParenKind>,
     brace_stack: Vec<BraceKind>,
@@ -261,8 +267,7 @@ impl<'a> Lexer<'a> {
             bytes: source.as_bytes(),
             i: 0,
             allow_regex: true,
-            prev_was_dot: false,
-            prev_was_control_kw: false,
+            prev_token: PrevToken::Other,
             last_terminated: true,
             paren_stack: Vec::new(),
             brace_stack: Vec::new(),
@@ -303,8 +308,7 @@ impl<'a> Lexer<'a> {
         );
         self.i = byte_offset;
         self.allow_regex = false;
-        self.prev_was_dot = false;
-        self.prev_was_control_kw = false;
+        self.prev_token = PrevToken::Other;
         self.last_terminated = true;
     }
 
@@ -322,7 +326,7 @@ impl<'a> Lexer<'a> {
             self.paren_stack.pop() == Some(ParenKind::ControlHeader)
         } else {
             if kind == TokenKind::Punct && text == "(" {
-                let paren_kind = if self.prev_was_control_kw {
+                let paren_kind = if self.prev_token == PrevToken::ControlKeyword {
                     ParenKind::ControlHeader
                 } else {
                     ParenKind::Ordinary
@@ -331,11 +335,18 @@ impl<'a> Lexer<'a> {
             }
             false
         };
-        self.allow_regex = allows_regex_after(kind, text, self.prev_was_dot, closes_control_header);
-        self.prev_was_control_kw = kind == TokenKind::Ident
-            && !self.prev_was_dot
-            && matches!(text, "if" | "while" | "for" | "with");
-        self.prev_was_dot = kind == TokenKind::Punct && matches!(text, "." | "?." | "#");
+        let after_dot = self.prev_token == PrevToken::Dot;
+        self.allow_regex = allows_regex_after(kind, text, after_dot, closes_control_header);
+        self.prev_token = if kind == TokenKind::Ident
+            && !after_dot
+            && matches!(text, "if" | "while" | "for" | "with")
+        {
+            PrevToken::ControlKeyword
+        } else if kind == TokenKind::Punct && matches!(text, "." | "?." | "#") {
+            PrevToken::Dot
+        } else {
+            PrevToken::Other
+        };
     }
 
     fn scan_whitespace(&mut self) -> TokenKind {

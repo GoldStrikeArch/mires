@@ -27,24 +27,14 @@ const REF_SLICE: TypeId = TypeId(13);
 const WRAP: TypeId = TypeId(14);
 
 fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
+    let mut js = JsFacts::plain(id);
+    js.is_indirect = size == 0;
     TypeDescriptor {
         id,
         name: None,
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: size == 0,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js,
     }
 }
 
@@ -55,7 +45,7 @@ fn int(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
         TypeKind::Integer { signed, width },
         u64::from(width.bytes()),
     );
-    descriptor.js.int = Some(IntFacts { signed, width });
+    descriptor.js.shape = JsShape::Int(IntFacts { signed, width });
     descriptor
 }
 
@@ -79,7 +69,7 @@ fn reference(id: TypeId, pointee: TypeId, form: PointerForm) -> TypeDescriptor {
         },
         4,
     );
-    descriptor.js.pointer_form = Some(form);
+    descriptor.js.shape = JsShape::Pointer(form);
     descriptor
 }
 
@@ -107,33 +97,35 @@ fn world(with_refs: bool) -> Interns {
         TypeKind::Adt {
             def: def(10),
             args: vec![I32],
-            kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
                     variant(none, Vec::new(), 0),
                     variant(some, vec![(FieldKey::Name(field_0), I32)], 1),
-                ],
-                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
-                    mires_object::jir::types::IntWidth::W32,
-                ),
+                ]),
+                tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W32),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
     option.js.is_indirect = true;
     option.js.needs_clone = true;
-    option.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    option.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(option);
     let mut point_ty = descriptor(
         POINT,
         TypeKind::Adt {
             def: def(11),
             args: Vec::new(),
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: point,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(x),
                         ty: I32,
@@ -142,28 +134,16 @@ fn world(with_refs: bool) -> Interns {
                     FieldDescriptor {
                         key: FieldKey::Name(y),
                         ty: I32,
-                        offset: 0,
+                        offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
     point_ty.js.is_indirect = true;
     point_ty.js.needs_clone = true;
-    point_ty.js.fields = vec![
-        FieldDescriptor {
-            key: FieldKey::Name(x),
-            ty: I32,
-            offset: 0,
-        },
-        FieldDescriptor {
-            key: FieldKey::Name(y),
-            ty: I32,
-            offset: 4,
-        },
-    ];
     interns.intern_type(point_ty);
     let mut array = descriptor(
         ARRAY,
@@ -186,19 +166,24 @@ fn world(with_refs: bool) -> Interns {
         TypeKind::Adt {
             def: def(12),
             args: Vec::new(),
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: wrap,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Transparent,
                     ty: I32,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         4,
     );
-    wrap_ty.js.transparent = Some(TransparentField { field: 0, ty: I32 });
+    wrap_ty.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: I32,
+    });
     wrap_ty.js.peeled = I32;
     interns.intern_type(wrap_ty);
     if with_refs {
@@ -260,7 +245,7 @@ fn i32_const(value: i32) -> Operand {
         ty: I32,
         kind: OperandKind::Constant(Constant::Scalar {
             bits: value as u32 as u128,
-            bytes: 4,
+            width: mires_object::jir::types::IntWidth::W32,
         }),
     }
 }
@@ -630,8 +615,14 @@ fn a_merge_becomes_one_block_parameter() {
 
 /// `fn f(a: i32) -> i32 { let mut p = Point { x: 1, y: 2 }; p.x = a; p.x + p.y }`
 fn field_write_body() -> Body {
-    let x = |ty| Projection::Field { field: 0, ty };
-    let y = |ty| Projection::Field { field: 1, ty };
+    let x = |ty| Projection::Field {
+        field: FieldIdx(0),
+        ty,
+    };
+    let y = |ty| Projection::Field {
+        field: FieldIdx(1),
+        ty,
+    };
     let locals = vec![
         local(0, LocalRole::Return, I32),
         local(1, LocalRole::Argument, I32),
@@ -647,7 +638,7 @@ fn field_write_body() -> Body {
                             crate_id: 1,
                             local_hash: 11,
                         },
-                        variant: 0,
+                        variant: VariantIdx(0),
                         active_field: None,
                     },
                     result: POINT,
@@ -682,7 +673,10 @@ fn a_field_write_mutates_the_reaching_value() {
 
 /// `fn f(a: Wrap) -> i32 { let mut b = a; b.0 = 99; a.0 }`, `Wrap` a transparent `i32`.
 fn transparent_write_body() -> Body {
-    let inner = Projection::Field { field: 0, ty: I32 };
+    let inner = Projection::Field {
+        field: FieldIdx(0),
+        ty: I32,
+    };
     let locals = vec![
         local(0, LocalRole::Return, I32),
         local(1, LocalRole::Argument, WRAP),
@@ -867,7 +861,10 @@ fn drop_flag_body() -> Body {
             place(3, vec![], BOOL),
             Rvalue::Use(Operand {
                 ty: BOOL,
-                kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 1 }),
+                kind: OperandKind::Constant(Constant::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
             }),
         )],
         switch_bool(1, 1, 2),
@@ -882,7 +879,7 @@ fn drop_flag_body() -> Body {
                             crate_id: 1,
                             local_hash: 11,
                         },
-                        variant: 0,
+                        variant: VariantIdx(0),
                         active_field: None,
                     },
                     result: POINT,
@@ -893,7 +890,10 @@ fn drop_flag_body() -> Body {
                 place(3, vec![], BOOL),
                 Rvalue::Use(Operand {
                     ty: BOOL,
-                    kind: OperandKind::Constant(Constant::Scalar { bits: 1, bytes: 1 }),
+                    kind: OperandKind::Constant(Constant::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    }),
                 }),
             ),
         ],
@@ -970,8 +970,13 @@ fn option_body() -> Body {
             Rvalue::Use(copy_place(place(
                 1,
                 vec![
-                    Projection::Downcast { variant: 1 },
-                    Projection::Field { field: 0, ty: I32 },
+                    Projection::Downcast {
+                        variant: VariantIdx(1),
+                    },
+                    Projection::Field {
+                        field: FieldIdx(0),
+                        ty: I32,
+                    },
                 ],
                 I32,
             ))),
@@ -1023,7 +1028,10 @@ fn a_static_body_declines() {
 #[test]
 fn a_read_is_not_inlined_past_a_later_store() {
     let interns = world(true);
-    let x = |ty| Projection::Field { field: 0, ty };
+    let x = |ty| Projection::Field {
+        field: FieldIdx(0),
+        ty,
+    };
     let locals = vec![
         local(0, LocalRole::Return, I32),
         local(1, LocalRole::Argument, REF_POINT),
@@ -1057,7 +1065,10 @@ fn a_read_is_not_inlined_past_a_later_store() {
 #[test]
 fn a_read_is_not_inlined_past_a_call() {
     let interns = world(true);
-    let x = |ty| Projection::Field { field: 0, ty };
+    let x = |ty| Projection::Field {
+        field: FieldIdx(0),
+        ty,
+    };
     let locals = vec![
         local(0, LocalRole::Return, I32),
         local(1, LocalRole::Argument, REF_POINT),
@@ -1264,7 +1275,7 @@ fn address_taken_transparent_direct_local_promotes_to_boxed_cell() {
                                 crate_id: 1,
                                 local_hash: 12,
                             },
-                            variant: 0,
+                            variant: VariantIdx(0),
                             active_field: None,
                         },
                         result: WRAP,
@@ -1275,7 +1286,14 @@ fn address_taken_transparent_direct_local_promotes_to_boxed_cell() {
                     place(3, Vec::new(), REF_I32),
                     Rvalue::Reference {
                         kind: BorrowKind::Mutable,
-                        place: place(2, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                        place: place(
+                            2,
+                            vec![Projection::Field {
+                                field: FieldIdx(0),
+                                ty: I32,
+                            }],
+                            I32,
+                        ),
                     },
                 ),
                 assign(
@@ -1286,7 +1304,10 @@ fn address_taken_transparent_direct_local_promotes_to_boxed_cell() {
                     place(0, Vec::new(), I32),
                     Rvalue::Use(copy_place(place(
                         2,
-                        vec![Projection::Field { field: 0, ty: I32 }],
+                        vec![Projection::Field {
+                            field: FieldIdx(0),
+                            ty: I32,
+                        }],
                         I32,
                     ))),
                 ),
@@ -1540,7 +1561,10 @@ pub(crate) mod check {
                             stub_aggregate(
                                 ty,
                                 index as u32,
-                                variants[index].fields.iter().map(|field| field.ty),
+                                variants[mires_object::jir::types::VariantIdx(index as u32)]
+                                    .fields
+                                    .iter()
+                                    .map(|field| field.ty),
                                 seed,
                                 table,
                             )

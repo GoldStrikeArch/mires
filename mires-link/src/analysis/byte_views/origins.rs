@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
-use mires_object::index_vec::IndexVec;
+use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::jir::semantic::{CastKind, ConstTree};
 use mires_object::jir::types::{TypeKind, TypeTable};
 
+use crate::analysis::graph::{Lattice, WorklistSolver};
 use crate::lower::js::value;
 
 use super::flow::same_byte_ptr_sign;
@@ -194,40 +195,10 @@ pub(super) fn collect_value_uses<'a>(
                 } else {
                     map[*scrut].push(UseSite::OtherTerm);
                 }
-                for (target, args) in block.term.edges() {
-                    if !reached.contains(&target) {
-                        continue;
-                    }
-                    let params = func
-                        .blocks
-                        .get(target)
-                        .map_or(&[][..], |b| b.params.as_slice());
-                    for (idx, arg) in args.iter().enumerate() {
-                        if let Some(&param) = params.get(idx) {
-                            map[*arg].push(UseSite::EdgeArg(param));
-                        } else {
-                            map[*arg].push(UseSite::OtherTerm);
-                        }
-                    }
-                }
+                record_term_edge_uses(func, reached, &block.term, &mut map);
             }
             RTerm::Goto(_) | RTerm::Invoke { .. } => {
-                for (target, args) in block.term.edges() {
-                    if !reached.contains(&target) {
-                        continue;
-                    }
-                    let params = func
-                        .blocks
-                        .get(target)
-                        .map_or(&[][..], |b| b.params.as_slice());
-                    for (idx, arg) in args.iter().enumerate() {
-                        if let Some(&param) = params.get(idx) {
-                            map[*arg].push(UseSite::EdgeArg(param));
-                        } else {
-                            map[*arg].push(UseSite::OtherTerm);
-                        }
-                    }
-                }
+                record_term_edge_uses(func, reached, &block.term, &mut map);
             }
         }
     }
@@ -235,6 +206,30 @@ pub(super) fn collect_value_uses<'a>(
         uses: map,
         cell_reads,
         cell_has_view,
+    }
+}
+
+fn record_term_edge_uses<'a>(
+    func: &'a Func,
+    reached: &BTreeSet<RBlockId>,
+    term: &RTerm,
+    map: &mut IndexVec<ValueId, Vec<UseSite<'a>>>,
+) {
+    for (target, args) in term.edges() {
+        if !reached.contains(&target) {
+            continue;
+        }
+        let params = func
+            .blocks
+            .get(target)
+            .map_or(&[][..], |b| b.params.as_slice());
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(&param) = params.get(idx) {
+                map[*arg].push(UseSite::EdgeArg(param));
+            } else {
+                map[*arg].push(UseSite::OtherTerm);
+            }
+        }
     }
 }
 
@@ -256,35 +251,128 @@ impl OriginLattice {
     }
 }
 
-/// Must-dataflow propagation of `ScalarOrigin` across simple value copies, block-param phis,
-/// private cell stores/loads, and same-sign byte pointer casts.
-///
-/// Every non-derived value (function params, calls, ordinary `&[u8]` pointers, etc.) starts at
-/// `Top`, and every block-param phi or cell takes the must-intersection (`meet`) over ALL
-/// reachable incoming edges or stores. Any unknown or conflicting incoming path collapses the
-/// target to `Top` (`None`).
-pub(super) fn propagate_scalar_origins(
+impl Lattice for OriginLattice {
+    fn bottom() -> Self {
+        Self::Bottom
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let next = self.meet(*other);
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Unified dense node index spanning `0..num_values` (`ValueId`) followed by
+/// `num_values..num_values + num_cells` (`CellId`) for [`WorklistSolver`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct OriginNode(u32);
+
+impl Idx for OriginNode {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("OriginNode overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl OriginNode {
+    #[inline]
+    fn from_value(v: ValueId, num_values: usize) -> Option<Self> {
+        let idx = v.index();
+        (idx < num_values).then(|| Self::new(idx))
+    }
+
+    #[inline]
+    fn from_cell(c: CellId, num_values: usize, num_cells: usize) -> Option<Self> {
+        let idx = c.index();
+        (idx < num_cells).then(|| Self::new(num_values + idx))
+    }
+}
+
+/// Compact predecessor representation for an [`OriginNode`], avoiding a heap `Vec` for fixed seeds
+/// and single-input copy/cast/load operations.
+#[derive(Clone, Debug)]
+enum NodeInputs {
+    Fixed,
+    One(OriginNode),
+    Many(Vec<OriginNode>),
+    Top,
+}
+
+impl NodeInputs {
+    fn push(&mut self, pred: OriginNode) {
+        match self {
+            Self::Fixed => *self = Self::One(pred),
+            Self::One(first) => *self = Self::Many(vec![*first, pred]),
+            Self::Many(list) => list.push(pred),
+            Self::Top => {}
+        }
+    }
+
+    fn eval(&self, states: &IndexVec<OriginNode, OriginLattice>) -> OriginLattice {
+        match self {
+            Self::Fixed => OriginLattice::Bottom,
+            Self::One(pred) => states[*pred],
+            Self::Many(list) => list
+                .iter()
+                .fold(OriginLattice::Bottom, |acc, &pred| acc.meet(states[pred])),
+            Self::Top => OriginLattice::Top,
+        }
+    }
+}
+
+struct OriginGraph {
+    initial_states: IndexVec<OriginNode, OriginLattice>,
+    inputs: IndexVec<OriginNode, NodeInputs>,
+    dependents: IndexVec<OriginNode, Vec<OriginNode>>,
+    active_seeds: Vec<OriginNode>,
+}
+
+impl OriginGraph {
+    fn new(total_nodes: usize) -> Self {
+        Self {
+            initial_states: IndexVec::from_elem(OriginLattice::Top, total_nodes),
+            inputs: IndexVec::from_elem(NodeInputs::Fixed, total_nodes),
+            dependents: IndexVec::from_fn(total_nodes, |_| Vec::new()),
+            active_seeds: Vec::new(),
+        }
+    }
+
+    fn activate(&mut self, dst: OriginNode) {
+        self.initial_states[dst] = OriginLattice::Bottom;
+        self.active_seeds.push(dst);
+    }
+
+    fn wire_edge(&mut self, dst: OriginNode, src: Option<OriginNode>) {
+        match src {
+            Some(pred) => {
+                self.inputs[dst].push(pred);
+                self.dependents[pred].push(dst);
+            }
+            None => {
+                self.inputs[dst] = NodeInputs::Top;
+            }
+        }
+    }
+}
+
+fn collect_origin_graph(
     func: &Func,
     reached: &BTreeSet<RBlockId>,
     table: &TypeTable,
-    scalar_scales: &[(ValueId, ScalarView)],
-) -> IndexVec<ValueId, Option<ScalarOrigin>> {
-    if func.blocks.is_empty() {
-        return IndexVec::from_elem(None, func.values.len());
-    }
-
+    scale_map: &BTreeMap<ValueId, OriginLattice>,
+) -> OriginGraph {
     let entry_id = RBlockId(0);
-
-    let mut scale_map: BTreeMap<ValueId, OriginLattice> = BTreeMap::new();
-    for &(val, view) in scalar_scales {
-        let lat = view
-            .int_or_char()
-            .map_or(OriginLattice::Top, OriginLattice::Exact);
-        scale_map
-            .entry(val)
-            .and_modify(|cur| *cur = cur.meet(lat))
-            .or_insert(lat);
-    }
+    let num_values = func.values.len();
+    let num_cells = func.cells.len();
+    let total_nodes = num_values + num_cells;
 
     // Collect all reachable incoming edges per block parameter, reachable cell allocations/stores,
     // and cells whose address is taken mutably or raw (which may be written indirectly).
@@ -363,108 +451,119 @@ pub(super) fn propagate_scalar_origins(
         }
     }
 
-    let mut val_state: IndexVec<ValueId, OriginLattice> =
-        IndexVec::from_elem(OriginLattice::Top, func.values.len());
-    for (&v, &lat) in &scale_map {
-        if let Some(slot) = val_state.get_mut(v) {
-            *slot = lat;
+    let mut graph = OriginGraph::new(total_nodes);
+    for (&v, &lat) in scale_map {
+        if let Some(node) = OriginNode::from_value(v, num_values) {
+            graph.initial_states[node] = lat;
         }
     }
-    for &(res, _) in &derived_ops {
-        if let Some(slot) = val_state.get_mut(res) {
-            *slot = OriginLattice::Bottom;
-        }
+
+    for &(res, dop) in &derived_ops {
+        let Some(dst) = OriginNode::from_value(res, num_values) else {
+            continue;
+        };
+        graph.activate(dst);
+        let src = match dop {
+            DerivedOp::CopyOf(v) => OriginNode::from_value(v, num_values),
+            DerivedOp::CellLoad(cell) => OriginNode::from_cell(cell, num_values, num_cells),
+        };
+        graph.wire_edge(dst, src);
     }
-    let mut phi_params: Vec<ValueId> = Vec::new();
+
     for (block_id, block) in func.blocks.iter_enumerated() {
         if !reached.contains(&block_id) || block_id == entry_id {
             continue;
         }
         for &param in &block.params {
-            if !scale_map.contains_key(&param)
-                && incoming.get(&param).is_some_and(|edges| !edges.is_empty())
-            {
-                if let Some(slot) = val_state.get_mut(param) {
-                    *slot = OriginLattice::Bottom;
-                    phi_params.push(param);
-                }
+            if scale_map.contains_key(&param) {
+                continue;
             }
-        }
-    }
-
-    let mut cell_state: IndexVec<CellId, OriginLattice> =
-        IndexVec::from_elem(OriginLattice::Top, func.cells.len());
-    let mut tracked_cells: Vec<CellId> = Vec::new();
-    for &cell in &alloc_cells {
-        if !escaped_cells.contains(&cell) && cell_stores.get(&cell).is_some_and(|s| !s.is_empty()) {
-            if let Some(slot) = cell_state.get_mut(cell) {
-                *slot = OriginLattice::Bottom;
-                tracked_cells.push(cell);
-            }
-        }
-    }
-
-    loop {
-        let mut changed = false;
-
-        for &param in &phi_params {
-            let mut joined = OriginLattice::Bottom;
-            if let Some(edges) = incoming.get(&param) {
-                for &arg in edges {
-                    let arg_lat = val_state.get(arg).copied().unwrap_or(OriginLattice::Top);
-                    joined = joined.meet(arg_lat);
-                }
-            } else {
-                joined = OriginLattice::Top;
-            }
-            let slot = &mut val_state[param];
-            let next = slot.meet(joined);
-            if next != *slot {
-                *slot = next;
-                changed = true;
-            }
-        }
-
-        for &cell in &tracked_cells {
-            let mut joined = OriginLattice::Bottom;
-            if let Some(stores) = cell_stores.get(&cell) {
-                for &src in stores {
-                    let src_lat = val_state.get(src).copied().unwrap_or(OriginLattice::Top);
-                    joined = joined.meet(src_lat);
-                }
-            } else {
-                joined = OriginLattice::Top;
-            }
-            let slot = &mut cell_state[cell];
-            let next = slot.meet(joined);
-            if next != *slot {
-                *slot = next;
-                changed = true;
-            }
-        }
-
-        for &(res, dop) in &derived_ops {
-            let src_lat = match dop {
-                DerivedOp::CopyOf(src) => val_state.get(src).copied().unwrap_or(OriginLattice::Top),
-                DerivedOp::CellLoad(cell) => {
-                    cell_state.get(cell).copied().unwrap_or(OriginLattice::Top)
-                }
+            let Some(edges) = incoming.get(&param).filter(|edges| !edges.is_empty()) else {
+                continue;
             };
-            let slot = &mut val_state[res];
-            let next = slot.meet(src_lat);
-            if next != *slot {
-                *slot = next;
-                changed = true;
+            let Some(dst) = OriginNode::from_value(param, num_values) else {
+                continue;
+            };
+            graph.activate(dst);
+            for &arg in edges {
+                graph.wire_edge(dst, OriginNode::from_value(arg, num_values));
             }
-        }
-
-        if !changed {
-            break;
         }
     }
 
-    val_state
+    for &cell in &alloc_cells {
+        if escaped_cells.contains(&cell) {
+            continue;
+        }
+        let Some(stores) = cell_stores.get(&cell).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(dst) = OriginNode::from_cell(cell, num_values, num_cells) else {
+            continue;
+        };
+        graph.activate(dst);
+        for &src in stores {
+            graph.wire_edge(dst, OriginNode::from_value(src, num_values));
+        }
+    }
+
+    graph
+}
+
+/// Must-dataflow propagation of `ScalarOrigin` across simple value copies, block-param phis,
+/// private cell stores/loads, and same-sign byte pointer casts.
+///
+/// Every non-derived value (function params, calls, ordinary `&[u8]` pointers, etc.) starts at
+/// `Top`, and every block-param phi or cell takes the must-intersection (`meet`) over ALL
+/// reachable incoming edges or stores. Any unknown or conflicting incoming path collapses the
+/// target to `Top` (`None`).
+pub(super) fn propagate_scalar_origins(
+    func: &Func,
+    reached: &BTreeSet<RBlockId>,
+    table: &TypeTable,
+    scalar_scales: &[(ValueId, ScalarView)],
+) -> IndexVec<ValueId, Option<ScalarOrigin>> {
+    let num_values = func.values.len();
+    if func.blocks.is_empty() {
+        return IndexVec::from_elem(None, num_values);
+    }
+
+    let mut scale_map: BTreeMap<ValueId, OriginLattice> = BTreeMap::new();
+    for &(val, view) in scalar_scales {
+        let lat = view
+            .int_or_char()
+            .map_or(OriginLattice::Top, OriginLattice::Exact);
+        scale_map
+            .entry(val)
+            .and_modify(|cur| *cur = cur.meet(lat))
+            .or_insert(lat);
+    }
+    if !scale_map
+        .values()
+        .any(|lat| matches!(lat, OriginLattice::Exact(_)))
+    {
+        return IndexVec::from_elem(None, num_values);
+    }
+
+    let graph = collect_origin_graph(func, reached, table, &scale_map);
+    let mut solver = WorklistSolver::with_states(graph.initial_states);
+    for seed in graph.active_seeds {
+        solver.enqueue(seed);
+    }
+    solver.solve(
+        |node, states| graph.inputs[node].eval(states),
+        |node, enqueue| {
+            for &dep in &graph.dependents[node] {
+                enqueue(dep);
+            }
+        },
+    );
+
+    solver
+        .into_states()
+        .into_vec()
         .into_iter()
+        .take(num_values)
         .map(|lat| match lat {
             OriginLattice::Exact(o) => Some(o),
             OriginLattice::Bottom | OriginLattice::Top => None,

@@ -15,7 +15,7 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    CellId, Func, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
+    CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference,
@@ -69,10 +69,794 @@ pub(super) fn check_local_render_pure(
     check_local_render_pure_with(func, interns, None, items, funcs)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "local provenance propagation and exhaustive fail-closed purity audit over JIR-R ops"
-)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProvenanceMode {
+    Render,
+    Clone,
+}
+
+struct LocalProvenance {
+    is_local_ptr: IndexVec<ValueId, bool>,
+    is_local_obj: IndexVec<ValueId, bool>,
+    is_owned_param: IndexVec<ValueId, bool>,
+    is_mut_param_ptr: IndexVec<ValueId, bool>,
+    is_static_ptr: IndexVec<ValueId, bool>,
+    cell_local_ptr: IndexVec<CellId, bool>,
+    cell_mut_param: IndexVec<CellId, bool>,
+    cell_static: IndexVec<CellId, bool>,
+}
+
+impl LocalProvenance {
+    fn compute(
+        func: &Func,
+        interns: &Interns,
+        intrinsics: Option<&IntrinsicTable>,
+        mode: ProvenanceMode,
+    ) -> Self {
+        let types = &interns.types;
+        let n_vals = func.values.len();
+        let n_cells = func.cells.len();
+        let mut prov = Self {
+            is_local_ptr: IndexVec::from_elem(false, n_vals),
+            is_local_obj: IndexVec::from_elem(false, n_vals),
+            is_owned_param: IndexVec::from_elem(false, n_vals),
+            is_mut_param_ptr: IndexVec::from_elem(false, n_vals),
+            is_static_ptr: IndexVec::from_elem(false, n_vals),
+            cell_local_ptr: IndexVec::from_elem(false, n_cells),
+            cell_mut_param: IndexVec::from_elem(false, n_cells),
+            cell_static: IndexVec::from_elem(false, n_cells),
+        };
+        for &p in func.params() {
+            let p_ty = func.values[p].ty;
+            if contains_mut_ref_or_mut_ptr(types, p_ty, 3) {
+                prov.is_mut_param_ptr[p] = true;
+            } else if !is_any_ref_or_ptr(types, p_ty) && !is_host_handle_like(types, p_ty) {
+                prov.is_owned_param[p] = true;
+            }
+        }
+        for _ in 0..16 {
+            let mut changed = false;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    prov.propagate_op(func, interns, intrinsics, mode, op, &mut changed);
+                }
+                prov.propagate_term_edges(func, &block.term, &mut changed);
+            }
+            if !changed {
+                break;
+            }
+        }
+        prov
+    }
+
+    fn set_val(flags: &mut IndexVec<ValueId, bool>, v: ValueId, changed: &mut bool) {
+        if !flags[v] {
+            flags[v] = true;
+            *changed = true;
+        }
+    }
+
+    fn set_cell(flags: &mut IndexVec<CellId, bool>, c: CellId, changed: &mut bool) {
+        if !flags[c] {
+            flags[c] = true;
+            *changed = true;
+        }
+    }
+
+    fn copy_ptr_flags(&mut self, src: ValueId, dst: ValueId, changed: &mut bool) {
+        if self.is_static_ptr[src] {
+            Self::set_val(&mut self.is_static_ptr, dst, changed);
+        }
+        if self.is_local_ptr[src] {
+            Self::set_val(&mut self.is_local_ptr, dst, changed);
+        }
+        if self.is_mut_param_ptr[src] {
+            Self::set_val(&mut self.is_mut_param_ptr, dst, changed);
+        }
+    }
+
+    fn propagate_term_edges(&mut self, func: &Func, term: &RTerm, changed: &mut bool) {
+        term.for_each_target(|target| {
+            let target_params = &func.blocks[target.block].params;
+            for (&arg, &param) in target.args.iter().zip(target_params.iter()) {
+                self.copy_ptr_flags(arg, param, changed);
+                if self.is_local_obj[arg] {
+                    Self::set_val(&mut self.is_local_obj, param, changed);
+                }
+                if self.is_owned_param[arg] {
+                    Self::set_val(&mut self.is_owned_param, param, changed);
+                }
+            }
+        });
+    }
+
+    fn propagate_op(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        intrinsics: Option<&IntrinsicTable>,
+        mode: ProvenanceMode,
+        op: &Op,
+        changed: &mut bool,
+    ) {
+        let types = &interns.types;
+        if let OpKind::CellStore { cell, v: value } = &op.kind {
+            if self.is_local_ptr[*value] {
+                Self::set_cell(&mut self.cell_local_ptr, *cell, changed);
+            }
+            if self.is_mut_param_ptr[*value] {
+                Self::set_cell(&mut self.cell_mut_param, *cell, changed);
+            }
+            if self.is_static_ptr[*value] {
+                Self::set_cell(&mut self.cell_static, *cell, changed);
+            }
+        }
+        let Some(res) = op.result else { return };
+        match &op.kind {
+            OpKind::Const(tree) => match tree {
+                ConstTree::Global {
+                    target: GlobalReference::Static(_),
+                    ..
+                }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. } => {
+                    Self::set_val(&mut self.is_static_ptr, res, changed);
+                }
+                ConstTree::Unit
+                | ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Aggregate(_)
+                | ConstTree::Variant { .. }
+                | ConstTree::Reference(_)
+                | ConstTree::Slice(_)
+                | ConstTree::Global {
+                    target: GlobalReference::Function(_) | GlobalReference::Type(_),
+                    ..
+                }
+                | ConstTree::Address(_)
+                | ConstTree::Dyn { .. }
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::ConstSlot { .. } => {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+            },
+            OpKind::Aggregate { fields, .. } => {
+                Self::set_val(&mut self.is_local_obj, res, changed);
+                if fields.iter().any(|&f| self.is_mut_param_ptr[f]) {
+                    Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+                }
+                if fields.iter().any(|&f| self.is_static_ptr[f]) {
+                    Self::set_val(&mut self.is_static_ptr, res, changed);
+                }
+                if fields.iter().any(|&f| self.is_local_ptr[f]) {
+                    Self::set_val(&mut self.is_local_ptr, res, changed);
+                }
+            }
+            OpKind::Repeat { .. } => {
+                Self::set_val(&mut self.is_local_obj, res, changed);
+            }
+            OpKind::CellLoad(cell) => {
+                if !is_any_ref_or_ptr(types, func.values[res].ty) {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+                if self.cell_local_ptr[*cell] {
+                    Self::set_val(&mut self.is_local_ptr, res, changed);
+                }
+                if self.cell_mut_param[*cell] {
+                    Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+                }
+                if self.cell_static[*cell] {
+                    Self::set_val(&mut self.is_static_ptr, res, changed);
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(_),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(_),
+                ..
+            } => {
+                Self::set_val(&mut self.is_local_ptr, res, changed);
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } => {
+                if self.is_static_ptr[*v] {
+                    Self::set_val(&mut self.is_static_ptr, res, changed);
+                }
+                let owned_param_local =
+                    self.is_owned_param[*v] && !path.iter().any(|p| matches!(p, Proj::Deref));
+                if self.is_local_obj[*v] || self.is_local_ptr[*v] || owned_param_local {
+                    Self::set_val(&mut self.is_local_ptr, res, changed);
+                }
+                if self.is_mut_param_ptr[*v] {
+                    Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+                }
+            }
+            OpKind::Copy(s) | OpKind::Move(s) => {
+                self.copy_ptr_flags(*s, res, changed);
+                if self.is_local_obj[*s] {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+                if self.is_owned_param[*s] {
+                    Self::set_val(&mut self.is_owned_param, res, changed);
+                }
+            }
+            OpKind::Cast { v: s, .. } => {
+                self.copy_ptr_flags(*s, res, changed);
+                if self.is_local_obj[*s] {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+            }
+            OpKind::Binary { op: bop, l: s, .. } => {
+                if *bop == BinaryOp::Offset {
+                    self.copy_ptr_flags(*s, res, changed);
+                }
+            }
+            OpKind::SliceView { ptr: s, .. } => {
+                self.copy_ptr_flags(*s, res, changed);
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                if mode == ProvenanceMode::Render {
+                    let intr = match intrinsics {
+                        Some(table) => table.try_get(*name),
+                        None => IntrinsicId::try_from_interns(interns, *name),
+                    };
+                    if intr.is_some_and(IntrinsicId::is_ptr_offset) {
+                        if let Some(&s) = args.first() {
+                            self.copy_ptr_flags(s, res, changed);
+                        }
+                    }
+                }
+            }
+            OpKind::Field { .. } | OpKind::Deref(_) => {
+                self.propagate_field_or_deref(func, types, mode, op, res, changed);
+            }
+            OpKind::Call { .. } => {
+                self.propagate_call(func, interns, mode, op, res, changed);
+            }
+            // Pure scalar/predicate ops and effect-only/disqualified ops produce no
+            // pointer/local-object provenance (disqualified ops are rejected in the audit).
+            OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
+        }
+    }
+
+    fn propagate_field_or_deref(
+        &mut self,
+        func: &Func,
+        types: &TypeTable,
+        mode: ProvenanceMode,
+        op: &Op,
+        res: ValueId,
+        changed: &mut bool,
+    ) {
+        let res_ty = func.values[res].ty;
+        let (base, is_deref, plain_field) = match &op.kind {
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => (*base, false, Some(*field)),
+            OpKind::Field { base, .. } => (*base, false, None),
+            OpKind::Deref(base) => (*base, true, None),
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return,
+        };
+        let single_field_match = plain_field.is_some_and(|field| {
+            super::common::single_non_zst_field(types, func.values[base].ty).map(|(f, _)| f)
+                == Some(field)
+        });
+        match mode {
+            ProvenanceMode::Render => {
+                let becomes_local_obj = if plain_field.is_some() {
+                    (self.is_local_obj[base] || self.is_owned_param[base])
+                        && !is_any_ref_or_ptr(types, func.values[base].ty)
+                        && !is_any_ref_or_ptr(types, res_ty)
+                        && (single_field_match || !is_host_handle_like(types, res_ty))
+                } else {
+                    !is_any_ref_or_ptr(types, res_ty)
+                        && !is_host_handle_like(types, res_ty)
+                        && ((is_deref && self.is_local_ptr[base])
+                            || (!is_deref
+                                && (self.is_local_obj[base] || self.is_owned_param[base])
+                                && !is_any_ref_or_ptr(types, func.values[base].ty)))
+                };
+                if becomes_local_obj {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+            }
+            ProvenanceMode::Clone => {
+                if plain_field.is_some()
+                    && self.is_local_obj[base]
+                    && !is_any_ref_or_ptr(types, res_ty)
+                    && single_field_match
+                {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+            }
+        }
+        if self.is_static_ptr[base] && is_any_ref_or_ptr(types, res_ty) {
+            Self::set_val(&mut self.is_static_ptr, res, changed);
+        }
+        let res_has_ptr =
+            contains_mut_ref_or_mut_ptr(types, res_ty, 2) || is_any_ref_or_ptr(types, res_ty);
+        if self.is_mut_param_ptr[base] && res_has_ptr {
+            Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+        }
+        let local_base = match mode {
+            ProvenanceMode::Render => {
+                self.is_local_obj[base] || self.is_local_ptr[base] || self.is_owned_param[base]
+            }
+            ProvenanceMode::Clone => self.is_local_obj[base] || self.is_local_ptr[base],
+        };
+        if local_base && res_has_ptr {
+            Self::set_val(&mut self.is_local_ptr, res, changed);
+        }
+    }
+
+    fn propagate_call(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        mode: ProvenanceMode,
+        op: &Op,
+        res: ValueId,
+        changed: &mut bool,
+    ) {
+        let OpKind::Call { args, semantic, .. } = &op.kind else {
+            return;
+        };
+        let types = &interns.types;
+        match mode {
+            ProvenanceMode::Render => {
+                if matches!(
+                    call_host_intrinsic(op, interns),
+                    Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
+                ) || !is_any_ref_or_ptr(types, func.values[res].ty)
+                {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+                if matches!(semantic, CallSemantic::GlobalAllocator) {
+                    Self::set_val(&mut self.is_local_ptr, res, changed);
+                }
+            }
+            ProvenanceMode::Clone => {
+                if !is_any_ref_or_ptr(types, func.values[res].ty) {
+                    Self::set_val(&mut self.is_local_obj, res, changed);
+                }
+                if matches!(
+                    semantic,
+                    CallSemantic::GlobalAllocator
+                        | CallSemantic::Standard(
+                            StandardOperation::TypedAlloc | StandardOperation::TypedRealloc
+                        )
+                ) {
+                    Self::set_val(&mut self.is_local_ptr, res, changed);
+                }
+            }
+        }
+        if let CallSemantic::Standard(std_op) = semantic {
+            if is_mut_std_return(*std_op) {
+                if let Some(&recv) = args.first() {
+                    let recv_local = match mode {
+                        ProvenanceMode::Render => {
+                            self.is_local_ptr[recv]
+                                || self.is_local_obj[recv]
+                                || self.is_owned_param[recv]
+                        }
+                        ProvenanceMode::Clone => self.is_local_ptr[recv],
+                    };
+                    if recv_local {
+                        Self::set_val(&mut self.is_local_ptr, res, changed);
+                    }
+                    if self.is_mut_param_ptr[recv] {
+                        Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+                    }
+                    if self.is_static_ptr[recv] {
+                        Self::set_val(&mut self.is_static_ptr, res, changed);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_allowed_write_dst(&self, v: ValueId) -> bool {
+        !self.is_static_ptr[v] && (self.is_local_ptr[v] || self.is_mut_param_ptr[v])
+    }
+
+    fn drop_target_is_local(&self, root: &Root, path: &[Proj]) -> bool {
+        let has_deref = path.iter().any(|p| matches!(p, Proj::Deref));
+        match root {
+            Root::Cell(c) => {
+                if has_deref {
+                    !self.cell_static[*c] && (self.cell_local_ptr[*c] || self.cell_mut_param[*c])
+                } else {
+                    true
+                }
+            }
+            Root::Value(v) => {
+                if has_deref {
+                    self.is_allowed_write_dst(*v)
+                } else {
+                    !self.is_static_ptr[*v]
+                        && (self.is_local_obj[*v]
+                            || self.is_local_ptr[*v]
+                            || self.is_owned_param[*v]
+                            || self.is_mut_param_ptr[*v])
+                }
+            }
+        }
+    }
+
+    fn audit_mut_args(&self, func: &Func, types: &TypeTable, args: &[ValueId]) -> bool {
+        args.iter().all(|&arg| {
+            !contains_mut_ref_or_mut_ptr(types, func.values[arg].ty, 3)
+                || self.is_allowed_write_dst(arg)
+        })
+    }
+
+    fn audit_intrinsic(&self, id: IntrinsicId, args: &[ValueId], mode: ProvenanceMode) -> bool {
+        match id {
+            // Fail closed on mutating atomics, volatile ops, non-temporal stores,
+            // unwind/const-eval control intrinsics, and unrecognized intrinsics.
+            IntrinsicId::AtomicStore
+            | IntrinsicId::AtomicRmw(_)
+            | IntrinsicId::AtomicCmpXchg { .. }
+            | IntrinsicId::AtomicSingleThreadFence
+            | IntrinsicId::AtomicOther
+            | IntrinsicId::VolatileLoad
+            | IntrinsicId::VolatileStore
+            | IntrinsicId::VolatileMemOp
+            | IntrinsicId::NontemporalStore
+            | IntrinsicId::Breakpoint
+            | IntrinsicId::CatchUnwind
+            | IntrinsicId::ConstEvalSelect
+            | IntrinsicId::Unknown => false,
+            IntrinsicId::AtomicLoad => match mode {
+                ProvenanceMode::Render => true,
+                ProvenanceMode::Clone => false,
+            },
+            IntrinsicId::AtomicFence => match mode {
+                ProvenanceMode::Render => !args.iter().any(|&a| self.is_static_ptr[a]),
+                ProvenanceMode::Clone => false,
+            },
+            IntrinsicId::CopyNonOverlapping | IntrinsicId::Copy => {
+                args.len() >= 3 && self.is_allowed_write_dst(args[1])
+            }
+            IntrinsicId::WriteBytes | IntrinsicId::WriteViaMove => {
+                !args.is_empty() && self.is_allowed_write_dst(args[0])
+            }
+            IntrinsicId::TypedSwapNonOverlapping => {
+                args.len() >= 2
+                    && self.is_allowed_write_dst(args[0])
+                    && self.is_allowed_write_dst(args[1])
+            }
+            // Pure / read-only / compiler-hint / arithmetic intrinsics: reject only
+            // if given a static pointer operand.
+            IntrinsicId::PtrOffsetFrom
+            | IntrinsicId::PtrOffsetFromUnsigned
+            | IntrinsicId::SubPtr
+            | IntrinsicId::Transmute
+            | IntrinsicId::TransmuteUnchecked
+            | IntrinsicId::PtrGuaranteedCmp
+            | IntrinsicId::PtrMetadata
+            | IntrinsicId::PtrMask
+            | IntrinsicId::AggregateRawPtr
+            | IntrinsicId::SliceGetUnchecked
+            | IntrinsicId::ReadViaCopy
+            | IntrinsicId::CallerLocation
+            | IntrinsicId::ColdPath
+            | IntrinsicId::Prefetch
+            | IntrinsicId::RustcPeek
+            | IntrinsicId::AssertInhabited
+            | IntrinsicId::AssertZeroValid
+            | IntrinsicId::AssertMemUninitializedValid
+            | IntrinsicId::Assume
+            | IntrinsicId::Likely
+            | IntrinsicId::Unlikely
+            | IntrinsicId::BlackBox
+            | IntrinsicId::Forget
+            | IntrinsicId::SelectUnpredictable
+            | IntrinsicId::IsValStaticallyKnown
+            | IntrinsicId::UbChecks
+            | IntrinsicId::ContractChecks
+            | IntrinsicId::OverflowChecks
+            | IntrinsicId::Abort
+            | IntrinsicId::Unreachable
+            | IntrinsicId::SizeOf
+            | IntrinsicId::AlignOf
+            | IntrinsicId::PrefAlignOf
+            | IntrinsicId::SizeOfVal
+            | IntrinsicId::AlignOfVal
+            | IntrinsicId::MinAlignOfVal
+            | IntrinsicId::VtableSize
+            | IntrinsicId::VtableAlign
+            | IntrinsicId::NeedsDrop
+            | IntrinsicId::TypeId
+            | IntrinsicId::TypeIdEq
+            | IntrinsicId::TypeName
+            | IntrinsicId::ArithOffset
+            | IntrinsicId::Offset
+            | IntrinsicId::ExactDiv
+            | IntrinsicId::ThreeWayCompare
+            | IntrinsicId::CarryingMulAdd
+            | IntrinsicId::UncheckedArith(_)
+            | IntrinsicId::WrappingArith(_)
+            | IntrinsicId::SaturatingArith(_)
+            | IntrinsicId::OverflowingArith(_)
+            | IntrinsicId::BitOp(_)
+            | IntrinsicId::FloatOp(_)
+            | IntrinsicId::CompareBytes
+            | IntrinsicId::RawEq
+            | IntrinsicId::DiscriminantValue
+            | IntrinsicId::VariantCount => !args.iter().any(|&a| self.is_static_ptr[a]),
+        }
+    }
+}
+
+struct RenderAuditCtx<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    items: &'a ItemIndex,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    prov: &'a LocalProvenance,
+    direct_callees: Vec<JsName>,
+    nontrivial: bool,
+}
+
+/// Whether `std_op` is a strictly O(1), allocation-free property read returning a primitive
+/// (`number` or JS `string`) that does not justify wrapping a tiny forwarding helper in a
+/// memoization cache scope on its own.
+fn is_trivial_std_accessor(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::VecLen
+            | StandardOperation::VecCapacity
+            | StandardOperation::NativeVecCapacity
+            | StandardOperation::StringAsStr
+            | StandardOperation::StringCapacity
+            | StandardOperation::NativeStrAsStr
+            | StandardOperation::NativeStrCapacity
+            | StandardOperation::BTreeMapLen
+    )
+}
+
+impl RenderAuditCtx<'_> {
+    fn audit_host_intrinsic(&mut self, intrinsic: HostIntrinsic, args: &[ValueId]) -> bool {
+        let types = &self.interns.types;
+        match intrinsic {
+            // Fail closed on async/task drivers, dynamic imports, HostBox mutations,
+            // throws/aborts, dynamic JS invocation/construction, unaudited closure
+            // invocation, slice writes, and mutating host Map operations.
+            HostIntrinsic::Spawn
+            | HostIntrinsic::FuturePromise
+            | HostIntrinsic::Settled
+            | HostIntrinsic::Task
+            | HostIntrinsic::ImportChunk
+            | HostIntrinsic::BoxMut
+            | HostIntrinsic::BoxTake
+            | HostIntrinsic::BoxDrop
+            | HostIntrinsic::Throw
+            | HostIntrinsic::Abort
+            | HostIntrinsic::Invoke
+            | HostIntrinsic::Construct
+            | HostIntrinsic::Try
+            | HostIntrinsic::CallbackScoped
+            | HostIntrinsic::CallbackScopedMut
+            | HostIntrinsic::CallbackScopedOnce
+            | HostIntrinsic::Uint8ArrayIntoBytes
+            | HostIntrinsic::Map(
+                MapIntrinsic::Clear
+                | MapIntrinsic::Set
+                | MapIntrinsic::Del
+                | MapIntrinsic::TryGetMut,
+            ) => return false,
+            HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
+                if !args.first().is_some_and(|&a| self.prov.is_local_obj[a]) {
+                    return false;
+                }
+            }
+            HostIntrinsic::BoxNew
+            | HostIntrinsic::Callback0
+            | HostIntrinsic::Callback1
+            | HostIntrinsic::Callback2
+            | HostIntrinsic::Callback3
+            | HostIntrinsic::Callback4
+            | HostIntrinsic::CallbackMut
+            | HostIntrinsic::CallbackOnce
+            | HostIntrinsic::CallbackDisposable
+            | HostIntrinsic::Map(MapIntrinsic::New | MapIntrinsic::Keys | MapIntrinsic::Values) => {
+                self.nontrivial = true;
+            }
+            HostIntrinsic::BoxRef => {
+                self.nontrivial = true;
+                let Some(&clos_arg) = args.get(1) else {
+                    return false;
+                };
+                if contains_mut_ref_or_mut_ptr(types, self.func.values[clos_arg].ty, 3)
+                    && (self.prov.is_static_ptr[clos_arg]
+                        || (!self.prov.is_local_ptr[clos_arg]
+                            && !self.prov.is_mut_param_ptr[clos_arg]
+                            && !self.prov.is_local_obj[clos_arg]))
+                {
+                    return false;
+                }
+                let Some(clos_fn) = resolve_closure_fn_name(
+                    self.func.values[clos_arg].ty,
+                    self.interns,
+                    self.items,
+                ) else {
+                    return false;
+                };
+                self.direct_callees.push(clos_fn);
+            }
+            // Pure host value primitives, predicates, reads, local literals, and
+            // hoisted module constants (`Init`/`Once` component references).
+            HostIntrinsic::Undefined
+            | HostIntrinsic::Null
+            | HostIntrinsic::IsUndefined
+            | HostIntrinsic::IsNull
+            | HostIntrinsic::Truthy
+            | HostIntrinsic::StrictEq
+            | HostIntrinsic::Add
+            | HostIntrinsic::IsBoolean
+            | HostIntrinsic::IsNumber
+            | HostIntrinsic::IsBigInt
+            | HostIntrinsic::IsString
+            | HostIntrinsic::IsFunction
+            | HostIntrinsic::IsObject
+            | HostIntrinsic::IsError
+            | HostIntrinsic::IsInteger
+            | HostIntrinsic::BigIntRange
+            | HostIntrinsic::Erase
+            | HostIntrinsic::Read
+            | HostIntrinsic::BadRead
+            | HostIntrinsic::Uint8ArrayFromBytes
+            | HostIntrinsic::Uint8ArrayLength
+            | HostIntrinsic::ObjLit
+            | HostIntrinsic::ArrLit
+            | HostIntrinsic::SlotGet
+            | HostIntrinsic::PropGet
+            | HostIntrinsic::VecArr
+            | HostIntrinsic::BoxVal
+            | HostIntrinsic::BoxAlive
+            | HostIntrinsic::RawToJs
+            | HostIntrinsic::RawFromJs
+            | HostIntrinsic::Init
+            | HostIntrinsic::Once
+            | HostIntrinsic::Map(MapIntrinsic::Len | MapIntrinsic::Has | MapIntrinsic::TryGet) => {}
+        }
+        true
+    }
+
+    fn audit_call(&mut self, op: &Op) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return true;
+        };
+        let types = &self.interns.types;
+        if let Some(intrinsic) = call_host_intrinsic(op, self.interns) {
+            return self.audit_host_intrinsic(intrinsic, args);
+        }
+        if let Some(HostPayload::Extern(_)) = semantic.host_payload() {
+            let Some(desc) = decode_extern_desc(op, self.interns) else {
+                return false;
+            };
+            if is_direct_react_hook_call(op, self.interns)
+                || is_memo_cache_alloc(op, self.interns).is_some()
+                || matches!(desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. })
+            {
+                return false;
+            }
+            self.nontrivial = true;
+            return true;
+        }
+        if matches!(semantic.host_payload(), Some(HostPayload::Block(_))) {
+            return false;
+        }
+        if matches!(semantic, CallSemantic::GlobalAllocator) {
+            self.nontrivial = true;
+            return true;
+        }
+        // Verify every `&mut`/`*mut` argument passed to any Rust or stdlib call is strictly
+        // frame-local or derived from our own `&mut` parameter (never a static or unknown pointer).
+        if !self.prov.audit_mut_args(self.func, types, args) {
+            return false;
+        }
+        if let CallSemantic::Standard(std_op) = semantic {
+            if !is_trivial_std_accessor(*std_op) {
+                self.nontrivial = true;
+            }
+            // All `StandardOperation`s operate purely on their arguments / allocator (never
+            // mutating statics or external JS state), except arbitrary formatting
+            // (`FormatArgsToString`/`StringFmtWriteFmt`) which may invoke user `Display` impls.
+            // When every `FormatArgumentNew*` in this function formats only primitives / `&str` /
+            // `String`, no user `Display` impl can run.
+            if !matches!(
+                std_op,
+                StandardOperation::FormatArgsToString | StandardOperation::StringFmtWriteFmt
+            ) || func_only_formats_primitive_display(self.func, types)
+            {
+                return true;
+            }
+            if let RCallee::Direct { link_name, .. } = callee {
+                if let Some(cname) = self.interns.str(*link_name) {
+                    if self.funcs.contains_key(cname) {
+                        self.direct_callees.push(JsName::new(cname.to_owned()));
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+        match callee {
+            RCallee::Nop => true,
+            RCallee::Direct { link_name, .. } => {
+                let Some(cname) = self.interns.str(*link_name) else {
+                    return false;
+                };
+                self.direct_callees.push(JsName::new(cname.to_owned()));
+                true
+            }
+            RCallee::Indirect { .. }
+            | RCallee::Virtual { .. }
+            | RCallee::Foreign { .. }
+            | RCallee::Runtime { .. } => false,
+        }
+    }
+}
+
 fn check_local_render_pure_with(
     func: &Func,
     interns: &Interns,
@@ -84,7 +868,6 @@ fn check_local_render_pure_with(
         Some(table) => table.try_get(name),
         None => IntrinsicId::try_from_interns(interns, name),
     };
-    let types = &interns.types;
     let reach_ret = can_reach_return(func);
     if !reach_ret[0] {
         return None;
@@ -93,422 +876,17 @@ fn check_local_render_pure_with(
     let takes_mut_input = func
         .params()
         .iter()
-        .any(|&p| contains_mut_ref_or_mut_ptr(types, func.values[p].ty, 3));
-
-    // Track frame-local objects/pointers, owned by-value parameters, `&mut`/`*mut`
-    // parameter-derived pointers, and static pointers across ops, cells, and block-param edges.
-    let n_vals = func.values.len();
-    let n_cells = func.cells.len();
-    let mut is_local_ptr: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_local_obj: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_owned_param: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_mut_param_ptr: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_static_ptr: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut cell_local_ptr: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-    let mut cell_mut_param: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-    let mut cell_static: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-
-    for &p in func.params() {
-        let p_ty = func.values[p].ty;
-        if contains_mut_ref_or_mut_ptr(types, p_ty, 3) {
-            is_mut_param_ptr[p] = true;
-        } else if !is_any_ref_or_ptr(types, p_ty) && !is_host_handle_like(types, p_ty) {
-            is_owned_param[p] = true;
-        }
-    }
-
-    for _ in 0..16 {
-        let mut changed = false;
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if let OpKind::CellStore { cell, v: value } = &op.kind {
-                    if is_local_ptr[*value] && !cell_local_ptr[*cell] {
-                        cell_local_ptr[*cell] = true;
-                        changed = true;
-                    }
-                    if is_mut_param_ptr[*value] && !cell_mut_param[*cell] {
-                        cell_mut_param[*cell] = true;
-                        changed = true;
-                    }
-                    if is_static_ptr[*value] && !cell_static[*cell] {
-                        cell_static[*cell] = true;
-                        changed = true;
-                    }
-                }
-                let Some(res) = op.result else { continue };
-                match &op.kind {
-                    OpKind::Const(tree) => match tree {
-                        ConstTree::Global {
-                            target: GlobalReference::Static(_),
-                            ..
-                        }
-                        | ConstTree::StaticField { .. }
-                        | ConstTree::StaticSlice { .. } => {
-                            if !is_static_ptr[res] {
-                                is_static_ptr[res] = true;
-                                changed = true;
-                            }
-                        }
-                        ConstTree::Unit
-                        | ConstTree::Scalar { .. }
-                        | ConstTree::Str(_)
-                        | ConstTree::Aggregate(_)
-                        | ConstTree::Variant { .. }
-                        | ConstTree::Reference(_)
-                        | ConstTree::Slice(_)
-                        | ConstTree::Global {
-                            target: GlobalReference::Function(_) | GlobalReference::Type(_),
-                            ..
-                        }
-                        | ConstTree::Address(_)
-                        | ConstTree::Dyn { .. }
-                        | ConstTree::SliceAddress { .. }
-                        | ConstTree::ConstSlot { .. } => {
-                            if !is_local_obj[res] {
-                                is_local_obj[res] = true;
-                                changed = true;
-                            }
-                        }
-                    },
-                    OpKind::Aggregate { fields, .. } => {
-                        if !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if fields.iter().any(|&f| is_mut_param_ptr[f]) && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if fields.iter().any(|&f| is_static_ptr[f]) && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if fields.iter().any(|&f| is_local_ptr[f]) && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Repeat { .. } => {
-                        if !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::CellLoad(cell) => {
-                        if !is_local_obj[res] && !is_any_ref_or_ptr(types, func.values[res].ty) {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if cell_local_ptr[*cell] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if cell_mut_param[*cell] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if cell_static[*cell] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Cell(_),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(_),
-                        ..
-                    } => {
-                        if !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    } => {
-                        if is_static_ptr[*v] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        let owned_param_local =
-                            is_owned_param[*v] && !path.iter().any(|p| matches!(p, Proj::Deref));
-                        if (is_local_obj[*v] || is_local_ptr[*v] || owned_param_local)
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*v] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Copy(s) | OpKind::Move(s) => {
-                        if is_static_ptr[*s] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_ptr[*s] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_obj[*s] && !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if is_owned_param[*s] && !is_owned_param[res] {
-                            is_owned_param[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Binary { op: bop, l: s, .. } => {
-                        if *bop == BinaryOp::Offset {
-                            if is_static_ptr[*s] && !is_static_ptr[res] {
-                                is_static_ptr[res] = true;
-                                changed = true;
-                            }
-                            if is_local_ptr[*s] && !is_local_ptr[res] {
-                                is_local_ptr[res] = true;
-                                changed = true;
-                            }
-                            if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                                is_mut_param_ptr[res] = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                    OpKind::SliceView { ptr: s, .. } => {
-                        if is_static_ptr[*s] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_ptr[*s] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Intrinsic { name, args, .. } => {
-                        if classify_intrinsic(*name).is_some_and(IntrinsicId::is_ptr_offset) {
-                            if let Some(&s) = args.first() {
-                                if is_static_ptr[s] && !is_static_ptr[res] {
-                                    is_static_ptr[res] = true;
-                                    changed = true;
-                                }
-                                if is_local_ptr[s] && !is_local_ptr[res] {
-                                    is_local_ptr[res] = true;
-                                    changed = true;
-                                }
-                                if is_mut_param_ptr[s] && !is_mut_param_ptr[res] {
-                                    is_mut_param_ptr[res] = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Cast { v: s, .. } => {
-                        if is_static_ptr[*s] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_ptr[*s] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_obj[*s] && !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field,
-                    } => {
-                        let res_ty = func.values[res].ty;
-                        let single_field_match =
-                            super::common::single_non_zst_field(types, func.values[*base].ty)
-                                .map(|(f, _)| f)
-                                == Some(*field);
-                        if (is_local_obj[*base] || is_owned_param[*base])
-                            && !is_any_ref_or_ptr(types, func.values[*base].ty)
-                            && !is_local_obj[res]
-                            && !is_any_ref_or_ptr(types, res_ty)
-                            && (single_field_match || !is_host_handle_like(types, res_ty))
-                        {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if is_static_ptr[*base]
-                            && is_any_ref_or_ptr(types, res_ty)
-                            && !is_static_ptr[res]
-                        {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*base]
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_mut_param_ptr[res]
-                        {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if (is_local_obj[*base] || is_local_ptr[*base] || is_owned_param[*base])
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Field { base, .. } | OpKind::Deref(base) => {
-                        let res_ty = func.values[res].ty;
-                        let is_deref = matches!(op.kind, OpKind::Deref(_));
-                        if !is_local_obj[res]
-                            && !is_any_ref_or_ptr(types, res_ty)
-                            && !is_host_handle_like(types, res_ty)
-                            && ((is_deref && is_local_ptr[*base])
-                                || (!is_deref
-                                    && (is_local_obj[*base] || is_owned_param[*base])
-                                    && !is_any_ref_or_ptr(types, func.values[*base].ty)))
-                        {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if is_static_ptr[*base]
-                            && is_any_ref_or_ptr(types, res_ty)
-                            && !is_static_ptr[res]
-                        {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*base]
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_mut_param_ptr[res]
-                        {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if (is_local_obj[*base] || is_local_ptr[*base] || is_owned_param[*base])
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Call { args, semantic, .. } => {
-                        if !is_local_obj[res]
-                            && (matches!(
-                                call_host_intrinsic(op, interns),
-                                Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
-                            ) || !is_any_ref_or_ptr(types, func.values[res].ty))
-                        {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if matches!(semantic, CallSemantic::GlobalAllocator) && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if let CallSemantic::Standard(std_op) = semantic {
-                            if is_mut_std_return(*std_op) {
-                                if let Some(&recv) = args.first() {
-                                    if (is_local_ptr[recv]
-                                        || is_local_obj[recv]
-                                        || is_owned_param[recv])
-                                        && !is_local_ptr[res]
-                                    {
-                                        is_local_ptr[res] = true;
-                                        changed = true;
-                                    }
-                                    if is_mut_param_ptr[recv] && !is_mut_param_ptr[res] {
-                                        is_mut_param_ptr[res] = true;
-                                        changed = true;
-                                    }
-                                    if is_static_ptr[recv] && !is_static_ptr[res] {
-                                        is_static_ptr[res] = true;
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Pure scalar/predicate ops and effect-only/disqualified ops produce no
-                    // pointer/local-object provenance (disqualified ops are rejected in the audit).
-                    OpKind::SetField { .. }
-                    | OpKind::Discriminant(_)
-                    | OpKind::SetDiscriminant { .. }
-                    | OpKind::CellAlloc(_)
-                    | OpKind::CellStore { .. }
-                    | OpKind::StoreThrough { .. }
-                    | OpKind::Unary { .. }
-                    | OpKind::Host { .. }
-                    | OpKind::Drop { .. }
-                    | OpKind::Assert { .. }
-                    | OpKind::SpillRead(_)
-                    | OpKind::SpillWrite { .. }
-                    | OpKind::NativeMap(_)
-                    | OpKind::VtableEq { .. } => {}
-                }
-            }
-            block.term.for_each_target(|target| {
-                let target_params = &func.blocks[target.block].params;
-                for (&arg, &param) in target.args.iter().zip(target_params.iter()) {
-                    if is_local_ptr[arg] && !is_local_ptr[param] {
-                        is_local_ptr[param] = true;
-                        changed = true;
-                    }
-                    if is_local_obj[arg] && !is_local_obj[param] {
-                        is_local_obj[param] = true;
-                        changed = true;
-                    }
-                    if is_owned_param[arg] && !is_owned_param[param] {
-                        is_owned_param[param] = true;
-                        changed = true;
-                    }
-                    if is_mut_param_ptr[arg] && !is_mut_param_ptr[param] {
-                        is_mut_param_ptr[param] = true;
-                        changed = true;
-                    }
-                    if is_static_ptr[arg] && !is_static_ptr[param] {
-                        is_static_ptr[param] = true;
-                        changed = true;
-                    }
-                }
-            });
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut direct_callees: Vec<JsName> = Vec::new();
-    let mut nontrivial = false;
+        .any(|&p| contains_mut_ref_or_mut_ptr(&interns.types, func.values[p].ty, 3));
+    let prov = LocalProvenance::compute(func, interns, intrinsics, ProvenanceMode::Render);
+    let mut audit = RenderAuditCtx {
+        func,
+        interns,
+        items,
+        funcs,
+        prov: &prov,
+        direct_callees: Vec::new(),
+        nontrivial: false,
+    };
     let mut real_ops = 0usize;
 
     for (bi, block) in func.blocks.iter_enumerated() {
@@ -516,7 +894,7 @@ fn check_local_render_pure_with(
             continue;
         }
         if matches!(block.term, RTerm::Switch { .. }) {
-            nontrivial = true;
+            audit.nontrivial = true;
         }
         for op in block.all_ops() {
             if !matches!(
@@ -534,331 +912,51 @@ fn check_local_render_pure_with(
             ) {
                 real_ops += 1;
                 if real_ops >= 8 {
-                    nontrivial = true;
+                    audit.nontrivial = true;
                 }
             }
             match &op.kind {
                 OpKind::StoreThrough { ptr, .. } => {
-                    if is_static_ptr[*ptr] || (!is_local_ptr[*ptr] && !is_mut_param_ptr[*ptr]) {
+                    if !prov.is_allowed_write_dst(*ptr) {
                         return None;
                     }
                 }
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    if !is_local_obj[*base] && !is_mut_param_ptr[*base] && !is_owned_param[*base] {
+                    if !prov.is_local_obj[*base]
+                        && !prov.is_mut_param_ptr[*base]
+                        && !prov.is_owned_param[*base]
+                    {
                         return None;
                     }
                 }
                 OpKind::Intrinsic { name, args, .. } => {
                     let id = classify_intrinsic(*name)?;
-                    let is_allowed_write_dst =
-                        |v: ValueId| !is_static_ptr[v] && (is_local_ptr[v] || is_mut_param_ptr[v]);
-                    match id {
-                        // Fail closed on mutating atomics, volatile ops, non-temporal stores,
-                        // unwind/const-eval control intrinsics, and unrecognized intrinsics.
-                        IntrinsicId::AtomicStore
-                        | IntrinsicId::AtomicRmw(_)
-                        | IntrinsicId::AtomicCmpXchg { .. }
-                        | IntrinsicId::AtomicSingleThreadFence
-                        | IntrinsicId::AtomicOther
-                        | IntrinsicId::VolatileLoad
-                        | IntrinsicId::VolatileStore
-                        | IntrinsicId::VolatileMemOp
-                        | IntrinsicId::NontemporalStore
-                        | IntrinsicId::CatchUnwind
-                        | IntrinsicId::ConstEvalSelect
-                        | IntrinsicId::Unknown => return None,
-                        IntrinsicId::CopyNonOverlapping | IntrinsicId::Copy => {
-                            if args.len() < 3 || !is_allowed_write_dst(args[1]) {
-                                return None;
-                            }
-                        }
-                        IntrinsicId::WriteBytes | IntrinsicId::WriteViaMove => {
-                            if args.is_empty() || !is_allowed_write_dst(args[0]) {
-                                return None;
-                            }
-                        }
-                        IntrinsicId::TypedSwapNonOverlapping => {
-                            if args.len() < 2
-                                || !is_allowed_write_dst(args[0])
-                                || !is_allowed_write_dst(args[1])
-                            {
-                                return None;
-                            }
-                        }
-                        IntrinsicId::AtomicLoad => {}
-                        // Pure / read-only / compiler-hint / arithmetic intrinsics: reject only
-                        // if given a static pointer operand.
-                        IntrinsicId::AtomicFence
-                        | IntrinsicId::PtrOffsetFrom
-                        | IntrinsicId::PtrOffsetFromUnsigned
-                        | IntrinsicId::SubPtr
-                        | IntrinsicId::Transmute
-                        | IntrinsicId::TransmuteUnchecked
-                        | IntrinsicId::PtrGuaranteedCmp
-                        | IntrinsicId::PtrMetadata
-                        | IntrinsicId::PtrMask
-                        | IntrinsicId::AggregateRawPtr
-                        | IntrinsicId::SliceGetUnchecked
-                        | IntrinsicId::ReadViaCopy
-                        | IntrinsicId::CallerLocation
-                        | IntrinsicId::Assume
-                        | IntrinsicId::Likely
-                        | IntrinsicId::Unlikely
-                        | IntrinsicId::BlackBox
-                        | IntrinsicId::Forget
-                        | IntrinsicId::SelectUnpredictable
-                        | IntrinsicId::IsValStaticallyKnown
-                        | IntrinsicId::UbChecks
-                        | IntrinsicId::ContractChecks
-                        | IntrinsicId::OverflowChecks
-                        | IntrinsicId::Abort
-                        | IntrinsicId::Unreachable
-                        | IntrinsicId::SizeOf
-                        | IntrinsicId::AlignOf
-                        | IntrinsicId::SizeOfVal
-                        | IntrinsicId::AlignOfVal
-                        | IntrinsicId::MinAlignOfVal
-                        | IntrinsicId::NeedsDrop
-                        | IntrinsicId::TypeId
-                        | IntrinsicId::TypeIdEq
-                        | IntrinsicId::TypeName
-                        | IntrinsicId::ArithOffset
-                        | IntrinsicId::Offset
-                        | IntrinsicId::ExactDiv
-                        | IntrinsicId::UncheckedArith(_)
-                        | IntrinsicId::WrappingArith(_)
-                        | IntrinsicId::SaturatingArith(_)
-                        | IntrinsicId::OverflowingArith(_)
-                        | IntrinsicId::BitOp(_)
-                        | IntrinsicId::FloatOp(_)
-                        | IntrinsicId::CompareBytes
-                        | IntrinsicId::RawEq
-                        | IntrinsicId::DiscriminantValue
-                        | IntrinsicId::VariantCount => {
-                            if args.iter().any(|&a| is_static_ptr[a]) {
-                                return None;
-                            }
-                        }
+                    if !prov.audit_intrinsic(id, args, ProvenanceMode::Render) {
+                        return None;
                     }
                 }
                 OpKind::Host { .. }
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_) => return None,
+                | OpKind::NativeMap(_) => {
+                    return None;
+                }
                 OpKind::Drop { root, path, glue } => match glue {
                     DropGlue::None => {}
                     DropGlue::Dynamic => return None,
                     DropGlue::Direct(target) => {
                         if !is_noop_drop_glue(glue, funcs, interns) {
-                            let has_deref = path.iter().any(|p| matches!(p, Proj::Deref));
-                            let local_target = match root {
-                                Root::Cell(c) => {
-                                    if has_deref {
-                                        !cell_static[*c]
-                                            && (cell_local_ptr[*c] || cell_mut_param[*c])
-                                    } else {
-                                        true
-                                    }
-                                }
-                                Root::Value(v) => {
-                                    if has_deref {
-                                        !is_static_ptr[*v]
-                                            && (is_local_ptr[*v] || is_mut_param_ptr[*v])
-                                    } else {
-                                        !is_static_ptr[*v]
-                                            && (is_local_obj[*v]
-                                                || is_local_ptr[*v]
-                                                || is_owned_param[*v]
-                                                || is_mut_param_ptr[*v])
-                                    }
-                                }
-                            };
-                            if !local_target {
+                            if !prov.drop_target_is_local(root, path) {
                                 return None;
                             }
                             let cname = interns.str(target.link_name)?;
-                            direct_callees.push(JsName::new(cname.to_owned()));
+                            audit.direct_callees.push(JsName::new(cname.to_owned()));
                         }
                     }
                 },
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if let Some(intrinsic) = call_host_intrinsic(op, interns) {
-                        match intrinsic {
-                            // Fail closed on async/task drivers, dynamic imports, HostBox mutations,
-                            // throws/aborts, dynamic JS invocation/construction, unaudited closure
-                            // invocation, slice writes, and mutating host Map operations.
-                            HostIntrinsic::Spawn
-                            | HostIntrinsic::FuturePromise
-                            | HostIntrinsic::Settled
-                            | HostIntrinsic::Task
-                            | HostIntrinsic::ImportChunk
-                            | HostIntrinsic::BoxMut
-                            | HostIntrinsic::BoxTake
-                            | HostIntrinsic::BoxDrop
-                            | HostIntrinsic::Throw
-                            | HostIntrinsic::Abort
-                            | HostIntrinsic::Invoke
-                            | HostIntrinsic::Construct
-                            | HostIntrinsic::Try
-                            | HostIntrinsic::CallbackScoped
-                            | HostIntrinsic::CallbackScopedMut
-                            | HostIntrinsic::CallbackScopedOnce
-                            | HostIntrinsic::Uint8ArrayIntoBytes
-                            | HostIntrinsic::Map(
-                                MapIntrinsic::Clear
-                                | MapIntrinsic::Set
-                                | MapIntrinsic::Del
-                                | MapIntrinsic::TryGetMut,
-                            ) => return None,
-                            HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
-                                if !args.first().is_some_and(|&a| is_local_obj[a]) {
-                                    return None;
-                                }
-                            }
-                            HostIntrinsic::BoxNew
-                            | HostIntrinsic::Callback0
-                            | HostIntrinsic::Callback1
-                            | HostIntrinsic::Callback2
-                            | HostIntrinsic::Callback3
-                            | HostIntrinsic::Callback4
-                            | HostIntrinsic::CallbackMut
-                            | HostIntrinsic::CallbackOnce
-                            | HostIntrinsic::CallbackDisposable
-                            | HostIntrinsic::Map(
-                                MapIntrinsic::New | MapIntrinsic::Keys | MapIntrinsic::Values,
-                            ) => {
-                                nontrivial = true;
-                            }
-                            HostIntrinsic::BoxRef => {
-                                nontrivial = true;
-                                let clos_arg = *args.get(1)?;
-                                if contains_mut_ref_or_mut_ptr(types, func.values[clos_arg].ty, 3)
-                                    && (is_static_ptr[clos_arg]
-                                        || (!is_local_ptr[clos_arg]
-                                            && !is_mut_param_ptr[clos_arg]
-                                            && !is_local_obj[clos_arg]))
-                                {
-                                    return None;
-                                }
-                                let clos_fn = resolve_closure_fn_name(
-                                    func.values[clos_arg].ty,
-                                    interns,
-                                    items,
-                                )?;
-                                direct_callees.push(clos_fn);
-                            }
-                            // Pure host value primitives, predicates, reads, local literals, and
-                            // hoisted module constants (`Init`/`Once` component references).
-                            HostIntrinsic::Undefined
-                            | HostIntrinsic::Null
-                            | HostIntrinsic::IsUndefined
-                            | HostIntrinsic::IsNull
-                            | HostIntrinsic::Truthy
-                            | HostIntrinsic::StrictEq
-                            | HostIntrinsic::Add
-                            | HostIntrinsic::IsBoolean
-                            | HostIntrinsic::IsNumber
-                            | HostIntrinsic::IsBigInt
-                            | HostIntrinsic::IsString
-                            | HostIntrinsic::IsFunction
-                            | HostIntrinsic::IsObject
-                            | HostIntrinsic::IsError
-                            | HostIntrinsic::IsInteger
-                            | HostIntrinsic::BigIntRange
-                            | HostIntrinsic::Erase
-                            | HostIntrinsic::Read
-                            | HostIntrinsic::BadRead
-                            | HostIntrinsic::Uint8ArrayFromBytes
-                            | HostIntrinsic::Uint8ArrayLength
-                            | HostIntrinsic::ObjLit
-                            | HostIntrinsic::ArrLit
-                            | HostIntrinsic::SlotGet
-                            | HostIntrinsic::PropGet
-                            | HostIntrinsic::VecArr
-                            | HostIntrinsic::BoxVal
-                            | HostIntrinsic::BoxAlive
-                            | HostIntrinsic::RawToJs
-                            | HostIntrinsic::RawFromJs
-                            | HostIntrinsic::Init
-                            | HostIntrinsic::Once
-                            | HostIntrinsic::Map(
-                                MapIntrinsic::Len | MapIntrinsic::Has | MapIntrinsic::TryGet,
-                            ) => {}
-                        }
-                        continue;
-                    }
-                    if let Some(HostPayload::Extern(_)) = semantic.host_payload() {
-                        let desc = decode_extern_desc(op, interns)?;
-                        if is_direct_react_hook_call(op, interns)
-                            || is_memo_cache_alloc(op, interns).is_some()
-                        {
-                            return None;
-                        }
-                        if matches!(desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. }) {
-                            return None;
-                        }
-                        nontrivial = true;
-                        continue;
-                    }
-                    if matches!(semantic.host_payload(), Some(HostPayload::Block(_))) {
+                OpKind::Call { .. } => {
+                    if !audit.audit_call(op) {
                         return None;
-                    }
-                    if matches!(semantic, CallSemantic::GlobalAllocator) {
-                        nontrivial = true;
-                        continue;
-                    }
-                    // Verify every `&mut`/`*mut` argument passed to any Rust or stdlib call is
-                    // strictly frame-local or derived from our own `&mut` parameter (never a
-                    // static or unknown pointer).
-                    for &arg in args {
-                        if contains_mut_ref_or_mut_ptr(types, func.values[arg].ty, 3)
-                            && (is_static_ptr[arg]
-                                || (!is_local_ptr[arg] && !is_mut_param_ptr[arg]))
-                        {
-                            return None;
-                        }
-                    }
-                    if let CallSemantic::Standard(std_op) = semantic {
-                        nontrivial = true;
-                        // All `StandardOperation`s operate purely on their arguments / allocator
-                        // (never mutating statics or external JS state), except arbitrary
-                        // formatting (`FormatArgsToString`/`StringFmtWriteFmt`) which may invoke
-                        // user `Display` impls. When every `FormatArgumentNew*` in this function
-                        // formats only primitives / `&str` / `String`, no user `Display` impl can
-                        // run.
-                        if !matches!(
-                            std_op,
-                            StandardOperation::FormatArgsToString
-                                | StandardOperation::StringFmtWriteFmt
-                        ) || func_only_formats_primitive_display(func, types)
-                        {
-                            continue;
-                        }
-                        if let RCallee::Direct { link_name, .. } = callee {
-                            if let Some(cname) = interns.str(*link_name) {
-                                if funcs.contains_key(cname) {
-                                    direct_callees.push(JsName::new(cname.to_owned()));
-                                }
-                                continue;
-                            }
-                        }
-                        continue;
-                    }
-                    match callee {
-                        RCallee::Nop => {}
-                        RCallee::Direct { link_name, .. } => {
-                            let cname = interns.str(*link_name)?;
-                            direct_callees.push(JsName::new(cname.to_owned()));
-                        }
-                        RCallee::Indirect { .. }
-                        | RCallee::Virtual { .. }
-                        | RCallee::Foreign { .. }
-                        | RCallee::Runtime { .. } => return None,
                     }
                 }
                 OpKind::Const(_)
@@ -885,8 +983,8 @@ fn check_local_render_pure_with(
     }
 
     Some(LocalPurityInfo {
-        callees: direct_callees,
-        nontrivial,
+        callees: audit.direct_callees,
+        nontrivial: audit.nontrivial,
         takes_mut_input,
     })
 }
@@ -965,10 +1063,6 @@ fn is_builtin_display_ref(types: &TypeTable, mut ty: TypeId) -> bool {
 /// Returns all direct callee names that must transitively satisfy clone-purity (including
 /// `StandardOperation::VecClone` / `SliceToVec` / `BTreeMapClone` direct callees when present in
 /// `funcs` so custom element `Clone` impls are always audited).
-#[expect(
-    clippy::too_many_lines,
-    reason = "local provenance fixpoint and exhaustive fail-closed clone-purity audit over JIR-R ops"
-)]
 fn check_local_clone_pure_with(
     func: &Func,
     interns: &Interns,
@@ -979,389 +1073,12 @@ fn check_local_clone_pure_with(
         Some(table) => table.try_get(name),
         None => IntrinsicId::try_from_interns(interns, name),
     };
-    let types = &interns.types;
     let reach_ret = can_reach_return(func);
     if !reach_ret[0] {
         return None;
     }
 
-    let n_vals = func.values.len();
-    let n_cells = func.cells.len();
-    let mut is_local_ptr: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_local_obj: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_owned_param: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_mut_param_ptr: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut is_static_ptr: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut cell_local_ptr: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-    let mut cell_mut_param: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-    let mut cell_static: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-
-    for &p in func.params() {
-        let p_ty = func.values[p].ty;
-        if contains_mut_ref_or_mut_ptr(types, p_ty, 3) {
-            is_mut_param_ptr[p] = true;
-        } else if !is_any_ref_or_ptr(types, p_ty) && !is_host_handle_like(types, p_ty) {
-            is_owned_param[p] = true;
-        }
-    }
-
-    for _ in 0..16 {
-        let mut changed = false;
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                if let OpKind::CellStore { cell, v: value } = &op.kind {
-                    if is_local_ptr[*value] && !cell_local_ptr[*cell] {
-                        cell_local_ptr[*cell] = true;
-                        changed = true;
-                    }
-                    if is_mut_param_ptr[*value] && !cell_mut_param[*cell] {
-                        cell_mut_param[*cell] = true;
-                        changed = true;
-                    }
-                    if is_static_ptr[*value] && !cell_static[*cell] {
-                        cell_static[*cell] = true;
-                        changed = true;
-                    }
-                }
-                let Some(res) = op.result else { continue };
-                match &op.kind {
-                    OpKind::Const(tree) => match tree {
-                        ConstTree::Global {
-                            target: GlobalReference::Static(_),
-                            ..
-                        }
-                        | ConstTree::StaticField { .. }
-                        | ConstTree::StaticSlice { .. } => {
-                            if !is_static_ptr[res] {
-                                is_static_ptr[res] = true;
-                                changed = true;
-                            }
-                        }
-                        ConstTree::Unit
-                        | ConstTree::Scalar { .. }
-                        | ConstTree::Str(_)
-                        | ConstTree::Aggregate(_)
-                        | ConstTree::Variant { .. }
-                        | ConstTree::Reference(_)
-                        | ConstTree::Slice(_)
-                        | ConstTree::Global {
-                            target: GlobalReference::Function(_) | GlobalReference::Type(_),
-                            ..
-                        }
-                        | ConstTree::Address(_)
-                        | ConstTree::Dyn { .. }
-                        | ConstTree::SliceAddress { .. }
-                        | ConstTree::ConstSlot { .. } => {
-                            if !is_local_obj[res] {
-                                is_local_obj[res] = true;
-                                changed = true;
-                            }
-                        }
-                    },
-                    OpKind::Aggregate { fields, .. } => {
-                        if !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if fields.iter().any(|&f| is_mut_param_ptr[f]) && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if fields.iter().any(|&f| is_static_ptr[f]) && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if fields.iter().any(|&f| is_local_ptr[f]) && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Repeat { .. } => {
-                        if !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::CellLoad(cell) => {
-                        if !is_local_obj[res] && !is_any_ref_or_ptr(types, func.values[res].ty) {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if cell_local_ptr[*cell] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if cell_mut_param[*cell] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if cell_static[*cell] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Cell(_),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(_),
-                        ..
-                    } => {
-                        if !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    } => {
-                        if is_static_ptr[*v] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        let owned_param_local =
-                            is_owned_param[*v] && !path.iter().any(|p| matches!(p, Proj::Deref));
-                        if (is_local_obj[*v] || is_local_ptr[*v] || owned_param_local)
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*v] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Copy(s) | OpKind::Move(s) => {
-                        if is_static_ptr[*s] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_ptr[*s] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_obj[*s] && !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if is_owned_param[*s] && !is_owned_param[res] {
-                            is_owned_param[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Cast { v: s, .. } => {
-                        if is_static_ptr[*s] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_ptr[*s] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_obj[*s] && !is_local_obj[res] {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Binary { op: bop, l: s, .. } => {
-                        if *bop == BinaryOp::Offset {
-                            if is_static_ptr[*s] && !is_static_ptr[res] {
-                                is_static_ptr[res] = true;
-                                changed = true;
-                            }
-                            if is_local_ptr[*s] && !is_local_ptr[res] {
-                                is_local_ptr[res] = true;
-                                changed = true;
-                            }
-                            if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                                is_mut_param_ptr[res] = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                    OpKind::SliceView { ptr: s, .. } => {
-                        if is_static_ptr[*s] && !is_static_ptr[res] {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_local_ptr[*s] && !is_local_ptr[res] {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*s] && !is_mut_param_ptr[res] {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field,
-                    } => {
-                        let res_ty = func.values[res].ty;
-                        if is_local_obj[*base]
-                            && !is_local_obj[res]
-                            && !is_any_ref_or_ptr(types, res_ty)
-                            && super::common::single_non_zst_field(types, func.values[*base].ty)
-                                .map(|(f, _)| f)
-                                == Some(*field)
-                        {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if is_static_ptr[*base]
-                            && is_any_ref_or_ptr(types, res_ty)
-                            && !is_static_ptr[res]
-                        {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*base]
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_mut_param_ptr[res]
-                        {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if (is_local_obj[*base] || is_local_ptr[*base])
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Field { base, .. } | OpKind::Deref(base) => {
-                        let res_ty = func.values[res].ty;
-                        if is_static_ptr[*base]
-                            && is_any_ref_or_ptr(types, res_ty)
-                            && !is_static_ptr[res]
-                        {
-                            is_static_ptr[res] = true;
-                            changed = true;
-                        }
-                        if is_mut_param_ptr[*base]
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_mut_param_ptr[res]
-                        {
-                            is_mut_param_ptr[res] = true;
-                            changed = true;
-                        }
-                        if (is_local_obj[*base] || is_local_ptr[*base])
-                            && (contains_mut_ref_or_mut_ptr(types, res_ty, 2)
-                                || is_any_ref_or_ptr(types, res_ty))
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Call { args, semantic, .. } => {
-                        if !is_local_obj[res] && !is_any_ref_or_ptr(types, func.values[res].ty) {
-                            is_local_obj[res] = true;
-                            changed = true;
-                        }
-                        if (matches!(semantic, CallSemantic::GlobalAllocator)
-                            || matches!(
-                                semantic,
-                                CallSemantic::Standard(
-                                    StandardOperation::TypedAlloc | StandardOperation::TypedRealloc,
-                                )
-                            ))
-                            && !is_local_ptr[res]
-                        {
-                            is_local_ptr[res] = true;
-                            changed = true;
-                        }
-                        if let CallSemantic::Standard(std_op) = semantic {
-                            if is_mut_std_return(*std_op) {
-                                if let Some(&recv) = args.first() {
-                                    if is_local_ptr[recv] && !is_local_ptr[res] {
-                                        is_local_ptr[res] = true;
-                                        changed = true;
-                                    }
-                                    if is_mut_param_ptr[recv] && !is_mut_param_ptr[res] {
-                                        is_mut_param_ptr[res] = true;
-                                        changed = true;
-                                    }
-                                    if is_static_ptr[recv] && !is_static_ptr[res] {
-                                        is_static_ptr[res] = true;
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Pure scalar/predicate ops and effect-only/disqualified ops produce no
-                    // pointer/local-object provenance (disqualified ops are rejected in the audit).
-                    OpKind::SetField { .. }
-                    | OpKind::Discriminant(_)
-                    | OpKind::SetDiscriminant { .. }
-                    | OpKind::CellAlloc(_)
-                    | OpKind::CellStore { .. }
-                    | OpKind::StoreThrough { .. }
-                    | OpKind::Unary { .. }
-                    | OpKind::Intrinsic { .. }
-                    | OpKind::Host { .. }
-                    | OpKind::Drop { .. }
-                    | OpKind::Assert { .. }
-                    | OpKind::SpillRead(_)
-                    | OpKind::SpillWrite { .. }
-                    | OpKind::NativeMap(_)
-                    | OpKind::VtableEq { .. } => {}
-                }
-            }
-            block.term.for_each_target(|target| {
-                let target_params = &func.blocks[target.block].params;
-                for (&arg, &param) in target.args.iter().zip(target_params.iter()) {
-                    if is_local_ptr[arg] && !is_local_ptr[param] {
-                        is_local_ptr[param] = true;
-                        changed = true;
-                    }
-                    if is_local_obj[arg] && !is_local_obj[param] {
-                        is_local_obj[param] = true;
-                        changed = true;
-                    }
-                    if is_owned_param[arg] && !is_owned_param[param] {
-                        is_owned_param[param] = true;
-                        changed = true;
-                    }
-                    if is_mut_param_ptr[arg] && !is_mut_param_ptr[param] {
-                        is_mut_param_ptr[param] = true;
-                        changed = true;
-                    }
-                    if is_static_ptr[arg] && !is_static_ptr[param] {
-                        is_static_ptr[param] = true;
-                        changed = true;
-                    }
-                }
-            });
-        }
-        if !changed {
-            break;
-        }
-    }
-
+    let prov = LocalProvenance::compute(func, interns, intrinsics, ProvenanceMode::Clone);
     let mut direct_callees: Vec<JsName> = Vec::new();
     for (bi, block) in func.blocks.iter_enumerated() {
         if !reach_ret[bi.0 as usize] {
@@ -1370,112 +1087,22 @@ fn check_local_clone_pure_with(
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::StoreThrough { ptr, .. } => {
-                    if is_static_ptr[*ptr] || (!is_local_ptr[*ptr] && !is_mut_param_ptr[*ptr]) {
+                    if !prov.is_allowed_write_dst(*ptr) {
                         return None;
                     }
                 }
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    if !is_local_obj[*base] && !is_mut_param_ptr[*base] && !is_owned_param[*base] {
+                    if !prov.is_local_obj[*base]
+                        && !prov.is_mut_param_ptr[*base]
+                        && !prov.is_owned_param[*base]
+                    {
                         return None;
                     }
                 }
                 OpKind::Intrinsic { name, args, .. } => {
                     let id = classify_intrinsic(*name)?;
-                    match id {
-                        // Fail closed on all atomic/volatile ops, non-temporal stores, unwind or
-                        // const-eval control intrinsics, and unrecognized intrinsics.
-                        IntrinsicId::AtomicLoad
-                        | IntrinsicId::AtomicStore
-                        | IntrinsicId::AtomicRmw(_)
-                        | IntrinsicId::AtomicCmpXchg { .. }
-                        | IntrinsicId::AtomicFence
-                        | IntrinsicId::AtomicSingleThreadFence
-                        | IntrinsicId::AtomicOther
-                        | IntrinsicId::VolatileLoad
-                        | IntrinsicId::VolatileStore
-                        | IntrinsicId::VolatileMemOp
-                        | IntrinsicId::NontemporalStore
-                        | IntrinsicId::CatchUnwind
-                        | IntrinsicId::ConstEvalSelect
-                        | IntrinsicId::Unknown => return None,
-                        IntrinsicId::CopyNonOverlapping | IntrinsicId::Copy => {
-                            if args.len() < 3
-                                || is_static_ptr[args[1]]
-                                || (!is_local_ptr[args[1]] && !is_mut_param_ptr[args[1]])
-                            {
-                                return None;
-                            }
-                        }
-                        IntrinsicId::WriteBytes | IntrinsicId::WriteViaMove => {
-                            if args.is_empty()
-                                || is_static_ptr[args[0]]
-                                || (!is_local_ptr[args[0]] && !is_mut_param_ptr[args[0]])
-                            {
-                                return None;
-                            }
-                        }
-                        IntrinsicId::TypedSwapNonOverlapping => {
-                            if args.len() < 2
-                                || is_static_ptr[args[0]]
-                                || (!is_local_ptr[args[0]] && !is_mut_param_ptr[args[0]])
-                                || is_static_ptr[args[1]]
-                                || (!is_local_ptr[args[1]] && !is_mut_param_ptr[args[1]])
-                            {
-                                return None;
-                            }
-                        }
-                        // Pure / read-only / compiler-hint / arithmetic intrinsics: reject only
-                        // if given a static pointer operand.
-                        IntrinsicId::PtrOffsetFrom
-                        | IntrinsicId::PtrOffsetFromUnsigned
-                        | IntrinsicId::SubPtr
-                        | IntrinsicId::Transmute
-                        | IntrinsicId::TransmuteUnchecked
-                        | IntrinsicId::PtrGuaranteedCmp
-                        | IntrinsicId::PtrMetadata
-                        | IntrinsicId::PtrMask
-                        | IntrinsicId::AggregateRawPtr
-                        | IntrinsicId::SliceGetUnchecked
-                        | IntrinsicId::ReadViaCopy
-                        | IntrinsicId::CallerLocation
-                        | IntrinsicId::Assume
-                        | IntrinsicId::Likely
-                        | IntrinsicId::Unlikely
-                        | IntrinsicId::BlackBox
-                        | IntrinsicId::Forget
-                        | IntrinsicId::SelectUnpredictable
-                        | IntrinsicId::IsValStaticallyKnown
-                        | IntrinsicId::UbChecks
-                        | IntrinsicId::ContractChecks
-                        | IntrinsicId::OverflowChecks
-                        | IntrinsicId::Abort
-                        | IntrinsicId::Unreachable
-                        | IntrinsicId::SizeOf
-                        | IntrinsicId::AlignOf
-                        | IntrinsicId::SizeOfVal
-                        | IntrinsicId::AlignOfVal
-                        | IntrinsicId::MinAlignOfVal
-                        | IntrinsicId::NeedsDrop
-                        | IntrinsicId::TypeId
-                        | IntrinsicId::TypeIdEq
-                        | IntrinsicId::TypeName
-                        | IntrinsicId::ArithOffset
-                        | IntrinsicId::Offset
-                        | IntrinsicId::ExactDiv
-                        | IntrinsicId::UncheckedArith(_)
-                        | IntrinsicId::WrappingArith(_)
-                        | IntrinsicId::SaturatingArith(_)
-                        | IntrinsicId::OverflowingArith(_)
-                        | IntrinsicId::BitOp(_)
-                        | IntrinsicId::FloatOp(_)
-                        | IntrinsicId::CompareBytes
-                        | IntrinsicId::RawEq
-                        | IntrinsicId::DiscriminantValue
-                        | IntrinsicId::VariantCount => {
-                            if args.iter().any(|&a| is_static_ptr[a]) {
-                                return None;
-                            }
-                        }
+                    if !prov.audit_intrinsic(id, args, ProvenanceMode::Clone) {
+                        return None;
                     }
                 }
                 OpKind::Host { .. }
@@ -1487,30 +1114,7 @@ fn check_local_clone_pure_with(
                     DropGlue::Dynamic => return None,
                     DropGlue::Direct(target) => {
                         if !is_noop_drop_glue(glue, funcs, interns) {
-                            let has_deref = path.iter().any(|p| matches!(p, Proj::Deref));
-                            let local_target = match root {
-                                Root::Cell(c) => {
-                                    if has_deref {
-                                        !cell_static[*c]
-                                            && (cell_local_ptr[*c] || cell_mut_param[*c])
-                                    } else {
-                                        true
-                                    }
-                                }
-                                Root::Value(v) => {
-                                    if has_deref {
-                                        !is_static_ptr[*v]
-                                            && (is_local_ptr[*v] || is_mut_param_ptr[*v])
-                                    } else {
-                                        !is_static_ptr[*v]
-                                            && (is_local_obj[*v]
-                                                || is_local_ptr[*v]
-                                                || is_owned_param[*v]
-                                                || is_mut_param_ptr[*v])
-                                    }
-                                }
-                            };
-                            if !local_target {
+                            if !prov.drop_target_is_local(root, path) {
                                 return None;
                             }
                             let cname = interns.str(target.link_name)?;
@@ -1524,67 +1128,16 @@ fn check_local_clone_pure_with(
                     semantic,
                     ..
                 } => {
-                    if let Some(intr) = call_host_intrinsic(op, interns) {
-                        if !matches!(
-                            intr,
-                            HostIntrinsic::Erase
-                                | HostIntrinsic::Read
-                                | HostIntrinsic::StrictEq
-                                | HostIntrinsic::IsUndefined
-                                | HostIntrinsic::IsNull
-                        ) {
-                            return None;
-                        }
-                        continue;
-                    }
-                    if semantic.host_payload().is_some() {
+                    if !audit_clone_call(
+                        func,
+                        interns,
+                        funcs,
+                        &prov,
+                        op,
+                        (callee, args, semantic),
+                        &mut direct_callees,
+                    ) {
                         return None;
-                    }
-                    if matches!(semantic, CallSemantic::GlobalAllocator) {
-                        continue;
-                    }
-                    for &arg in args {
-                        if contains_mut_ref_or_mut_ptr(types, func.values[arg].ty, 3)
-                            && (is_static_ptr[arg]
-                                || (!is_local_ptr[arg] && !is_mut_param_ptr[arg]))
-                        {
-                            return None;
-                        }
-                    }
-                    if let CallSemantic::Standard(std_op) = semantic {
-                        if matches!(
-                            std_op,
-                            StandardOperation::FormatArgsToString
-                                | StandardOperation::StringFmtWriteFmt
-                        ) {
-                            return None;
-                        }
-                        if matches!(
-                            std_op,
-                            StandardOperation::VecClone
-                                | StandardOperation::SliceToVec
-                                | StandardOperation::BTreeMapClone
-                        ) {
-                            if let RCallee::Direct { link_name, .. } = callee {
-                                if let Some(cname) = interns.str(*link_name) {
-                                    if funcs.contains_key(cname) {
-                                        direct_callees.push(JsName::new(cname.to_owned()));
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    match callee {
-                        RCallee::Nop => {}
-                        RCallee::Direct { link_name, .. } => {
-                            let cname = interns.str(*link_name)?;
-                            direct_callees.push(JsName::new(cname.to_owned()));
-                        }
-                        RCallee::Indirect { .. }
-                        | RCallee::Virtual { .. }
-                        | RCallee::Foreign { .. }
-                        | RCallee::Runtime { .. } => return None,
                     }
                 }
                 OpKind::Const(_)
@@ -1613,13 +1166,300 @@ fn check_local_clone_pure_with(
     Some(direct_callees)
 }
 
+fn audit_clone_call(
+    func: &Func,
+    interns: &Interns,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    prov: &LocalProvenance,
+    op: &Op,
+    call: (&RCallee, &[ValueId], &CallSemantic),
+    direct_callees: &mut Vec<JsName>,
+) -> bool {
+    let (callee, args, semantic) = call;
+    if let Some(intr) = call_host_intrinsic(op, interns) {
+        return matches!(
+            intr,
+            HostIntrinsic::Erase
+                | HostIntrinsic::Read
+                | HostIntrinsic::StrictEq
+                | HostIntrinsic::IsUndefined
+                | HostIntrinsic::IsNull
+        );
+    }
+    if semantic.host_payload().is_some() {
+        return false;
+    }
+    if matches!(semantic, CallSemantic::GlobalAllocator) {
+        return true;
+    }
+    if !prov.audit_mut_args(func, &interns.types, args) {
+        return false;
+    }
+    if let CallSemantic::Standard(std_op) = semantic {
+        if matches!(
+            std_op,
+            StandardOperation::FormatArgsToString | StandardOperation::StringFmtWriteFmt
+        ) {
+            return false;
+        }
+        if matches!(
+            std_op,
+            StandardOperation::VecClone
+                | StandardOperation::SliceToVec
+                | StandardOperation::BTreeMapClone
+        ) {
+            if let RCallee::Direct { link_name, .. } = callee {
+                if let Some(cname) = interns.str(*link_name) {
+                    if funcs.contains_key(cname) {
+                        direct_callees.push(JsName::new(cname.to_owned()));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    match callee {
+        RCallee::Nop => true,
+        RCallee::Direct { link_name, .. } => {
+            let Some(cname) = interns.str(*link_name) else {
+                return false;
+            };
+            direct_callees.push(JsName::new(cname.to_owned()));
+            true
+        }
+        RCallee::Indirect { .. }
+        | RCallee::Virtual { .. }
+        | RCallee::Foreign { .. }
+        | RCallee::Runtime { .. } => false,
+    }
+}
+
+struct VecStrTaint {
+    ptr_from_src: IndexVec<ValueId, bool>,
+    elem_tainted: IndexVec<ValueId, bool>,
+    cell_ptr: IndexVec<CellId, bool>,
+    cell_elem: IndexVec<CellId, bool>,
+}
+
+impl VecStrTaint {
+    fn compute(func: &Func, interns: &Interns, src_ref: ValueId, ret_ty: TypeId) -> Self {
+        let mut taint = Self {
+            ptr_from_src: IndexVec::from_elem(false, func.values.len()),
+            elem_tainted: IndexVec::from_elem(false, func.values.len()),
+            cell_ptr: IndexVec::from_elem(false, func.cells.len()),
+            cell_elem: IndexVec::from_elem(false, func.cells.len()),
+        };
+        taint.ptr_from_src[src_ref] = true;
+
+        for _ in 0..16 {
+            let mut changed = false;
+            for blk in &func.blocks {
+                for op in blk.all_ops() {
+                    taint.propagate_op(func, interns, ret_ty, op, &mut changed);
+                }
+                blk.term.for_each_target(|t| {
+                    let tparams = &func.blocks[t.block].params;
+                    for (&arg, &param) in t.args.iter().zip(tparams.iter()) {
+                        if taint.ptr_from_src[arg] && !taint.ptr_from_src[param] {
+                            taint.ptr_from_src[param] = true;
+                            changed = true;
+                        }
+                        if taint.elem_tainted[arg] && !taint.elem_tainted[param] {
+                            taint.elem_tainted[param] = true;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+        taint
+    }
+
+    fn mark_ptr(&mut self, v: ValueId, changed: &mut bool) {
+        if !self.ptr_from_src[v] {
+            self.ptr_from_src[v] = true;
+            *changed = true;
+        }
+    }
+
+    fn mark_elem(&mut self, v: ValueId, changed: &mut bool) {
+        if !self.elem_tainted[v] {
+            self.elem_tainted[v] = true;
+            *changed = true;
+        }
+    }
+
+    fn propagate_op(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        ret_ty: TypeId,
+        op: &Op,
+        changed: &mut bool,
+    ) {
+        let types = &interns.types;
+        if let OpKind::CellStore { cell, v } = &op.kind {
+            if self.ptr_from_src[*v] && !self.cell_ptr[*cell] {
+                self.cell_ptr[*cell] = true;
+                *changed = true;
+            }
+            if self.elem_tainted[*v] && !self.cell_elem[*cell] {
+                self.cell_elem[*cell] = true;
+                *changed = true;
+            }
+        }
+        let Some(res) = op.result else { return };
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => {
+                if self.ptr_from_src[*s] {
+                    self.mark_ptr(res, changed);
+                }
+                if self.elem_tainted[*s] {
+                    self.mark_elem(res, changed);
+                }
+            }
+            OpKind::CellLoad(c)
+            | OpKind::BorrowView {
+                root: Root::Cell(c),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                ..
+            } => {
+                if self.cell_ptr[*c] {
+                    self.mark_ptr(res, changed);
+                }
+                if self.cell_elem[*c] {
+                    self.mark_elem(res, changed);
+                }
+            }
+            OpKind::Binary { op: bop, l, .. } => {
+                if *bop == BinaryOp::Offset && self.ptr_from_src[*l] {
+                    self.mark_ptr(res, changed);
+                }
+            }
+            OpKind::SliceView { ptr: l, .. } => {
+                if self.ptr_from_src[*l] {
+                    self.mark_ptr(res, changed);
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } => {
+                let projects_len = path.iter().any(|p| {
+                    matches!(p, Proj::Field { field, .. }
+                        if is_vec_len_field(types, interns, func.values[*v].ty, *field))
+                });
+                if !projects_len && self.ptr_from_src[*v] {
+                    self.mark_ptr(res, changed);
+                }
+                if self.elem_tainted[*v] {
+                    self.mark_elem(res, changed);
+                }
+            }
+            OpKind::Field { base, field, .. } => {
+                let base_ty = func.values[*base].ty;
+                if self.ptr_from_src[*base] && !is_vec_len_field(types, interns, base_ty, *field) {
+                    self.mark_ptr(res, changed);
+                }
+                if self.elem_tainted[*base] {
+                    self.mark_elem(res, changed);
+                }
+            }
+            OpKind::Deref(p) => {
+                if self.elem_tainted[*p] {
+                    self.mark_elem(res, changed);
+                } else if self.ptr_from_src[*p] {
+                    let res_ty = func.values[res].ty;
+                    if res_ty == ret_ty
+                        || types
+                            .get(types.peeled(res_ty))
+                            .is_some_and(|d| d.candidate() == RepresentationCandidate::Vec)
+                    {
+                        self.mark_ptr(res, changed);
+                    } else {
+                        self.mark_elem(res, changed);
+                    }
+                }
+            }
+            OpKind::Aggregate { fields, .. } => {
+                if fields.iter().any(|&f| self.elem_tainted[f]) {
+                    self.mark_elem(res, changed);
+                }
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                let id = IntrinsicId::from_interns(interns, *name);
+                if id.is_ptr_offset() && args.first().is_some_and(|&a| self.ptr_from_src[a]) {
+                    self.mark_ptr(res, changed);
+                } else if id == IntrinsicId::ReadViaCopy
+                    && args.first().is_some_and(|&a| self.ptr_from_src[a])
+                {
+                    self.mark_elem(res, changed);
+                }
+            }
+            OpKind::Call { args, semantic, .. } => {
+                if let CallSemantic::Standard(std_op) = semantic {
+                    if matches!(
+                        std_op,
+                        StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                            | StandardOperation::NativeVecAsPtr
+                            | StandardOperation::StringAsStr
+                            | StandardOperation::NativeStrAsStr
+                    ) && args.first().is_some_and(|&a| self.ptr_from_src[a])
+                    {
+                        self.mark_ptr(res, changed);
+                    } else if matches!(
+                        std_op,
+                        StandardOperation::NativeStrFromStr
+                            | StandardOperation::VecClone
+                            | StandardOperation::SliceToVec
+                    ) && args
+                        .first()
+                        .is_some_and(|&a| self.elem_tainted[a] || self.ptr_from_src[a])
+                    {
+                        self.mark_elem(res, changed);
+                    }
+                } else if args.iter().any(|&a| self.elem_tainted[a]) {
+                    self.mark_elem(res, changed);
+                }
+            }
+            // Constants, repeats, predicates, and effect-only/disqualified ops carry no
+            // source-element pointer or element taint.
+            OpKind::Const(_)
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
+        }
+    }
+}
+
 /// Checks whether a `Vec` or `String` clone function (already proven `clone_pure`) never applies
 /// value-mutating arithmetic (`Binary`/`Unary` other than pointer offsets/comparisons/metadata) to
 /// elements loaded from `src_ref`, and never synthesizes constant non-ZST element fields.
-#[expect(
-    clippy::too_many_lines,
-    reason = "element-taint propagation over Vec/String clone bodies to reject non-identity custom element clones"
-)]
 pub(super) fn is_identity_vec_or_str_clone_body(
     func: &Func,
     interns: &Interns,
@@ -1636,230 +1476,7 @@ pub(super) fn is_identity_vec_or_str_clone_body(
             None
         }
     });
-
-    let n_vals = func.values.len();
-    let n_cells = func.cells.len();
-    let mut ptr_from_src: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut elem_tainted: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
-    let mut cell_ptr: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-    let mut cell_elem: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
-    ptr_from_src[src_ref] = true;
-
-    for _ in 0..16 {
-        let mut changed = false;
-        for blk in &func.blocks {
-            for op in blk.all_ops() {
-                if let OpKind::CellStore { cell, v } = &op.kind {
-                    if ptr_from_src[*v] && !cell_ptr[*cell] {
-                        cell_ptr[*cell] = true;
-                        changed = true;
-                    }
-                    if elem_tainted[*v] && !cell_elem[*cell] {
-                        cell_elem[*cell] = true;
-                        changed = true;
-                    }
-                }
-                let Some(res) = op.result else { continue };
-                match &op.kind {
-                    OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => {
-                        if ptr_from_src[*s] && !ptr_from_src[res] {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                        if elem_tainted[*s] && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::CellLoad(c) => {
-                        if cell_ptr[*c] && !ptr_from_src[res] {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                        if cell_elem[*c] && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Binary { op: bop, l, .. } => {
-                        if *bop == BinaryOp::Offset && ptr_from_src[*l] && !ptr_from_src[res] {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::SliceView { ptr: l, .. } => {
-                        if ptr_from_src[*l] && !ptr_from_src[res] {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    } => {
-                        let projects_len = path.iter().any(|p| {
-                            matches!(p, Proj::Field { field, .. }
-                                if is_vec_len_field(types, interns, func.values[*v].ty, *field))
-                        });
-                        if !projects_len && ptr_from_src[*v] && !ptr_from_src[res] {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                        if elem_tainted[*v] && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(c),
-                        ..
-                    } => {
-                        if cell_ptr[*c] && !ptr_from_src[res] {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                        if cell_elem[*c] && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Field { base, field, .. } => {
-                        let base_ty = func.values[*base].ty;
-                        if ptr_from_src[*base]
-                            && !is_vec_len_field(types, interns, base_ty, *field)
-                            && !ptr_from_src[res]
-                        {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        }
-                        if elem_tainted[*base] && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Deref(p) => {
-                        if elem_tainted[*p] && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        } else if ptr_from_src[*p] {
-                            let res_ty = func.values[res].ty;
-                            if res_ty == ret_ty
-                                || types
-                                    .get(types.peeled(res_ty))
-                                    .is_some_and(|d| d.candidate() == RepresentationCandidate::Vec)
-                            {
-                                if !ptr_from_src[res] {
-                                    ptr_from_src[res] = true;
-                                    changed = true;
-                                }
-                            } else if !elem_tainted[res] {
-                                elem_tainted[res] = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                    OpKind::Aggregate { fields, .. } => {
-                        if fields.iter().any(|&f| elem_tainted[f]) && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Intrinsic { name, args, .. } => {
-                        let id = IntrinsicId::from_interns(interns, *name);
-                        if id.is_ptr_offset()
-                            && args.first().is_some_and(|&a| ptr_from_src[a])
-                            && !ptr_from_src[res]
-                        {
-                            ptr_from_src[res] = true;
-                            changed = true;
-                        } else if id == IntrinsicId::ReadViaCopy
-                            && args.first().is_some_and(|&a| ptr_from_src[a])
-                            && !elem_tainted[res]
-                        {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    OpKind::Call { args, semantic, .. } => {
-                        if let CallSemantic::Standard(std_op) = semantic {
-                            if matches!(
-                                std_op,
-                                StandardOperation::VecAsSlice
-                                    | StandardOperation::NativeVecAsSlice
-                                    | StandardOperation::NativeVecAsPtr
-                                    | StandardOperation::StringAsStr
-                                    | StandardOperation::NativeStrAsStr
-                            ) && args.first().is_some_and(|&a| ptr_from_src[a])
-                                && !ptr_from_src[res]
-                            {
-                                ptr_from_src[res] = true;
-                                changed = true;
-                            } else if matches!(
-                                std_op,
-                                StandardOperation::NativeStrFromStr
-                                    | StandardOperation::VecClone
-                                    | StandardOperation::SliceToVec
-                            ) && args
-                                .first()
-                                .is_some_and(|&a| elem_tainted[a] || ptr_from_src[a])
-                                && !elem_tainted[res]
-                            {
-                                elem_tainted[res] = true;
-                                changed = true;
-                            }
-                        } else if args.iter().any(|&a| elem_tainted[a]) && !elem_tainted[res] {
-                            elem_tainted[res] = true;
-                            changed = true;
-                        }
-                    }
-                    // Constants, repeats, predicates, and effect-only/disqualified ops carry no
-                    // source-element pointer or element taint.
-                    OpKind::Const(_)
-                    | OpKind::Repeat { .. }
-                    | OpKind::SetField { .. }
-                    | OpKind::Discriminant(_)
-                    | OpKind::SetDiscriminant { .. }
-                    | OpKind::CellAlloc(_)
-                    | OpKind::CellStore { .. }
-                    | OpKind::StoreThrough { .. }
-                    | OpKind::Unary { .. }
-                    | OpKind::Host { .. }
-                    | OpKind::Drop { .. }
-                    | OpKind::Assert { .. }
-                    | OpKind::SpillRead(_)
-                    | OpKind::SpillWrite { .. }
-                    | OpKind::NativeMap(_)
-                    | OpKind::VtableEq { .. } => {}
-                }
-            }
-            blk.term.for_each_target(|t| {
-                let tparams = &func.blocks[t.block].params;
-                for (&arg, &param) in t.args.iter().zip(tparams.iter()) {
-                    if ptr_from_src[arg] && !ptr_from_src[param] {
-                        ptr_from_src[param] = true;
-                        changed = true;
-                    }
-                    if elem_tainted[arg] && !elem_tainted[param] {
-                        elem_tainted[param] = true;
-                        changed = true;
-                    }
-                }
-            });
-        }
-        if !changed {
-            break;
-        }
-    }
+    let taint = VecStrTaint::compute(func, interns, src_ref, ret_ty);
 
     let reach_ret = can_reach_return(func);
     for (bi, blk) in func.blocks.iter_enumerated() {
@@ -1878,13 +1495,13 @@ pub(super) fn is_identity_vec_or_str_clone_body(
                             | BinaryOp::Le
                             | BinaryOp::Gt
                             | BinaryOp::Ge
-                    ) && (elem_tainted[*l] || elem_tainted[*r])
+                    ) && (taint.elem_tainted[*l] || taint.elem_tainted[*r])
                     {
                         return false;
                     }
                 }
                 OpKind::Unary { op: uop, v, .. } => {
-                    if !matches!(uop, UnaryOp::PtrMetadata) && elem_tainted[*v] {
+                    if !matches!(uop, UnaryOp::PtrMetadata) && taint.elem_tainted[*v] {
                         return false;
                     }
                 }
@@ -1892,7 +1509,7 @@ pub(super) fn is_identity_vec_or_str_clone_body(
                     if Some(*ty) == elem_ty
                         && fields
                             .iter()
-                            .any(|&f| !types.is_zst(func.values[f].ty) && !elem_tainted[f])
+                            .any(|&f| !types.is_zst(func.values[f].ty) && !taint.elem_tainted[f])
                     {
                         return false;
                     }
@@ -2111,268 +1728,255 @@ pub(super) fn value_matches_root_path(
 /// Verifies that `expr` in a `clone_pure` function body constructs an exact structural identity
 /// clone of `*root_ref` at `steps` (never fabricating non-ZST constants, doing arithmetic on
 /// fields, or swapping fields/variants).
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "recursive structural-identity clone verifier over exhaustive JIR-R OpKind cases"
-)]
-pub(super) fn expr_clones_from_root(
-    func: &Func,
-    interns: &Interns,
-    du: &DefsAndUses,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    heap: &HeapPlan,
-    identity_clone_fns: &BTreeSet<JsName>,
-    expr: ValueId,
+struct CloneRootCtx<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    du: &'a DefsAndUses,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    heap: &'a HeapPlan,
+    identity_clone_fns: &'a BTreeSet<JsName>,
     root_ref: ValueId,
-    expected_ty: TypeId,
-    steps: &[FieldStep],
-    depth: u8,
-    visiting: &mut BTreeSet<ValueId>,
-) -> bool {
-    if depth > 12 || !visiting.insert(expr) {
-        return false;
+    visiting: BTreeSet<ValueId>,
+}
+
+impl CloneRootCtx<'_> {
+    fn check(
+        &mut self,
+        expr: ValueId,
+        expected_ty: TypeId,
+        steps: &[FieldStep],
+        depth: u8,
+    ) -> bool {
+        if depth > 12 || !self.visiting.insert(expr) {
+            return false;
+        }
+        let types = &self.interns.types;
+        if types.is_zst(expected_ty) {
+            self.visiting.remove(&expr);
+            return true;
+        }
+        if value_matches_root_path(
+            self.func,
+            self.interns,
+            self.du,
+            expr,
+            self.root_ref,
+            steps,
+            false,
+        ) {
+            self.visiting.remove(&expr);
+            return true;
+        }
+        let res = if let Some((bi, oi)) = self.du.defs[expr] {
+            self.func.blocks[bi]
+                .op(oi)
+                .is_some_and(|op| self.check_op(op, expected_ty, steps, depth))
+        } else {
+            self.check_block_param(expr, expected_ty, steps, depth)
+        };
+        self.visiting.remove(&expr);
+        res
     }
-    let types = &interns.types;
-    if types.is_zst(expected_ty) {
-        visiting.remove(&expr);
-        return true;
-    }
-    if value_matches_root_path(func, interns, du, expr, root_ref, steps, false) {
-        visiting.remove(&expr);
-        return true;
-    }
-    let res = if let Some((bi, oi)) = du.defs[expr] {
-        if let Some(op) = func.blocks[bi].op(oi) {
-            match &op.kind {
-                OpKind::Copy(s) | OpKind::Move(s) => expr_clones_from_root(
-                    func,
-                    interns,
-                    du,
-                    funcs,
-                    heap,
-                    identity_clone_fns,
-                    *s,
-                    root_ref,
-                    expected_ty,
-                    steps,
-                    depth + 1,
-                    visiting,
-                ),
-                OpKind::CellLoad(c) => {
-                    if let Some((vec_src, _)) =
-                        match_inline_vec_clone_cell(func, interns, du, funcs, heap, *c, expected_ty)
-                    {
-                        value_matches_root_path(func, interns, du, vec_src, root_ref, steps, false)
-                    } else if let Some(sv) = unique_cell_store_val(func, *c) {
-                        expr_clones_from_root(
-                            func,
-                            interns,
-                            du,
-                            funcs,
-                            heap,
-                            identity_clone_fns,
-                            sv,
-                            root_ref,
-                            expected_ty,
-                            steps,
-                            depth + 1,
-                            visiting,
-                        )
-                    } else if let Some(CellAggregateFieldWrites {
-                        non_zst_fields: field_tys,
-                        field_writes,
+
+    fn check_op(&mut self, op: &Op, expected_ty: TypeId, steps: &[FieldStep], depth: u8) -> bool {
+        let types = &self.interns.types;
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) => self.check(*s, expected_ty, steps, depth + 1),
+            OpKind::CellLoad(c) => self.check_cell_load(*c, expected_ty, steps, depth),
+            OpKind::Aggregate {
+                ty,
+                variant,
+                fields,
+                ..
+            } => {
+                if *ty != expected_ty {
+                    return false;
+                }
+                let is_enum = matches!(
+                    types.get(types.peeled(*ty)).map(|d| &d.kind),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { .. },
                         ..
-                    }) = extract_cell_aggregate_field_writes(
-                        func,
-                        interns,
-                        du,
-                        funcs,
-                        heap,
-                        *c,
-                        expected_ty,
-                    ) {
-                        field_tys.into_iter().all(|(fi, fty)| {
-                            let Some(&(stored, _)) = field_writes.get(&fi) else {
-                                return false;
-                            };
-                            let mut next_steps = steps.to_vec();
-                            next_steps.push(FieldStep {
-                                variant: None,
-                                field: fi,
-                            });
-                            expr_clones_from_root(
-                                func,
-                                interns,
-                                du,
-                                funcs,
-                                heap,
-                                identity_clone_fns,
-                                stored,
-                                root_ref,
-                                fty,
-                                &next_steps,
-                                depth + 1,
-                                visiting,
-                            )
-                        })
-                    } else {
-                        false
+                    })
+                );
+                let var_opt = is_enum.then_some(*variant);
+                fields.iter().enumerate().all(|(fi, &fv)| {
+                    let fty = self.func.values[fv].ty;
+                    if types.is_zst(fty) {
+                        return true;
                     }
-                }
-                OpKind::Aggregate {
-                    ty,
-                    variant,
-                    fields,
-                    ..
-                } => {
-                    if *ty != expected_ty {
-                        false
-                    } else {
-                        let is_enum = matches!(
-                            types.get(types.peeled(*ty)).map(|d| &d.kind),
-                            Some(TypeKind::Adt {
-                                kind: AdtKind::Enum { .. },
-                                ..
-                            })
-                        );
-                        let var_opt = is_enum.then_some(*variant);
-                        fields.iter().enumerate().all(|(fi, &fv)| {
-                            let fty = func.values[fv].ty;
-                            if types.is_zst(fty) {
-                                return true;
-                            }
-                            let mut next_steps = steps.to_vec();
-                            next_steps.push(FieldStep {
-                                variant: var_opt,
-                                field: fi as u32,
-                            });
-                            expr_clones_from_root(
-                                func,
-                                interns,
-                                du,
-                                funcs,
-                                heap,
-                                identity_clone_fns,
-                                fv,
-                                root_ref,
-                                fty,
-                                &next_steps,
-                                depth + 1,
-                                visiting,
-                            )
-                        })
-                    }
-                }
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if matches!(
-                        call_host_intrinsic(op, interns),
-                        Some(HostIntrinsic::Erase | HostIntrinsic::Read)
-                    ) && args.len() == 1
-                    {
-                        expr_clones_from_root(
-                            func,
-                            interns,
-                            du,
-                            funcs,
-                            heap,
-                            identity_clone_fns,
-                            args[0],
-                            root_ref,
-                            expected_ty,
-                            steps,
-                            depth + 1,
-                            visiting,
-                        )
-                    } else if args.len() == 1 {
-                        let is_ident_callee = match semantic {
-                            CallSemantic::Standard(std_op) => {
-                                if matches!(
-                                    std_op,
-                                    StandardOperation::NativeStrFromStr
-                                        | StandardOperation::VecClone
-                                        | StandardOperation::SliceToVec
-                                ) {
-                                    // Callee purity was already verified in `clone_pure`; for
-                                    // `VecClone`/`SliceToVec` with a body in `funcs`, also require
-                                    // it to be in `identity_clone_fns` if direct.
-                                    if let RCallee::Direct { link_name, .. } = callee {
-                                        interns.str(*link_name).is_some_and(|s| {
-                                            identity_clone_fns.contains(s)
-                                                || *std_op == StandardOperation::NativeStrFromStr
-                                        })
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            }
-                            CallSemantic::Ordinary => {
-                                if let RCallee::Direct { link_name, .. } = callee {
-                                    interns
-                                        .str(*link_name)
-                                        .is_some_and(|s| identity_clone_fns.contains(s))
-                                } else {
-                                    false
-                                }
-                            }
-                            CallSemantic::GlobalAllocator
-                            | CallSemantic::RawParts
-                            | CallSemantic::Host(_) => false,
-                        };
-                        if is_ident_callee {
-                            value_matches_root_path(
-                                func, interns, du, args[0], root_ref, steps, true,
-                            )
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                }
-                // Any other expression cannot be proven to be a structural identity clone of
-                // `*root_ref` at `steps` (fail closed).
-                OpKind::Const(_)
-                | OpKind::Repeat { .. }
-                | OpKind::Field { .. }
-                | OpKind::SetField { .. }
-                | OpKind::Discriminant(_)
-                | OpKind::SetDiscriminant { .. }
-                | OpKind::CellAlloc(_)
-                | OpKind::CellStore { .. }
-                | OpKind::BorrowView { .. }
-                | OpKind::RawView { .. }
-                | OpKind::SliceView { .. }
-                | OpKind::Deref(_)
-                | OpKind::StoreThrough { .. }
-                | OpKind::Binary { .. }
-                | OpKind::Unary { .. }
-                | OpKind::Cast { .. }
-                | OpKind::Intrinsic { .. }
-                | OpKind::Host { .. }
-                | OpKind::Drop { .. }
-                | OpKind::Assert { .. }
-                | OpKind::SpillRead(_)
-                | OpKind::SpillWrite { .. }
-                | OpKind::NativeMap(_)
-                | OpKind::VtableEq { .. } => false,
+                    let mut next_steps = steps.to_vec();
+                    next_steps.push(FieldStep {
+                        variant: var_opt,
+                        field: fi as u32,
+                    });
+                    self.check(fv, fty, &next_steps, depth + 1)
+                })
             }
+            OpKind::Call { .. } => self.check_call(op, expected_ty, steps, depth),
+            // Any other expression cannot be proven to be a structural identity clone of
+            // `*root_ref` at `steps` (fail closed).
+            OpKind::Const(_)
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        }
+    }
+
+    fn check_cell_load(
+        &mut self,
+        cell: CellId,
+        expected_ty: TypeId,
+        steps: &[FieldStep],
+        depth: u8,
+    ) -> bool {
+        if let Some((vec_src, _)) = match_inline_vec_clone_cell(
+            self.func,
+            self.interns,
+            self.du,
+            self.funcs,
+            self.heap,
+            cell,
+            expected_ty,
+        ) {
+            value_matches_root_path(
+                self.func,
+                self.interns,
+                self.du,
+                vec_src,
+                self.root_ref,
+                steps,
+                false,
+            )
+        } else if let Some(sv) = unique_cell_store_val(self.func, cell) {
+            self.check(sv, expected_ty, steps, depth + 1)
+        } else if let Some(CellAggregateFieldWrites {
+            non_zst_fields: field_tys,
+            field_writes,
+            ..
+        }) = extract_cell_aggregate_field_writes(
+            self.func,
+            self.interns,
+            self.du,
+            self.funcs,
+            self.heap,
+            cell,
+            expected_ty,
+        ) {
+            field_tys.into_iter().all(|(fi, fty)| {
+                let Some(&(stored, _)) = field_writes.get(&fi) else {
+                    return false;
+                };
+                let mut next_steps = steps.to_vec();
+                next_steps.push(FieldStep {
+                    variant: None,
+                    field: fi,
+                });
+                self.check(stored, fty, &next_steps, depth + 1)
+            })
         } else {
             false
         }
-    } else {
+    }
+
+    fn check_call(&mut self, op: &Op, expected_ty: TypeId, steps: &[FieldStep], depth: u8) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        if matches!(
+            call_host_intrinsic(op, self.interns),
+            Some(HostIntrinsic::Erase | HostIntrinsic::Read)
+        ) && args.len() == 1
+        {
+            return self.check(args[0], expected_ty, steps, depth + 1);
+        }
+        if args.len() != 1 {
+            return false;
+        }
+        let is_ident_callee = match semantic {
+            CallSemantic::Standard(std_op) => {
+                if matches!(
+                    std_op,
+                    StandardOperation::NativeStrFromStr
+                        | StandardOperation::VecClone
+                        | StandardOperation::SliceToVec
+                ) {
+                    // Callee purity was already verified in `clone_pure`; for
+                    // `VecClone`/`SliceToVec` with a body in `funcs`, also require
+                    // it to be in `identity_clone_fns` if direct.
+                    if let RCallee::Direct { link_name, .. } = callee {
+                        self.interns.str(*link_name).is_some_and(|s| {
+                            self.identity_clone_fns.contains(s)
+                                || *std_op == StandardOperation::NativeStrFromStr
+                        })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            CallSemantic::Ordinary => {
+                if let RCallee::Direct { link_name, .. } = callee {
+                    self.interns
+                        .str(*link_name)
+                        .is_some_and(|s| self.identity_clone_fns.contains(s))
+                } else {
+                    false
+                }
+            }
+            CallSemantic::GlobalAllocator | CallSemantic::RawParts | CallSemantic::Host(_) => false,
+        };
+        is_ident_callee
+            && value_matches_root_path(
+                self.func,
+                self.interns,
+                self.du,
+                args[0],
+                self.root_ref,
+                steps,
+                true,
+            )
+    }
+
+    fn check_block_param(
+        &mut self,
+        expr: ValueId,
+        expected_ty: TypeId,
+        steps: &[FieldStep],
+        depth: u8,
+    ) -> bool {
         // Check if `expr` is a non-entry block parameter (e.g. enum variant merge or inline Vec
         // clone join).
         let mut found_bp = false;
         let mut all_edges_ok = true;
-        for (bbi, bblk) in func.blocks.iter_enumerated() {
+        for (bbi, bblk) in self.func.blocks.iter_enumerated() {
             if let Some(pos) = bblk.params.iter().position(|&p| p == expr) {
                 found_bp = true;
                 if bbi == RBlockId(0) {
@@ -2380,25 +1984,12 @@ pub(super) fn expr_clones_from_root(
                     break;
                 }
                 let mut any_edge = false;
-                for pblk in &func.blocks {
+                for pblk in &self.func.blocks {
                     pblk.term.for_each_target(|t| {
                         if t.block == bbi {
                             if let Some(&arg) = t.args.get(pos) {
                                 any_edge = true;
-                                if !expr_clones_from_root(
-                                    func,
-                                    interns,
-                                    du,
-                                    funcs,
-                                    heap,
-                                    identity_clone_fns,
-                                    arg,
-                                    root_ref,
-                                    expected_ty,
-                                    steps,
-                                    depth + 1,
-                                    visiting,
-                                ) {
+                                if !self.check(arg, expected_ty, steps, depth + 1) {
                                     all_edges_ok = false;
                                 }
                             } else {
@@ -2412,9 +2003,7 @@ pub(super) fn expr_clones_from_root(
             }
         }
         found_bp && all_edges_ok
-    };
-    visiting.remove(&expr);
-    res
+    }
 }
 
 /// Whether `ty` carries zero runtime data beyond ZSTs and references to ZSTs (e.g. a closure
@@ -2690,21 +2279,17 @@ pub(super) fn compute_purity_sets(
                 for blk in &func.blocks {
                     if let RTerm::Return(Some(rv)) = blk.term {
                         saw_ret = true;
-                        let mut visiting = BTreeSet::new();
-                        if !expr_clones_from_root(
+                        let mut clone_ctx = CloneRootCtx {
                             func,
                             interns,
                             du,
                             funcs,
                             heap,
-                            &identity_clone_fns,
-                            rv,
-                            ref_param,
-                            ret_ty,
-                            &[],
-                            0,
-                            &mut visiting,
-                        ) {
+                            identity_clone_fns: &identity_clone_fns,
+                            root_ref: ref_param,
+                            visiting: BTreeSet::new(),
+                        };
+                        if !clone_ctx.check(rv, ret_ty, &[], 0) {
                             all_ok = false;
                             break;
                         }
@@ -2729,12 +2314,12 @@ mod tests {
     use std::num::NonZeroU64;
 
     use mires_jir_ssa::repr::{
-        FuncBuilder, NativeMapAction, NativeMapKind, NativeMapMeta, NativeMapOp, SpillSlot,
+        FuncBuilder, NativeMapAction, NativeMapMeta, NativeMapOp, NativeMapStorage, SpillSlot,
     };
     use mires_object::jir::origin::{CallerLocation, OriginId};
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use mires_object::jir::types::{
-        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor,
     };
 
     use super::*;
@@ -2751,17 +2336,8 @@ mod tests {
     fn purity_interns() -> Interns {
         let mut interns = Interns::new();
         let plain_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
-            int,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            shape: int.map_or(JsShape::Plain, JsShape::Int),
+            ..JsFacts::plain(id)
         };
         let int_desc = |id: TypeId, width: IntWidth, bytes: u64| TypeDescriptor {
             id,
@@ -2791,7 +2367,7 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..plain_js(CONST_PTR_U8, None)
             },
         });
@@ -2804,7 +2380,7 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..plain_js(MUT_PTR_U8, None)
             },
         });
@@ -2817,7 +2393,7 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..plain_js(MUT_PTR_U32, None)
             },
         });
@@ -2974,7 +2550,10 @@ mod tests {
             );
             let zero = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
                 U8,
                 O,
             );
@@ -3154,14 +2733,12 @@ mod tests {
                     meta: NativeMapMeta {
                         map_ty: MAP_TY,
                         key_ty: U32,
-                        val_ty: Some(U32),
-                        kind: NativeMapKind::JsMap,
-                        unboxed_values: false,
-                        preserve_key: false,
-                        tier1_key_code: 0,
-                        tier1_val_code: -1,
-                        tier1_key_is_bool: false,
-                        is_btree_str: false,
+                        storage: NativeMapStorage::JsMap {
+                            val_ty: U32,
+                            unboxed_values: false,
+                            preserve_key: false,
+                            is_btree_str: false,
+                        },
                         checks_hash_capacity: false,
                     },
                     action: NativeMapAction::Clear { map },
@@ -3170,7 +2747,10 @@ mod tests {
             );
             let zero = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
                 U8,
                 O,
             );
@@ -3227,5 +2807,105 @@ mod tests {
             let func = b.finish();
             assert!(check_local_render_pure(&func, &interns, &items, &funcs).is_none());
         }
+    }
+
+    #[test]
+    fn allows_cold_path_hints_and_pure_comparison_intrinsics() {
+        let mut interns = purity_interns();
+        let s_cold_path = interns.intern_str("cold_path");
+        let s_three_way = interns.intern_str("three_way_compare");
+        let s_assert_inhabited = interns.intern_str("assert_inhabited");
+        let items = ItemIndex::new();
+        let funcs = BTreeMap::new();
+
+        let mut b = FuncBuilder::new(test_item(34), make_sig(vec![U8, U8], U8));
+        let a = b.param(U8, O);
+        let c = b.param(U8, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: s_cold_path,
+                types: Vec::new(),
+                fallback: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: s_assert_inhabited,
+                types: vec![U8],
+                fallback: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        let ord = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: s_three_way,
+                types: vec![U8],
+                fallback: None,
+                args: vec![a, c],
+                track_caller: CallerLocation::NotTracked,
+            },
+            U8,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ord)));
+        let func = b.finish();
+        assert!(
+            check_local_render_pure(&func, &interns, &items, &funcs).is_some(),
+            "cold_path, assert_inhabited, and three_way_compare must remain render-pure"
+        );
+    }
+
+    #[test]
+    fn trivial_std_accessors_do_not_mark_wrapper_nontrivial() {
+        let mut interns = purity_interns();
+        let s_as_str = interns.intern_str("native_str_as_str");
+        let s_repeat = interns.intern_str("native_str_repeat");
+        let items = ItemIndex::new();
+        let funcs = BTreeMap::new();
+
+        let make_std_wrapper = |item_hash: u64, link_name, std_op| {
+            let mut b = FuncBuilder::new(test_item(item_hash), make_sig(vec![U8], U8));
+            let arg = b.param(U8, O);
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item(item_hash + 100),
+                        link_name,
+                    },
+                    args: vec![arg],
+                    track_caller: CallerLocation::NotTracked,
+                    semantic: CallSemantic::Standard(std_op),
+                },
+                U8,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let trivial = make_std_wrapper(35, s_as_str, StandardOperation::NativeStrAsStr);
+        let trivial_info = check_local_render_pure(&trivial, &interns, &items, &funcs)
+            .expect("NativeStrAsStr wrapper must remain render-pure");
+        assert!(
+            !trivial_info.nontrivial,
+            "O(1) NativeStrAsStr accessor wrapper must not be marked nontrivial"
+        );
+
+        let allocating = make_std_wrapper(36, s_repeat, StandardOperation::NativeStrRepeat);
+        let allocating_info = check_local_render_pure(&allocating, &interns, &items, &funcs)
+            .expect("NativeStrRepeat wrapper must remain render-pure");
+        assert!(
+            allocating_info.nontrivial,
+            "allocating NativeStrRepeat must remain nontrivial"
+        );
     }
 }

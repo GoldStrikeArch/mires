@@ -81,8 +81,8 @@ pub(super) fn analyze_func(
 ) -> ByteViewHazard {
     let (mut h, _) =
         analyze_func_with_raw_alloc(item, func, interns, items, std_crate_ids, None, debug);
-    if h.raw_alloc_candidate || h.has_catch_unwind_checks {
-        h.raw_byte_derefs = true;
+    if h.raw_alloc_candidate() || h.has_catch_unwind_checks() {
+        h.set(ByteViewHazard::RAW_BYTE_DEREFS);
     }
     h
 }
@@ -152,7 +152,7 @@ pub(super) fn analyze_func_with_raw_alloc(
                                         item.debug_path
                                     );
                                 }
-                                hazards.raw_byte_derefs = true;
+                                hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
                             }
                         }
                     }
@@ -172,7 +172,7 @@ pub(super) fn analyze_func_with_raw_alloc(
                                             item.debug_path
                                         );
                                     }
-                                    hazards.raw_byte_derefs = true;
+                                    hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
                                 }
                             }
                         }
@@ -195,7 +195,7 @@ pub(super) fn analyze_func_with_raw_alloc(
                                         item.debug_path
                                     );
                                 }
-                                hazards.raw_byte_derefs = true;
+                                hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
                             }
                         }
                     }
@@ -286,19 +286,19 @@ pub(super) fn analyze_func_with_raw_alloc(
         &direct_alloc_escape_flags,
     );
     if raw_alloc_scan.hard_escape {
-        hazards.raw_byte_derefs = true;
+        hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
     }
     if raw_alloc_scan.has_candidate {
-        hazards.raw_alloc_candidate = true;
+        hazards.set(ByteViewHazard::RAW_ALLOC_CANDIDATE);
     }
-    if !hazards.raw_byte_derefs {
+    if !hazards.raw_byte_derefs() {
         raw_alloc_scan.summary.param0_non_scalar_unscale_size =
             cx.compute_param0_non_scalar_unscale_size(pod_flat);
         if !catch_unwind_checks.is_empty() {
             catch_unwind_checks.sort();
             catch_unwind_checks.dedup();
             raw_alloc_scan.summary.catch_unwind_checks = catch_unwind_checks;
-            hazards.has_catch_unwind_checks = true;
+            hazards.set(ByteViewHazard::HAS_CATCH_UNWIND_CHECKS);
         }
     }
     (hazards, raw_alloc_scan.summary)
@@ -337,7 +337,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.item.debug_path
                     );
                 }
-                hazards.raw_byte_derefs = true;
+                hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
             }
         }
 
@@ -353,7 +353,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.item.debug_path
                     );
                 }
-                hazards.raw_byte_derefs = true;
+                hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
             } else {
                 catch_unwind_checks.extend(local_checks);
             }
@@ -376,7 +376,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.item.debug_path
                     );
                 }
-                hazards.scalar_byte_views = true;
+                hazards.set(ByteViewHazard::SCALAR_BYTE_VIEWS);
             }
         }
 
@@ -389,7 +389,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.item.debug_path
                     );
                 }
-                hazards.raw_byte_derefs = true;
+                hazards.set(ByteViewHazard::RAW_BYTE_DEREFS);
             }
         }
         direct_alloc_escape_flags
@@ -503,18 +503,17 @@ impl<'a> ByteViewFuncCx<'a> {
         cast_val: ValueId,
         origin: ScalarOrigin,
     ) -> Option<LocalScalarByteCopy> {
-        classify_local_scalar_byte_copy_in(
-            self.func,
-            self.table,
-            self.interns,
-            &self.reached,
-            &self.def_map,
-            &self.uses,
-            &self.u_consts,
-            &self.scalar_origins,
-            cast_val,
-            origin,
-        )
+        let cx = LocalScalarByteCopyCx {
+            func: self.func,
+            table: self.table,
+            interns: self.interns,
+            reached: &self.reached,
+            def_map: &self.def_map,
+            uses: &self.uses,
+            u_consts: &self.u_consts,
+            scalar_origins: &self.scalar_origins,
+        };
+        classify_local_scalar_byte_copy_in(&cx, cast_val, origin)
     }
 }
 
@@ -559,22 +558,32 @@ pub(super) fn trace_to_whole_local_scalar_cell_in(
     None
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared helper called from both ByteViewFuncCx and standalone Phase-2 detector"
-)]
+pub(super) struct LocalScalarByteCopyCx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    reached: &'a BTreeSet<RBlockId>,
+    def_map: &'a IndexVec<ValueId, Option<&'a Op>>,
+    uses: &'a IndexVec<ValueId, Vec<UseSite<'a>>>,
+    u_consts: &'a IndexVec<ValueId, Option<u128>>,
+    scalar_origins: &'a IndexVec<ValueId, Option<ScalarOrigin>>,
+}
+
 pub(super) fn classify_local_scalar_byte_copy_in(
-    func: &Func,
-    table: &TypeTable,
-    interns: &Interns,
-    reached: &BTreeSet<RBlockId>,
-    def_map: &IndexVec<ValueId, Option<&Op>>,
-    uses: &IndexVec<ValueId, Vec<UseSite<'_>>>,
-    u_consts: &IndexVec<ValueId, Option<u128>>,
-    scalar_origins: &IndexVec<ValueId, Option<ScalarOrigin>>,
+    cx: &LocalScalarByteCopyCx<'_>,
     cast_val: ValueId,
     origin: ScalarOrigin,
 ) -> Option<LocalScalarByteCopy> {
+    let LocalScalarByteCopyCx {
+        func,
+        table,
+        interns,
+        reached,
+        def_map,
+        uses,
+        u_consts,
+        scalar_origins,
+    } = *cx;
     let ScalarOrigin::Int {
         width: width @ (WideIntWidth::W16 | WideIntWidth::W32 | WideIntWidth::W64),
         signed,
@@ -788,23 +797,22 @@ pub(crate) fn find_local_scalar_byte_copies(
         .map(|&(val, _, _, view)| (val, view))
         .collect();
     let scalar_origins = propagate_scalar_origins(func, &reached, ty_table, &scalar_scale_origins);
+    let cx = LocalScalarByteCopyCx {
+        func,
+        table: ty_table,
+        interns,
+        reached: &reached,
+        def_map: &def_map,
+        uses: &uses,
+        u_consts: &u_consts,
+        scalar_origins: &scalar_origins,
+    };
     cast_hits
         .scalar_scales
         .into_iter()
         .filter_map(|(val, _, _, view)| {
             let orig = view.int_or_char()?;
-            classify_local_scalar_byte_copy_in(
-                func,
-                ty_table,
-                interns,
-                &reached,
-                &def_map,
-                &uses,
-                &u_consts,
-                &scalar_origins,
-                val,
-                orig,
-            )
+            classify_local_scalar_byte_copy_in(&cx, val, orig)
         })
         .collect()
 }

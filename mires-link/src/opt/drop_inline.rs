@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use mires_object::index_vec::Idx;
 use mires_object::object::Header;
 
 use crate::item::{JsName, LinkItem};
@@ -32,8 +33,8 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
 use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
-    BlockTarget, CellId, Func, InvokeOp, Op, OpKind, OpMut, PassResult, Proj, RBlock, RBlockId,
-    RCallee, RTerm, Root, ThrowingOpMut, ValueId, VerifiedFunc,
+    BlockTarget, CarrierCommit, CarrierPolicy, Func, FuncStage, Op, OpKind, OpMut, Proj, RBlock,
+    RBlockId, RCallee, RTerm, Root, ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BodySemantic, CallSemantic, ConstTree, DirectItemRef, DropGlue, DropGlueLoop, GlobalReference,
@@ -41,8 +42,13 @@ use crate::jir::semantic::{
 };
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, ExportFieldDefault, ExportFieldPolicy, ExportSchema,
-    FieldDescriptor, FieldKey, RepresentationCandidate, SigAbi, SpecializedEnumRepr,
-    TypeDescriptor, TypeKind, TypeTable, VariantDescriptor,
+    FieldDescriptor, FieldIdx, FieldKey, RepresentationCandidate, SigAbi, SpecializedEnumRepr,
+    TypeDescriptor, TypeKind, TypeTable, VariantDescriptor, VariantIdx,
+};
+use crate::opt::graft::{
+    append_callee_cells, redirect_grafted_throws_to_unwind, remap_block_target, remap_invoke_op,
+    remap_op_values, remap_term, Callee, CalleeInvokePolicy, CalleeMap, GraftConfig, GraftMaps,
+    InnerInvokeUnwind, UnmappedCalleeId,
 };
 use crate::ptr_key::InternsKey;
 
@@ -85,7 +91,7 @@ enum DropCalleeKind {
 /// Runs `drop_inline` on a whole-program `&mut BTreeMap<JsName, LinkItem>` (monolithic driver).
 ///
 /// Returns the set of caller names modified.
-pub fn run<S>(
+pub fn run<S: FuncStage>(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     live: &BTreeSet<JsName>,
@@ -121,8 +127,7 @@ pub fn run<S>(
         if !universe_updates.is_empty() {
             let mut next = universe_updates.into_iter().peekable();
             for (idx, item) in table.values_mut().enumerate() {
-                if next.peek().is_some_and(|&(target, _)| target == idx) {
-                    let (_, updated) = next.next().expect("peeked universe update exists");
+                if let Some((_, updated)) = next.next_if(|&(target, _)| target == idx) {
                     item.jir.use_shared_interns(updated);
                 }
             }
@@ -134,7 +139,7 @@ pub fn run<S>(
 /// Runs `drop_inline` with caller `Interns` overrides stored in `part_interns` (ThinLTO Stage 2).
 ///
 /// Returns the set of caller names modified.
-pub(crate) fn run_with_interns<S>(
+pub(crate) fn run_with_interns<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     part_interns: &mut BTreeMap<JsName, Arc<Interns>>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -176,7 +181,7 @@ fn headers_compatible(caller: Option<&Header>, callee: Option<&Header>) -> bool 
     }
 }
 
-fn run_one_round<S>(
+fn run_one_round<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     part_interns: &mut BTreeMap<JsName, Arc<Interns>>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -240,28 +245,32 @@ fn run_one_round<S>(
             let mut working_interns = Cow::Borrowed(caller_interns_ref);
             let mut interns_dirty = false;
             let mut rewritten = caller_func.clone();
+            let mut spliced_policy = caller_vfunc.carrier_policy();
 
-            if rewrite_caller(
-                &caller_name,
-                &mut rewritten,
-                &mut working_interns,
-                &mut interns_dirty,
+            let program = DropInlineProgram {
                 table,
                 part_interns,
                 funcs,
-                &candidates,
-            )
-            .is_some()
-            {
-                if let Ok((verified, ())) = caller_vfunc.clone().try_pass(
-                    &working_interns.types,
-                    crate::opt::observed_carriers,
-                    |raw| {
-                        *raw = rewritten;
-                        PassResult::Changed(())
-                    },
-                    |_| (),
-                ) {
+                candidates: &candidates,
+            };
+            let mut rewrite_ctx = CallerRewriteCtx {
+                caller_name: &caller_name,
+                caller: &mut rewritten,
+                caller_interns: &mut working_interns,
+                interns_dirty: &mut interns_dirty,
+                spliced_policy: &mut spliced_policy,
+                caller_header: table.get(&caller_name).and_then(|i| i.jir.header()),
+            };
+            if rewrite_ctx.rewrite(&program).is_some() {
+                if let Ok((verified, (), _)) =
+                    caller_vfunc.clone().try_commit_carriers_with_interns(
+                        working_interns.as_ref(),
+                        CarrierCommit::new(spliced_policy),
+                        |fm| {
+                            *fm.raw_mut() = rewritten;
+                        },
+                    )
+                {
                     if interns_dirty {
                         if let Cow::Owned(updated) = working_interns {
                             pending_interns.insert(caller_uk, updated);
@@ -521,136 +530,139 @@ fn all_deref_p0_pre_mut_entry(func: &Func, aliases: &BTreeSet<ValueId>) -> bool 
     true
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-op validator threads callee context, table metadata, and p0-usage flags directly"
-)]
-fn validate_drop_body_op(
-    self_name: &JsName,
-    op: &Op,
-    interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    aliases: &BTreeSet<ValueId>,
+struct DropBodyValidator<'a> {
+    self_name: &'a JsName,
+    interns: &'a Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    aliases: &'a BTreeSet<ValueId>,
     p0_ref_mutable: Option<bool>,
-    uses_deref_p0: &mut bool,
-    has_mut_borrow_of_p0: &mut bool,
-) -> bool {
-    match &op.kind {
-        OpKind::Host { .. } | OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => return false,
-        OpKind::Call {
-            callee,
-            track_caller,
-            semantic,
-            ..
-        } => {
-            if semantic.is_host()
-                || matches!(track_caller, CallerLocation::Forward)
-                || matches!(semantic, CallSemantic::Standard(std_op) if is_forbidden_std_drop_op(*std_op))
-                || is_direct_raw_alloc_call(callee, interns)
-            {
-                return false;
-            }
-            match callee {
-                RCallee::Direct { link_name, .. } => {
-                    let Some(target_name) = interns.str(*link_name) else {
-                        return false;
-                    };
-                    if target_name == self_name.as_str() {
-                        return false;
+    uses_deref_p0: bool,
+    has_mut_borrow_of_p0: bool,
+}
+
+impl DropBodyValidator<'_> {
+    fn validate_op(&mut self, op: &Op) -> bool {
+        match &op.kind {
+            OpKind::Host { .. } | OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => return false,
+            OpKind::Call {
+                callee,
+                track_caller,
+                semantic,
+                ..
+            } => {
+                if semantic.is_host()
+                    || matches!(track_caller, CallerLocation::Forward)
+                    || matches!(semantic, CallSemantic::Standard(std_op) if is_forbidden_std_drop_op(*std_op))
+                    || is_direct_raw_alloc_call(callee, self.interns)
+                {
+                    return false;
+                }
+                match callee {
+                    RCallee::Direct { link_name, .. } => {
+                        let Some(target_name) = self.interns.str(*link_name) else {
+                            return false;
+                        };
+                        if target_name == self.self_name.as_str() {
+                            return false;
+                        }
+                        if self.table.get(target_name).is_some_and(|item| {
+                            matches!(item.jir.semantic(), Some(BodySemantic::StdContainerDrop))
+                                || matches!(
+                                    item.jir.semantic(),
+                                    Some(BodySemantic::Standard(std_op)) if is_forbidden_std_drop_op(std_op)
+                                )
+                        }) {
+                            return false;
+                        }
                     }
-                    if table.get(target_name).is_some_and(|item| {
-                        matches!(item.jir.semantic(), Some(BodySemantic::StdContainerDrop))
-                            || matches!(
-                                item.jir.semantic(),
-                                Some(BodySemantic::Standard(std_op)) if is_forbidden_std_drop_op(std_op)
-                            )
-                    }) {
+                    RCallee::Nop | RCallee::Runtime { .. } => {}
+                    RCallee::Indirect { .. }
+                    | RCallee::Virtual { .. }
+                    | RCallee::Foreign { .. } => {
                         return false;
                     }
                 }
-                RCallee::Nop | RCallee::Runtime { .. } => {}
-                RCallee::Indirect { .. } | RCallee::Virtual { .. } | RCallee::Foreign { .. } => {
+            }
+            OpKind::Intrinsic {
+                name, track_caller, ..
+            } => {
+                // Keep unsized layout intrinsics (`size_of_val`/`align_of_val`/`min_align_of_val`)
+                // inside standalone drop glues so `prune_drops`/`soa_vec`/`utf16_str` recognize them.
+                if matches!(track_caller, CallerLocation::Forward)
+                    || matches!(
+                        self.interns.str(*name),
+                        Some(
+                            "caller_location" | "size_of_val" | "align_of_val" | "min_align_of_val"
+                        )
+                    )
+                {
                     return false;
                 }
             }
-        }
-        OpKind::Intrinsic {
-            name, track_caller, ..
-        } => {
-            // Keep unsized layout intrinsics (`size_of_val`/`align_of_val`/`min_align_of_val`)
-            // inside standalone drop glues so `prune_drops`/`soa_vec`/`utf16_str` recognize them.
-            if matches!(track_caller, CallerLocation::Forward)
-                || matches!(
-                    interns.str(*name),
-                    Some("caller_location" | "size_of_val" | "align_of_val" | "min_align_of_val")
-                )
-            {
-                return false;
-            }
-        }
-        OpKind::Assert { track_caller, .. } => {
-            if matches!(track_caller, CallerLocation::Forward) {
-                return false;
-            }
-        }
-        OpKind::Drop {
-            glue: DropGlue::Direct(target),
-            ..
-        } if interns.str(target.link_name) == Some(self_name.as_str()) => {
-            return false;
-        }
-        _ => {}
-    }
-
-    match &op.kind {
-        OpKind::Copy(src) | OpKind::Move(src) if aliases.contains(src) => true,
-        OpKind::BorrowView {
-            root: Root::Value(v),
-            path,
-            mutable,
-        } if aliases.contains(v) => {
-            if !matches!(path.first(), Some(Proj::Deref)) || path_uses_any(path, aliases) {
-                return false;
-            }
-            if *mutable {
-                *has_mut_borrow_of_p0 = true;
-            }
-            true
-        }
-        OpKind::Drop {
-            root: Root::Value(v),
-            path,
-            ..
-        } if aliases.contains(v) => {
-            matches!(path.first(), Some(Proj::Deref)) && !path_uses_any(path, aliases)
-        }
-        OpKind::Deref(v) if aliases.contains(v) => {
-            *uses_deref_p0 = true;
-            true
-        }
-        OpKind::Call {
-            callee: RCallee::Direct { .. },
-            args,
-            ..
-        } if args.iter().any(|v| aliases.contains(v)) => {
-            // Only reference-typed `p0` (`&mut T`/`&T`) can materialize cleanly as `BorrowView`
-            // right before the call without introducing `RawView` or mismatching slot ABI.
-            let Some(mutable) = p0_ref_mutable else {
-                return false;
-            };
-            if mutable {
-                *has_mut_borrow_of_p0 = true;
-            }
-            true
-        }
-        other => {
-            let mut bad = false;
-            other.for_each_use(|v| {
-                if aliases.contains(&v) {
-                    bad = true;
+            OpKind::Assert { track_caller, .. } => {
+                if matches!(track_caller, CallerLocation::Forward) {
+                    return false;
                 }
-            });
-            !bad
+            }
+            OpKind::Drop {
+                glue: DropGlue::Direct(target),
+                ..
+            } if self.interns.str(target.link_name) == Some(self.self_name.as_str()) => {
+                return false;
+            }
+            _ => {}
+        }
+
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) if self.aliases.contains(src) => true,
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                mutable,
+            } if self.aliases.contains(v) => {
+                if !matches!(path.first(), Some(Proj::Deref)) || path_uses_any(path, self.aliases) {
+                    return false;
+                }
+                if *mutable {
+                    self.has_mut_borrow_of_p0 = true;
+                }
+                true
+            }
+            OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                ..
+            } if self.aliases.contains(v) => {
+                matches!(path.first(), Some(Proj::Deref)) && !path_uses_any(path, self.aliases)
+            }
+            OpKind::Deref(v) if self.aliases.contains(v) => {
+                self.uses_deref_p0 = true;
+                true
+            }
+            OpKind::Call {
+                callee: RCallee::Direct { .. },
+                args,
+                ..
+            } if args.iter().any(|v| self.aliases.contains(v)) => {
+                // Only reference-typed `p0` (`&mut T`/`&T`) can materialize cleanly as `BorrowView`
+                // right before the call without introducing `RawView` or mismatching slot ABI.
+                let Some(mutable) = self.p0_ref_mutable else {
+                    return false;
+                };
+                if mutable {
+                    self.has_mut_borrow_of_p0 = true;
+                }
+                true
+            }
+            other => {
+                let mut bad = false;
+                other.for_each_use(|v| {
+                    if self.aliases.contains(&v) {
+                        bad = true;
+                    }
+                });
+                !bad
+            }
         }
     }
 }
@@ -719,8 +731,15 @@ fn classify_drop_callee(
         return None;
     }
 
-    let mut uses_deref_p0 = false;
-    let mut has_mut_borrow_of_p0 = false;
+    let mut validator = DropBodyValidator {
+        self_name: name,
+        interns,
+        table,
+        aliases: &aliases,
+        p0_ref_mutable,
+        uses_deref_p0: false,
+        has_mut_borrow_of_p0: false,
+    };
 
     for block in &func.blocks {
         match &block.term {
@@ -737,16 +756,7 @@ fn classify_drop_callee(
         }
 
         for op in block.all_ops() {
-            if !validate_drop_body_op(
-                name,
-                op,
-                interns,
-                table,
-                &aliases,
-                p0_ref_mutable,
-                &mut uses_deref_p0,
-                &mut has_mut_borrow_of_p0,
-            ) {
+            if !validator.validate_op(op) {
                 return None;
             }
         }
@@ -755,12 +765,15 @@ fn classify_drop_callee(
     // If `Deref(p0)` is combined with a mutable borrow or mutable call taking `p0`, allow only
     // when every `Deref(p0)` executes once at entry strictly before any mutation/effect (e.g.
     // `Option<T>` discriminant or `Arc::drop` strong-count fast path); otherwise fail closed.
-    if uses_deref_p0 && has_mut_borrow_of_p0 && !all_deref_p0_pre_mut_entry(func, &aliases) {
+    if validator.uses_deref_p0
+        && validator.has_mut_borrow_of_p0
+        && !all_deref_p0_pre_mut_entry(func, &aliases)
+    {
         return None;
     }
 
     Some(DropCalleeKind::SmallBody {
-        uses_deref_p0,
+        uses_deref_p0: validator.uses_deref_p0,
         pointee_ty,
     })
 }
@@ -776,28 +789,73 @@ fn path_uses_any(path: &[Proj], aliases: &BTreeSet<ValueId>) -> bool {
     })
 }
 
-fn path_supports_deref_load(path: &[Proj]) -> bool {
-    let mut pending_downcast = false;
-    for proj in path {
+/// Validated projection step for materializing a pre-mutation `Deref(p0)` load along a caller drop
+/// path without introducing `RawView` or panicking on unresolved pointer types.
+#[derive(Clone, Copy, Debug)]
+enum DerefLoadStep {
+    Field {
+        variant: Option<u32>,
+        field: u32,
+        ty: TypeId,
+    },
+    Deref {
+        pointee_ty: TypeId,
+    },
+}
+
+/// Proves that `path` from `root` supports direct value loading without `RawView`, returning the
+/// resolved sequence of typed [`DerefLoadStep`]s.
+fn resolve_deref_load_plan(
+    caller: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+) -> Option<Vec<DerefLoadStep>> {
+    let mut cur_ty = caller.root_ty(root)?;
+    let mut pending_downcast: Option<u32> = None;
+    let mut steps = Vec::with_capacity(path.len());
+    for &proj in path {
         match proj {
             Proj::Deref => {
-                if pending_downcast {
-                    return false;
+                if pending_downcast.is_some() {
+                    return None;
                 }
+                let pointee_ty = match &table.get(table.peeled(cur_ty))?.kind {
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        *pointee
+                    }
+                    _ => return None,
+                };
+                steps.push(DerefLoadStep::Deref { pointee_ty });
+                cur_ty = pointee_ty;
             }
-            Proj::Downcast { .. } => {
-                if pending_downcast {
-                    return false;
+            Proj::Downcast { variant } => {
+                if pending_downcast.is_some() {
+                    return None;
                 }
-                pending_downcast = true;
+                pending_downcast = Some(variant);
             }
-            Proj::Field { .. } => {
-                pending_downcast = false;
+            Proj::Field { field, ty } => {
+                steps.push(DerefLoadStep::Field {
+                    variant: pending_downcast.take(),
+                    field,
+                    ty,
+                });
+                cur_ty = ty;
             }
-            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => return false,
+            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => return None,
         }
     }
-    !pending_downcast
+    pending_downcast.is_none().then_some(steps)
+}
+
+/// Validated Tier-B drop site ready for body splicing.
+struct TierBSiteMatch {
+    callee_name: JsName,
+    drop_root: Root,
+    drop_path: Vec<Proj>,
+    drop_origin: OriginId,
+    deref_plan: Option<Vec<DerefLoadStep>>,
 }
 
 fn try_classify_wrapper(
@@ -860,56 +918,132 @@ enum DropSiteKind {
     Invoke,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "passes caller state, CoW interns, and candidate maps directly without wrapper noise"
-)]
-fn rewrite_caller<S>(
-    caller_name: &JsName,
-    caller: &mut Func,
-    caller_interns: &mut Cow<'_, Interns>,
-    interns_dirty: &mut bool,
-    table: &BTreeMap<JsName, LinkItem>,
-    part_interns: &BTreeMap<JsName, Arc<Interns>>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
-    candidates: &BTreeMap<JsName, DropCalleeKind>,
-) -> Option<u32> {
-    let mut changed = 0u32;
-    let caller_header = table.get(caller_name).and_then(|i| i.jir.header());
+struct DropInlineProgram<'a, S: FuncStage> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    part_interns: &'a BTreeMap<JsName, Arc<Interns>>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    candidates: &'a BTreeMap<JsName, DropCalleeKind>,
+}
 
-    // Pass 1: Collapse Tier-A pure forwarding wrappers in place (no CFG changes).
-    let block_count = caller.blocks.len();
-    for bi in 0..block_count {
-        let block_id = RBlockId(bi as u32);
+struct CallerRewriteCtx<'a, 'b> {
+    caller_name: &'a JsName,
+    caller: &'a mut Func,
+    caller_interns: &'a mut Cow<'b, Interns>,
+    interns_dirty: &'a mut bool,
+    spliced_policy: &'a mut CarrierPolicy,
+    caller_header: Option<&'a Header>,
+}
+
+impl CallerRewriteCtx<'_, '_> {
+    fn rewrite<S: FuncStage>(&mut self, program: &DropInlineProgram<'_, S>) -> Option<u32> {
+        let mut changed = 0u32;
+
+        // Pass 1: Collapse Tier-A pure forwarding wrappers in place (no CFG changes).
+        let block_count = self.caller.blocks.len();
+        for bi in 0..block_count {
+            let block_id = RBlockId(bi as u32);
+            changed += self.collapse_block_tier_a_wrappers(block_id, program.candidates);
+        }
+
+        // Pass 2: Splice Tier-B small drop_glue bodies (handling `RTerm::Invoke { op: Drop }` first
+        // so `plain_ops` indices stay valid, then back-to-front across `plain_ops`).
+        let caller_ops: usize = self.caller.blocks.iter().map(|b| b.op_count()).sum();
+        if self.caller.blocks.len() <= MAX_CALLER_BLOCKS && caller_ops <= MAX_CALLER_OPS {
+            let mut splices_done = 0usize;
+            let orig_blocks = self.caller.blocks.len();
+            'blocks: for bi in 0..orig_blocks {
+                let block_id = RBlockId(bi as u32);
+                let orig_ops = self.caller.blocks[block_id].plain_ops.len();
+
+                if splices_done >= MAX_SPLICES_PER_CALLER {
+                    break 'blocks;
+                }
+                if let RTerm::Invoke { op, .. } = &self.caller.blocks[block_id].term {
+                    if let Some(site) = match_tier_b_site(
+                        self.caller_name,
+                        self.caller,
+                        op.as_op(),
+                        self.caller_interns,
+                        program.candidates,
+                    ) {
+                        if self.try_splice_tier_b_site(
+                            block_id,
+                            DropSiteKind::Invoke,
+                            &site,
+                            program,
+                        ) {
+                            splices_done += 1;
+                            changed += 1;
+                        }
+                    }
+                }
+
+                for oi in (0..orig_ops).rev() {
+                    if splices_done >= MAX_SPLICES_PER_CALLER {
+                        break 'blocks;
+                    }
+                    let Some(site) = match_tier_b_site(
+                        self.caller_name,
+                        self.caller,
+                        &self.caller.blocks[block_id].plain_ops[oi],
+                        self.caller_interns,
+                        program.candidates,
+                    ) else {
+                        continue;
+                    };
+                    if self.try_splice_tier_b_site(
+                        block_id,
+                        DropSiteKind::Plain(oi),
+                        &site,
+                        program,
+                    ) {
+                        splices_done += 1;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+
+        (changed > 0).then_some(changed)
+    }
+
+    fn collapse_block_tier_a_wrappers(
+        &mut self,
+        block_id: RBlockId,
+        candidates: &BTreeMap<JsName, DropCalleeKind>,
+    ) -> u32 {
+        let mut changed = 0u32;
         // Handle 0-step or 1-step wrapper on `RTerm::Invoke { op: Drop }`.
-        if let RTerm::Invoke { op, .. } = &caller.blocks[block_id].term {
+        if let RTerm::Invoke { op, .. } = &self.caller.blocks[block_id].term {
             if let OpKind::Drop {
                 root,
                 path,
                 glue: DropGlue::Direct(target),
             } = &op.as_op().kind
             {
-                if let Some(DropCalleeKind::Wrapper(steps)) = caller_interns
+                if let Some(DropCalleeKind::Wrapper(steps)) = self
+                    .caller_interns
                     .str(target.link_name)
                     .and_then(|s| candidates.get(s))
                 {
                     if steps.is_empty() {
-                        if let RTerm::Invoke { normal, .. } = &caller.blocks[block_id].term {
+                        if let RTerm::Invoke { normal, .. } = &self.caller.blocks[block_id].term {
                             let target = normal.clone();
-                            caller.blocks[block_id].term = RTerm::Goto(target);
+                            self.caller.blocks[block_id].term = RTerm::Goto(target);
                             changed += 1;
                         }
                     } else if steps.len() == 1 {
                         if let Some(place_ty) =
-                            resolve_place_ty(caller, &caller_interns.types, *root, path)
+                            resolve_place_ty(self.caller, &self.caller_interns.types, *root, path)
                         {
                             if let Some((extra_path, new_glue)) = instantiate_wrapper_step(
                                 &steps[0],
                                 place_ty,
-                                caller_interns,
-                                interns_dirty,
+                                self.caller_interns,
+                                self.interns_dirty,
                             ) {
-                                if let RTerm::Invoke { op, .. } = &mut caller.blocks[block_id].term
+                                if let RTerm::Invoke { op, .. } =
+                                    &mut self.caller.blocks[block_id].term
                                 {
                                     if let ThrowingOpMut::Drop {
                                         path: p_mut,
@@ -931,17 +1065,18 @@ fn rewrite_caller<S>(
 
         // Handle plain-op wrappers (0..=MAX_WRAPPER_DROPS steps).
         let mut new_ops: Option<Vec<Op>> = None;
-        let orig_len = caller.blocks[block_id].plain_ops.len();
+        let orig_len = self.caller.blocks[block_id].plain_ops.len();
         for oi in 0..orig_len {
             let expanded = {
-                let op = &caller.blocks[block_id].plain_ops[oi];
+                let op = &self.caller.blocks[block_id].plain_ops[oi];
                 if let OpKind::Drop {
                     root,
                     path,
                     glue: DropGlue::Direct(target),
                 } = &op.kind
                 {
-                    let step_match = caller_interns
+                    let step_match = self
+                        .caller_interns
                         .str(target.link_name)
                         .and_then(|s| candidates.get(s))
                         .and_then(|kind| match kind {
@@ -949,15 +1084,15 @@ fn rewrite_caller<S>(
                             DropCalleeKind::SmallBody { .. } => None,
                         });
                     if let Some(steps) = step_match {
-                        resolve_place_ty(caller, &caller_interns.types, *root, path).and_then(
-                            |place_ty| {
+                        resolve_place_ty(self.caller, &self.caller_interns.types, *root, path)
+                            .and_then(|place_ty| {
                                 let mut out = Vec::with_capacity(steps.len());
                                 for step in steps {
                                     let (extra_path, new_glue) = instantiate_wrapper_step(
                                         step,
                                         place_ty,
-                                        caller_interns,
-                                        interns_dirty,
+                                        self.caller_interns,
+                                        self.interns_dirty,
                                     )?;
                                     let mut full_path = path.clone();
                                     full_path.extend(extra_path);
@@ -972,8 +1107,7 @@ fn rewrite_caller<S>(
                                     });
                                 }
                                 Some(out)
-                            },
-                        )
+                            })
                     } else {
                         None
                     }
@@ -984,7 +1118,7 @@ fn rewrite_caller<S>(
             if let Some(ops_out) = expanded {
                 if new_ops.is_none() {
                     let mut prefix = Vec::with_capacity(orig_len + ops_out.len());
-                    prefix.extend_from_slice(&caller.blocks[block_id].plain_ops[..oi]);
+                    prefix.extend_from_slice(&self.caller.blocks[block_id].plain_ops[..oi]);
                     new_ops = Some(prefix);
                 }
                 if let Some(vec) = &mut new_ops {
@@ -992,88 +1126,66 @@ fn rewrite_caller<S>(
                 }
                 changed += 1;
             } else if let Some(vec) = &mut new_ops {
-                vec.push(caller.blocks[block_id].plain_ops[oi].clone());
+                vec.push(self.caller.blocks[block_id].plain_ops[oi].clone());
             }
         }
         if let Some(ops) = new_ops {
-            caller.blocks[block_id].plain_ops = ops;
+            self.caller.blocks[block_id].plain_ops = ops;
         }
+        changed
     }
 
-    // Pass 2: Splice Tier-B small drop_glue bodies (handling `RTerm::Invoke { op: Drop }` first
-    // so `plain_ops` indices stay valid, then back-to-front across `plain_ops`).
-    let caller_ops: usize = caller.blocks.iter().map(|b| b.op_count()).sum();
-    if caller.blocks.len() <= MAX_CALLER_BLOCKS && caller_ops <= MAX_CALLER_OPS {
-        let mut splices_done = 0usize;
-        let orig_blocks = caller.blocks.len();
-        'blocks: for bi in 0..orig_blocks {
-            let block_id = RBlockId(bi as u32);
-            let orig_ops = caller.blocks[block_id].plain_ops.len();
-
-            if splices_done >= MAX_SPLICES_PER_CALLER {
-                break 'blocks;
-            }
-            if let RTerm::Invoke { op, .. } = &caller.blocks[block_id].term {
-                if let Some((callee_name, drop_root, drop_path, drop_origin)) =
-                    match_tier_b_site(caller_name, caller, op.as_op(), caller_interns, candidates)
-                {
-                    if try_splice_tier_b_site(
-                        caller,
-                        block_id,
-                        DropSiteKind::Invoke,
-                        &callee_name,
-                        drop_root,
-                        &drop_path,
-                        drop_origin,
-                        caller_header,
-                        caller_interns,
-                        interns_dirty,
-                        table,
-                        part_interns,
-                        funcs,
-                    ) {
-                        splices_done += 1;
-                        changed += 1;
-                    }
-                }
-            }
-
-            for oi in (0..orig_ops).rev() {
-                if splices_done >= MAX_SPLICES_PER_CALLER {
-                    break 'blocks;
-                }
-                let Some((callee_name, drop_root, drop_path, drop_origin)) = match_tier_b_site(
-                    caller_name,
-                    caller,
-                    &caller.blocks[block_id].plain_ops[oi],
-                    caller_interns,
-                    candidates,
-                ) else {
-                    continue;
-                };
-                if try_splice_tier_b_site(
-                    caller,
-                    block_id,
-                    DropSiteKind::Plain(oi),
-                    &callee_name,
-                    drop_root,
-                    &drop_path,
-                    drop_origin,
-                    caller_header,
-                    caller_interns,
-                    interns_dirty,
-                    table,
-                    part_interns,
-                    funcs,
-                ) {
-                    splices_done += 1;
-                    changed += 1;
-                }
-            }
+    fn try_splice_tier_b_site<S: FuncStage>(
+        &mut self,
+        block_id: RBlockId,
+        site_kind: DropSiteKind,
+        site: &TierBSiteMatch,
+        program: &DropInlineProgram<'_, S>,
+    ) -> bool {
+        let Some(Ok(callee_vfunc)) = program.funcs.get(&site.callee_name) else {
+            return false;
+        };
+        let Some(callee_interns) =
+            lookup_interns(&site.callee_name, program.table, program.part_interns)
+        else {
+            return false;
+        };
+        let callee_header = program
+            .table
+            .get(&site.callee_name)
+            .and_then(|i| i.jir.header());
+        if !headers_compatible(self.caller_header, callee_header) {
+            return false;
         }
+        let Some(remapped_callee) = prepare_drop_callee(
+            callee_vfunc.as_func(),
+            callee_interns,
+            self.caller_interns,
+            self.interns_dirty,
+            site.drop_origin,
+        ) else {
+            return false;
+        };
+        let target = DropSpliceTarget {
+            block_id,
+            site_kind,
+            drop_root: site.drop_root,
+            drop_path: &site.drop_path,
+            deref_plan: site.deref_plan.as_deref(),
+        };
+        if try_splice_drop_body(
+            self.caller,
+            &self.caller_interns.types,
+            target,
+            remapped_callee,
+        )
+        .is_none()
+        {
+            return false;
+        }
+        *self.spliced_policy = self.spliced_policy.union(callee_vfunc.carrier_policy());
+        true
     }
-
-    (changed > 0).then_some(changed)
 }
 
 fn match_tier_b_site(
@@ -1082,7 +1194,7 @@ fn match_tier_b_site(
     op: &Op,
     caller_interns: &Interns,
     candidates: &BTreeMap<JsName, DropCalleeKind>,
-) -> Option<(JsName, Root, Vec<Proj>, OriginId)> {
+) -> Option<TierBSiteMatch> {
     let OpKind::Drop {
         root,
         path,
@@ -1102,9 +1214,16 @@ fn match_tier_b_site(
     else {
         return None;
     };
-    if *uses_deref_p0 && !path_supports_deref_load(path) {
-        return None;
-    }
+    let deref_plan = if *uses_deref_p0 {
+        Some(resolve_deref_load_plan(
+            caller,
+            &caller_interns.types,
+            *root,
+            path,
+        )?)
+    } else {
+        None
+    };
     if drop_path_crosses_standalone_container_field(caller, &caller_interns.types, *root, path) {
         return None;
     }
@@ -1112,62 +1231,13 @@ fn match_tier_b_site(
     if place_ty != *pointee_ty {
         return None;
     }
-    Some((
-        JsName::new(target_name.to_owned()),
-        *root,
-        path.clone(),
-        op.origin,
-    ))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "splices one resolved Tier-B drop site with transactional cross-crate intern import"
-)]
-fn try_splice_tier_b_site<S>(
-    caller: &mut Func,
-    block_id: RBlockId,
-    site_kind: DropSiteKind,
-    callee_name: &JsName,
-    drop_root: Root,
-    drop_path: &[Proj],
-    drop_origin: OriginId,
-    caller_header: Option<&Header>,
-    caller_interns: &mut Cow<'_, Interns>,
-    interns_dirty: &mut bool,
-    table: &BTreeMap<JsName, LinkItem>,
-    part_interns: &BTreeMap<JsName, Arc<Interns>>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
-) -> bool {
-    let Some(Ok(callee_vfunc)) = funcs.get(callee_name) else {
-        return false;
-    };
-    let Some(callee_interns) = lookup_interns(callee_name, table, part_interns) else {
-        return false;
-    };
-    let callee_header = table.get(callee_name).and_then(|i| i.jir.header());
-    if !headers_compatible(caller_header, callee_header) {
-        return false;
-    }
-    let Some(remapped_callee) = prepare_drop_callee(
-        callee_vfunc.as_func(),
-        callee_interns,
-        caller_interns,
-        interns_dirty,
-        drop_origin,
-    ) else {
-        return false;
-    };
-    splice_drop_body(
-        caller,
-        &caller_interns.types,
-        block_id,
-        site_kind,
-        drop_root,
-        drop_path,
-        remapped_callee,
-    );
-    true
+    Some(TierBSiteMatch {
+        callee_name: JsName::new(target_name.to_owned()),
+        drop_root: *root,
+        drop_path: path.clone(),
+        drop_origin: op.origin,
+        deref_plan,
+    })
 }
 
 fn instantiate_wrapper_step(
@@ -1212,7 +1282,7 @@ fn step_struct_field_ty(table: &TypeTable, ty: TypeId, field: u32) -> Option<Typ
         TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
             ..
-        } => fields.get(field as usize).map(|f| f.ty),
+        } => fields.get(FieldIdx(field)).map(|f| f.ty),
         TypeKind::Tuple(elems) => elems.get(field as usize).copied(),
         TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
             upvars.get(field as usize).copied()
@@ -1248,7 +1318,13 @@ fn resolve_place_ty(func: &Func, table: &TypeTable, root: Root, path: &[Proj]) -
                         TypeKind::Adt {
                             kind: AdtKind::Enum { variants, .. },
                             ..
-                        } => variants.get(var as usize)?.fields.get(*field as usize)?.ty,
+                        } => {
+                            variants
+                                .get(VariantIdx(var))?
+                                .fields
+                                .get(FieldIdx(*field))?
+                                .ty
+                        }
                         _ => return None,
                     }
                 } else {
@@ -1323,8 +1399,8 @@ fn drop_path_crosses_standalone_container_field(
                             kind: AdtKind::Enum { variants, .. },
                             ..
                         }) => variants
-                            .get(var as usize)
-                            .and_then(|v| v.fields.get(*field as usize))
+                            .get(VariantIdx(var))
+                            .and_then(|v| v.fields.get(FieldIdx(*field)))
                             .map(|f| f.ty),
                         _ => None,
                     }
@@ -1469,7 +1545,7 @@ fn collect_op_direct_types(kind: &OpKind, push: &mut impl FnMut(TypeId)) {
         OpKind::NativeMap(op) => {
             push(op.meta.map_ty);
             push(op.meta.key_ty);
-            if let Some(v) = op.meta.val_ty {
+            if let Some(v) = op.meta.val_ty() {
                 push(v);
             }
         }
@@ -1550,13 +1626,13 @@ fn visit_type_children(
         | TypeKind::Foreign(_) => {}
     }
     push(desc.js.peeled);
-    for field in [desc.js.transparent, desc.js.unsized_tail]
+    for field in [desc.js.transparent, desc.js.unsized_tail()]
         .into_iter()
         .flatten()
     {
         push(field.ty);
     }
-    for field in &desc.js.fields {
+    for field in desc.js.positional_fields() {
         push(field.ty);
     }
     true
@@ -1635,7 +1711,7 @@ impl<'s, 't> DropRemap<'s, 't> {
             let is_location = matches!(
                 &desc.kind,
                 TypeKind::Adt {
-                    kind: AdtKind::Struct { name, fields },
+                    kind: AdtKind::Struct { name, fields, .. },
                     ..
                 } if fields.len() >= 3 && self.source.str(*name) == Some("Location")
             );
@@ -1841,7 +1917,7 @@ impl<'s, 't> DropRemap<'s, 't> {
                                 OpKind::NativeMap(op) => {
                                     self.need_type(op.meta.map_ty);
                                     self.need_type(op.meta.key_ty);
-                                    if let Some(v) = op.meta.val_ty {
+                                    if let Some(v) = op.meta.val_ty() {
                                         self.need_type(v);
                                     }
                                 }
@@ -1888,7 +1964,7 @@ impl<'s, 't> DropRemap<'s, 't> {
     fn remap_variants(&mut self, variants: &mut [VariantDescriptor]) -> Option<()> {
         for variant in variants {
             variant.name = self.map_str(variant.name)?;
-            self.remap_fields(&mut variant.fields)?;
+            self.remap_fields(variant.fields.as_mut_slice())?;
         }
         Some(())
     }
@@ -1918,14 +1994,14 @@ impl<'s, 't> DropRemap<'s, 't> {
                     self.need_type(a);
                 }
                 match kind {
-                    AdtKind::Struct { name, fields } | AdtKind::Union { name, fields } => {
+                    AdtKind::Struct { name, fields, .. } | AdtKind::Union { name, fields, .. } => {
                         *name = self.map_str(*name)?;
-                        self.remap_fields(fields)?;
+                        self.remap_fields(fields.as_mut_slice())?;
                     }
                     AdtKind::Enum {
                         variants, tag_key, ..
                     } => {
-                        self.remap_variants(variants)?;
+                        self.remap_variants(variants.as_mut_slice())?;
                         *tag_key = match *tag_key {
                             Some(id) => Some(self.map_str(id)?),
                             None => None,
@@ -1973,24 +2049,26 @@ impl<'s, 't> DropRemap<'s, 't> {
             | TypeKind::Foreign(_) => {}
         }
         self.need_type(ty.js.peeled);
-        for field in [ty.js.transparent, ty.js.unsized_tail]
+        for field in [ty.js.transparent, ty.js.unsized_tail()]
             .into_iter()
             .flatten()
         {
             self.need_type(field.ty);
         }
-        self.remap_fields(&mut ty.js.fields)?;
+        if let Some(fields) = ty.js.positional_fields_mut() {
+            self.remap_fields(fields.as_mut_slice())?;
+        }
         Some(())
     }
 
     fn remap_export_schema(&mut self, schema: &ExportSchema) -> Option<ExportSchema> {
         let variant_names = schema
-            .variant_names
+            .variant_names()
             .iter()
             .map(|&(v_idx, name)| Some((v_idx, self.map_str(name)?)))
             .collect::<Option<Vec<_>>>()?;
         let fields = schema
-            .fields
+            .fields()
             .iter()
             .map(|&(v_idx, f_idx, policy)| {
                 let remapped = match policy {
@@ -2030,10 +2108,7 @@ impl<'s, 't> DropRemap<'s, 't> {
                 Some((v_idx, f_idx, remapped))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(ExportSchema {
-            variant_names,
-            fields,
-        })
+        ExportSchema::try_new(variant_names, fields).ok()
     }
 
     fn import_types(&mut self) -> Option<()> {
@@ -2184,18 +2259,18 @@ fn is_noop_rethrow_block(func: &Func, block: RBlockId) -> bool {
 fn rewrite_p0_path_tail(
     drop_path: &[Proj],
     tail: &[Proj],
-    subst_val: &impl Fn(ValueId) -> ValueId,
-) -> Vec<Proj> {
+    val_map: &CalleeMap<ValueId>,
+) -> Result<Vec<Proj>, UnmappedCalleeId> {
     let mut full_path = Vec::with_capacity(drop_path.len() + tail.len());
     full_path.extend_from_slice(drop_path);
     for step in tail {
         let mut s = *step;
         if let Proj::Index(idx) = &mut s {
-            *idx = subst_val(*idx);
+            *idx = val_map.require(Callee(*idx))?;
         }
         full_path.push(s);
     }
-    full_path
+    Ok(full_path)
 }
 
 fn op_may_throw_under_invoke(kind: &OpKind) -> bool {
@@ -2238,316 +2313,279 @@ fn materialize_p0_call_arg(
     arg_val
 }
 
-/// Splices a verified small `drop_glue` body over a plain `OpKind::Drop` or `RTerm::Invoke { op:
-/// Drop }` site in `caller.blocks[block_id]`, rewriting every use of `p0` directly onto
-/// `(drop_root, drop_path)` with zero `RawView`s.
-#[expect(
-    clippy::too_many_lines,
-    reason = "splices multi-block drop_glue CFGs across plain Drop and Invoke unwind edges in one pass"
-)]
-fn splice_drop_body(
-    caller: &mut Func,
-    table: &TypeTable,
+#[derive(Clone, Copy)]
+struct DropSpliceTarget<'a> {
     block_id: RBlockId,
     site_kind: DropSiteKind,
     drop_root: Root,
-    drop_path: &[Proj],
-    callee: Func,
-) {
-    let p0 = callee.blocks[RBlockId(0)].params[0];
-    let p0_ty = callee.values[p0].ty;
-    let p0_ref_mutable = match table.get(p0_ty).map(|d| &d.kind) {
-        Some(TypeKind::Reference { mutable, .. }) => Some(*mutable),
-        _ => None,
-    };
-    let aliases = collect_p0_aliases(&callee, p0);
+    drop_path: &'a [Proj],
+    deref_plan: Option<&'a [DerefLoadStep]>,
+}
 
-    let cell_offset = caller.cells.len() as u32;
-    let block_offset = caller.blocks.len() as u32;
-    let continuation = RBlockId(block_offset + callee.blocks.len() as u32);
-    let is_invoke_site = matches!(site_kind, DropSiteKind::Invoke);
+struct DropBodySplicer<'a> {
+    caller: &'a mut Func,
+    target: DropSpliceTarget<'a>,
+    p0_ty: TypeId,
+    p0_ref_mutable: Option<bool>,
+    aliases: BTreeSet<Callee<ValueId>>,
+    noop_rethrow_blocks: BTreeSet<Callee<RBlockId>>,
+    continuation: RBlockId,
+    is_invoke_site: bool,
+    needs_invoke_redirect: bool,
+    callee_invoke_noop_rewrites: Vec<RBlockId>,
+}
 
-    let noop_rethrow_blocks: BTreeSet<RBlockId> = callee
-        .blocks
-        .iter_enumerated()
-        .filter_map(|(id, _)| is_noop_rethrow_block(&callee, id).then_some(id))
-        .collect();
-
-    caller.cells.reserve(callee.cells.len());
-    for cell in &callee.cells {
-        caller.cells.push(*cell);
+impl DropBodySplicer<'_> {
+    fn allocate_value_map(&mut self, callee: &Func) -> Option<CalleeMap<ValueId>> {
+        // Build a dense checked `CalleeMap<ValueId>` allocating caller `ValueId`s only for kept
+        // block parameters and kept op results (never leaving dead `p0`/alias/substituted-`Deref`
+        // slots in `caller.values`, and failing loudly if any unmapped callee value is referenced).
+        let mut val_map = CalleeMap::<ValueId>::empty(callee.values.len());
+        for (callee_bi, block) in callee.blocks.iter().enumerate() {
+            if callee_bi > 0 {
+                for &param in &block.params {
+                    let def = *callee.values.get(param)?;
+                    let fresh = self.caller.values.push(def);
+                    val_map.insert(Callee(param), fresh);
+                }
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src)
+                        if self.aliases.contains(&Callee(*src)) => {}
+                    OpKind::Deref(v) if self.aliases.contains(&Callee(*v)) => {
+                        if self.target.drop_path.is_empty() {
+                            if let Root::Value(rv) = self.target.drop_root {
+                                val_map.insert(Callee(res), rv);
+                                continue;
+                            }
+                        }
+                        let def = *callee.values.get(res)?;
+                        let fresh = self.caller.values.push(def);
+                        val_map.insert(Callee(res), fresh);
+                    }
+                    _ => {
+                        let def = *callee.values.get(res)?;
+                        let fresh = self.caller.values.push(def);
+                        val_map.insert(Callee(res), fresh);
+                    }
+                }
+            }
+        }
+        Some(val_map)
     }
 
-    let map_cell = |c: CellId| CellId(c.0 + cell_offset);
-    let map_block = |b: RBlockId| RBlockId(b.0 + block_offset);
-    let remap_cells = cell_offset != 0 && !callee.cells.is_empty();
-
-    // Build a dense `ValueId` map allocating caller `ValueId`s only for kept block parameters and
-    // kept op results (never leaving dead `p0`/alias/substituted-`Deref` slots in `caller.values`).
-    let mut val_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-    for (callee_bi, block) in callee.blocks.iter().enumerate() {
-        if callee_bi > 0 {
-            for &param in &block.params {
-                let def = callee.values[param];
-                let fresh = caller.values.push(def);
-                val_map.insert(param, fresh);
+    fn emit_deref_load_plan(
+        &mut self,
+        op: Op,
+        rewritten_ops: &mut Vec<Op>,
+        values: &CalleeMap<ValueId>,
+    ) -> Option<()> {
+        let Some(orig_res) = op.result else {
+            return Some(());
+        };
+        let final_res = values.require(Callee(orig_res)).ok()?;
+        let steps = self.target.deref_plan?;
+        let mut cur = match self.target.drop_root {
+            Root::Value(rv) => rv,
+            Root::Cell(rc) => {
+                let cell_def = self.caller.cells[rc];
+                let loaded = self.caller.values.push(crate::jir::repr::ValueDef {
+                    ty: cell_def.ty,
+                    carrier: crate::jir::repr::Carrier::Baseline,
+                    origin: op.origin,
+                });
+                rewritten_ops.push(Op {
+                    result: Some(loaded),
+                    kind: OpKind::CellLoad(rc),
+                    origin: op.origin,
+                });
+                loaded
+            }
+        };
+        for (idx, &step) in steps.iter().enumerate() {
+            let is_last = idx + 1 == steps.len();
+            match step {
+                DerefLoadStep::Field { variant, field, ty } => {
+                    let dst = if is_last {
+                        final_res
+                    } else {
+                        self.caller.values.push(crate::jir::repr::ValueDef {
+                            ty,
+                            carrier: crate::jir::repr::Carrier::Baseline,
+                            origin: op.origin,
+                        })
+                    };
+                    rewritten_ops.push(Op {
+                        result: Some(dst),
+                        kind: OpKind::Field {
+                            base: cur,
+                            variant,
+                            field,
+                        },
+                        origin: op.origin,
+                    });
+                    cur = dst;
+                }
+                DerefLoadStep::Deref { pointee_ty } => {
+                    let dst = if is_last {
+                        final_res
+                    } else {
+                        self.caller.values.push(crate::jir::repr::ValueDef {
+                            ty: pointee_ty,
+                            carrier: crate::jir::repr::Carrier::Baseline,
+                            origin: op.origin,
+                        })
+                    };
+                    rewritten_ops.push(Op {
+                        result: Some(dst),
+                        kind: OpKind::Deref(cur),
+                        origin: op.origin,
+                    });
+                    cur = dst;
+                }
             }
         }
-        for op in block.all_ops() {
-            let Some(res) = op.result else {
-                continue;
-            };
-            match &op.kind {
-                OpKind::Copy(src) | OpKind::Move(src) if aliases.contains(src) => {}
-                OpKind::Deref(v) if aliases.contains(v) => {
-                    if drop_path.is_empty() {
-                        if let Root::Value(rv) = drop_root {
-                            val_map.insert(res, rv);
-                            continue;
-                        }
-                    }
-                    let def = callee.values[res];
-                    let fresh = caller.values.push(def);
-                    val_map.insert(res, fresh);
-                }
-                _ => {
-                    let def = callee.values[res];
-                    let fresh = caller.values.push(def);
-                    val_map.insert(res, fresh);
-                }
-            }
-        }
+        Some(())
     }
-    let subst_val = |v: ValueId| -> ValueId {
-        *val_map
-            .get(&v)
-            .expect("invariant: every non-alias callee value is mapped")
-    };
 
-    let mut needs_invoke_redirect = false;
-    let mut callee_invoke_noop_rewrites: Vec<RBlockId> = Vec::new();
-
-    caller.blocks.reserve(callee.blocks.len() + 1);
-    for (callee_bi, mut source) in callee.blocks.into_iter().enumerate() {
-        if callee_bi == 0 {
-            source.params.clear();
-        } else {
-            for p in &mut source.params {
-                *p = subst_val(*p);
+    fn rewrite_plain_op(
+        &mut self,
+        mut op: Op,
+        rewritten_ops: &mut Vec<Op>,
+        maps: &GraftMaps,
+    ) -> Option<()> {
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) if self.aliases.contains(&Callee(*src)) => {
+                return Some(());
             }
-        }
-        let mut rewritten_ops = Vec::with_capacity(source.plain_ops.len());
-        for mut op in source.plain_ops {
-            match &op.kind {
-                OpKind::Copy(src) | OpKind::Move(src) if aliases.contains(src) => {
-                    continue;
-                }
-                OpKind::Deref(v) if aliases.contains(v) => {
-                    if drop_path.is_empty() {
-                        if matches!(drop_root, Root::Value(_)) {
-                            continue;
-                        }
-                        let Root::Cell(rc) = drop_root else {
-                            unreachable!("Value root handled above");
-                        };
-                        op.kind = OpKind::CellLoad(rc);
-                        if let Some(res) = &mut op.result {
-                            *res = subst_val(*res);
-                        }
-                        rewritten_ops.push(op);
-                        continue;
+            OpKind::Deref(v) if self.aliases.contains(&Callee(*v)) => {
+                if self.target.drop_path.is_empty() {
+                    if matches!(self.target.drop_root, Root::Value(_)) {
+                        return Some(());
                     }
-                    let Some(orig_res) = op.result else {
-                        continue;
+                    let Root::Cell(rc) = self.target.drop_root else {
+                        return None;
                     };
-                    let final_res = subst_val(orig_res);
-                    let mut cur = match drop_root {
-                        Root::Value(rv) => rv,
-                        Root::Cell(rc) => {
-                            let cell_def = caller.cells[rc];
-                            let loaded = caller.values.push(crate::jir::repr::ValueDef {
-                                ty: cell_def.ty,
-                                carrier: crate::jir::repr::Carrier::Baseline,
-                                origin: op.origin,
-                            });
-                            rewritten_ops.push(Op {
-                                result: Some(loaded),
-                                kind: OpKind::CellLoad(rc),
-                                origin: op.origin,
-                            });
-                            loaded
-                        }
-                    };
-                    let mut active_variant: Option<u32> = None;
-                    for (idx, step) in drop_path.iter().enumerate() {
-                        let is_last = idx + 1 == drop_path.len();
-                        match *step {
-                            Proj::Downcast { variant } => {
-                                active_variant = Some(variant);
-                            }
-                            Proj::Field { field, ty } => {
-                                let dst = if is_last {
-                                    final_res
-                                } else {
-                                    caller.values.push(crate::jir::repr::ValueDef {
-                                        ty,
-                                        carrier: crate::jir::repr::Carrier::Baseline,
-                                        origin: op.origin,
-                                    })
-                                };
-                                rewritten_ops.push(Op {
-                                    result: Some(dst),
-                                    kind: OpKind::Field {
-                                        base: cur,
-                                        variant: active_variant.take(),
-                                        field,
-                                    },
-                                    origin: op.origin,
-                                });
-                                cur = dst;
-                            }
-                            Proj::Deref => {
-                                let dst = if is_last {
-                                    final_res
-                                } else {
-                                    let cur_ty = caller.values[cur].ty;
-                                    let next_ty = match &table
-                                        .get(table.peeled(cur_ty))
-                                        .expect(
-                                            "invariant: resolved Proj::Deref pointer type exists",
-                                        )
-                                        .kind
-                                    {
-                                        TypeKind::Reference { pointee, .. }
-                                        | TypeKind::RawPointer { pointee, .. } => *pointee,
-                                        _ => unreachable!(
-                                            "invariant: resolved Proj::Deref operates on pointer"
-                                        ),
-                                    };
-                                    caller.values.push(crate::jir::repr::ValueDef {
-                                        ty: next_ty,
-                                        carrier: crate::jir::repr::Carrier::Baseline,
-                                        origin: op.origin,
-                                    })
-                                };
-                                rewritten_ops.push(Op {
-                                    result: Some(dst),
-                                    kind: OpKind::Deref(cur),
-                                    origin: op.origin,
-                                });
-                                cur = dst;
-                            }
-                            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
-                                unreachable!(
-                                    "invariant: caller checked path_supports_deref_load(drop_path)"
-                                );
-                            }
-                        }
+                    op.kind = OpKind::CellLoad(rc);
+                    if let Some(res) = &mut op.result {
+                        maps.values.try_remap(res).ok()?;
                     }
-                    continue;
+                    rewritten_ops.push(op);
+                    return Some(());
                 }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path,
+                return self.emit_deref_load_plan(op, rewritten_ops, &maps.values);
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                mutable,
+            } if self.aliases.contains(&Callee(*v)) => {
+                let tail = path.get(1..)?;
+                let full_path =
+                    rewrite_p0_path_tail(self.target.drop_path, tail, &maps.values).ok()?;
+                op.kind = OpKind::BorrowView {
+                    root: self.target.drop_root,
+                    path: full_path,
+                    mutable: *mutable,
+                };
+                if let Some(res) = &mut op.result {
+                    maps.values.try_remap(res).ok()?;
+                }
+                rewritten_ops.push(op);
+                return Some(());
+            }
+            OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                glue,
+            } if self.aliases.contains(&Callee(*v)) => {
+                let tail = path.get(1..)?;
+                let full_path =
+                    rewrite_p0_path_tail(self.target.drop_path, tail, &maps.values).ok()?;
+                op.kind = OpKind::Drop {
+                    root: self.target.drop_root,
+                    path: full_path,
+                    glue: *glue,
+                };
+                if self.is_invoke_site && op_may_throw_under_invoke(&op.kind) {
+                    self.needs_invoke_redirect = true;
+                }
+                rewritten_ops.push(op);
+                return Some(());
+            }
+            OpKind::Call {
+                callee: RCallee::Direct { .. },
+                args,
+                ..
+            } if args.iter().any(|v| self.aliases.contains(&Callee(*v))) => {
+                let mutable = self.p0_ref_mutable?;
+                let arg_val = materialize_p0_call_arg(
+                    self.caller,
+                    rewritten_ops,
+                    self.target.drop_root,
+                    self.target.drop_path,
+                    self.p0_ty,
                     mutable,
-                } if aliases.contains(v) => {
-                    let full_path = rewrite_p0_path_tail(drop_path, &path[1..], &subst_val);
-                    op.kind = OpKind::BorrowView {
-                        root: drop_root,
-                        path: full_path,
-                        mutable: *mutable,
-                    };
-                    if let Some(res) = &mut op.result {
-                        *res = subst_val(*res);
-                    }
-                    rewritten_ops.push(op);
-                    continue;
+                    op.origin,
+                );
+                if let Some(res) = &mut op.result {
+                    maps.values.try_remap(res).ok()?;
                 }
-                OpKind::Drop {
-                    root: Root::Value(v),
-                    path,
-                    glue,
-                } if aliases.contains(v) => {
-                    let full_path = rewrite_p0_path_tail(drop_path, &path[1..], &subst_val);
-                    op.kind = OpKind::Drop {
-                        root: drop_root,
-                        path: full_path,
-                        glue: *glue,
-                    };
-                    if is_invoke_site && op_may_throw_under_invoke(&op.kind) {
-                        needs_invoke_redirect = true;
+                if let OpKind::Call { args, .. } = &mut op.kind {
+                    for arg in args.iter_mut() {
+                        *arg = if self.aliases.contains(&Callee(*arg)) {
+                            arg_val
+                        } else {
+                            maps.values.require(Callee(*arg)).ok()?
+                        };
                     }
-                    rewritten_ops.push(op);
-                    continue;
                 }
-                OpKind::Call {
-                    callee: RCallee::Direct { .. },
-                    args,
-                    ..
-                } if args.iter().any(|v| aliases.contains(v)) => {
-                    let mutable = p0_ref_mutable.expect(
-                        "invariant: direct Call taking p0 alias requires Reference-typed p0",
-                    );
-                    let arg_val = materialize_p0_call_arg(
-                        caller,
-                        &mut rewritten_ops,
-                        drop_root,
-                        drop_path,
-                        p0_ty,
-                        mutable,
-                        op.origin,
-                    );
-                    if let Some(res) = &mut op.result {
-                        *res = subst_val(*res);
-                    }
-                    if let OpKind::Call { args, .. } = &mut op.kind {
-                        for arg in args.iter_mut() {
-                            *arg = if aliases.contains(arg) {
-                                arg_val
-                            } else {
-                                subst_val(*arg)
-                            };
-                        }
-                    }
-                    if is_invoke_site && op_may_throw_under_invoke(&op.kind) {
-                        needs_invoke_redirect = true;
-                    }
-                    rewritten_ops.push(op);
-                    continue;
+                if self.is_invoke_site && op_may_throw_under_invoke(&op.kind) {
+                    self.needs_invoke_redirect = true;
                 }
-                _ => {}
+                rewritten_ops.push(op);
+                return Some(());
             }
-            if let Some(res) = &mut op.result {
-                *res = subst_val(*res);
-            }
-            op.kind.visit_values_mut(|v| *v = subst_val(*v));
-            if remap_cells {
-                op.kind.visit_cells_mut(|c| *c = map_cell(*c));
-            }
-            if is_invoke_site && op_may_throw_under_invoke(&op.kind) {
-                needs_invoke_redirect = true;
-            }
-            rewritten_ops.push(op);
+            _ => {}
         }
-        source.plain_ops = rewritten_ops;
-        source.term = match source.term {
-            RTerm::Return(_) => RTerm::Goto(BlockTarget::bare(continuation)),
+        remap_op_values(&mut op, &maps.values, &maps.cells).ok()?;
+        if self.is_invoke_site && op_may_throw_under_invoke(&op.kind) {
+            self.needs_invoke_redirect = true;
+        }
+        rewritten_ops.push(op);
+        Some(())
+    }
+
+    fn rewrite_term(
+        &mut self,
+        callee_bi: usize,
+        term: RTerm,
+        plain_ops: &mut Vec<Op>,
+        maps: &GraftMaps,
+    ) -> Option<RTerm> {
+        match term {
             RTerm::Invoke {
                 mut op,
                 mut normal,
                 mut unwind,
             } => {
-                let raw_unwind_id = unwind.block;
+                let raw_unwind_id = Callee(unwind.block);
                 let invoke_origin = op.as_op().origin;
                 let mut rewrote_p0_op = false;
                 let mut remap_p0_call_result = false;
                 match op.as_throwing_mut() {
                     ThrowingOpMut::Drop { root, path, .. } => {
                         if let Root::Value(v) = *root {
-                            if aliases.contains(&v) {
+                            if self.aliases.contains(&Callee(v)) {
+                                let tail = path.get(1..)?;
                                 let full_path =
-                                    rewrite_p0_path_tail(drop_path, &path[1..], &subst_val);
-                                *root = drop_root;
+                                    rewrite_p0_path_tail(self.target.drop_path, tail, &maps.values)
+                                        .ok()?;
+                                *root = self.target.drop_root;
                                 *path = full_path;
                                 rewrote_p0_op = true;
                             }
@@ -2557,24 +2595,22 @@ fn splice_drop_body(
                         callee: RCallee::Direct { .. },
                         args,
                         ..
-                    } if args.iter().any(|v| aliases.contains(v)) => {
-                        let mutable = p0_ref_mutable.expect(
-                            "invariant: direct Invoke Call taking p0 alias requires Reference-typed p0",
-                        );
+                    } if args.iter().any(|v| self.aliases.contains(&Callee(*v))) => {
+                        let mutable = self.p0_ref_mutable?;
                         let arg_val = materialize_p0_call_arg(
-                            caller,
-                            &mut source.plain_ops,
-                            drop_root,
-                            drop_path,
-                            p0_ty,
+                            self.caller,
+                            plain_ops,
+                            self.target.drop_root,
+                            self.target.drop_path,
+                            self.p0_ty,
                             mutable,
                             invoke_origin,
                         );
                         for arg in args.iter_mut() {
-                            *arg = if aliases.contains(arg) {
+                            *arg = if self.aliases.contains(&Callee(*arg)) {
                                 arg_val
                             } else {
-                                subst_val(*arg)
+                                maps.values.require(Callee(*arg)).ok()?
                             };
                         }
                         rewrote_p0_op = true;
@@ -2584,137 +2620,194 @@ fn splice_drop_body(
                 }
                 if remap_p0_call_result {
                     if let Some(res) = op.result_mut() {
-                        *res = subst_val(*res);
+                        maps.values.try_remap(res).ok()?;
                     }
                 } else if !rewrote_p0_op {
-                    if let Some(res) = op.result_mut() {
-                        *res = subst_val(*res);
-                    }
-                    op.visit_values_mut(|v| *v = subst_val(*v));
-                    if remap_cells {
-                        op.visit_cells_mut(|c| *c = map_cell(*c));
-                    }
+                    remap_invoke_op(&mut op, &maps.values, &maps.cells).ok()?;
                 }
-                normal.block = map_block(normal.block);
-                for a in &mut normal.args {
-                    *a = subst_val(*a);
-                }
-                unwind.block = map_block(unwind.block);
-                for a in &mut unwind.args {
-                    *a = subst_val(*a);
-                }
-                if is_invoke_site {
-                    needs_invoke_redirect = true;
-                    if noop_rethrow_blocks.contains(&raw_unwind_id) {
-                        callee_invoke_noop_rewrites.push(map_block(RBlockId(callee_bi as u32)));
+                remap_block_target(&mut normal, &maps.values, &maps.blocks).ok()?;
+                remap_block_target(&mut unwind, &maps.values, &maps.blocks).ok()?;
+                if self.is_invoke_site {
+                    self.needs_invoke_redirect = true;
+                    if self.noop_rethrow_blocks.contains(&raw_unwind_id) {
+                        let mapped_cur =
+                            maps.blocks.require(Callee(RBlockId::new(callee_bi))).ok()?;
+                        self.callee_invoke_noop_rewrites.push(mapped_cur);
                     }
-                    RTerm::Invoke { op, normal, unwind }
-                } else if noop_rethrow_blocks.contains(&raw_unwind_id) {
+                    Some(RTerm::Invoke { op, normal, unwind })
+                } else if self.noop_rethrow_blocks.contains(&raw_unwind_id) {
                     // Plain caller drop site: a no-op rethrow `Invoke` unwinds straight out.
-                    source.plain_ops.push(op.into_op());
-                    RTerm::Goto(normal)
+                    plain_ops.push(op.into_op());
+                    Some(RTerm::Goto(normal))
                 } else {
-                    RTerm::Invoke { op, normal, unwind }
+                    Some(RTerm::Invoke { op, normal, unwind })
                 }
             }
-            mut other => {
-                if is_invoke_site && matches!(other, RTerm::Throw(None)) {
-                    needs_invoke_redirect = true;
+            other => {
+                let (remapped, is_rethrow) = remap_term(
+                    other,
+                    plain_ops,
+                    maps,
+                    GraftConfig {
+                        continuation: self.continuation,
+                        pass_return_value: false,
+                        invoke_policy: CalleeInvokePolicy::KeepUnwind,
+                    },
+                )
+                .ok()?;
+                if self.is_invoke_site && is_rethrow {
+                    self.needs_invoke_redirect = true;
                 }
-                other.visit_values_mut(|v| *v = subst_val(*v));
-                other.targets_mut(|b| *b = map_block(*b));
-                other
+                Some(remapped)
             }
-        };
-        caller.blocks.push(source);
+        }
     }
 
-    let (rest, cont_term, invoke_unwind) = match site_kind {
+    fn graft_blocks(&mut self, callee: Func, maps: &GraftMaps) -> Option<RBlockId> {
+        let entry = maps.blocks.require(Callee(RBlockId(0))).ok()?;
+        self.caller.blocks.reserve(callee.blocks.len() + 1);
+        for (callee_bi, mut source) in callee.blocks.into_iter().enumerate() {
+            if callee_bi == 0 {
+                source.params.clear();
+            } else {
+                maps.values.try_remap_slice(&mut source.params).ok()?;
+            }
+            let mut rewritten_ops = Vec::with_capacity(source.plain_ops.len());
+            for op in source.plain_ops {
+                self.rewrite_plain_op(op, &mut rewritten_ops, maps)?;
+            }
+            source.plain_ops = rewritten_ops;
+            source.term = self.rewrite_term(callee_bi, source.term, &mut source.plain_ops, maps)?;
+            self.caller.blocks.push(source);
+        }
+        Some(entry)
+    }
+}
+
+/// Splices a verified small `drop_glue` body over a plain `OpKind::Drop` or `RTerm::Invoke { op:
+/// Drop }` site in `caller.blocks[block_id]`, rewriting every use of `p0` directly onto
+/// `(drop_root, drop_path)` with zero `RawView`s and checked [`CalleeMap`] remapping.
+///
+/// Fails closed (rolling back all appended values/cells/blocks atomically) if any callee ID is
+/// unmapped or any site invariant fails.
+fn try_splice_drop_body(
+    caller: &mut Func,
+    table: &TypeTable,
+    target: DropSpliceTarget<'_>,
+    callee: Func,
+) -> Option<()> {
+    let site_block = caller.blocks.get(target.block_id)?;
+    match target.site_kind {
         DropSiteKind::Plain(at) => {
-            let rest = caller.blocks[block_id].plain_ops.split_off(at + 1);
-            let _drop_op = caller.blocks[block_id]
-                .plain_ops
-                .pop()
-                .expect("invariant: drop op exists at `at`");
+            if at >= site_block.plain_ops.len() {
+                return None;
+            }
+        }
+        DropSiteKind::Invoke => {
+            if !matches!(site_block.term, RTerm::Invoke { .. }) {
+                return None;
+            }
+        }
+    }
+    let p0 = *callee.params().first()?;
+    let p0_ty = callee.values.get(p0)?.ty;
+    let p0_ref_mutable = match table.get(p0_ty).map(|d| &d.kind) {
+        Some(TypeKind::Reference { mutable, .. }) => Some(*mutable),
+        _ => None,
+    };
+    let aliases: BTreeSet<Callee<ValueId>> = collect_p0_aliases(&callee, p0)
+        .into_iter()
+        .map(Callee)
+        .collect();
+
+    let orig_values = caller.values.len();
+    let orig_cells = caller.cells.len();
+    let orig_blocks = caller.blocks.len();
+    let continuation = RBlockId::new(orig_blocks + callee.blocks.len());
+    let noop_rethrow_blocks: BTreeSet<Callee<RBlockId>> = callee
+        .blocks
+        .iter_enumerated()
+        .filter_map(|(id, _)| is_noop_rethrow_block(&callee, id).then_some(Callee(id)))
+        .collect();
+
+    let cell_map = append_callee_cells(caller, &callee);
+    let block_map = CalleeMap::<RBlockId>::contiguous(callee.blocks.len(), orig_blocks);
+
+    let mut splicer = DropBodySplicer {
+        caller,
+        target,
+        p0_ty,
+        p0_ref_mutable,
+        aliases,
+        noop_rethrow_blocks,
+        continuation,
+        is_invoke_site: matches!(target.site_kind, DropSiteKind::Invoke),
+        needs_invoke_redirect: false,
+        callee_invoke_noop_rewrites: Vec::new(),
+    };
+    let graft_res = splicer.allocate_value_map(&callee).and_then(|val_map| {
+        let maps = GraftMaps {
+            values: val_map,
+            cells: cell_map,
+            blocks: block_map,
+        };
+        splicer.graft_blocks(callee, &maps)
+    });
+    let needs_invoke_redirect = splicer.needs_invoke_redirect;
+    let callee_invoke_noop_rewrites = splicer.callee_invoke_noop_rewrites;
+
+    let Some(entry) = graft_res else {
+        caller.values.truncate(orig_values);
+        caller.cells.truncate(orig_cells);
+        caller.blocks.truncate(orig_blocks);
+        return None;
+    };
+
+    let (rest, cont_term, invoke_unwind) = match target.site_kind {
+        DropSiteKind::Plain(at) => {
+            let rest = caller.blocks[target.block_id].plain_ops.split_off(at + 1);
+            let _drop_op = caller.blocks[target.block_id].plain_ops.pop()?;
             let old_term = std::mem::replace(
-                &mut caller.blocks[block_id].term,
-                RTerm::Goto(BlockTarget::bare(map_block(RBlockId(0)))),
+                &mut caller.blocks[target.block_id].term,
+                RTerm::Goto(BlockTarget::bare(entry)),
             );
             (rest, old_term, None)
         }
         DropSiteKind::Invoke => {
             let old_term = std::mem::replace(
-                &mut caller.blocks[block_id].term,
-                RTerm::Goto(BlockTarget::bare(map_block(RBlockId(0)))),
+                &mut caller.blocks[target.block_id].term,
+                RTerm::Goto(BlockTarget::bare(entry)),
             );
             let RTerm::Invoke { normal, unwind, .. } = old_term else {
-                unreachable!("invariant: DropSiteKind::Invoke requires RTerm::Invoke");
+                caller.blocks[target.block_id].term = old_term;
+                caller.values.truncate(orig_values);
+                caller.cells.truncate(orig_cells);
+                caller.blocks.truncate(orig_blocks);
+                return None;
             };
             (Vec::new(), RTerm::Goto(normal), Some(unwind))
         }
     };
-    caller.blocks.push(RBlock {
+    let pushed_cont = caller.blocks.push(RBlock {
         params: Vec::new(),
         plain_ops: rest,
         term: cont_term,
     });
+    debug_assert_eq!(pushed_cont, continuation);
 
     if let Some(unwind) = invoke_unwind {
-        if !needs_invoke_redirect {
-            return;
-        }
-        for bid in callee_invoke_noop_rewrites {
-            if let RTerm::Invoke {
-                unwind: inner_unwind,
-                ..
-            } = &mut caller.blocks[bid].term
-            {
-                *inner_unwind = unwind.clone();
-            }
-        }
-        let mut idx = block_offset as usize;
-        while idx < caller.blocks.len() {
-            let cur_id = RBlockId(idx as u32);
-            if cur_id == continuation {
-                idx += 1;
-                continue;
-            }
-            let throwing_pos = caller.blocks[cur_id]
-                .plain_ops
-                .iter()
-                .position(|op| op_may_throw_under_invoke(&op.kind));
-            if let Some(pos) = throwing_pos {
-                let fresh_next = caller.blocks.next_idx();
-                let cur_block = &mut caller.blocks[cur_id];
-                let tail_ops = cur_block.plain_ops.split_off(pos + 1);
-                let throwing_op = cur_block
-                    .plain_ops
-                    .pop()
-                    .expect("invariant: throwing_pos is inside plain_ops");
-                let invoke_op = InvokeOp::try_from_op(throwing_op)
-                    .expect("invariant: throwing_pos matched a throwing op");
-                let tail_term = std::mem::replace(
-                    &mut cur_block.term,
-                    RTerm::Invoke {
-                        op: Box::new(invoke_op),
-                        normal: BlockTarget::bare(fresh_next),
-                        unwind: unwind.clone(),
-                    },
-                );
-                caller.blocks.push(RBlock {
-                    params: Vec::new(),
-                    plain_ops: tail_ops,
-                    term: tail_term,
-                });
-                idx += 1;
-                continue;
-            }
-            if matches!(caller.blocks[cur_id].term, RTerm::Throw(None)) {
-                caller.blocks[cur_id].term = RTerm::Goto(unwind.clone());
-            }
-            idx += 1;
+        if needs_invoke_redirect {
+            redirect_grafted_throws_to_unwind(
+                caller,
+                entry,
+                continuation,
+                &unwind,
+                InnerInvokeUnwind::ReplaceSelected(&callee_invoke_noop_rewrites),
+                op_may_throw_under_invoke,
+            );
         }
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -2722,10 +2815,12 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
 
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::semantic::{AbiSignature, BinaryOp, InlineHint, Signature};
     use mires_object::jir::types::{
-        AdtMeta, DropKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        PointerForm, TypeDescriptor,
+        DropKind, EnumMeta, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+        TypeDescriptor,
     };
 
     use crate::item::{ItemKind, ItemMap, Linkage};
@@ -2744,19 +2839,7 @@ mod tests {
     const O: OriginId = OriginId(0);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn test_interns() -> Interns {
@@ -2770,7 +2853,7 @@ mod tests {
 
         let t = &mut interns.types;
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -2792,7 +2875,7 @@ mod tests {
             js: base_js(UNIT),
         });
         let mut ref_u32_js = base_js(REF_U32);
-        ref_u32_js.pointer_form = Some(PointerForm::Slot);
+        ref_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: REF_U32,
             name: None,
@@ -2804,7 +2887,7 @@ mod tests {
             js: ref_u32_js,
         });
         let mut ptr_u32_js = base_js(PTR_U32);
-        ptr_u32_js.pointer_form = Some(PointerForm::Slot);
+        ptr_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: PTR_U32,
             name: None,
@@ -2816,15 +2899,14 @@ mod tests {
             js: ptr_u32_js,
         });
 
-        let guard_fields = vec![FieldDescriptor {
+        let guard_fields = IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Name(s_f0),
             ty: REF_U32,
             offset: 0,
-        }];
+        }]);
         let mut guard_js = base_js(GUARD);
         guard_js.is_indirect = true;
         guard_js.needs_clone = true;
-        guard_js.fields = guard_fields.clone();
         t.insert(TypeDescriptor {
             id: GUARD,
             name: None,
@@ -2834,25 +2916,26 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_guard,
                     fields: guard_fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
             js: guard_js,
         });
 
-        let outer_fields = vec![FieldDescriptor {
+        let outer_fields = IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Name(s_inner),
             ty: GUARD,
             offset: 0,
-        }];
+        }]);
         let mut outer_js = base_js(OUTER);
         outer_js.is_indirect = true;
         outer_js.needs_clone = true;
-        outer_js.fields = outer_fields.clone();
         t.insert(TypeDescriptor {
             id: OUTER,
             name: None,
@@ -2862,18 +2945,20 @@ mod tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_outer,
                     fields: outer_fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Structural),
             js: outer_js,
         });
 
         let mut ptr_guard_js = base_js(PTR_GUARD);
-        ptr_guard_js.pointer_form = Some(PointerForm::Slot);
+        ptr_guard_js.shape = JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: PTR_GUARD,
             name: None,
@@ -2886,7 +2971,7 @@ mod tests {
         });
 
         let mut ptr_outer_js = base_js(PTR_OUTER);
-        ptr_outer_js.pointer_form = Some(PointerForm::Slot);
+        ptr_outer_js.shape = JsShape::Pointer(PointerForm::Slot);
         t.insert(TypeDescriptor {
             id: PTR_OUTER,
             name: None,
@@ -2948,6 +3033,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds multi-function RAII guard drop-inlining fixture enabling PEA"
+    )]
     fn collapses_wrapper_and_splices_raii_guard_drop_enabling_pea() {
         let mut interns = test_interns();
         let s_drop_guard = interns.intern_str("core$ptr$drop_glue$guard");
@@ -2999,7 +3088,10 @@ mod tests {
             let cur = b.op(FuncBuilder::ENTRY, OpKind::Deref(lock_ref), U32, O);
             let one = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -3302,38 +3394,28 @@ mod tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end cross-crate TypeId import positive and conflict fail-closed fixture"
-    )]
-    fn cross_crate_tier_b_imports_missing_internal_types_and_rejects_conflicts() {
-        const INTERNAL_CELL: TypeId = TypeId(40);
-        const REF_INTERNAL_CELL: TypeId = TypeId(41);
+    const XCRATE_INTERNAL_CELL: TypeId = TypeId(40);
+    const XCRATE_REF_INTERNAL_CELL: TypeId = TypeId(41);
 
+    fn build_xcrate_callee_fixture() -> (Arc<Interns>, VerifiedFunc<PreAbi>) {
         let align4 = NonZeroU64::new(4).unwrap();
-        let mut caller_interns = test_interns();
-        let s_caller_drop_guard = caller_interns.intern_str("core$ptr$drop_glue$guard_xcrate");
-        let caller_arc = Arc::new(caller_interns);
-
-        // Callee crate has `INTERNAL_CELL` and `REF_INTERNAL_CELL` missing from caller's TypeTable,
-        // plus extra padding strings so StrId indices differ across universes.
+        // Callee crate has `XCRATE_INTERNAL_CELL` and `XCRATE_REF_INTERNAL_CELL` missing from
+        // caller's TypeTable, plus extra padding strings so StrId indices differ across universes.
         let mut callee_interns = test_interns();
         let _pad = callee_interns.intern_str("different_crate_pad_str");
         let s_cell_name = callee_interns.intern_str("UnsafeCell");
         let s_cell_val = callee_interns.intern_str("value");
         let s_callee_helper = callee_interns.intern_str("std$sync$cold_wake");
-        let cell_fields = vec![FieldDescriptor {
+        let cell_fields = IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Name(s_cell_val),
             ty: U32,
             offset: 0,
-        }];
-        let mut cell_js = base_js(INTERNAL_CELL);
+        }]);
+        let mut cell_js = base_js(XCRATE_INTERNAL_CELL);
         cell_js.is_indirect = true;
         cell_js.needs_clone = true;
-        cell_js.fields = cell_fields.clone();
         callee_interns.types.insert(TypeDescriptor {
-            id: INTERNAL_CELL,
+            id: XCRATE_INTERNAL_CELL,
             name: None,
             kind: TypeKind::Adt {
                 def: DefinitionId {
@@ -3341,22 +3423,24 @@ mod tests {
                     local_hash: 40,
                 },
                 args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_cell_name,
                     fields: cell_fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, align4),
             js: cell_js,
         });
-        let mut ref_cell_js = base_js(REF_INTERNAL_CELL);
-        ref_cell_js.pointer_form = Some(PointerForm::Slot);
+        let mut ref_cell_js = base_js(XCRATE_REF_INTERNAL_CELL);
+        ref_cell_js.shape = JsShape::Pointer(PointerForm::Slot);
         callee_interns.types.insert(TypeDescriptor {
-            id: REF_INTERNAL_CELL,
+            id: XCRATE_REF_INTERNAL_CELL,
             name: None,
             kind: TypeKind::Reference {
-                pointee: INTERNAL_CELL,
+                pointee: XCRATE_INTERNAL_CELL,
                 mutable: true,
             },
             layout: LayoutFacts::sized(4, align4),
@@ -3364,99 +3448,110 @@ mod tests {
         });
         let callee_arc = Arc::new(callee_interns);
 
-        // Cross-crate `drop_guard` references `INTERNAL_CELL` and `REF_INTERNAL_CELL` (absent in
-        // caller) plus calls a helper in a cold branch.
-        let drop_guard = {
-            let mut b = FuncBuilder::new(make_item_id(301), make_sig(vec![PTR_GUARD], UNIT));
-            let p = b.param(PTR_GUARD, O);
-            let g = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), GUARD, O);
-            let lock_ref = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Field {
-                    base: g,
-                    variant: None,
-                    field: 0,
+        // Cross-crate `drop_guard` references `XCRATE_INTERNAL_CELL` and
+        // `XCRATE_REF_INTERNAL_CELL` (absent in caller) plus calls a helper in a cold branch.
+        let mut b = FuncBuilder::new(make_item_id(301), make_sig(vec![PTR_GUARD], UNIT));
+        let p = b.param(PTR_GUARD, O);
+        let g = b.op(FuncBuilder::ENTRY, OpKind::Deref(p), GUARD, O);
+        let lock_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: g,
+                variant: None,
+                field: 0,
+            },
+            REF_U32,
+            O,
+        );
+        let cell_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: crate::jir::semantic::CastKind::Transmute,
+                v: lock_ref,
+                from: REF_U32,
+                to: XCRATE_REF_INTERNAL_CELL,
+            },
+            XCRATE_REF_INTERNAL_CELL,
+            O,
+        );
+        let u32_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(cell_ref),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+                mutable: true,
+            },
+            REF_U32,
+            O,
+        );
+        let cur = b.op(FuncBuilder::ENTRY, OpKind::Deref(u32_ref), U32, O);
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let next = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: cur,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough {
+                ptr: u32_ref,
+                v: next,
+            },
+            O,
+        );
+        let bb_wake = b.block();
+        let bb_done = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: next,
+                scrut_ty: U32,
+                cases: vec![crate::jir::repr::SwitchCase::bare(0, bb_wake)],
+                default: BlockTarget::bare(bb_done),
+            },
+        );
+        b.effect(
+            bb_wake,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: make_item_id(399),
+                    link_name: s_callee_helper,
                 },
-                REF_U32,
-                O,
-            );
-            let cell_ref = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Cast {
-                    kind: crate::jir::semantic::CastKind::Transmute,
-                    v: lock_ref,
-                    from: REF_U32,
-                    to: REF_INTERNAL_CELL,
-                },
-                REF_INTERNAL_CELL,
-                O,
-            );
-            let u32_ref = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::BorrowView {
-                    root: Root::Value(cell_ref),
-                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
-                    mutable: true,
-                },
-                REF_U32,
-                O,
-            );
-            let cur = b.op(FuncBuilder::ENTRY, OpKind::Deref(u32_ref), U32, O);
-            let one = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
-                U32,
-                O,
-            );
-            let next = b.op(
-                FuncBuilder::ENTRY,
-                OpKind::Binary {
-                    op: BinaryOp::Sub,
-                    l: cur,
-                    r: one,
-                    ty: U32,
-                },
-                U32,
-                O,
-            );
-            b.effect(
-                FuncBuilder::ENTRY,
-                OpKind::StoreThrough {
-                    ptr: u32_ref,
-                    v: next,
-                },
-                O,
-            );
-            let bb_wake = b.block();
-            let bb_done = b.block();
-            b.terminate(
-                FuncBuilder::ENTRY,
-                RTerm::Switch {
-                    scrut: next,
-                    scrut_ty: U32,
-                    cases: vec![crate::jir::repr::SwitchCase::bare(0, bb_wake)],
-                    default: BlockTarget::bare(bb_done),
-                },
-            );
-            b.effect(
-                bb_wake,
-                OpKind::Call {
-                    callee: RCallee::Direct {
-                        item: make_item_id(399),
-                        link_name: s_callee_helper,
-                    },
-                    args: vec![],
-                    track_caller: CallerLocation::None,
-                    semantic: crate::jir::semantic::CallSemantic::Ordinary,
-                },
-                O,
-            );
-            b.terminate(bb_wake, RTerm::Goto(BlockTarget::bare(bb_done)));
-            b.terminate(bb_done, RTerm::Return(None));
-            b.finish()
-                .into_verified::<PreAbi>(&callee_arc.types)
-                .unwrap()
-        };
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: crate::jir::semantic::CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(bb_wake, RTerm::Goto(BlockTarget::bare(bb_done)));
+        b.terminate(bb_done, RTerm::Return(None));
+        let drop_guard = b
+            .finish()
+            .into_verified::<PreAbi>(&callee_arc.types)
+            .unwrap();
+        (callee_arc, drop_guard)
+    }
+
+    #[test]
+    fn cross_crate_tier_b_imports_missing_internal_types_and_rejects_conflicts() {
+        let mut caller_interns = test_interns();
+        let s_caller_drop_guard = caller_interns.intern_str("core$ptr$drop_glue$guard_xcrate");
+        let caller_arc = Arc::new(caller_interns);
+        let (callee_arc, drop_guard) = build_xcrate_callee_fixture();
 
         let caller = {
             let mut b = FuncBuilder::new(make_item_id(302), make_sig(vec![REF_U32], U32));
@@ -3517,15 +3612,15 @@ mod tests {
         funcs.insert(n_caller.clone(), Ok(caller));
         let live: BTreeSet<JsName> = [n_guard.clone(), n_caller.clone()].into_iter().collect();
 
-        assert!(caller_arc.ty(INTERNAL_CELL).is_none());
+        assert!(caller_arc.ty(XCRATE_INTERNAL_CELL).is_none());
         let modified = run(&mut table, &mut funcs, &live, true);
         assert!(
             modified.contains(&n_caller),
             "cross-crate Tier-B drop_glue with missing internal types must splice"
         );
         let updated_interns = table[&n_caller].jir.interns().unwrap();
-        assert!(updated_interns.ty(INTERNAL_CELL).is_some());
-        assert!(updated_interns.ty(REF_INTERNAL_CELL).is_some());
+        assert!(updated_interns.ty(XCRATE_INTERNAL_CELL).is_some());
+        assert!(updated_interns.ty(XCRATE_REF_INTERNAL_CELL).is_some());
         assert!(updated_interns.str_id("std$sync$cold_wake").is_some());
 
         let mut f_caller = funcs[&n_caller].as_ref().unwrap().as_func().clone();
@@ -3549,11 +3644,11 @@ mod tests {
         // Negative: conflicting TypeDescriptor under the same TypeId must fail closed.
         let mut bad_caller_interns = (*caller_arc).clone();
         bad_caller_interns.types.insert(TypeDescriptor {
-            id: INTERNAL_CELL,
+            id: XCRATE_INTERNAL_CELL,
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
-            js: base_js(INTERNAL_CELL),
+            js: base_js(XCRATE_INTERNAL_CELL),
         });
         let bad_arc = Arc::new(bad_caller_interns);
         let mut bad_table = BTreeMap::new();
@@ -3626,7 +3721,7 @@ mod tests {
         let s_cold_panic = interns.intern_str("core$panicking$cold");
 
         let mut u8_js = base_js(U8);
-        u8_js.int = Some(IntFacts {
+        u8_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W8,
         });
@@ -3643,7 +3738,7 @@ mod tests {
         let mut opt_js = base_js(OPT_GUARD);
         opt_js.is_indirect = true;
         opt_js.needs_clone = true;
-        opt_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(TypeDescriptor {
             id: OPT_GUARD,
             name: None,
@@ -3653,34 +3748,36 @@ mod tests {
                     local_hash: 51,
                 },
                 args: vec![GUARD],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: vec![],
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: GUARD,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Structural),
             js: opt_js,
         });
         let mut ptr_opt_js = base_js(PTR_OPT_GUARD);
-        ptr_opt_js.pointer_form = Some(PointerForm::Slot);
+        ptr_opt_js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(TypeDescriptor {
             id: PTR_OPT_GUARD,
             name: None,
@@ -3862,17 +3959,18 @@ mod tests {
         let s_six = interns.intern_str("SixFields");
         let s_drop_guard = interns.intern_str("core$ptr$drop_glue$guard_six");
         let s_drop_six = interns.intern_str("core$ptr$drop_glue$six");
-        let fields: Vec<FieldDescriptor> = (0..6u32)
-            .map(|i| FieldDescriptor {
-                key: FieldKey::Index(i),
-                ty: GUARD,
-                offset: u64::from(i) * 4,
-            })
-            .collect();
+        let fields = IndexVec::from(
+            (0..6u32)
+                .map(|i| FieldDescriptor {
+                    key: FieldKey::Index(i),
+                    ty: GUARD,
+                    offset: u64::from(i) * 4,
+                })
+                .collect::<Vec<_>>(),
+        );
         let mut six_js = base_js(SIX);
         six_js.is_indirect = true;
         six_js.needs_clone = true;
-        six_js.fields = fields.clone();
         interns.types.insert(TypeDescriptor {
             id: SIX,
             name: None,
@@ -3882,17 +3980,19 @@ mod tests {
                     local_hash: 60,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_six,
                     fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(24, align4).with_drop(DropKind::Structural),
             js: six_js,
         });
         let mut ptr_six_js = base_js(PTR_SIX);
-        ptr_six_js.pointer_form = Some(PointerForm::Slot);
+        ptr_six_js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(TypeDescriptor {
             id: PTR_SIX,
             name: None,
@@ -4003,11 +4103,11 @@ mod tests {
         let s_align_of_val = interns.intern_str("align_of_val");
         let s_helper = interns.intern_str("user$drop_slow");
 
-        let box_fields = vec![FieldDescriptor {
+        let box_fields = IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Name(s_ptr),
             ty: PTR_U32,
             offset: 0,
-        }];
+        }]);
         interns.types.insert(TypeDescriptor {
             id: BOX_U32,
             name: None,
@@ -4017,29 +4117,29 @@ mod tests {
                     local_hash: 70,
                 },
                 args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_box,
-                    fields: box_fields.clone(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Box,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+                    fields: box_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
             js: JsFacts {
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: FieldIdx(0),
                     ty: PTR_U32,
                 }),
                 peeled: PTR_U32,
-                fields: box_fields,
                 ..base_js(BOX_U32)
             },
         });
         let mut ref_box_js = base_js(REF_BOX_U32);
-        ref_box_js.pointer_form = Some(PointerForm::Slot);
+        ref_box_js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(TypeDescriptor {
             id: REF_BOX_U32,
             name: None,
@@ -4246,116 +4346,126 @@ mod tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end Arc::drop splice test across Cell, struct-field, and Invoke sites with full verification"
-    )]
-    fn splices_arc_like_drop_glue_with_cold_direct_call_taking_p0() {
-        use mires_object::jir::types::TransparentField;
+    const TEST_ARC_TY: TypeId = TypeId(80);
+    const TEST_REF_ARC: TypeId = TypeId(81);
+    const TEST_ARC_HOLDER: TypeId = TypeId(82);
 
-        const ARC_TY: TypeId = TypeId(80);
-        const REF_ARC: TypeId = TypeId(81);
-        const HOLDER: TypeId = TypeId(82);
+    struct ArcDropTestFixture {
+        shared: Arc<Interns>,
+        s_drop_arc: StrId,
+        s_drop_arc_inv: StrId,
+        s_drop_slow: StrId,
+    }
 
-        let align4 = NonZeroU64::new(4).unwrap();
-        let mut interns = test_interns();
-        let s_arc = interns.intern_str("Arc");
-        let s_ptr = interns.intern_str("ptr");
-        let s_holder = interns.intern_str("Holder");
-        let s_inner = interns.intern_str("inner");
-        let s_drop_arc = interns.intern_str("core$ptr$drop_glue$arc_like");
-        let s_drop_arc_inv = interns.intern_str("core$ptr$drop_glue$arc_like_inv");
-        let s_drop_slow = interns.intern_str("alloc$rcs$arc$drop_slow");
+    impl ArcDropTestFixture {
+        fn new() -> Self {
+            use mires_object::jir::types::TransparentField;
 
-        let arc_fields = vec![FieldDescriptor {
-            key: FieldKey::Name(s_ptr),
-            ty: REF_U32,
-            offset: 0,
-        }];
-        interns.types.insert(TypeDescriptor {
-            id: ARC_TY,
-            name: None,
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 1,
-                    local_hash: 80,
+            let align4 = NonZeroU64::new(4).unwrap();
+            let mut interns = test_interns();
+            let s_arc = interns.intern_str("Arc");
+            let s_ptr = interns.intern_str("ptr");
+            let s_holder = interns.intern_str("Holder");
+            let s_inner = interns.intern_str("inner");
+            let s_drop_arc = interns.intern_str("core$ptr$drop_glue$arc_like");
+            let s_drop_arc_inv = interns.intern_str("core$ptr$drop_glue$arc_like_inv");
+            let s_drop_slow = interns.intern_str("alloc$rcs$arc$drop_slow");
+
+            let arc_fields = IndexVec::from(vec![FieldDescriptor {
+                key: FieldKey::Name(s_ptr),
+                ty: REF_U32,
+                offset: 0,
+            }]);
+            interns.types.insert(TypeDescriptor {
+                id: TEST_ARC_TY,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 80,
+                    },
+                    args: vec![U32],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_arc,
+                        fields: arc_fields,
+                        meta: StructMeta {
+                            candidate: StructCandidate::Arc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
                 },
-                args: vec![U32],
-                kind: AdtKind::Struct {
-                    name: s_arc,
-                    fields: arc_fields.clone(),
+                layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+                js: JsFacts {
+                    transparent: Some(TransparentField {
+                        field: FieldIdx(0),
+                        ty: REF_U32,
+                    }),
+                    peeled: REF_U32,
+                    ..base_js(TEST_ARC_TY)
                 },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Arc,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+            });
+            let mut ref_arc_js = base_js(TEST_REF_ARC);
+            ref_arc_js.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: TEST_REF_ARC,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: TEST_ARC_TY,
+                    mutable: true,
                 },
-            },
-            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
-            js: JsFacts {
-                transparent: Some(TransparentField {
-                    field: 0,
-                    ty: REF_U32,
-                }),
-                peeled: REF_U32,
-                fields: arc_fields,
-                ..base_js(ARC_TY)
-            },
-        });
-        let mut ref_arc_js = base_js(REF_ARC);
-        ref_arc_js.pointer_form = Some(PointerForm::Slot);
-        interns.types.insert(TypeDescriptor {
-            id: REF_ARC,
-            name: None,
-            kind: TypeKind::Reference {
-                pointee: ARC_TY,
-                mutable: true,
-            },
-            layout: LayoutFacts::sized(4, align4),
-            js: ref_arc_js,
-        });
-        let holder_fields = vec![FieldDescriptor {
-            key: FieldKey::Name(s_inner),
-            ty: ARC_TY,
-            offset: 0,
-        }];
-        let mut holder_js = base_js(HOLDER);
-        holder_js.is_indirect = true;
-        holder_js.needs_clone = true;
-        holder_js.fields = holder_fields.clone();
-        interns.types.insert(TypeDescriptor {
-            id: HOLDER,
-            name: None,
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 1,
-                    local_hash: 82,
+                layout: LayoutFacts::sized(4, align4),
+                js: ref_arc_js,
+            });
+            let holder_fields = IndexVec::from(vec![FieldDescriptor {
+                key: FieldKey::Name(s_inner),
+                ty: TEST_ARC_TY,
+                offset: 0,
+            }]);
+            let mut holder_js = base_js(TEST_ARC_HOLDER);
+            holder_js.is_indirect = true;
+            holder_js.needs_clone = true;
+            interns.types.insert(TypeDescriptor {
+                id: TEST_ARC_HOLDER,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 82,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_holder,
+                        fields: holder_fields,
+                        meta: StructMeta::default(),
+                    },
                 },
-                args: Vec::new(),
-                kind: AdtKind::Struct {
-                    name: s_holder,
-                    fields: holder_fields,
-                },
-                meta: AdtMeta::default(),
-            },
-            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Structural),
-            js: holder_js,
-        });
-        let shared = Arc::new(interns);
-        let ty_table = &shared.types;
+                layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Structural),
+                js: holder_js,
+            });
+            Self {
+                shared: Arc::new(interns),
+                s_drop_arc,
+                s_drop_arc_inv,
+                s_drop_slow,
+            }
+        }
 
         // Mirrors sized `Arc<T>::drop` (`bb0: Goto(bb1)` -> `bb1: Deref(p0)` + strong dec + `Switch`
         // -> cold `bb2: Call(drop_slow, [p0])` -> `bb3: Return`).
-        let mk_drop_arc = |item_hash: u64, invoke_slow: bool| {
-            let mut b = FuncBuilder::new(make_item_id(item_hash), make_sig(vec![REF_ARC], UNIT));
-            let p0 = b.param(REF_ARC, O);
+        fn build_drop_arc(&self, item_hash: u64, invoke_slow: bool) -> VerifiedFunc<PreAbi> {
+            let mut b =
+                FuncBuilder::new(make_item_id(item_hash), make_sig(vec![TEST_REF_ARC], UNIT));
+            let p0 = b.param(TEST_REF_ARC, O);
             let bb_body = b.block();
             let bb_slow = b.block();
             let bb_ret = b.block();
             b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_body)));
 
-            let arc_val = b.op(bb_body, OpKind::Deref(p0), ARC_TY, O);
+            let arc_val = b.op(bb_body, OpKind::Deref(p0), TEST_ARC_TY, O);
             let strong_ref = b.op(
                 bb_body,
                 OpKind::Field {
@@ -4369,7 +4479,10 @@ mod tests {
             let old = b.op(bb_body, OpKind::Deref(strong_ref), U32, O);
             let one = b.op(
                 bb_body,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -4402,7 +4515,7 @@ mod tests {
                 },
             );
 
-            let p0_alias = b.op(bb_slow, OpKind::Copy(p0), REF_ARC, O);
+            let p0_alias = b.op(bb_slow, OpKind::Copy(p0), TEST_REF_ARC, O);
             if invoke_slow {
                 let bb_unw = b.block();
                 let bb_slow_ok = b.block();
@@ -4411,7 +4524,7 @@ mod tests {
                     crate::jir::repr::ThrowingOpKind::Call {
                         callee: RCallee::Direct {
                             item: make_item_id(799),
-                            link_name: s_drop_slow,
+                            link_name: self.s_drop_slow,
                         },
                         args: vec![p0_alias],
                         track_caller: CallerLocation::None,
@@ -4429,7 +4542,7 @@ mod tests {
                     OpKind::Call {
                         callee: RCallee::Direct {
                             item: make_item_id(799),
-                            link_name: s_drop_slow,
+                            link_name: self.s_drop_slow,
                         },
                         args: vec![p0_alias],
                         track_caller: CallerLocation::None,
@@ -4440,14 +4553,22 @@ mod tests {
                 b.terminate(bb_slow, RTerm::Goto(BlockTarget::bare(bb_ret)));
             }
             b.terminate(bb_ret, RTerm::Return(None));
-            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
-        };
+            b.finish()
+                .into_verified::<PreAbi>(&self.shared.types)
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn splices_arc_like_drop_glue_with_cold_direct_call_taking_p0() {
+        let fx = ArcDropTestFixture::new();
+        let ty_table = &fx.shared.types;
 
         // Caller 1: drops a local `ArcLike` stored in a `Cell`.
         let caller_cell = {
-            let mut b = FuncBuilder::new(make_item_id(703), make_sig(vec![ARC_TY], UNIT));
-            let arg = b.param(ARC_TY, O);
-            let cell = b.cell(ARC_TY, true, O);
+            let mut b = FuncBuilder::new(make_item_id(703), make_sig(vec![TEST_ARC_TY], UNIT));
+            let arg = b.param(TEST_ARC_TY, O);
+            let cell = b.cell(TEST_ARC_TY, true, O);
             b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
             b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: arg }, O);
             b.effect(
@@ -4457,7 +4578,7 @@ mod tests {
                     path: Vec::new(),
                     glue: DropGlue::Direct(DirectItemRef {
                         item: make_item_id(701),
-                        link_name: s_drop_arc,
+                        link_name: fx.s_drop_arc,
                     }),
                 },
                 O,
@@ -4468,19 +4589,19 @@ mod tests {
 
         // Caller 2: drops `holder.inner` via struct field projection.
         let caller_field = {
-            let mut b = FuncBuilder::new(make_item_id(704), make_sig(vec![HOLDER], UNIT));
-            let h = b.param(HOLDER, O);
+            let mut b = FuncBuilder::new(make_item_id(704), make_sig(vec![TEST_ARC_HOLDER], UNIT));
+            let h = b.param(TEST_ARC_HOLDER, O);
             b.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Drop {
                     root: Root::Value(h),
                     path: vec![Proj::Field {
                         field: 0,
-                        ty: ARC_TY,
+                        ty: TEST_ARC_TY,
                     }],
                     glue: DropGlue::Direct(DirectItemRef {
                         item: make_item_id(701),
-                        link_name: s_drop_arc,
+                        link_name: fx.s_drop_arc,
                     }),
                 },
                 O,
@@ -4491,8 +4612,8 @@ mod tests {
 
         // Caller 3: unwind-protected `RTerm::Invoke { op: Drop }` targeting invoke-bearing `Arc::drop`.
         let caller_invoke = {
-            let mut b = FuncBuilder::new(make_item_id(705), make_sig(vec![HOLDER], UNIT));
-            let h = b.param(HOLDER, O);
+            let mut b = FuncBuilder::new(make_item_id(705), make_sig(vec![TEST_ARC_HOLDER], UNIT));
+            let h = b.param(TEST_ARC_HOLDER, O);
             let bb_ok = b.block();
             let bb_unw = b.block();
             b.invoke_effect(
@@ -4501,11 +4622,11 @@ mod tests {
                     root: Root::Value(h),
                     path: vec![Proj::Field {
                         field: 0,
-                        ty: ARC_TY,
+                        ty: TEST_ARC_TY,
                     }],
                     glue: DropGlue::Direct(DirectItemRef {
                         item: make_item_id(702),
-                        link_name: s_drop_arc_inv,
+                        link_name: fx.s_drop_arc_inv,
                     }),
                 },
                 O,
@@ -4527,12 +4648,12 @@ mod tests {
         for name in [&n_drop_arc, &n_drop_arc_inv, &n_cell, &n_field, &n_invoke] {
             table.insert(
                 name.clone(),
-                make_link_item(name.as_str(), Arc::clone(&shared)),
+                make_link_item(name.as_str(), Arc::clone(&fx.shared)),
             );
         }
         let mut funcs = BTreeMap::new();
-        funcs.insert(n_drop_arc.clone(), Ok(mk_drop_arc(701, false)));
-        funcs.insert(n_drop_arc_inv.clone(), Ok(mk_drop_arc(702, true)));
+        funcs.insert(n_drop_arc.clone(), Ok(fx.build_drop_arc(701, false)));
+        funcs.insert(n_drop_arc_inv.clone(), Ok(fx.build_drop_arc(702, true)));
         funcs.insert(n_cell.clone(), Ok(caller_cell));
         funcs.insert(n_field.clone(), Ok(caller_field));
         funcs.insert(n_invoke.clone(), Ok(caller_invoke));
@@ -4577,7 +4698,7 @@ mod tests {
                         .iter()
                         .any(|op| {
                             matches!(op.kind, OpKind::BorrowView { mutable: true, .. })
-                                && op.result.is_some_and(|r| f.values[r].ty == REF_ARC)
+                                && op.result.is_some_and(|r| f.values[r].ty == TEST_REF_ARC)
                         })
                         .then_some(bid)
                 })
@@ -4595,7 +4716,7 @@ mod tests {
                         callee: RCallee::Direct { link_name, .. },
                         args,
                         ..
-                    } if *link_name == s_drop_slow && args.len() == 1
+                    } if *link_name == fx.s_drop_slow && args.len() == 1
                 )),
                 "{caller_name}: BorrowView must live in the same cold block as Call(drop_slow)"
             );
@@ -4609,7 +4730,7 @@ mod tests {
                     OpKind::Call {
                         callee: RCallee::Direct { link_name, .. },
                         ..
-                    } if *link_name == s_drop_slow
+                    } if *link_name == fx.s_drop_slow
                 )
             )),
             "Invoke-site Arc::drop must keep drop_slow inside RTerm::Invoke"
@@ -4700,12 +4821,11 @@ mod tests {
                              args: Vec<TypeId>,
                              name: StrId,
                              fields: Vec<FieldDescriptor>,
-                             meta: AdtMeta,
+                             meta: StructMeta,
                              drop: DropKind| {
             let mut js = base_js(id);
             js.is_indirect = true;
             js.needs_clone = true;
-            js.fields = fields.clone();
             t.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -4715,8 +4835,13 @@ mod tests {
                         local_hash: id.0 as u64,
                     },
                     args,
-                    kind: AdtKind::Struct { name, fields },
-                    meta,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(fields),
+                        meta,
+                    },
                 },
                 layout: LayoutFacts::sized(8, align4).with_drop(drop),
                 js,
@@ -4724,7 +4849,7 @@ mod tests {
         };
         let insert_ptr = |t: &mut TypeTable, id: TypeId, pointee: TypeId, is_ref: bool| {
             let mut js = base_js(id);
-            js.pointer_form = Some(PointerForm::Slot);
+            js.shape = JsShape::Pointer(PointerForm::Slot);
             t.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -4754,7 +4879,7 @@ mod tests {
                 ty: PTR_U32,
                 offset: 0,
             }],
-            AdtMeta::default(),
+            StructMeta::default(),
             DropKind::Own,
         );
         insert_ptr(&mut interns.types, TEST_REF_RAW_VEC, TEST_RAW_VEC, true);
@@ -4776,10 +4901,9 @@ mod tests {
                     offset: 4,
                 },
             ],
-            AdtMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                ..AdtMeta::default()
+            StructMeta {
+                candidate: StructCandidate::Vec(HeapAllocator::Global),
+                ..StructMeta::default()
             },
             DropKind::Own,
         );
@@ -4800,9 +4924,9 @@ mod tests {
                 ty: TEST_RAW_VEC,
                 offset: 0,
             }],
-            AdtMeta {
-                candidate: RepresentationCandidate::String,
-                ..AdtMeta::default()
+            StructMeta {
+                candidate: StructCandidate::String,
+                ..StructMeta::default()
             },
             DropKind::Structural,
         );
@@ -4816,7 +4940,7 @@ mod tests {
                 ty: TEST_RAW_VEC,
                 offset: 0,
             }],
-            AdtMeta::default(),
+            StructMeta::default(),
             DropKind::Structural,
         );
 

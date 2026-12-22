@@ -7,10 +7,12 @@
 //! intervenes between `Probe`/`SlotReadRef` and its use.
 
 use mires_jir_ssa::repr::{
-    Func, NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapMeta, NativeMapOp, OpKind,
-    Proj, RBlockId, RTerm, Root, ValueId,
+    Decision, Func, FuncMut, FuncStage, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
+    OpKind, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
 };
 use mires_object::index_vec::IndexVec;
+use mires_object::jir::interns::Interns;
+use mires_object::jir::verify::VerifyError;
 
 use crate::jir::TypeTable;
 
@@ -80,6 +82,10 @@ struct SlotRewrite {
     kind: OpKind,
 }
 
+pub(crate) struct SlotRewritePlan {
+    rewrites: Vec<SlotRewrite>,
+}
+
 struct FoldAnalysis {
     facts: IndexVec<ValueId, ValueFact>,
     incoming: IndexVec<RBlockId, Incoming>,
@@ -87,10 +93,74 @@ struct FoldAnalysis {
     block_has_key_mem_barrier: IndexVec<RBlockId, bool>,
 }
 
-/// Folds eligible `Deref` and `StoreThrough` operations on native-map `SlotReadRef` values.
-pub(crate) fn fold_native_map_slot_refs(func: &mut Func, table: &TypeTable) -> bool {
+/// Read-only analysis phase for native-map `SlotReadRef` folding.
+///
+/// Returns [`Decision::Skip(false)`] when no eligible `Deref` / `StoreThrough` sites exist, or
+/// [`Decision::Rewrite`] carrying the validated rewrite plan.
+pub(crate) fn plan_slot_ref_folds(
+    func: &Func,
+    table: &TypeTable,
+) -> Decision<bool, SlotRewritePlan> {
     let rewrites = analyze(func, table);
-    apply(func, rewrites)
+    if rewrites.is_empty() {
+        Decision::Skip(false)
+    } else {
+        Decision::Rewrite(SlotRewritePlan { rewrites })
+    }
+}
+
+/// Applies a non-empty [`SlotRewritePlan`] produced by [`plan_slot_ref_folds`].
+pub(crate) fn apply_slot_ref_folds(func: &mut Func, plan: SlotRewritePlan) -> bool {
+    apply(func, plan.rewrites)
+}
+
+/// Runs native-map `SlotReadRef` folding through a dirty-tracking [`FuncMut`] handle, leaving the
+/// handle clean (zero re-verification) whenever [`plan_slot_ref_folds`] returns [`Decision::Skip`].
+pub(crate) fn fold_native_map_slot_refs_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
+    match plan_slot_ref_folds(func, table) {
+        Decision::Skip(changed) => changed,
+        Decision::Rewrite(plan) => apply_slot_ref_folds(func.raw_mut(), plan),
+    }
+}
+
+/// Outcome of [`run_verified`]: either `(updated_func, changed)` or the unverified function and
+/// verification error.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "verified plan-based entry point exercised by unit tests and standalone callers"
+    )
+)]
+pub(crate) type FoldVerifiedResult<S> = Result<(VerifiedFunc<S>, bool), Box<(Func, VerifyError)>>;
+
+/// Runs native-map `SlotReadRef` folding over a [`VerifiedFunc<S>`] via
+/// [`VerifiedFunc::run_plan_with_interns`]: skips re-verification with zero cost on
+/// [`Decision::Skip`] and unconditionally re-verifies under `func.carrier_policy()` on
+/// [`Decision::Rewrite`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "verified plan-based entry point exercised by unit tests and standalone callers"
+    )
+)]
+pub(crate) fn run_verified<S: FuncStage>(
+    func: VerifiedFunc<S>,
+    interns: &Interns,
+) -> FoldVerifiedResult<S> {
+    func.run_plan_with_interns(
+        interns,
+        |f| plan_slot_ref_folds(f, &interns.types),
+        apply_slot_ref_folds,
+    )
+}
+
+/// Folds eligible `Deref` and `StoreThrough` operations on native-map `SlotReadRef` values.
+#[cfg(test)]
+pub(crate) fn fold_native_map_slot_refs(func: &mut Func, table: &TypeTable) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| fold_native_map_slot_refs_tracked(fm, table));
+    changed
 }
 
 fn has_slot_read_ref(func: &Func) -> bool {
@@ -193,7 +263,7 @@ fn collect_analysis(func: &Func) -> FoldAnalysis {
                     NativeMapAction::Probe { map, key } => {
                         facts[res] = ValueFact::Probe(ProbeInfo {
                             map: *map,
-                            key: key.clone(),
+                            key: *key,
                             def_bb: bb,
                             def_idx: op_idx,
                         });
@@ -302,17 +372,11 @@ fn compute_key_mem_barriers(
 }
 
 impl FoldAnalysis {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "inter-block barrier reachability threads CFG endpoints, barrier map, and predicate closure"
-    )]
     fn path_is_free(
         &self,
         func: &Func,
-        def_bb: RBlockId,
-        def_idx: usize,
-        use_bb: RBlockId,
-        use_idx: usize,
+        (def_bb, def_idx): (RBlockId, usize),
+        (use_bb, use_idx): (RBlockId, usize),
         block_barriers: &IndexVec<RBlockId, bool>,
         is_barrier: impl Fn(&OpKind) -> bool,
     ) -> bool {
@@ -359,10 +423,8 @@ impl FoldAnalysis {
     ) -> bool {
         self.path_is_free(
             func,
-            def_bb,
-            def_idx,
-            use_bb,
-            use_idx,
+            (def_bb, def_idx),
+            (use_bb, use_idx),
             &self.block_has_barrier,
             op_is_rehash_barrier,
         )
@@ -378,10 +440,8 @@ impl FoldAnalysis {
     ) -> bool {
         self.path_is_free(
             func,
-            def_bb,
-            def_idx,
-            use_bb,
-            use_idx,
+            (def_bb, def_idx),
+            (use_bb, use_idx),
             &self.block_has_key_mem_barrier,
             |kind| op_is_key_mem_barrier(kind, &self.facts),
         )
@@ -433,11 +493,11 @@ fn try_fold_store_through(
     }
     let val_is_indirect = info
         .meta
-        .val_ty
+        .val_ty()
         .and_then(|t| table.get(table.peeled(t)))
         .is_some_and(|d| d.js.is_indirect);
     let writable_in_place =
-        info.meta.kind.is_tier1() || (!val_is_indirect && !info.meta.unboxed_values);
+        info.meta.is_tier1() || (!val_is_indirect && !info.meta.unboxed_values());
     if writable_in_place {
         if !analysis.rehash_path_is_free(func, info.def_bb, info.def_idx, bb, op_idx) {
             return None;
@@ -451,10 +511,10 @@ fn try_fold_store_through(
             },
         })));
     }
-    if !info.meta.kind.is_tier1()
+    if !info.meta.is_tier1()
         && !val_is_indirect
-        && info.meta.unboxed_values
-        && !info.meta.preserve_key
+        && info.meta.unboxed_values()
+        && !info.meta.preserve_key()
     {
         return try_fold_unboxed_insert(func, analysis, info, bb, op_idx, val);
     }
@@ -478,11 +538,7 @@ fn try_fold_unboxed_insert(
     if !analysis.rehash_path_is_free(func, info.def_bb, info.def_idx, bb, op_idx) {
         return None;
     }
-    let key_reads_memory = !matches!(
-        probe.key.kind,
-        NativeMapKeyKind::Direct { .. } | NativeMapKeyKind::PackedPair { .. }
-    );
-    let probe_ok = if key_reads_memory {
+    let probe_ok = if probe.key.reads_memory() {
         analysis.key_mem_path_is_free(func, probe.def_bb, probe.def_idx, bb, op_idx)
     } else {
         analysis.rehash_path_is_free(func, probe.def_bb, probe.def_idx, bb, op_idx)
@@ -494,7 +550,7 @@ fn try_fold_unboxed_insert(
         meta: info.meta,
         action: NativeMapAction::Insert {
             map: info.map,
-            key: probe.key.clone(),
+            key: probe.key,
             val,
         },
     })))
@@ -505,12 +561,13 @@ mod tests {
     use std::num::NonZeroU64;
 
     use mires_jir_ssa::repr::{
-        BlockTarget, Carrier, CarrierPolicy, FuncBuilder, NativeMapKind, SwitchCase,
+        BlockTarget, Carrier, CarrierPolicy, FuncBuilder, NativeMapStorage, SwitchCase,
+        Tier1KeyKind, Tier1Layout, Tier1ValKind, TypedArrayKind,
     };
     use mires_object::jir::origin::OriginId;
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
     use mires_object::jir::types::{
-        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
     };
 
     use super::*;
@@ -525,17 +582,8 @@ mod tests {
     fn make_table() -> TypeTable {
         let mut table = TypeTable::new();
         let plain_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
-            int,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            shape: int.map_or(JsShape::Plain, JsShape::Int),
+            ..JsFacts::plain(id)
         };
         let w32 = IntWidth::W32;
         table.insert(TypeDescriptor {
@@ -577,8 +625,8 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
-                ..plain_js(MUT_REF_U32, None)
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(MUT_REF_U32)
             },
         });
         table.insert(TypeDescriptor {
@@ -595,14 +643,14 @@ mod tests {
         NativeMapMeta {
             map_ty: MAP_TY,
             key_ty: U32,
-            val_ty: Some(U32),
-            kind: NativeMapKind::Tier1Map,
-            unboxed_values: false,
-            preserve_key: false,
-            tier1_key_code: 0,
-            tier1_val_code: 0,
-            tier1_key_is_bool: false,
-            is_btree_str: false,
+            storage: NativeMapStorage::Tier1Map {
+                val_ty: U32,
+                layout: Tier1Layout {
+                    key: Tier1KeyKind::U32,
+                    val: Tier1ValKind::Typed(TypedArrayKind::U8),
+                    key_is_bool: false,
+                },
+            },
             checks_hash_capacity: false,
         }
     }
@@ -611,24 +659,20 @@ mod tests {
         NativeMapMeta {
             map_ty: MAP_TY,
             key_ty: U32,
-            val_ty: Some(U32),
-            kind: NativeMapKind::JsMap,
-            unboxed_values: true,
-            preserve_key: false,
-            tier1_key_code: 0,
-            tier1_val_code: -1,
-            tier1_key_is_bool: false,
-            is_btree_str: false,
+            storage: NativeMapStorage::JsMap {
+                val_ty: U32,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
             checks_hash_capacity: false,
         }
     }
 
-    fn direct_key(primary: ValueId) -> NativeMapKey {
-        NativeMapKey {
-            kind: NativeMapKeyKind::Direct { is_bool: false },
-            primary,
-            secondary: None,
-            preserve_orig: None,
+    fn direct_key(val: ValueId) -> NativeMapKey {
+        NativeMapKey::Direct {
+            val,
+            is_bool: false,
         }
     }
 
@@ -896,9 +940,58 @@ mod tests {
         assert!(matches!(
             &func.blocks[bb1].plain_ops[1].kind,
             OpKind::NativeMap(op)
-                if matches!(&op.action, NativeMapAction::Insert { map: m, key: k, val } if *m == map && k.primary == key && *val == new_val)
+                if matches!(&op.action, NativeMapAction::Insert { map: m, key: k, val } if *m == map && k.primary_val() == key && *val == new_val)
         ));
         func.verify_carriers(&table, native_map_carriers())
             .expect("post-fold IR must verify");
+    }
+
+    #[test]
+    fn run_verified_uses_decision_and_preserves_native_map_policy() {
+        use mires_jir_ssa::repr::PreAbi;
+
+        let table = make_table();
+        let interns = Interns {
+            types: table,
+            ..Interns::default()
+        };
+        let meta = unboxed_js_map_meta();
+        let sig = make_sig(vec![MAP_TY, U32, U32], U32);
+        let mut b = FuncBuilder::new(test_item(5), sig);
+        let map = b.param(MAP_TY, O);
+        let key = b.param(U32, O);
+        let new_val = b.param(U32, O);
+        let bb0 = FuncBuilder::ENTRY;
+        let slot = b.op_with_carrier(
+            bb0,
+            probe_op(meta, map, key),
+            SLOT_TY,
+            Carrier::NativeMap,
+            O,
+        );
+        let slot_ref = b.op(bb0, slot_ref_op(meta, map, slot, true), MUT_REF_U32, O);
+        let read = b.op(bb0, OpKind::Deref(slot_ref), U32, O);
+        b.effect(
+            bb0,
+            OpKind::StoreThrough {
+                ptr: slot_ref,
+                v: new_val,
+            },
+            O,
+        );
+        b.terminate(bb0, RTerm::Return(Some(read)));
+
+        let vf: VerifiedFunc<PreAbi> = b
+            .finish()
+            .into_verified_carriers_with_interns(&interns, native_map_carriers())
+            .expect("pre-fold verified");
+        let (vf, changed) = run_verified(vf, &interns).expect("first pass commits");
+        assert!(changed);
+        assert_eq!(vf.carrier_policy(), native_map_carriers());
+
+        // Second pass returns `Decision::Skip(false)` and leaves `FuncMut` clean.
+        let (vf2, changed2) = run_verified(vf, &interns).expect("second pass skips cleanly");
+        assert!(!changed2);
+        assert_eq!(vf2.carrier_policy(), native_map_carriers());
     }
 }

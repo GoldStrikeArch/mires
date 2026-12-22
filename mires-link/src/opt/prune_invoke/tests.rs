@@ -8,10 +8,11 @@ use crate::item::{LinkJir, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    BlockTarget, FuncBuilder, PreAbi, RCallee, SwitchCase, ThrowingOpKind, VerifiedFunc,
+    BlockTarget, CarrierPolicy, FuncBuilder, PreAbi, RCallee, SwitchCase, ThrowingOpKind,
+    VerifiedFunc,
 };
 use crate::jir::semantic::{AbiSignature, DefinitionId, DirectItemRef, Signature, TypeId};
-use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+use crate::jir::types::{IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor};
 use crate::jir::OriginId;
 use crate::sourcemap::item_map;
 
@@ -31,7 +32,10 @@ fn run_checked(
                             .get(&name)
                             .and_then(|item| item.jir.interns())
                             .unwrap_or_else(|| panic!("test item `{name}` missing interns"));
-                        let carriers = crate::opt::observed_carriers(&func);
+                        let carriers = func
+                            .values
+                            .iter()
+                            .fold(CarrierPolicy::BASELINE, |p, d| p.with(d.carrier));
                         Ok(func
                             .into_verified_carriers_with_interns::<PreAbi>(interns, carriers)
                             .unwrap_or_else(|err| {
@@ -101,19 +105,7 @@ fn unit_types(interns: &mut Interns) -> TypeId {
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::zst(),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: UNIT,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(UNIT),
     });
     UNIT
 }
@@ -897,19 +889,7 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
         layout: LayoutFacts::zst(),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: UNIT,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(UNIT),
     });
     let noop_str = interns.intern_str("noop_drop");
     let non_noop_str = interns.intern_str("side_effect");
@@ -1764,19 +1744,7 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
                 name: None,
                 kind,
                 layout: LayoutFacts::unknown(true),
-                js: JsFacts {
-                    int: None,
-                    is_indirect: false,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: id,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
-                },
+                js: JsFacts::plain(id),
             });
         };
         intern_kind(fn_ptr, TypeKind::FnPtr { sig: SigId(0) });
@@ -2172,19 +2140,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
                 }),
             },
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: throw_fndef,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(throw_fndef),
         });
         let catch_name = caller_interns.intern_str("catch_unwind");
         let ces_name = caller_interns.intern_str("const_eval_select");
@@ -2894,43 +2850,22 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         name: None,
         kind: TypeKind::Bool,
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: bool_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(bool_ty),
     });
     interns.intern_type(TypeDescriptor {
         id: u8_ty,
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W8,
+            width: IntWidth::W8,
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W8,
+                width: IntWidth::W8,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: u8_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(u8_ty)
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2938,24 +2873,15 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: u32_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(u32_ty)
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -2966,19 +2892,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
             mutable: false,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: ref_unit_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(ref_unit_ty),
     });
 
     let noop_str = interns.intern_str("noop_drop");
@@ -3003,7 +2917,10 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     );
     let init_flag = cb.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W8,
+        }),
         bool_ty,
         O,
     );
@@ -3038,7 +2955,10 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     let loaded = cb.op(u_entry, OpKind::CellLoad(flag_cell), bool_ty, O);
     let zero_bool = cb.op(
         u_entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W8,
+        }),
         bool_ty,
         O,
     );
@@ -3073,7 +2993,10 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     );
     let mask = cb.op(
         u_entry,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W8,
+        }),
         u8_ty,
         O,
     );
@@ -3220,24 +3143,15 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(u32_ty)
             },
         });
         interns.intern_type(TypeDescriptor {
@@ -3248,19 +3162,7 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                 mutable: true,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: ref_u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(ref_u32_ty),
         });
 
         let real_drop_str = interns.intern_str("real_drop");
@@ -3289,7 +3191,10 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
         );
         let one = cb.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             u32_ty,
             O,
         );
@@ -3643,19 +3548,7 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
             width: mires_object::jir::types::IntWidth::W32,
         },
         layout: LayoutFacts::default(),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: u32_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(u32_ty),
     });
     let throwing_host = HostPayload::Marker {
         section: interns.intern_str("mires.host.invoke"),
@@ -3759,10 +3652,7 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
     let live: BTreeSet<JsName> = table.keys().cloned().collect();
 
     caller
-        .verify_carriers(
-            &caller_interns_ref.types,
-            crate::opt::observed_carriers(&caller),
-        )
+        .verify_carriers(&caller_interns_ref.types, CarrierPolicy::BASELINE)
         .expect("pre-func caller must verify");
     let stats = run_checked(&table, &mut funcs, &live, &[]);
     assert_eq!(stats.modified, 1, "stats={stats:?}");
@@ -3974,11 +3864,13 @@ fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
 
         let pre_funcs = funcs.clone();
+        let expected_carriers = if committed {
+            CarrierPolicy::BASELINE.with(Carrier::FmtKernel)
+        } else {
+            CarrierPolicy::BASELINE
+        };
         caller
-            .verify_carriers(
-                &caller_interns_ref.types,
-                crate::opt::observed_carriers(&caller),
-            )
+            .verify_carriers(&caller_interns_ref.types, expected_carriers)
             .expect("pre-func caller must verify");
         let stats = run_checked(&table, &mut funcs, &live, &[]);
         if committed {
@@ -4101,19 +3993,7 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
             mutable: false,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: REF_UNIT,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(REF_UNIT),
     });
     let nv_sym = caller_interns.intern_str("nv_clear_fn");
     let grow_sym = caller_interns.intern_str("throwing_grow_fn");

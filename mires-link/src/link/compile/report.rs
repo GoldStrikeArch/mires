@@ -8,6 +8,13 @@ use crate::jir::decline::Decline;
 use crate::jir::summary::ItemClass;
 use mires_object::ident::push_json_string as push_string;
 
+/// Output returned by executing one selected lowering lane (`MonolithicDev`, `MonolithicOpt`,
+/// `PartitionedBaseline`, or `ThinLto`).
+pub(crate) struct LaneOutput {
+    pub(crate) lane_run: LaneRun,
+    pub(crate) box_sym_prescan: crate::link::BoxSymPrescan,
+}
+
 /// The schema of the `jir_lane` telemetry payload embedded in `js-opt-report`.
 const LANE_TELEMETRY_SCHEMA: u32 = 19;
 
@@ -396,17 +403,17 @@ impl LaneRun {
 
     /// Whether universal flat `Vec<T, Global>` representation was active.
     pub(crate) fn native_vec_enabled(&self) -> bool {
-        self.heap.native_vec_enabled
+        self.heap.native_vec_enabled()
     }
 
     /// Whether selective `&str` pointer/offset provenance promoted `&str` to `{ $b, $o, $l }`.
     pub(crate) fn fat_str(&self) -> bool {
-        self.heap.fat_str
+        self.heap.fat_str()
     }
 
     /// Effective `StrWireRepr` for an exported function `name` at link-time facade generation.
     pub(crate) fn str_repr_for(&self, name: &JsName) -> crate::lower::StrWireRepr {
-        if self.heap.fat_str {
+        if self.heap.fat_str() {
             return crate::lower::StrWireRepr::FatSlice;
         }
         if self.host_str_mode.is_host_utf16(name) {
@@ -491,7 +498,7 @@ impl LaneRun {
 
     /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
     pub(crate) fn world2_mode(&self) -> crate::analysis::heap::World2Mode {
-        self.heap.world2_mode
+        self.heap.world2_mode()
     }
 
     /// Even a removed reference can require another walk to drop newly unreachable items.

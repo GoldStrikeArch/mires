@@ -188,18 +188,6 @@ pub enum Decision<T, P> {
     Rewrite(P),
 }
 
-/// Outcome returned by an in-place pass closure run through legacy [`VerifiedFunc::try_pass`] or
-/// [`VerifiedFunc::try_pass_with_interns`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PassResult<T, E> {
-    /// The pass left the function unmodified; the existing verification witness stays valid.
-    Unchanged(T),
-    /// The pass modified the function and requires re-verification before committing.
-    Changed(T),
-    /// The pass declined or aborted with `E`; the function is discarded without re-verification.
-    Abort(E),
-}
-
 /// RAII guard ensuring child dirty flags propagate into a parent [`FuncMut`] even across unwinds.
 struct PropagateDirty<'a> {
     parent: &'a mut bool,
@@ -778,77 +766,6 @@ impl<S> VerifiedFunc<S> {
             }
         }
     }
-
-    /// Runs an in-place pass over the verified [`Func`], re-verifying against `table` iff `mutate`
-    /// reports [`PassResult::Changed`].
-    ///
-    /// Prefer [`Self::run_plan`], [`Self::apply_checked`], [`Self::try_pass_tracked`], or
-    /// [`Self::try_commit_carriers`] for new code: those APIs enforce re-verification and
-    /// carrier-policy monotonicity structurally in both debug and release builds.
-    pub fn try_pass<T, E>(
-        mut self,
-        table: &TypeTable,
-        carriers: impl FnOnce(&Func) -> CarrierPolicy,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, E>,
-        map_verify_err: impl FnOnce(VerifyError) -> E,
-    ) -> Result<(Self, T), E> {
-        match mutate(&mut self.func) {
-            PassResult::Unchanged(out) => {
-                debug_assert!(
-                    self.func
-                        .verify_carriers(table, carriers(&self.func))
-                        .is_ok(),
-                    "pass reported PassResult::Unchanged after leaving Func invalid",
-                );
-                Ok((self, out))
-            }
-            PassResult::Changed(out) => {
-                let policy = carriers(&self.func);
-                self.func
-                    .verify_carriers(table, policy)
-                    .map_err(map_verify_err)?;
-                self.policy = policy;
-                Ok((self, out))
-            }
-            PassResult::Abort(err) => Err(err),
-        }
-    }
-
-    /// Runs an in-place pass over the verified [`Func`], re-verifying against `interns` iff
-    /// `mutate` reports [`PassResult::Changed`].
-    ///
-    /// Prefer [`Self::run_plan_with_interns`], [`Self::apply_checked_with_interns`],
-    /// [`Self::try_pass_tracked_with_interns`], or [`Self::try_commit_carriers_with_interns`] for
-    /// new code: those APIs enforce re-verification and carrier-policy monotonicity structurally
-    /// in both debug and release builds.
-    pub fn try_pass_with_interns<T, E>(
-        mut self,
-        interns: &Interns,
-        carriers: impl FnOnce(&Func) -> CarrierPolicy,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, E>,
-        map_verify_err: impl FnOnce(VerifyError) -> E,
-    ) -> Result<(Self, T), E> {
-        match mutate(&mut self.func) {
-            PassResult::Unchanged(out) => {
-                debug_assert!(
-                    self.func
-                        .verify_carriers_with_interns(interns, carriers(&self.func))
-                        .is_ok(),
-                    "pass reported PassResult::Unchanged after leaving Func invalid",
-                );
-                Ok((self, out))
-            }
-            PassResult::Changed(out) => {
-                let policy = carriers(&self.func);
-                self.func
-                    .verify_carriers_with_interns(interns, policy)
-                    .map_err(map_verify_err)?;
-                self.policy = policy;
-                Ok((self, out))
-            }
-            PassResult::Abort(err) => Err(err),
-        }
-    }
 }
 
 impl<S: FuncStage> VerifiedFunc<S> {
@@ -887,6 +804,42 @@ impl<S: FuncStage> VerifiedFunc<S> {
             Ok(()) => Ok((self, out)),
             Err(err) => Err(Box::new((self.func, err))),
         }
+    }
+
+    /// Consumes this verified function, applies fallible rewrite `plan` via `apply`, and if
+    /// `apply` returns `Ok(out)`, unconditionally re-verifies against `table` under
+    /// `self.carrier_policy()` and stage `S` (never widening carriers).
+    ///
+    /// If `apply` returns `Err(err)`, the unverified [`Func`] is discarded without running the
+    /// verifier and `Err(err)` is returned directly.
+    pub fn try_apply_checked<P, T, E>(
+        mut self,
+        table: &TypeTable,
+        plan: P,
+        apply: impl FnOnce(&mut Func, P) -> Result<T, E>,
+        map_verify_err: impl FnOnce(VerifyError) -> E,
+    ) -> Result<(Self, T), E> {
+        let out = apply(&mut self.func, plan)?;
+        self.func
+            .verify_stage::<S>(table, self.policy)
+            .map_err(map_verify_err)?;
+        Ok((self, out))
+    }
+
+    /// [`Self::try_apply_checked`], additionally validating indirect call signatures against
+    /// `interns.sigs`.
+    pub fn try_apply_checked_with_interns<P, T, E>(
+        mut self,
+        interns: &Interns,
+        plan: P,
+        apply: impl FnOnce(&mut Func, P) -> Result<T, E>,
+        map_verify_err: impl FnOnce(VerifyError) -> E,
+    ) -> Result<(Self, T), E> {
+        let out = apply(&mut self.func, plan)?;
+        self.func
+            .verify_stage_with_interns::<S>(interns, self.policy)
+            .map_err(map_verify_err)?;
+        Ok((self, out))
     }
 
     /// Runs a two-phase zero-trust pass: immutable `analyze(&Func) -> Decision<T, P>`, followed
@@ -1003,8 +956,7 @@ impl VerifiedFunc<PreAbi> {
     /// verifier, preserving its verified [`CarrierPolicy`].
     ///
     /// Callers may only use this when physical ABI rewriting was a no-op for this function.
-    /// Modified functions must instead transition through [`Self::try_rewrite_to_abi`] or
-    /// [`Self::try_rewrite_to_abi_with_interns`].
+    /// Modified functions must instead transition through [`Self::try_rewrite_to_abi_with_interns`].
     #[inline]
     pub fn into_abi_rewritten_unchanged(self) -> VerifiedFunc<AbiRewritten> {
         VerifiedFunc {
@@ -1014,35 +966,12 @@ impl VerifiedFunc<PreAbi> {
         }
     }
 
-    /// Mutates a [`PreAbi`] function into physical ABI form, verifies it against `table` under
-    /// `carriers` (with [`AbiRewritten`] spill rules enabled), and advances its capability token
-    /// to [`AbiRewritten`].
-    ///
-    /// Raw [`Func`]s cannot enter [`AbiRewritten`] directly because [`AbiRewritten`] does not
-    /// implement [`InitialStage`].
-    pub fn try_rewrite_to_abi<T>(
-        mut self,
-        table: &TypeTable,
-        carriers: CarrierPolicy,
-        mutate: impl FnOnce(&mut Func) -> T,
-    ) -> Result<(VerifiedFunc<AbiRewritten>, T), Box<VerifyError>> {
-        let out = mutate(&mut self.func);
-        self.func
-            .verify_stage::<AbiRewritten>(table, carriers)
-            .map_err(Box::new)?;
-        Ok((
-            VerifiedFunc {
-                func: self.func,
-                policy: carriers,
-                _stage: PhantomData,
-            },
-            out,
-        ))
-    }
-
     /// Mutates a [`PreAbi`] function into physical ABI form, verifies it against `interns` under
     /// `self.carrier_policy()` (never widening carriers, with [`AbiRewritten`] spill rules
     /// enabled), and advances its capability token to [`AbiRewritten`].
+    ///
+    /// Raw [`Func`]s cannot enter [`AbiRewritten`] directly because [`AbiRewritten`] does not
+    /// implement [`InitialStage`].
     pub fn try_rewrite_to_abi_with_interns<T>(
         mut self,
         interns: &Interns,

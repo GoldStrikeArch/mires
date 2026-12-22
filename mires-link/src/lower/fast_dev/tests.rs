@@ -25,9 +25,10 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::summary::ItemSummary;
 use mires_object::jir::types::{
-    AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth,
-    JsFacts, LayoutFacts, PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor,
-    TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
+    AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, FloatWidth, IntFacts,
+    IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, SigAbi,
+    SigDescriptor, StructMeta, TransparentField, TypeDescriptor, TypeId, TypeKind,
+    VariantDescriptor, VariantIdx, WireEnumRepr,
 };
 use mires_object::opts::{EcmaTarget, MinifyMode, OptimizerConfig, Opts};
 
@@ -35,7 +36,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
 use crate::lower::js::unsize::EMPTY_VTABLES;
 use crate::lower::{
-    lower_item, LowerInput, LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS,
+    lower_item, LowerInput, LoweringPhase, StrWireRepr, WholeProgramPlans, EMPTY_CALL_RETARGETS,
 };
 
 use super::{try_lower_fn, FastDevInput, FastDevItem, FastDevOutcome};
@@ -111,33 +112,21 @@ fn desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
         name: None,
         kind,
         layout: LayoutFacts::sized(size, NonZeroU64::new(size.clamp(1, 8)).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(id),
     }
 }
 
 fn int_desc(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
     let bytes = u64::from(width.bits() / 8);
     let mut d = desc(id, TypeKind::Integer { signed, width }, bytes);
-    d.js.int = Some(IntFacts { signed, width });
+    d.js.shape = JsShape::Int(IntFacts { signed, width });
     d.js.byte_element = width == IntWidth::W8;
     d
 }
 
 fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
     let mut d = desc(id, TypeKind::Reference { pointee, mutable }, 4);
-    d.js.pointer_form = Some(form);
+    d.js.shape = JsShape::Pointer(form);
     d
 }
 
@@ -148,7 +137,7 @@ fn fd(key: FieldKey, ty: TypeId) -> FieldDescriptor {
 fn vd(name: StrId, fields: Vec<FieldDescriptor>, logical_discr: i128) -> VariantDescriptor {
     VariantDescriptor {
         name,
-        fields,
+        fields: IndexVec::from(fields),
         logical_discr,
     }
 }
@@ -200,22 +189,24 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(100),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_less, vec![], -1),
                     vd(s_eq, vec![], 0),
                     vd(s_gt, vec![], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         1,
     );
     ord.name = Some(s_ord);
-    ord.js.enum_repr = Some(WireEnumRepr::Number {
+    ord.js.shape = JsShape::Enum(WireEnumRepr::Number {
         width: IntWidth::W8,
         signed: true,
     });
@@ -233,7 +224,10 @@ fn build_world() -> Interns {
         let mut t = desc(id, TypeKind::Tuple(vec![elem, BOOL]), 8);
         t.js.is_indirect = true;
         t.js.needs_clone = true;
-        t.js.fields = vec![fd(FieldKey::Index(0), elem), fd(FieldKey::Index(1), BOOL)];
+        t.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            fd(FieldKey::Index(0), elem),
+            fd(FieldKey::Index(1), BOOL),
+        ]));
         interns.types.insert(t);
     }
 
@@ -247,10 +241,12 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(101),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: spoint,
-                fields: pfields.clone(),
+                fields: IndexVec::from(pfields),
+                meta: StructMeta::default(),
             },
         },
         8,
@@ -258,7 +254,6 @@ fn build_world() -> Interns {
     point.name = Some(spoint);
     point.js.is_indirect = true;
     point.js.needs_clone = true;
-    point.js.fields = pfields;
     interns.types.insert(point);
 
     // Nested struct BoxStruct { p: Point, tag: u8 }
@@ -271,10 +266,12 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(102),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: sbox,
-                fields: bfields.clone(),
+                fields: IndexVec::from(bfields),
+                meta: StructMeta::default(),
             },
         },
         12,
@@ -282,14 +279,16 @@ fn build_world() -> Interns {
     bstruct.name = Some(sbox);
     bstruct.js.is_indirect = true;
     bstruct.js.needs_clone = true;
-    bstruct.js.fields = bfields;
     interns.types.insert(bstruct);
 
     // Tuple (i32, i32)
     let mut pair = desc(PAIR_I32, TypeKind::Tuple(vec![I32, I32]), 8);
     pair.js.is_indirect = true;
     pair.js.needs_clone = true;
-    pair.js.fields = vec![fd(FieldKey::Index(0), I32), fd(FieldKey::Index(1), I32)];
+    pair.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+        fd(FieldKey::Index(0), I32),
+        fd(FieldKey::Index(1), I32),
+    ]));
     interns.types.insert(pair);
 
     // Tuple struct TupleStruct(_0: i32, _1: bool)
@@ -302,10 +301,12 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(103),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: sts,
-                fields: ts_fields.clone(),
+                fields: IndexVec::from(ts_fields),
+                meta: StructMeta::default(),
             },
         },
         8,
@@ -313,7 +314,6 @@ fn build_world() -> Interns {
     tstruct.name = Some(sts);
     tstruct.js.is_indirect = true;
     tstruct.js.needs_clone = true;
-    tstruct.js.fields = ts_fields;
     interns.types.insert(tstruct);
 
     // Transparent newtype WrapI32(i32)
@@ -324,22 +324,26 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(104),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: swrap,
-                fields: wfields.clone(),
+                fields: IndexVec::from(wfields),
+                meta: StructMeta::default(),
             },
         },
         4,
     );
     wrap.name = Some(swrap);
-    wrap.js.transparent = Some(TransparentField { field: 0, ty: I32 });
+    wrap.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: I32,
+    });
     wrap.js.peeled = I32;
-    wrap.js.int = Some(IntFacts {
+    wrap.js.shape = JsShape::Int(IntFacts {
         signed: true,
         width: IntWidth::W32,
     });
-    wrap.js.fields = wfields;
     interns.types.insert(wrap);
 
     // Arrays
@@ -422,22 +426,24 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(105),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_red, vec![], 0),
                     vd(s_green, vec![], 1),
                     vd(s_blue, vec![], 2),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         1,
     );
     color.name = Some(s_color);
-    color.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+    color.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
     interns.types.insert(color);
 
     // Number enum Sign { Neg = -1, Zero = 0, Pos = 1 }
@@ -450,22 +456,24 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(106),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_neg, vec![], -1),
                     vd(s_zero, vec![], 0),
                     vd(s_pos, vec![], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         1,
     );
     sign.name = Some(s_sign);
-    sign.js.enum_repr = Some(WireEnumRepr::Number {
+    sign.js.shape = JsShape::Enum(WireEnumRepr::Number {
         width: IntWidth::W8,
         signed: true,
     });
@@ -480,15 +488,17 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(107),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_none, vec![], 0),
                     vd(s_some, vec![fd(FieldKey::Name(s0), I32)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         8,
@@ -496,7 +506,7 @@ fn build_world() -> Interns {
     opt.name = Some(s_opt);
     opt.js.is_indirect = true;
     opt.js.needs_clone = true;
-    opt.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    opt.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(opt);
 
     // Payload Tag enum Result<Point, u8> { Ok(_0: Point), Err(_0: u8) }
@@ -508,15 +518,17 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(108),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_ok, vec![fd(FieldKey::Name(s0), POINT)], 0),
                     vd(s_err, vec![fd(FieldKey::Name(s0), U8)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(VariantIdx(0)),
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         12,
@@ -524,7 +536,7 @@ fn build_world() -> Interns {
     res.name = Some(s_res);
     res.js.is_indirect = true;
     res.js.needs_clone = true;
-    res.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    res.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(res);
 
     // Single-inhabited-variant enum Result<i32, !>
@@ -534,15 +546,17 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(109),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_ok, vec![fd(FieldKey::Name(s0), I32)], 0),
                     vd(s_err, vec![fd(FieldKey::Name(s0), NEVER)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         4,
@@ -550,7 +564,7 @@ fn build_world() -> Interns {
     single.name = Some(s_single);
     single.js.is_indirect = true;
     single.js.needs_clone = true;
-    single.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    single.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(single);
 
     // FnPtr fn(i32) -> i32 and FnDef inc
@@ -596,17 +610,18 @@ fn build_world() -> Interns {
         TypeKind::Adt {
             def: dummy_def(111),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_loc_short,
-                fields: loc_fields.clone(),
+                fields: IndexVec::from(loc_fields),
+                meta: StructMeta::default(),
             },
         },
         16,
     );
     loc.name = Some(s_loc);
     loc.js.is_indirect = true;
-    loc.js.fields = loc_fields;
     interns.types.insert(loc);
 
     interns
@@ -649,7 +664,10 @@ fn op_move(local: u32, ty: TypeId) -> Operand {
 fn op_scalar(bits: u128, ty: TypeId) -> Operand {
     Operand {
         ty,
-        kind: OperandKind::Constant(Constant::Scalar { bits, bytes: 8 }),
+        kind: OperandKind::Constant(Constant::Scalar {
+            bits,
+            width: IntWidth::W64,
+        }),
     }
 }
 
@@ -765,6 +783,7 @@ fn run_both_ex(
         },
     );
 
+    let str_repr = StrWireRepr::from_fat(fat_str);
     let fast = match try_lower_fn(&FastDevInput {
         name: &js_name,
         body: fn_body,
@@ -774,7 +793,7 @@ fn run_both_ex(
         items,
         drop_glue,
         opts,
-        fat_str,
+        str_repr,
         track_panic_unwind,
         link_table: &link_table,
     }) {
@@ -800,29 +819,34 @@ fn run_both_ex(
     }
 
     let body = Body::Function(fn_body.clone());
-    let str_repr = StrWireRepr::from_fat(fat_str);
-    let mut lowered = lower_item(&LowerInput {
-        name: &js_name,
-        summary: &summary,
-        body: crate::item::BodyRef::Decoded(&body),
-        origins,
-        interns,
-        table: &interns.types,
-        opts,
+    let plans = WholeProgramPlans {
         items,
         drop_glue,
         vtables: &EMPTY_VTABLES,
-        phase: LoweringPhase::Final {
+        byte_views: ByteViewPlan::RawByteDerefs,
+        track_panic_unwind,
+        ..WholeProgramPlans::default()
+    };
+    let mut lowered = lower_item(
+        &LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins,
+            origin_object: None,
+            interns,
+            table: &interns.types,
+            opts,
+            plans: &plans,
+            call_retargets: EMPTY_CALL_RETARGETS,
+            str_repr,
+            ascii: None,
+        },
+        LoweringPhase::Final {
             abi: None,
             bigints: None,
         },
-        call_retargets: EMPTY_CALL_RETARGETS,
-        byte_views: ByteViewPlan::RawByteDerefs,
-        heap: None,
-        nested_clone: NestedClone::default(),
-        str_repr,
-        track_panic_unwind,
-    })
+    )
     .expect("full lower_item must succeed");
     if !fat_str {
         let _ = crate::lower::bstr::rewrite(&mut lowered.decl, opts);
@@ -847,7 +871,7 @@ fn run_both_ex(
         &format!("crate::{name}"),
         lowered.loc,
         &lowered.names,
-        opts.comments,
+        opts.comments(),
         opts,
     );
     if !ref_prefix.is_empty() {
@@ -1395,7 +1419,10 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                         ty: I32,
                         kind: OperandKind::Copy(pl_proj(
                             2,
-                            vec![Projection::Field { field: 0, ty: I32 }],
+                            vec![Projection::Field {
+                                field: FieldIdx(0),
+                                ty: I32,
+                            }],
                             I32,
                         )),
                     }),
@@ -1406,7 +1433,7 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                     Rvalue::Aggregate {
                         kind: AggregateKind::Adt {
                             definition: dummy_def(101),
-                            variant: 0,
+                            variant: VariantIdx(0),
                             active_field: None,
                         },
                         result: POINT,
@@ -1417,7 +1444,14 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                 stmt_assign(pl(4, POINT), Rvalue::Use(op_copy(3, POINT))),
                 // Mutate p2.x = 999
                 stmt_assign(
-                    pl_proj(4, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                    pl_proj(
+                        4,
+                        vec![Projection::Field {
+                            field: FieldIdx(0),
+                            ty: I32,
+                        }],
+                        I32,
+                    ),
                     Rvalue::Use(op_scalar(999, I32)),
                 ),
                 // Repeat [p1; 2] (must clone each element independently!)
@@ -1438,7 +1472,10 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                                 min_length: 2,
                                 from_end: false,
                             },
-                            Projection::Field { field: 1, ty: I32 },
+                            Projection::Field {
+                                field: FieldIdx(1),
+                                ty: I32,
+                            },
                         ],
                         I32,
                     ),
@@ -1446,7 +1483,10 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                         ty: I32,
                         kind: OperandKind::Copy(pl_proj(
                             4,
-                            vec![Projection::Field { field: 0, ty: I32 }],
+                            vec![Projection::Field {
+                                field: FieldIdx(0),
+                                ty: I32,
+                            }],
                             I32,
                         )),
                     }),
@@ -1482,7 +1522,10 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                                 min_length: 2,
                                 from_end: false,
                             },
-                            Projection::Field { field: 0, ty: I32 },
+                            Projection::Field {
+                                field: FieldIdx(0),
+                                ty: I32,
+                            },
                         ],
                         I32,
                     ),
@@ -1531,7 +1574,7 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                     Rvalue::Aggregate {
                         kind: AggregateKind::Adt {
                             definition: dummy_def(103),
-                            variant: 0,
+                            variant: VariantIdx(0),
                             active_field: None,
                         },
                         result: TUPLE_STRUCT,
@@ -1540,7 +1583,10 @@ fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
                                 ty: I32,
                                 kind: OperandKind::Copy(pl_proj(
                                     3,
-                                    vec![Projection::Field { field: 1, ty: I32 }],
+                                    vec![Projection::Field {
+                                        field: FieldIdx(1),
+                                        ty: I32,
+                                    }],
                                     I32,
                                 )),
                             },
@@ -1596,7 +1642,7 @@ fn diff_enums_option_result_discriminant_and_assembly() {
                 statements: vec![Statement {
                     kind: StatementKind::SetDiscriminant {
                         place: pl(0, OPT_I32),
-                        variant: 0,
+                        variant: VariantIdx(0),
                     },
                 }],
                 terminator: Terminator::Return,
@@ -1612,8 +1658,13 @@ fn diff_enums_option_result_discriminant_and_assembly() {
                             kind: OperandKind::Copy(pl_proj(
                                 1,
                                 vec![
-                                    Projection::Downcast { variant: 1 },
-                                    Projection::Field { field: 0, ty: I32 },
+                                    Projection::Downcast {
+                                        variant: VariantIdx(1),
+                                    },
+                                    Projection::Field {
+                                        field: FieldIdx(0),
+                                        ty: I32,
+                                    },
                                 ],
                                 I32,
                             )),
@@ -1631,8 +1682,13 @@ fn diff_enums_option_result_discriminant_and_assembly() {
                         pl_proj(
                             0,
                             vec![
-                                Projection::Downcast { variant: 1 },
-                                Projection::Field { field: 0, ty: I32 },
+                                Projection::Downcast {
+                                    variant: VariantIdx(1),
+                                },
+                                Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: I32,
+                                },
                             ],
                             I32,
                         ),
@@ -1641,7 +1697,7 @@ fn diff_enums_option_result_discriminant_and_assembly() {
                     Statement {
                         kind: StatementKind::SetDiscriminant {
                             place: pl(0, OPT_I32),
-                            variant: 1,
+                            variant: VariantIdx(1),
                         },
                     },
                 ],
@@ -2035,7 +2091,7 @@ fn diff_refs_mut_refs_bytes_and_slices() {
                     Rvalue::Aggregate {
                         kind: AggregateKind::Adt {
                             definition: dummy_def(101),
-                            variant: 0,
+                            variant: VariantIdx(0),
                             active_field: None,
                         },
                         result: POINT,
@@ -2644,11 +2700,7 @@ fn source_map_and_readable_local_names_and_collisions() {
         }],
     );
 
-    let opts = Opts {
-        source_map: true,
-        comments: true,
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_source_map(true).with_comments(true);
     let (fast, ref_js) = run_both(
         "collide",
         &body,
@@ -2675,10 +2727,7 @@ fn source_map_and_readable_local_names_and_collisions() {
     );
 
     // Minify enabled omits readable local names and falls back to `_0`, `_1`, ...
-    let min_opts = Opts {
-        minify: MinifyMode::Locals,
-        ..Opts::default()
-    };
+    let min_opts = Opts::default().with_minify(MinifyMode::Locals);
     let (fast_min, _) = run_both(
         "collide",
         &body,
@@ -2711,7 +2760,7 @@ fn fail_closed_fallbacks() {
                 items: &items,
                 drop_glue: &drop_glue,
                 opts,
-                fat_str,
+                str_repr: StrWireRepr::from_fat(fat_str),
                 track_panic_unwind: false,
                 link_table: &link_table,
             });
@@ -2733,8 +2782,7 @@ fn fail_closed_fallbacks() {
     );
 
     // 1. Optimized mode and js-fast-dev=off
-    let mut opt_opts = dev_opts();
-    opt_opts.optimizer = OptimizerConfig::on();
+    let opt_opts = dev_opts().with_optimizer(OptimizerConfig::on());
     assert_fallback(
         &interns,
         &simple_i32,
@@ -2742,8 +2790,7 @@ fn fail_closed_fallbacks() {
         false,
         "opts.is_optimized()",
     );
-    let mut off_opts = dev_opts();
-    off_opts.fast_dev = false;
+    let off_opts = dev_opts().with_fast_dev(false);
     assert_fallback(
         &interns,
         &simple_i32,
@@ -2763,10 +2810,7 @@ fn fail_closed_fallbacks() {
             terminator: Terminator::Return,
         }],
     );
-    let es2018_opts = Opts {
-        ecma_target: EcmaTarget::Es2018,
-        ..Opts::default()
-    };
+    let es2018_opts = Opts::default().with_ecma_target(EcmaTarget::Es2018);
     assert_fallback(&interns, &i64_fn, &es2018_opts, false, "Es2018 + i64");
 
     // 3. i128
@@ -2925,7 +2969,7 @@ fn fail_closed_fallbacks() {
         },
         4,
     );
-    raw_d.js.pointer_form = Some(PointerForm::Slot);
+    raw_d.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(raw_d);
     let raw_point = TypeId(505);
     let mut raw_pt_d = desc(
@@ -2936,7 +2980,7 @@ fn fail_closed_fallbacks() {
         },
         4,
     );
-    raw_pt_d.js.pointer_form = Some(PointerForm::Slot);
+    raw_pt_d.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(raw_pt_d);
     let raw_unit = TypeId(506);
     let mut raw_u_d = desc(
@@ -2947,7 +2991,7 @@ fn fail_closed_fallbacks() {
         },
         4,
     );
-    raw_u_d.js.pointer_form = Some(PointerForm::Thin);
+    raw_u_d.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(raw_u_d);
 
     let pod_raw_fn = make_fn(
@@ -2960,7 +3004,14 @@ fn fail_closed_fallbacks() {
                 pl(0, raw_i32),
                 Rvalue::RawPointer {
                     kind: RawPointerKind::Const,
-                    place: pl_proj(1, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                    place: pl_proj(
+                        1,
+                        vec![Projection::Field {
+                            field: FieldIdx(0),
+                            ty: I32,
+                        }],
+                        I32,
+                    ),
                 },
             )],
             terminator: Terminator::Return,
@@ -3031,10 +3082,12 @@ fn fail_closed_fallbacks() {
         TypeKind::Adt {
             def: dummy_def(502),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Union {
                 name: s_u,
-                fields: vec![fd(FieldKey::Name(s_f), I32)],
+                fields: IndexVec::from(vec![fd(FieldKey::Name(s_f), I32)]),
+                opaque: false,
             },
         },
         4,
@@ -3063,10 +3116,12 @@ fn fail_closed_fallbacks() {
         TypeKind::Adt {
             def: dummy_def(503),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_ps,
-                fields: vec![fd(FieldKey::Name(s_proto), I32)],
+                fields: IndexVec::from(vec![fd(FieldKey::Name(s_proto), I32)]),
+                meta: StructMeta::default(),
             },
         },
         4,
@@ -3105,7 +3160,7 @@ fn fail_closed_fallbacks() {
         },
         8,
     );
-    rcs.js.pointer_form = Some(PointerForm::FatSlice);
+    rcs.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(rcs);
     let mut rms = desc(
         raw_mut_str,
@@ -3115,7 +3170,7 @@ fn fail_closed_fallbacks() {
         },
         8,
     );
-    rms.js.pointer_form = Some(PointerForm::FatSlice);
+    rms.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(rms);
     interns.types.insert(ref_desc(
         ref_mut_slice_u8,
@@ -3131,7 +3186,7 @@ fn fail_closed_fallbacks() {
         },
         4,
     );
-    ru32.js.pointer_form = Some(PointerForm::Slot);
+    ru32.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ru32);
 
     let mut_str_fn = make_fn(
@@ -3446,12 +3501,14 @@ fn fail_closed_fallbacks() {
         TypeKind::Adt {
             def: dummy_def(504),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants,
+                variants: IndexVec::from(variants),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         12,
@@ -3459,7 +3516,7 @@ fn fail_closed_fallbacks() {
     be_d.name = Some(s_big);
     be_d.js.is_indirect = true;
     be_d.js.needs_clone = true;
-    be_d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    be_d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(be_d);
     let big_clone_fn = make_fn(
         vec![big_enum],
@@ -3523,10 +3580,13 @@ fn fail_closed_fallbacks() {
                     0,
                     vec![
                         Projection::Field {
-                            field: 0,
+                            field: FieldIdx(0),
                             ty: POINT,
                         },
-                        Projection::Field { field: 0, ty: I32 },
+                        Projection::Field {
+                            field: FieldIdx(0),
+                            ty: I32,
+                        },
                     ],
                     I32,
                 ),
@@ -3691,7 +3751,13 @@ fn diff_switch_i64_char_static_consts_and_loop_storage_live() {
                         ty: I32,
                         kind: OperandKind::Copy(pl_proj(
                             2,
-                            vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                            vec![
+                                Projection::Deref,
+                                Projection::Field {
+                                    field: FieldIdx(1),
+                                    ty: I32,
+                                },
+                            ],
                             I32,
                         )),
                     }),
@@ -3768,7 +3834,14 @@ fn diff_switch_i64_char_static_consts_and_loop_storage_live() {
                         kind: StatementKind::StorageLive(LocalId(3)),
                     },
                     stmt_assign(
-                        pl_proj(3, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                        pl_proj(
+                            3,
+                            vec![Projection::Field {
+                                field: FieldIdx(0),
+                                ty: I32,
+                            }],
+                            I32,
+                        ),
                         Rvalue::Cast {
                             kind: CastKind::IntToInt,
                             value: op_copy(1, USIZE),
@@ -3776,7 +3849,14 @@ fn diff_switch_i64_char_static_consts_and_loop_storage_live() {
                         },
                     ),
                     stmt_assign(
-                        pl_proj(3, vec![Projection::Field { field: 1, ty: I32 }], I32),
+                        pl_proj(
+                            3,
+                            vec![Projection::Field {
+                                field: FieldIdx(1),
+                                ty: I32,
+                            }],
+                            I32,
+                        ),
                         Rvalue::Use(op_scalar(100, I32)),
                     ),
                     stmt_assign(
@@ -4324,7 +4404,13 @@ fn diff_track_caller_and_spread_abi() {
                             ty: U32,
                             kind: OperandKind::Copy(pl_proj(
                                 4,
-                                vec![Projection::Deref, Projection::Field { field: 1, ty: U32 }],
+                                vec![
+                                    Projection::Deref,
+                                    Projection::Field {
+                                        field: FieldIdx(1),
+                                        ty: U32,
+                                    },
+                                ],
                                 U32,
                             )),
                         }),
@@ -4335,7 +4421,13 @@ fn diff_track_caller_and_spread_abi() {
                             ty: U32,
                             kind: OperandKind::Copy(pl_proj(
                                 4,
-                                vec![Projection::Deref, Projection::Field { field: 2, ty: U32 }],
+                                vec![
+                                    Projection::Deref,
+                                    Projection::Field {
+                                        field: FieldIdx(2),
+                                        ty: U32,
+                                    },
+                                ],
                                 U32,
                             )),
                         }),
@@ -4488,7 +4580,10 @@ function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_ca
                             ty: I32,
                             kind: OperandKind::Copy(pl_proj(
                                 2,
-                                vec![Projection::Field { field: 0, ty: I32 }],
+                                vec![Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: I32,
+                                }],
                                 I32,
                             )),
                         }),
@@ -4499,7 +4594,10 @@ function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_ca
                             ty: I32,
                             kind: OperandKind::Copy(pl_proj(
                                 2,
-                                vec![Projection::Field { field: 1, ty: I32 }],
+                                vec![Projection::Field {
+                                    field: FieldIdx(1),
+                                    ty: I32,
+                                }],
                                 I32,
                             )),
                         }),
@@ -4575,7 +4673,7 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
 
     let raw_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
         let mut d = desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-        d.js.pointer_form = Some(form);
+        d.js.shape = JsShape::Pointer(form);
         d
     };
 
@@ -4665,10 +4763,12 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
         TypeKind::Adt {
             def: dummy_def(622),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_hdr,
-                fields: hdr_fields.clone(),
+                fields: IndexVec::from(hdr_fields),
+                meta: StructMeta::default(),
             },
         },
         8,
@@ -4676,7 +4776,6 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
     hdr.name = Some(s_hdr);
     hdr.js.is_indirect = true;
     hdr.js.needs_clone = true;
-    hdr.js.fields = hdr_fields;
     interns.types.insert(hdr);
     interns
         .types
@@ -4710,10 +4809,12 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
         TypeKind::Adt {
             def: dummy_def(626),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_holder,
-                fields: hfields.clone(),
+                fields: IndexVec::from(hfields),
+                meta: StructMeta::default(),
             },
         },
         8,
@@ -4721,7 +4822,6 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
     holder.name = Some(s_holder);
     holder.js.is_indirect = true;
     holder.js.needs_clone = true;
-    holder.js.fields = hfields;
     interns.types.insert(holder);
 
     // 1. Struct containing RawPointer field passed and returned cleanly
@@ -4738,7 +4838,7 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
                     kind: OperandKind::Copy(pl_proj(
                         1,
                         vec![Projection::Field {
-                            field: 1,
+                            field: FieldIdx(1),
                             ty: USIZE,
                         }],
                         USIZE,
@@ -4813,7 +4913,7 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
                         place: pl_proj(
                             3,
                             vec![Projection::Field {
-                                field: 0,
+                                field: FieldIdx(0),
                                 ty: POINT,
                             }],
                             POINT,
@@ -4827,7 +4927,13 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
                         kind: RawPointerKind::Const,
                         place: pl_proj(
                             4,
-                            vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                            vec![
+                                Projection::Deref,
+                                Projection::Field {
+                                    field: FieldIdx(1),
+                                    ty: I32,
+                                },
+                            ],
                             I32,
                         ),
                     },
@@ -4861,7 +4967,13 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
                         ty: I32,
                         kind: OperandKind::Copy(pl_proj(
                             8,
-                            vec![Projection::Deref, Projection::Field { field: 0, ty: I32 }],
+                            vec![
+                                Projection::Deref,
+                                Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: I32,
+                                },
+                            ],
                             I32,
                         )),
                     }),
@@ -4872,7 +4984,13 @@ fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
                         ty: I32,
                         kind: OperandKind::Copy(pl_proj(
                             9,
-                            vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                            vec![
+                                Projection::Deref,
+                                Projection::Field {
+                                    field: FieldIdx(1),
+                                    ty: I32,
+                                },
+                            ],
                             I32,
                         )),
                     }),
@@ -4966,8 +5084,13 @@ check(
                             3,
                             vec![
                                 Projection::Deref,
-                                Projection::Downcast { variant: 1 },
-                                Projection::Field { field: 0, ty: I32 },
+                                Projection::Downcast {
+                                    variant: VariantIdx(1),
+                                },
+                                Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: I32,
+                                },
                             ],
                             I32,
                         )),
@@ -5466,7 +5589,7 @@ if (fr !== rr || fr !== -2) throw new Error(`transmute_ok mismatch: ${fr} vs ${r
         items: &empty_items,
         drop_glue: &empty_drops,
         opts: &opts,
-        fat_str: false,
+        str_repr: StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &empty_links,
     });
@@ -5507,7 +5630,7 @@ fn diff_virtual_intrinsics_runtime_and_standard_semantic() {
         },
         8,
     );
-    rd_d.js.pointer_form = Some(PointerForm::FatDyn);
+    rd_d.js.shape = JsShape::Pointer(PointerForm::FatDyn);
     interns.types.insert(rd_d);
 
     let file_id = interns.intern_str("src/virt.rs");
@@ -6015,7 +6138,7 @@ if (fr !== rr || fr !== 113) throw new Error(`virt_dispatch mismatch: ${fr} vs $
         items: &empty_items,
         drop_glue: &empty_dg,
         opts: &opts,
-        fat_str: false,
+        str_repr: StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &empty_lt,
     });
@@ -6147,22 +6270,24 @@ fn diff_nested_enum_clone_does_not_hoist_out_of_variant_guard() {
         TypeKind::Adt {
             def: dummy_def(701),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(v_none, vec![], 0),
                     vd(v_some, vec![fd(FieldKey::Name(f0), RES_POINT_U8)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         16,
     );
     outer_desc.name = Some(outer_name);
     outer_desc.js.needs_clone = true;
-    outer_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    outer_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(outer_desc);
 
     let clone_nested = make_fn(
@@ -6215,7 +6340,7 @@ fn diff_fat_str_parity() {
     let raw_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
         let size = if form == PointerForm::FatSlice { 8 } else { 4 };
         let mut d = desc(id, TypeKind::RawPointer { pointee, mutable }, size);
-        d.js.pointer_form = Some(form);
+        d.js.shape = JsShape::Pointer(form);
         d
     };
 
@@ -6269,10 +6394,12 @@ fn diff_fat_str_parity() {
         TypeKind::Adt {
             def: dummy_def(716),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_holder,
-                fields: holder_fields.clone(),
+                fields: IndexVec::from(holder_fields),
+                meta: StructMeta::default(),
             },
         },
         8,
@@ -6280,7 +6407,6 @@ fn diff_fat_str_parity() {
     holder_desc.name = Some(s_holder);
     holder_desc.js.is_indirect = true;
     holder_desc.js.needs_clone = true;
-    holder_desc.js.fields = holder_fields;
     interns.types.insert(holder_desc);
 
     // Option<&str> (Tag { fieldless: false } in dev)
@@ -6293,15 +6419,17 @@ fn diff_fat_str_parity() {
         TypeKind::Adt {
             def: dummy_def(717),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_none, vec![], 0),
                     vd(s_some, vec![fd(FieldKey::Name(s_f0), REF_STR)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         8,
@@ -6309,7 +6437,7 @@ fn diff_fat_str_parity() {
     opt_str_desc.name = Some(s_opt);
     opt_str_desc.js.is_indirect = true;
     opt_str_desc.js.needs_clone = true;
-    opt_str_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    opt_str_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(opt_str_desc);
 
     // Result<&str, i32>
@@ -6321,15 +6449,17 @@ fn diff_fat_str_parity() {
         TypeKind::Adt {
             def: dummy_def(718),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     vd(s_ok, vec![fd(FieldKey::Name(s_f0), REF_STR)], 0),
                     vd(s_err, vec![fd(FieldKey::Name(s_f0), I32)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(VariantIdx(0)),
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
         },
         8,
@@ -6337,7 +6467,7 @@ fn diff_fat_str_parity() {
     res_str_desc.name = Some(s_res);
     res_str_desc.js.is_indirect = true;
     res_str_desc.js.needs_clone = true;
-    res_str_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    res_str_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(res_str_desc);
 
     let mut tup_desc = desc(tuple_pair_str, TypeKind::Tuple(vec![REF_STR, USIZE]), 8);
@@ -6655,7 +6785,7 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                         Rvalue::Aggregate {
                             kind: AggregateKind::Adt {
                                 definition: dummy_def(716),
-                                variant: 0,
+                                variant: VariantIdx(0),
                                 active_field: None,
                             },
                             result: str_holder,
@@ -6668,7 +6798,7 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                         Rvalue::Aggregate {
                             kind: AggregateKind::Adt {
                                 definition: dummy_def(717),
-                                variant: 1,
+                                variant: VariantIdx(1),
                                 active_field: None,
                             },
                             result: opt_str,
@@ -6677,7 +6807,7 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                                 kind: OperandKind::Copy(pl_proj(
                                     4,
                                     vec![Projection::Field {
-                                        field: 0,
+                                        field: FieldIdx(0),
                                         ty: REF_STR,
                                     }],
                                     REF_STR,
@@ -6690,7 +6820,7 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                         Rvalue::Aggregate {
                             kind: AggregateKind::Adt {
                                 definition: dummy_def(718),
-                                variant: 0,
+                                variant: VariantIdx(0),
                                 active_field: None,
                             },
                             result: res_str_i32,
@@ -6699,9 +6829,11 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                                 kind: OperandKind::Copy(pl_proj(
                                     5,
                                     vec![
-                                        Projection::Downcast { variant: 1 },
+                                        Projection::Downcast {
+                                            variant: VariantIdx(1),
+                                        },
                                         Projection::Field {
-                                            field: 0,
+                                            field: FieldIdx(0),
                                             ty: REF_STR,
                                         },
                                     ],
@@ -6724,7 +6856,10 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                     pl(0, opt_str),
                     Rvalue::Use(Operand {
                         ty: opt_str,
-                        kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 1 }),
+                        kind: OperandKind::Constant(Constant::Scalar {
+                            bits: 0,
+                            width: IntWidth::W8,
+                        }),
                     }),
                 )],
                 terminator: Terminator::Return,
@@ -6744,7 +6879,7 @@ check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
                     Rvalue::Use(Operand {
                         ty: opt_str,
                         kind: OperandKind::Constant(Constant::Memory(ConstTree::Variant {
-                            variant: 1,
+                            variant: VariantIdx(1),
                             fields: vec![ConstTree::Str(utf8_id)],
                         })),
                     }),
@@ -6854,7 +6989,7 @@ check(2, __rt.bstr_bytes("ignored"));
                             kind: OperandKind::Copy(pl_proj(
                                 3,
                                 vec![Projection::Field {
-                                    field: 0,
+                                    field: FieldIdx(0),
                                     ty: REF_STR,
                                 }],
                                 REF_STR,
@@ -7056,17 +7191,18 @@ if (!(okLoc.file.$b instanceof Uint8Array) || okLoc.line !== 7 || okLoc.col !== 
         TypeKind::Adt {
             def: dummy_def(730),
             args: vec![],
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_loc2_short,
-                fields: loc2_fields.clone(),
+                fields: IndexVec::from(loc2_fields),
+                meta: StructMeta::default(),
             },
         },
         16,
     );
     loc2.name = Some(s_loc2);
     loc2.js.is_indirect = true;
-    loc2.js.fields = loc2_fields;
     loc_mut_interns.types.insert(loc2);
     let f2_file = loc_mut_interns.intern_str("src/core_loc.rs");
     let f2_fact = loc_mut_interns.intern_source_fact(SourceFact {
@@ -7186,7 +7322,7 @@ check({ $b: new Uint8Array([1, 2, 3]), $o: 1, $l: 2 });
         items: &empty_items,
         drop_glue: &empty_dg,
         opts: &opts,
-        fat_str: false,
+        str_repr: StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &empty_lt,
     });
@@ -7713,7 +7849,7 @@ fn fast_dev_falls_back_on_int_to_fnptr_or_raw_transmute_and_same_width_mismatche
             },
             4,
         );
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(d);
     }
 
@@ -7800,7 +7936,7 @@ fn fast_dev_falls_back_on_int_to_fnptr_or_raw_transmute_and_same_width_mismatche
             items: &items,
             drop_glue: &drop_glue,
             opts: &opts,
-            fat_str: false,
+            str_repr: StrWireRepr::Bytes,
             track_panic_unwind: false,
             link_table: &link_table,
         });
@@ -7835,11 +7971,11 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         8,
     );
     d_cp.js.is_indirect = true;
-    d_cp.js.fields = vec![FieldDescriptor {
+    d_cp.js.shape = JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
         key: FieldKey::Index(0),
         ty: POINT,
         offset: 0,
-    }];
+    }]));
     interns.intern_type(d_cp);
 
     let pair_fields = vec![
@@ -7867,7 +8003,7 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         8,
     );
     d_c2.js.is_indirect = true;
-    d_c2.js.fields = pair_fields.clone();
+    d_c2.js.shape = JsShape::PositionalFields(IndexVec::from(pair_fields.clone()));
     interns.intern_type(d_c2);
 
     let mut d_coro2 = desc(
@@ -7882,7 +8018,7 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         8,
     );
     d_coro2.js.is_indirect = true;
-    d_coro2.js.fields = pair_fields;
+    d_coro2.js.shape = JsShape::PositionalFields(IndexVec::from(pair_fields));
     interns.intern_type(d_coro2);
 
     let mut d_rp = desc(
@@ -7893,7 +8029,7 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         },
         4,
     );
-    d_rp.js.pointer_form = Some(PointerForm::Thin);
+    d_rp.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.intern_type(d_rp);
 
     let mut d_rcp = desc(
@@ -7904,7 +8040,7 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         },
         4,
     );
-    d_rcp.js.pointer_form = Some(PointerForm::Thin);
+    d_rcp.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.intern_type(d_rcp);
 
     let mut d_raw_c2 = desc(
@@ -7915,7 +8051,7 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         },
         4,
     );
-    d_raw_c2.js.pointer_form = Some(PointerForm::Slot);
+    d_raw_c2.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.intern_type(d_raw_c2);
 
     let mut d_raw_unit = desc(
@@ -7926,15 +8062,24 @@ fn fast_dev_declines_ref_to_closure_transmute_and_closure_prefix_or_pod_elem_vie
         },
         4,
     );
-    d_raw_unit.js.pointer_form = Some(PointerForm::Thin);
+    d_raw_unit.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.intern_type(d_raw_unit);
 
     // 1. `&Point -> &Closure([Point])` transmute MUST decline in fast_dev so full lowering runs.
-    assert!(super::screen_transmute(&interns.types, false, ref_point, ref_clos_point).is_none());
+    assert!(super::screen_transmute(
+        &interns.types,
+        StrWireRepr::Bytes,
+        ref_point,
+        ref_clos_point
+    )
+    .is_none());
     // 2. Closure / CoroutineClosure with offset-0 strict prefix MUST decline `*const Closure -> *const ()`.
     assert!(super::has_offset0_strict_prefix(&interns.types, clos_pair));
     assert!(super::has_offset0_strict_prefix(&interns.types, coro_pair));
-    assert!(super::screen_ptr_to_ptr(&interns.types, false, raw_clos_pair, raw_unit).is_none());
+    assert!(
+        super::screen_ptr_to_ptr(&interns.types, StrWireRepr::Bytes, raw_clos_pair, raw_unit)
+            .is_none()
+    );
 }
 
 #[test]
@@ -7984,7 +8129,7 @@ fn fast_dev_indirect_call_resolves_exposed_numeric_fn_addr_in_node() {
         items: &items,
         drop_glue: &drop_glue,
         opts: &opts,
-        fat_str: false,
+        str_repr: StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &link_table,
     }) else {
@@ -8091,8 +8236,7 @@ fn fast_dev_typing_tokens_and_display_wrappers() {
     let link_table = BTreeMap::new();
     let name = JsName::new("id_i32".to_owned());
 
-    let mut disabled = dev_opts();
-    disabled.fast_dev = false;
+    let disabled = dev_opts().with_fast_dev(false);
     assert!(ScreenedBody::screen(&FastDevInput {
         name: &name,
         body: &simple,
@@ -8102,7 +8246,7 @@ fn fast_dev_typing_tokens_and_display_wrappers() {
         items: &items,
         drop_glue: &drop_glue,
         opts: &disabled,
-        fat_str: false,
+        str_repr: StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &link_table,
     })
@@ -8118,7 +8262,7 @@ fn fast_dev_typing_tokens_and_display_wrappers() {
         items: &items,
         drop_glue: &drop_glue,
         opts: &opts,
-        fat_str: false,
+        str_repr: StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &link_table,
     };

@@ -158,7 +158,7 @@ pub(super) fn evaluate_profitability(
 
     // 4. Under `release-size`, skip emitting per-type SoA helpers when small constant literals
     //    outnumber bulk constructors and there is no loop-driven growth.
-    if opts.profile == Some(Profile::ReleaseSize)
+    if opts.profile() == Some(Profile::ReleaseSize)
         && stats.small_const_total > stats.bulk_total
         && stats.growth_in_local_loop == 0
     {

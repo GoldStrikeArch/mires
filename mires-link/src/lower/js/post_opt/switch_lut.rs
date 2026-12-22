@@ -1977,7 +1977,7 @@ impl AsciiLutLowerer {
     fn walk_assign_target(&mut self, target: &mut AssignTarget, env: &mut NumEnv) {
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(o, _) => self.walk_expr(o, env),
+            AssignTarget::Member { object: o, .. } => self.walk_expr(o, env),
             AssignTarget::Index(o, i) => {
                 self.walk_expr(o, env);
                 self.walk_expr(i, env);

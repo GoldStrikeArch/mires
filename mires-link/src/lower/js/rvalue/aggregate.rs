@@ -43,14 +43,14 @@ impl<'a> JsCx<'a> {
                 }
             );
             if is_union {
-                if active_field.is_some_and(|active| active != inner.field) {
+                if active_field.is_some_and(|active| active != inner.field.as_u32()) {
                     return Ok(self.uninit_value(inner.ty));
                 }
                 return Ok(values.into_iter().next().unwrap_or_else(jsast::undefined));
             }
             return Ok(values
                 .into_iter()
-                .nth(inner.field as usize)
+                .nth(inner.field.as_usize())
                 .unwrap_or_else(jsast::undefined));
         }
         if let Some(layout) = self.pod_flat_layout(ty) {
@@ -141,7 +141,9 @@ impl<'a> JsCx<'a> {
             }),
             TypeKind::Adt { kind, .. } => match kind {
                 AdtKind::Enum { variants, .. } => {
-                    let Some(descriptor) = variants.get(variant as usize) else {
+                    let Some(descriptor) =
+                        variants.get(mires_object::jir::types::VariantIdx(variant))
+                    else {
                         return Err(decline(OpClass::Rvalue, "aggregate of a missing variant"));
                     };
                     let mut entries = Vec::new();
@@ -149,7 +151,9 @@ impl<'a> JsCx<'a> {
                         Some(field) => {
                             if let (Some(value), Some(field)) = (
                                 values.into_iter().next(),
-                                descriptor.fields.get(field as usize),
+                                descriptor
+                                    .fields
+                                    .get(mires_object::jir::types::FieldIdx(field)),
                             ) {
                                 entries.push((self.aggregate_key(field.key)?, value));
                             }
@@ -170,9 +174,10 @@ impl<'a> JsCx<'a> {
                     let mut entries = Vec::new();
                     match active_field {
                         Some(field) => {
-                            if let (Some(value), Some(field)) =
-                                (values.into_iter().next(), fields.get(field as usize))
-                            {
+                            if let (Some(value), Some(field)) = (
+                                values.into_iter().next(),
+                                fields.get(mires_object::jir::types::FieldIdx(field)),
+                            ) {
                                 entries.push((self.aggregate_key(field.key)?, value));
                             }
                         }
@@ -365,10 +370,10 @@ impl<'a> JsCx<'a> {
     }
 
     fn aggregate_key(&self, key: FieldKey) -> Res<String> {
-        match key {
-            FieldKey::Name(id) => Ok(self.interns.str(id).unwrap_or("").to_owned()),
-            FieldKey::Index(index) => Ok(index.to_string()),
-            FieldKey::Transparent => Err(decline(
+        match self.field_key(key, OpClass::Rvalue)? {
+            super::super::ResolvedFieldKey::Name(name) => Ok(name.to_owned()),
+            super::super::ResolvedFieldKey::Index(index) => Ok(index.to_string()),
+            super::super::ResolvedFieldKey::Transparent => Err(decline(
                 OpClass::Rvalue,
                 "a struct field with no key (zero-sized aggregate reached the object row)",
             )),
@@ -385,7 +390,7 @@ impl<'a> JsCx<'a> {
         is_constant: bool,
     ) -> Expr {
         if self.opts.is_optimized()
-            && (matches!(count, 2 | 4 | 8) || (count == 16 && self.has_i128_limbs))
+            && (matches!(count, 2 | 4 | 8) || (count == 16 && self.has_i128_limbs()))
             && matches!(
                 value::kind(self.table, self.table.peeled(element_ty)),
                 Some(TypeKind::Integer {

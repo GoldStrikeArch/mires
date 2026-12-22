@@ -30,13 +30,6 @@ pub enum MemEffect {
 }
 
 /// Atomic operation kind for `atomic_*` intrinsics.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "atomic classification taxonomy exercised by intrinsic tests and upcoming analysis migrations"
-    )
-)]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum AtomicOpKind {
     Load,
@@ -176,6 +169,13 @@ pub enum IntrinsicId {
     /// Any unrecognized `atomic_*` intrinsic (fail-closed).
     AtomicOther,
     CallerLocation,
+    ColdPath,
+    Prefetch,
+    RustcPeek,
+    Breakpoint,
+    AssertInhabited,
+    AssertZeroValid,
+    AssertMemUninitializedValid,
     Assume,
     Likely,
     Unlikely,
@@ -192,9 +192,12 @@ pub enum IntrinsicId {
     Unreachable,
     SizeOf,
     AlignOf,
+    PrefAlignOf,
     SizeOfVal,
     AlignOfVal,
     MinAlignOfVal,
+    VtableSize,
+    VtableAlign,
     NeedsDrop,
     TypeId,
     TypeIdEq,
@@ -202,6 +205,8 @@ pub enum IntrinsicId {
     ArithOffset,
     Offset,
     ExactDiv,
+    ThreeWayCompare,
+    CarryingMulAdd,
     UncheckedArith(UncheckedArithOp),
     WrappingArith(WrappingArithOp),
     SaturatingArith(SaturatingArithOp),
@@ -247,6 +252,16 @@ impl IntrinsicId {
             "typed_swap_nonoverlapping" => Self::TypedSwapNonOverlapping,
             "nontemporal_store" => Self::NontemporalStore,
             "caller_location" => Self::CallerLocation,
+            "cold_path" => Self::ColdPath,
+            "prefetch_read_data"
+            | "prefetch_write_data"
+            | "prefetch_read_instruction"
+            | "prefetch_write_instruction" => Self::Prefetch,
+            "rustc_peek" => Self::RustcPeek,
+            "breakpoint" => Self::Breakpoint,
+            "assert_inhabited" => Self::AssertInhabited,
+            "assert_zero_valid" => Self::AssertZeroValid,
+            "assert_mem_uninitialized_valid" => Self::AssertMemUninitializedValid,
             "assume" => Self::Assume,
             "likely" => Self::Likely,
             "unlikely" => Self::Unlikely,
@@ -263,9 +278,12 @@ impl IntrinsicId {
             "unreachable" => Self::Unreachable,
             "size_of" => Self::SizeOf,
             "align_of" | "min_align_of" => Self::AlignOf,
+            "pref_align_of" => Self::PrefAlignOf,
             "size_of_val" => Self::SizeOfVal,
             "align_of_val" => Self::AlignOfVal,
             "min_align_of_val" => Self::MinAlignOfVal,
+            "vtable_size" => Self::VtableSize,
+            "vtable_align" => Self::VtableAlign,
             "needs_drop" => Self::NeedsDrop,
             "type_id" => Self::TypeId,
             "type_id_eq" => Self::TypeIdEq,
@@ -273,6 +291,8 @@ impl IntrinsicId {
             "arith_offset" => Self::ArithOffset,
             "offset" => Self::Offset,
             "exact_div" => Self::ExactDiv,
+            "three_way_compare" => Self::ThreeWayCompare,
+            "carrying_mul_add" => Self::CarryingMulAdd,
             "unchecked_add" => Self::UncheckedArith(UncheckedArithOp::Add),
             "unchecked_sub" => Self::UncheckedArith(UncheckedArithOp::Sub),
             "unchecked_mul" => Self::UncheckedArith(UncheckedArithOp::Mul),
@@ -379,6 +399,9 @@ impl IntrinsicId {
             | Self::AggregateRawPtr
             | Self::SliceGetUnchecked
             | Self::CallerLocation
+            | Self::ColdPath
+            | Self::Prefetch
+            | Self::RustcPeek
             | Self::Likely
             | Self::Unlikely
             | Self::Forget
@@ -389,9 +412,12 @@ impl IntrinsicId {
             | Self::OverflowChecks
             | Self::SizeOf
             | Self::AlignOf
+            | Self::PrefAlignOf
             | Self::SizeOfVal
             | Self::AlignOfVal
             | Self::MinAlignOfVal
+            | Self::VtableSize
+            | Self::VtableAlign
             | Self::NeedsDrop
             | Self::TypeId
             | Self::TypeIdEq
@@ -399,6 +425,8 @@ impl IntrinsicId {
             | Self::ArithOffset
             | Self::Offset
             | Self::ExactDiv
+            | Self::ThreeWayCompare
+            | Self::CarryingMulAdd
             | Self::UncheckedArith(_)
             | Self::WrappingArith(_)
             | Self::SaturatingArith(_)
@@ -428,6 +456,10 @@ impl IntrinsicId {
             | Self::AtomicSingleThreadFence
             | Self::Assume
             | Self::BlackBox
+            | Self::Breakpoint
+            | Self::AssertInhabited
+            | Self::AssertZeroValid
+            | Self::AssertMemUninitializedValid
             | Self::CatchUnwind
             | Self::ConstEvalSelect
             | Self::Abort
@@ -437,13 +469,6 @@ impl IntrinsicId {
     }
 
     /// Returns the [`AtomicOpKind`] when this is an `atomic_*` intrinsic, or `None` otherwise.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "atomic classification helper exercised by intrinsic tests and upcoming analysis migrations"
-        )
-    )]
     pub const fn atomic_op(self) -> Option<AtomicOpKind> {
         match self {
             Self::AtomicLoad => Some(AtomicOpKind::Load),
@@ -487,6 +512,13 @@ impl IntrinsicId {
             | Self::VolatileMemOp
             | Self::NontemporalStore
             | Self::CallerLocation
+            | Self::ColdPath
+            | Self::Prefetch
+            | Self::RustcPeek
+            | Self::Breakpoint
+            | Self::AssertInhabited
+            | Self::AssertZeroValid
+            | Self::AssertMemUninitializedValid
             | Self::Assume
             | Self::Likely
             | Self::Unlikely
@@ -503,9 +535,12 @@ impl IntrinsicId {
             | Self::Unreachable
             | Self::SizeOf
             | Self::AlignOf
+            | Self::PrefAlignOf
             | Self::SizeOfVal
             | Self::AlignOfVal
             | Self::MinAlignOfVal
+            | Self::VtableSize
+            | Self::VtableAlign
             | Self::NeedsDrop
             | Self::TypeId
             | Self::TypeIdEq
@@ -513,6 +548,8 @@ impl IntrinsicId {
             | Self::ArithOffset
             | Self::Offset
             | Self::ExactDiv
+            | Self::ThreeWayCompare
+            | Self::CarryingMulAdd
             | Self::UncheckedArith(_)
             | Self::WrappingArith(_)
             | Self::SaturatingArith(_)
@@ -566,6 +603,9 @@ impl IntrinsicId {
             | Self::AtomicFence
             | Self::AtomicSingleThreadFence
             | Self::CallerLocation
+            | Self::ColdPath
+            | Self::Prefetch
+            | Self::RustcPeek
             | Self::Likely
             | Self::Unlikely
             | Self::Forget
@@ -576,15 +616,20 @@ impl IntrinsicId {
             | Self::OverflowChecks
             | Self::SizeOf
             | Self::AlignOf
+            | Self::PrefAlignOf
             | Self::SizeOfVal
             | Self::AlignOfVal
             | Self::MinAlignOfVal
+            | Self::VtableSize
+            | Self::VtableAlign
             | Self::NeedsDrop
             | Self::TypeId
             | Self::TypeIdEq
             | Self::TypeName
             | Self::ArithOffset
             | Self::Offset
+            | Self::ThreeWayCompare
+            | Self::CarryingMulAdd
             | Self::WrappingArith(_)
             | Self::SaturatingArith(_)
             | Self::OverflowingArith(_)
@@ -604,6 +649,10 @@ impl IntrinsicId {
             | Self::AtomicOther
             | Self::Assume
             | Self::BlackBox
+            | Self::Breakpoint
+            | Self::AssertInhabited
+            | Self::AssertZeroValid
+            | Self::AssertMemUninitializedValid
             | Self::CatchUnwind
             | Self::ConstEvalSelect
             | Self::Abort
@@ -623,13 +672,6 @@ impl IntrinsicId {
     }
 
     /// Whether this is any `atomic_*` intrinsic (including unrecognized `atomic_*` names).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "atomic predicate exercised by intrinsic tests and upcoming analysis migrations"
-        )
-    )]
     #[inline]
     pub const fn is_atomic(self) -> bool {
         self.atomic_op().is_some()
@@ -977,5 +1019,44 @@ mod tests {
         assert_eq!(table.try_get(s_unknown), Some(IntrinsicId::Unknown));
         assert_eq!(table.get(StrId(999)), IntrinsicId::Unknown);
         assert_eq!(table.try_get(StrId(999)), None);
+    }
+
+    #[test]
+    fn classifies_hints_layout_validity_and_widening_intrinsics() {
+        for (name, expected) in [
+            ("cold_path", IntrinsicId::ColdPath),
+            ("prefetch_read_data", IntrinsicId::Prefetch),
+            ("prefetch_write_data", IntrinsicId::Prefetch),
+            ("prefetch_read_instruction", IntrinsicId::Prefetch),
+            ("prefetch_write_instruction", IntrinsicId::Prefetch),
+            ("rustc_peek", IntrinsicId::RustcPeek),
+            ("pref_align_of", IntrinsicId::PrefAlignOf),
+            ("vtable_size", IntrinsicId::VtableSize),
+            ("vtable_align", IntrinsicId::VtableAlign),
+            ("three_way_compare", IntrinsicId::ThreeWayCompare),
+            ("carrying_mul_add", IntrinsicId::CarryingMulAdd),
+        ] {
+            let id = IntrinsicId::from_name(name);
+            assert_eq!(id, expected, "{name}");
+            assert_eq!(id.mem_effect(), MemEffect::Pure, "{name}");
+            assert!(id.is_total(), "{name}");
+            assert!(id.is_pure_read_only(), "{name}");
+        }
+
+        for (name, expected) in [
+            ("breakpoint", IntrinsicId::Breakpoint),
+            ("assert_inhabited", IntrinsicId::AssertInhabited),
+            ("assert_zero_valid", IntrinsicId::AssertZeroValid),
+            (
+                "assert_mem_uninitialized_valid",
+                IntrinsicId::AssertMemUninitializedValid,
+            ),
+        ] {
+            let id = IntrinsicId::from_name(name);
+            assert_eq!(id, expected, "{name}");
+            assert_eq!(id.mem_effect(), MemEffect::ControlFlowOrBarrier, "{name}");
+            assert!(!id.is_total(), "{name}");
+            assert!(!id.is_pure_read_only(), "{name}");
+        }
     }
 }

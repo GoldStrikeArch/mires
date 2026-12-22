@@ -157,11 +157,35 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
     },
 ];
 
+#[derive(Clone, Copy, Default)]
+struct ElisionGuards(u8);
+
+impl ElisionGuards {
+    const fn mask(guard: SpecializationGuard) -> u8 {
+        match guard {
+            SpecializationGuard::TailRefBoxes => 1 << 0,
+            SpecializationGuard::Rc => 1 << 1,
+            SpecializationGuard::Blocks => 1 << 2,
+            SpecializationGuard::Boxes => 1 << 3,
+        }
+    }
+
+    const fn set(&mut self, guard: SpecializationGuard, active: bool) {
+        let bit = Self::mask(guard);
+        if active {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    const fn is_active(self, guard: SpecializationGuard) -> bool {
+        (self.0 & Self::mask(guard)) != 0
+    }
+}
+
 pub(super) struct ElisionPlan {
-    elide_rc: bool,
-    elide_tail_ref_boxes: bool,
-    elide_boxes: bool,
-    elide_blocks: bool,
+    guards: ElisionGuards,
     null_flags: BTreeSet<ShimHelper>,
     null_replacements: BTreeSet<ShimHelper>,
     bool_knobs: BTreeMap<RuntimeKnob, bool>,
@@ -261,11 +285,14 @@ impl ElisionPlan {
             })
             .collect();
 
+        let mut guards = ElisionGuards::default();
+        guards.set(SpecializationGuard::Rc, elide_rc);
+        guards.set(SpecializationGuard::TailRefBoxes, elide_tail_ref_boxes);
+        guards.set(SpecializationGuard::Boxes, elide_boxes);
+        guards.set(SpecializationGuard::Blocks, elide_blocks);
+
         Self {
-            elide_rc,
-            elide_tail_ref_boxes,
-            elide_boxes,
-            elide_blocks,
+            guards,
             null_flags,
             null_replacements,
             bool_knobs,
@@ -283,13 +310,8 @@ impl ElisionPlan {
         self.null_replacements.contains(&table)
     }
 
-    fn guard_active(&self, guard: SpecializationGuard) -> bool {
-        match guard {
-            SpecializationGuard::TailRefBoxes => self.elide_tail_ref_boxes,
-            SpecializationGuard::Rc => self.elide_rc,
-            SpecializationGuard::Blocks => self.elide_blocks,
-            SpecializationGuard::Boxes => self.elide_boxes,
-        }
+    const fn guard_active(&self, guard: SpecializationGuard) -> bool {
+        self.guards.is_active(guard)
     }
 
     /// Canonical dead-feature replacement lookup shared by pruning (`prepare_member_stmt`) and
@@ -320,7 +342,9 @@ pub(super) fn prepare_member_stmt(
         return elided.to_global_stmt(name);
     }
     let mut stmt = index.members[name].clone();
-    if plan.elide_boxes && ShimHelper::from_name(name) == Some(ShimHelper::Put) {
+    if plan.guard_active(SpecializationGuard::Boxes)
+        && ShimHelper::from_name(name) == Some(ShimHelper::Put)
+    {
         stmt = strip_put_boxes_block(&stmt);
     }
     if prune_branches

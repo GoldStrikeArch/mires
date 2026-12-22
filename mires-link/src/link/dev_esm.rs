@@ -28,18 +28,17 @@ use mires_object::ident::write_js_string;
 use mires_object::jir::hash::{Hash128, Hasher128};
 
 use crate::diag::Sink;
-use crate::item::{prologue, ItemKind, ItemMap, JsName, LinkItem, MapSegment};
+use crate::item::{prologue, ItemKind, ItemMap, JsName, MapSegment};
 use crate::jslex::{self, Token, TokenKind};
 use crate::opts::{MinifyMode, Opts, RuntimeMode};
 use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions};
 
 use super::classes::{synthesize_classes, ExportWireName};
 use super::emit::{
-    emit_wasm_bindgen_error, export_name_of, is_wasm_bindgen_symbol, Unit, UnitDest,
+    emit_wasm_bindgen_error, export_name_of, is_wasm_bindgen_symbol, EmittedItem, Unit, UnitDest,
 };
 #[cfg(test)]
-use super::partition::{partition_id_for, PartitionId};
-use super::partition::{partition_id_for_with_cgu, CguPartitionMap};
+use super::partition::PartitionId;
 use super::{FinalizedStep, SHIM_NAMESPACE};
 
 const HASH_HEADER_PREFIX: &str = "// mires-dev-hash:";
@@ -66,7 +65,7 @@ enum ModuleOwner {
 }
 
 struct SourceItem<'a> {
-    item: &'a LinkItem,
+    item: &'a EmittedItem,
     force_globals: bool,
 }
 
@@ -86,12 +85,12 @@ struct ItemScan<'a> {
 }
 
 enum PreparedItem<'a> {
-    Borrowed(&'a LinkItem),
-    Rewritten(Box<LinkItem>),
+    Borrowed(&'a EmittedItem),
+    Rewritten(Box<EmittedItem>),
 }
 
 impl<'a> PreparedItem<'a> {
-    fn as_ref(&self) -> &LinkItem {
+    fn as_ref(&self) -> &EmittedItem {
         match self {
             Self::Borrowed(item) => item,
             Self::Rewritten(item) => item.as_ref(),
@@ -168,7 +167,6 @@ impl<'a> DefaultExport<'a> {
     }
 }
 
-#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "matches FinalizedProgram::emit inputs directly"
@@ -177,42 +175,12 @@ pub(super) fn emit_dev_esm(
     dcx: &Sink,
     opts: &Opts,
     sources: &BTreeMap<String, String>,
-    table: &BTreeMap<JsName, LinkItem>,
+    table: &BTreeMap<JsName, EmittedItem>,
     reachable: &[JsName],
-    stubs: &[LinkItem],
+    stubs: &[EmittedItem],
     layout: &[FinalizedStep],
     out_path: &Path,
     test_main: Option<&str>,
-) -> DevEsmOutput {
-    emit_dev_esm_with_cgu(
-        dcx,
-        opts,
-        sources,
-        table,
-        reachable,
-        stubs,
-        layout,
-        out_path,
-        test_main,
-        &CguPartitionMap::default(),
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches FinalizedProgram::emit inputs directly"
-)]
-pub(super) fn emit_dev_esm_with_cgu(
-    dcx: &Sink,
-    opts: &Opts,
-    sources: &BTreeMap<String, String>,
-    table: &BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    stubs: &[LinkItem],
-    layout: &[FinalizedStep],
-    out_path: &Path,
-    test_main: Option<&str>,
-    cgu_map: &CguPartitionMap,
 ) -> DevEsmOutput {
     let out_dir = out_path
         .parent()
@@ -230,7 +198,7 @@ pub(super) fn emit_dev_esm_with_cgu(
 
     let scans: Vec<ItemScan<'_>> = {
         let _prof = crate::profile::scope("link.dev_esm.scan");
-        scan_source_items(&source_items, cgu_map)
+        scan_source_items(&source_items)
     };
 
     let mut unknown_rt_members = BTreeSet::new();
@@ -296,7 +264,7 @@ pub(super) fn emit_dev_esm_with_cgu(
     let (written_partitions, unchanged_partitions) = {
         let _prof = crate::profile::scope("link.dev_esm.write");
         let jobs = build_module_write_jobs(&globals_indices, &partition_list, graph);
-        let source_map = opts.source_map;
+        let source_map = opts.source_map();
         let source_hashes = if source_map {
             precompute_source_hashes(sources)
         } else {
@@ -356,10 +324,7 @@ pub(super) fn emit_dev_esm_with_cgu(
     }
 }
 
-fn scan_source_items<'a>(
-    source_items: &[SourceItem<'a>],
-    cgu_map: &CguPartitionMap,
-) -> Vec<ItemScan<'a>> {
+fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
     let mut initial_is_partition = Vec::with_capacity(source_items.len());
     let mut all_defined: HashSet<&'a str> = HashSet::with_capacity(source_items.len());
     let mut globals_bindings: HashSet<&'a str> = HashSet::new();
@@ -397,7 +362,6 @@ fn scan_source_items<'a>(
                     &globals_bindings,
                     &mutable_globals_bindings,
                     &known_rt_helpers,
-                    cgu_map,
                 )
             })
             .collect();
@@ -419,7 +383,6 @@ fn scan_source_items<'a>(
                 &globals_bindings,
                 &mutable_globals_bindings,
                 &known_rt_helpers,
-                cgu_map,
             ));
         }
         out
@@ -698,9 +661,9 @@ fn snapshot_parts_dir(parts_dir: &Path) -> std::io::Result<PartsDirSnapshot> {
 }
 
 fn collect_source_items<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
+    table: &'a BTreeMap<JsName, EmittedItem>,
     reachable: &[JsName],
-    stubs: &'a [LinkItem],
+    stubs: &'a [EmittedItem],
     layout: &'a [FinalizedStep],
 ) -> (Vec<SourceItem<'a>>, Option<&'a str>) {
     let cap = layout.len().max(reachable.len()) + stubs.len();
@@ -708,7 +671,7 @@ fn collect_source_items<'a>(
     let mut fallback_shim_spec: Option<&'a str> = None;
     let mut seen: HashSet<&'a str> = HashSet::with_capacity(cap);
 
-    let mut push_item = |item: &'a LinkItem, force_globals: bool| {
+    let mut push_item = |item: &'a EmittedItem, force_globals: bool| {
         if item.kind == ItemKind::Import && item.name.as_str() == SHIM_NAMESPACE {
             if !item.debug_path.is_empty() {
                 fallback_shim_spec = Some(item.debug_path.as_str());
@@ -932,13 +895,12 @@ fn is_mutation_punct(punct: &str) -> bool {
 }
 
 fn scan_item<'a>(
-    item: &'a LinkItem,
+    item: &'a EmittedItem,
     check_global_mutations: bool,
     all_defined: &HashSet<&'a str>,
     globals_bindings: &HashSet<&'a str>,
     mutable_globals_bindings: &HashSet<&'a str>,
     known_rt_helpers: &HashSet<&str>,
-    cgu_map: &CguPartitionMap,
 ) -> ItemScan<'a> {
     let item_name = item.name.as_str();
     let mut uses_rt = item.refs.contains(SHIM_NAMESPACE);
@@ -975,7 +937,7 @@ fn scan_item<'a>(
             .iter()
             .any(|sym| mutable_globals_bindings.contains(sym));
     if item.kind == ItemKind::Fn
-        && item.jir.summary().is_some()
+        && item.has_jir_summary
         && !scan_dyn_imports
         && !may_mutate_global
         && (!uses_rt || all_rt_members_known_fast(js, known_rt_helpers))
@@ -983,8 +945,7 @@ fn scan_item<'a>(
         return ItemScan {
             uses_rt,
             referenced_items,
-            partition_bucket: check_global_mutations
-                .then(|| partition_id_for_with_cgu(item, cgu_map).bucket),
+            partition_bucket: check_global_mutations.then(|| item.partition_bucket()),
             already_exports_self,
             unknown_rt_members: BTreeSet::new(),
             rel_dyn_imports: Vec::new(),
@@ -1102,7 +1063,7 @@ fn scan_item<'a>(
         uses_rt,
         referenced_items,
         partition_bucket: (check_global_mutations && !mutates_global_binding)
-            .then(|| partition_id_for_with_cgu(item, cgu_map).bucket),
+            .then(|| item.partition_bucket()),
         already_exports_self,
         unknown_rt_members,
         rel_dyn_imports,
@@ -1336,7 +1297,7 @@ fn adjust_column(line: u32, original: u32, adjustments: &[ColAdjustment]) -> u32
         .expect("invariant: adjusted source-map column is non-negative")
 }
 
-fn apply_rel_dyn_imports(orig: &LinkItem, spans: &[RelImportSpan]) -> LinkItem {
+fn apply_rel_dyn_imports(orig: &EmittedItem, spans: &[RelImportSpan]) -> EmittedItem {
     let source = orig.js.as_str();
     let mut out = String::with_capacity(source.len() + spans.len() * 3);
     let mut output_cursor = 0usize;
@@ -1375,36 +1336,15 @@ fn apply_rel_dyn_imports(orig: &LinkItem, spans: &[RelImportSpan]) -> LinkItem {
             seg.col = adjust_column(seg.line, seg.col, &adjustments);
         }
     }
-    slim_clone_item(orig, out, map)
+    orig.with_rewritten_js(out, map)
 }
 
-fn slim_clone_item(orig: &LinkItem, js: String, map: ItemMap) -> LinkItem {
-    LinkItem {
-        name: orig.name.clone(),
-        kind: orig.kind,
-        js,
-        refs: BTreeSet::new(),
-        zombies: Vec::new(),
-        linkage: orig.linkage.clone(),
-        debug_path: orig.debug_path.clone(),
-        crate_name: orig.crate_name.clone(),
-        map,
-        dts: None,
-        optimization: Default::default(),
-        allocator_provider: orig.allocator_provider,
-        synthesized: None,
-        jir: crate::item::LinkJir::Synthesized,
-    }
-}
-
-fn prepare_emitted_item<'a>(item: &'a LinkItem, scan: &ItemScan<'_>) -> PreparedItem<'a> {
+fn prepare_emitted_item<'a>(item: &'a EmittedItem, scan: &ItemScan<'_>) -> PreparedItem<'a> {
     if item.kind == ItemKind::Import {
         if let Some(rebased) = rebase_import_decl_js(&item.js) {
-            return PreparedItem::Rewritten(Box::new(slim_clone_item(
-                item,
-                rebased,
-                item.map.clone(),
-            )));
+            return PreparedItem::Rewritten(Box::new(
+                item.with_rewritten_js(rebased, item.map.clone()),
+            ));
         }
         return PreparedItem::Borrowed(item);
     }
@@ -1439,7 +1379,7 @@ fn build_entry_barrel<'a>(
     globals_exports: &mut Vec<&'a str>,
     part_exports: &mut [Vec<&'a str>],
 ) -> EntryBarrel {
-    let mut exported_items: Vec<&'a LinkItem> = source_items
+    let mut exported_items: Vec<&'a EmittedItem> = source_items
         .iter()
         .filter(|src| src.item.linkage.is_exported())
         .map(|src| src.item)
@@ -1666,7 +1606,7 @@ fn write_runtime_module(
     let runtime_path = parts_dir.join("runtime.mjs");
     let (header, full_text): (Cow<'_, str>, Cow<'_, str>) = match opts.runtime_mode() {
         RuntimeMode::Inline => {
-            if opts.minify == MinifyMode::Off {
+            if opts.minify() == MinifyMode::Off {
                 let (header, full) = cached_full_dev_runtime();
                 (Cow::Borrowed(header.as_str()), Cow::Borrowed(full.as_str()))
             } else {
@@ -1825,7 +1765,7 @@ fn render_module_exports(exports: &[&str]) -> String {
 
 fn compute_module_hash<'a>(
     job: &ModuleWriteJob<'_>,
-    items: impl ExactSizeIterator<Item = &'a LinkItem>,
+    items: impl ExactSizeIterator<Item = &'a EmittedItem>,
     ctx: &ModuleWriteCtx<'_>,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
@@ -1922,7 +1862,7 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
         return ModuleWriteOutcome::Unchanged;
     }
 
-    let item_refs: Vec<&LinkItem> = if needs_rewrite {
+    let item_refs: Vec<&EmittedItem> = if needs_rewrite {
         rewritten.iter().map(PreparedItem::as_ref).collect()
     } else {
         job.item_indices
@@ -1968,8 +1908,14 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
 
     if ctx.source_map {
         let map_path = ctx.parts_dir.join(format!("{}.map", job.file_name));
-        let map_bytes =
-            crate::sourcemap::build_bytes(ctx.sources, &text, &item_refs, &starts, job.file_name);
+        let maps: Vec<&ItemMap> = item_refs.iter().map(|item| &item.map).collect();
+        let map_bytes = crate::sourcemap::build_bytes_from_maps(
+            ctx.sources,
+            &text,
+            &maps,
+            &starts,
+            job.file_name,
+        );
         if let Err(err) = fs::write(&map_path, &map_bytes) {
             return ModuleWriteOutcome::Failed(format!(
                 "error writing `{}`: {err}",
@@ -1997,7 +1943,7 @@ fn cleanup_stale_part_files(
     has_globals: bool,
     partition_list: &[(String, Vec<usize>)],
 ) {
-    let source_map = opts.source_map;
+    let source_map = opts.source_map();
     let snap = match snapshot {
         Ok(snap) => snap,
         Err(err) => {
@@ -2053,15 +1999,18 @@ fn write_dts_if_enabled(
     stem: &str,
     source_items: &[SourceItem<'_>],
 ) {
-    if !opts.dts {
+    if !opts.dts() {
         return;
     }
     let dts_path = match out_path.extension().and_then(|ext| ext.to_str()) {
         Some("mjs") => out_path.with_extension("d.mts"),
         _ => out_path.with_extension("d.ts"),
     };
-    let items: Vec<&LinkItem> = source_items.iter().map(|src| src.item).collect();
-    let contents = crate::dts::module_dts(stem, &items);
+    let entries: Vec<crate::dts::DtsEntry<'_>> = source_items
+        .iter()
+        .map(|src| src.item.as_dts_entry())
+        .collect();
+    let contents = crate::dts::module_dts_entries(stem, &entries);
     if fs::read_to_string(&dts_path).ok().as_deref() == Some(contents.as_str()) {
         return;
     }
@@ -2080,7 +2029,7 @@ mod tests {
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
     use crate::item::Linkage;
-    use crate::opts::{EsmConfig, RuntimeDelivery};
+    use crate::opts::RuntimeDelivery;
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2095,12 +2044,9 @@ mod tests {
     }
 
     fn dev_esm_opts(runtime: RuntimeDelivery, source_map: bool) -> Opts {
-        Opts {
-            module: EsmConfig::default(),
-            runtime,
-            source_map,
-            ..Opts::default()
-        }
+        Opts::default()
+            .with_runtime(runtime)
+            .with_source_map(source_map)
     }
 
     fn make_item(
@@ -2111,33 +2057,32 @@ mod tests {
         linkage: Linkage,
         refs: &[&str],
         js: &str,
-    ) -> LinkItem {
-        LinkItem {
+    ) -> EmittedItem {
+        EmittedItem {
             name: JsName::new(name.to_owned()),
             kind,
             js: js.to_owned(),
             refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
-            zombies: Vec::new(),
             linkage,
             debug_path: debug_path.to_owned(),
             crate_name: crate_name.to_owned(),
-            synthesized: None,
             map: ItemMap::default(),
             dts: None,
-            optimization: Default::default(),
-            allocator_provider: Default::default(),
-            jir: Default::default(),
+            root_item_id: None,
+            fn_abi_params: None,
+            has_jir_summary: false,
+            cgu_bucket: None,
         }
     }
 
-    fn layout_for(items: &[&LinkItem]) -> Vec<FinalizedStep> {
+    fn layout_for(items: &[&EmittedItem]) -> Vec<FinalizedStep> {
         items
             .iter()
             .map(|item| FinalizedStep::Item(item.name.clone()))
             .collect()
     }
 
-    fn build_table(items: Vec<LinkItem>) -> (BTreeMap<JsName, LinkItem>, Vec<JsName>) {
+    fn build_table(items: Vec<EmittedItem>) -> (BTreeMap<JsName, EmittedItem>, Vec<JsName>) {
         let mut table = BTreeMap::new();
         let mut reachable = Vec::with_capacity(items.len());
         for item in items {
@@ -2209,7 +2154,7 @@ mod tests {
         );
 
         let (table, reachable) = build_table(vec![helper_core, mid_util, entry_api]);
-        let ordered: Vec<&LinkItem> = reachable.iter().map(|n| &table[n]).collect();
+        let ordered: Vec<&EmittedItem> = reachable.iter().map(|n| &table[n]).collect();
         let layout = layout_for(&ordered);
 
         let dcx = Sink::new();
@@ -2271,7 +2216,7 @@ mod tests {
         );
 
         let (table, reachable) = build_table(vec![is_even, is_odd]);
-        let ordered: Vec<&LinkItem> = reachable.iter().map(|n| &table[n]).collect();
+        let ordered: Vec<&EmittedItem> = reachable.iter().map(|n| &table[n]).collect();
         let layout = layout_for(&ordered);
 
         let dcx = Sink::new();
@@ -2533,11 +2478,9 @@ mod tests {
         fs::write(&out_path, &out1.entry_js).expect("write entry1");
 
         let parts_dir = dir.join("inc.parts");
-        let part_a_file =
-            parts_dir.join(partition_filename(&partition_id_for(&table1["part_a_fn"])));
-        let part_b_file =
-            parts_dir.join(partition_filename(&partition_id_for(&table1["part_b_fn"])));
-        let part_c_file = parts_dir.join(partition_filename(&partition_id_for(&table1["entry"])));
+        let part_a_file = parts_dir.join(partition_filename(&table1["part_a_fn"].partition_id()));
+        let part_b_file = parts_dir.join(partition_filename(&table1["part_b_fn"].partition_id()));
+        let part_c_file = parts_dir.join(partition_filename(&table1["entry"].partition_id()));
         let globals_file = parts_dir.join("globals.mjs");
         let runtime_file = parts_dir.join("runtime.mjs");
 
@@ -2712,8 +2655,8 @@ mod tests {
         assert_eq!(out1.stats.written_partitions, 2);
 
         let parts_dir = dir.join("mapped.parts");
-        let file_a = partition_filename(&partition_id_for(&table1["alpha"]));
-        let file_b = partition_filename(&partition_id_for(&table1["beta"]));
+        let file_a = partition_filename(&table1["alpha"].partition_id());
+        let file_b = partition_filename(&table1["beta"].partition_id());
         let path_a = parts_dir.join(&file_a);
         let map_a = parts_dir.join(format!("{file_a}.map"));
         let path_b = parts_dir.join(&file_b);
@@ -2928,7 +2871,7 @@ mod tests {
             cls_drop,
             test_harness,
         ]);
-        let ordered: Vec<&LinkItem> = reachable.iter().map(|n| &table[n]).collect();
+        let ordered: Vec<&EmittedItem> = reachable.iter().map(|n| &table[n]).collect();
         let layout = layout_for(&ordered);
 
         let dcx = Sink::new();
@@ -2985,7 +2928,10 @@ mod tests {
             },
             false,
         );
-        let rt_import = super::super::emit::shim_import(&opts, "./custom_shim.mjs");
+        let rt_import = EmittedItem::from_link_item(
+            super::super::emit::shim_import(&opts, "./custom_shim.mjs"),
+            &super::super::partition::CguPartitionMap::default(),
+        );
         let entry_fn = make_item(
             "run_ext",
             ItemKind::Fn,
@@ -2997,7 +2943,7 @@ mod tests {
         );
 
         let (table, reachable) = build_table(vec![rt_import, entry_fn]);
-        let ordered: Vec<&LinkItem> = reachable.iter().map(|n| &table[n]).collect();
+        let ordered: Vec<&EmittedItem> = reachable.iter().map(|n| &table[n]).collect();
         let layout = layout_for(&ordered);
 
         let dcx = Sink::new();
@@ -3072,7 +3018,7 @@ mod tests {
         );
 
         let (table_a, reach_a) = build_table(vec![bi_const, arrow_fn, def_fn]);
-        let ordered_a: Vec<&LinkItem> = reach_a.iter().map(|n| &table_a[n]).collect();
+        let ordered_a: Vec<&EmittedItem> = reach_a.iter().map(|n| &table_a[n]).collect();
         let layout_a = layout_for(&ordered_a);
         let opts = dev_esm_opts(RuntimeDelivery::None, false);
 
@@ -3104,7 +3050,7 @@ mod tests {
             "let INIT_MARK = (globalThis.__mires_side_effect = 'ran');\n",
         );
         let (table_b, reach_b) = build_table(vec![side_effect]);
-        let ordered_b: Vec<&LinkItem> = reach_b.iter().map(|n| &table_b[n]).collect();
+        let ordered_b: Vec<&EmittedItem> = reach_b.iter().map(|n| &table_b[n]).collect();
         let layout_b = layout_for(&ordered_b);
         let dcx_b = Sink::new();
         let out_b = emit_dev_esm(

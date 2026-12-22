@@ -119,7 +119,7 @@ pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
 /// Whether `mires.host.vecarr` can lower directly to `__rt.nv_to_arr` on a JS-Array-backed
 /// `NativeVec<T, Global>` whose elements need no string boundary conversion.
 fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
-    if !cx.heap().native_vec_enabled {
+    if !cx.heap().native_vec_enabled() {
         return false;
     }
     let OpKind::Call { args, .. } = &op.kind else {
@@ -545,20 +545,32 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     ));
     for ((static_key, key_expr), val_expr) in static_keys.into_iter().zip(key_exprs).zip(val_exprs)
     {
-        let target = match (static_key, key_expr) {
-            (Some(s), _) => {
-                if jsast::is_plain_ident(&s) {
-                    jsast::AssignTarget::Member(Box::new(tmp.clone()), s)
-                } else {
-                    jsast::AssignTarget::Index(Box::new(tmp.clone()), Box::new(jsast::string(s)))
+        match (static_key, key_expr) {
+            (Some(s), _) => match jsast::PropName::try_new(s) {
+                Some(prop) if jsast::is_plain_ident(prop.as_str()) => {
+                    seq.push(jsast::assign_member(tmp.clone(), prop, val_expr));
                 }
-            }
+                Some(prop) => {
+                    seq.push(jsast::assign(
+                        jsast::AssignTarget::Index(
+                            Box::new(tmp.clone()),
+                            Box::new(jsast::string(prop.into_string())),
+                        ),
+                        val_expr,
+                    ));
+                }
+                None => {
+                    seq.push(value::define_proto_prop(tmp.clone(), val_expr));
+                }
+            },
             (None, Some(k_expr)) => {
-                jsast::AssignTarget::Index(Box::new(tmp.clone()), Box::new(k_expr))
+                seq.push(jsast::assign(
+                    jsast::AssignTarget::Index(Box::new(tmp.clone()), Box::new(k_expr)),
+                    val_expr,
+                ));
             }
             (None, None) => unreachable!("objlit key is either static or dynamic"),
-        };
-        seq.push(jsast::assign(target, val_expr));
+        }
     }
     seq.push(tmp);
     Ok(jsast::seq(seq))
@@ -649,10 +661,13 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     };
     let obj_expr = lower_host_arg(cx, *obj)?;
     let target = if let Some(static_key) = super::module_ops::const_str_arg(cx, *key) {
-        if jsast::is_plain_ident(static_key) {
-            jsast::AssignTarget::Member(Box::new(obj_expr), static_key.to_owned())
-        } else {
-            jsast::AssignTarget::Index(Box::new(obj_expr), Box::new(jsast::string(static_key)))
+        match jsast::PropName::from_str_checked(static_key) {
+            Some(prop) if jsast::is_plain_ident(prop.as_str()) => {
+                jsast::AssignTarget::member_prop(obj_expr, prop)
+            }
+            _ => {
+                jsast::AssignTarget::Index(Box::new(obj_expr), Box::new(jsast::string(static_key)))
+            }
         }
     } else {
         let key_expr = lower_host_arg(cx, *key)?;
@@ -930,7 +945,7 @@ fn closure_item(
         definition,
         instantiation: peeled.0,
     };
-    let Some(entry) = cx.items.get(&item) else {
+    let Some(entry) = cx.plans.items.get(&item) else {
         return Err(decline(
             OpClass::Host,
             "the closure a host marker was given has no item in this program",
@@ -1020,10 +1035,10 @@ fn closure_item(
 /// Collects `Rc<T>` / `Arc<T>` types committed to `rcfree` from `cx.rc_cell_ops` + `cx.items`.
 fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
     let mut out = BTreeSet::new();
-    let Some(rc_cell_ops) = cx.rc_cell_ops else {
+    let Some(rc_cell_ops) = cx.plans.repr.rc_cell_ops else {
         return out;
     };
-    for entry in cx.items.values() {
+    for entry in cx.plans.items.values() {
         let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
             continue;
         };
@@ -1065,11 +1080,8 @@ pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     }
     let heap = cx.heap();
     let no_vec_heap;
-    let effective_heap = if heap.non_rc_raw_alloc_reachable && heap.native_vec_enabled {
-        no_vec_heap = crate::analysis::heap::HeapPlan {
-            native_vec_enabled: false,
-            ..heap.clone()
-        };
+    let effective_heap = if heap.non_rc_raw_alloc_reachable() && heap.native_vec_enabled() {
+        no_vec_heap = heap.without_native_vec();
         &no_vec_heap
     } else {
         heap
@@ -1083,7 +1095,7 @@ pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     ) {
         return false;
     }
-    if cx.rc_cell_ops.is_none() {
+    if cx.plans.repr.rc_cell_ops.is_none() {
         return true;
     }
     let committed_rcfree = committed_rcfree_types(cx);
@@ -1100,12 +1112,12 @@ pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
 
 /// Whether `glue` is already proven to be a no-op drop function by active link-time plans.
 pub(super) fn is_known_noop_drop_glue(cx: &JsCx<'_>, glue: &str) -> bool {
-    if cx.soa.is_some_and(|soa| {
+    if cx.plans.soa.is_some_and(|soa| {
         !soa.is_empty() && soa.is_noop_drop_fn(&mires_object::item::JsName::new(glue.to_owned()))
     }) {
         return true;
     }
-    cx.rc_cell_ops.is_some_and(|ops| {
+    cx.plans.repr.rc_cell_ops.is_some_and(|ops| {
         ops.get(glue).is_some_and(|inline| {
             inline.rc_payload.is_some() && inline.op == StandardOperation::RcDrop
         })
@@ -1119,7 +1131,12 @@ fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
         return Ok(None);
     }
     let peeled = cx.table.peeled(ty);
-    let Some(glue) = cx.drop_glue.get(&ty).or_else(|| cx.drop_glue.get(&peeled)) else {
+    let Some(glue) = cx
+        .plans
+        .drop_glue
+        .get(&ty)
+        .or_else(|| cx.plans.drop_glue.get(&peeled))
+    else {
         return Err(decline(
             OpClass::Host,
             "a value a host marker takes ownership of needs dropping, and this program has no \
@@ -1290,10 +1307,12 @@ fn host_argument_for_ty(
             }
         };
         return match repr {
-            Some(mires_object::jir::types::EnumRepr::NullNiche {
-                none_variant,
-                some_variant,
-            }) if none_variant == none_idx && some_variant == some_idx => {
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                },
+            )) if none_variant.as_u32() == none_idx && some_variant.as_u32() == some_idx => {
                 bind_once(value, &mut |v| {
                     let inner = host_argument_for_ty(
                         cx,
@@ -1310,11 +1329,13 @@ fn host_argument_for_ty(
                     ))
                 })
             }
-            Some(mires_object::jir::types::EnumRepr::SentinelNiche {
-                none_variant,
-                some_variant,
-                ..
-            }) if none_variant == none_idx && some_variant == some_idx => {
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::SentinelNiche {
+                    none_variant,
+                    some_variant,
+                    ..
+                },
+            )) if none_variant.as_u32() == none_idx && some_variant.as_u32() == some_idx => {
                 let sentinel = value::sentinel_none_expr(cx.table).ok_or_else(|| {
                     decline(
                         OpClass::Host,
@@ -1338,8 +1359,12 @@ fn host_argument_for_ty(
                 })
             }
             Some(
-                repr @ (mires_object::jir::types::EnumRepr::Tag { fieldless: false }
-                | mires_object::jir::types::EnumRepr::IntTag { fieldless: false }),
+                repr @ (mires_object::jir::types::EnumRepr::Wire(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                )
+                | mires_object::jir::types::EnumRepr::Specialized(
+                    mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+                )),
             ) => {
                 let none_tag = value::variant_tag(cx.table, cx.interns, peeled, none_idx)
                     .ok_or_else(|| {
@@ -1357,7 +1382,11 @@ fn host_argument_for_ty(
                         {
                             Some(field) => match field.key {
                                 mires_object::jir::types::FieldKey::Name(id) => {
-                                    let key = cx.interns.str(id).unwrap_or("_0");
+                                    let key = cx.interned_str(
+                                        id,
+                                        OpClass::Host,
+                                        "Option payload field name",
+                                    )?;
                                     jsast::member(v.clone(), key.to_owned())
                                 }
                                 mires_object::jir::types::FieldKey::Index(i) => {
@@ -1384,9 +1413,13 @@ fn host_argument_for_ty(
                 })
             }
             Some(
-                repr @ (mires_object::jir::types::EnumRepr::Tag { fieldless: true }
-                | mires_object::jir::types::EnumRepr::IntTag { fieldless: true }
-                | mires_object::jir::types::EnumRepr::Number { .. }),
+                repr @ (mires_object::jir::types::EnumRepr::Wire(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: true }
+                    | mires_object::jir::types::WireEnumRepr::Number { .. },
+                )
+                | mires_object::jir::types::EnumRepr::Specialized(
+                    mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: true },
+                )),
             ) => {
                 let none_tag = value::variant_tag(cx.table, cx.interns, peeled, none_idx)
                     .ok_or_else(|| {
@@ -2101,10 +2134,19 @@ fn js_extern_value(
         JsOp::New { .. } => jsast::new_with_args(walk(root, steps), passed),
         JsOp::Get { .. } => walk(root, steps),
         JsOp::Set { .. } => match steps.split_last() {
-            Some((last, before)) => jsast::assign(
-                jsast::AssignTarget::member(walk(root, before), (*last).to_owned()),
-                operands.next().cloned().unwrap_or_else(jsast::undefined),
-            ),
+            Some((last, before)) => {
+                let target = match jsast::PropName::from_str_checked(last) {
+                    Some(prop) => jsast::AssignTarget::member_prop(walk(root, before), prop),
+                    None => jsast::AssignTarget::Index(
+                        Box::new(walk(root, before)),
+                        Box::new(jsast::string(*last)),
+                    ),
+                };
+                jsast::assign(
+                    target,
+                    operands.next().cloned().unwrap_or_else(jsast::undefined),
+                )
+            }
             None => {
                 return Err(decline(
                     OpClass::Host,
@@ -2395,20 +2437,21 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
                     format!("`{intrinsic}` result must be an `Option`-shaped enum"),
                 ));
             }
+            let f0 = mires_object::jir::types::FieldIdx(0);
             let (none_idx, some_idx, some_field) =
                 if variants[0].fields.is_empty() && variants[1].fields.len() == 1 {
-                    let field = match variants[1].fields[0].key {
-                        mires_object::jir::types::FieldKey::Name(id) => {
-                            cx.interns.str(id).unwrap_or("_0").to_owned()
-                        }
+                    let field = match variants[1].fields[f0].key {
+                        mires_object::jir::types::FieldKey::Name(id) => cx
+                            .interned_str(id, OpClass::Host, "Option payload field name")?
+                            .to_owned(),
                         _ => "_0".to_owned(),
                     };
                     (0u32, 1u32, field)
                 } else if variants[1].fields.is_empty() && variants[0].fields.len() == 1 {
-                    let field = match variants[0].fields[0].key {
-                        mires_object::jir::types::FieldKey::Name(id) => {
-                            cx.interns.str(id).unwrap_or("_0").to_owned()
-                        }
+                    let field = match variants[0].fields[f0].key {
+                        mires_object::jir::types::FieldKey::Name(id) => cx
+                            .interned_str(id, OpClass::Host, "Option payload field name")?
+                            .to_owned(),
                         _ => "_0".to_owned(),
                     };
                     (1u32, 0u32, field)
@@ -2623,6 +2666,7 @@ pub static EMPTY_DROP_GLUE: &DropGlueIndex = &BTreeMap::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lower::plan::{Plan, NO_ORIGIN};
     use mires_jir_ssa::repr::{FuncBuilder, RBlockId, RTerm};
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::CallerLocation;
@@ -2632,9 +2676,6 @@ mod tests {
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
     use mires_object::opts::{OptimizerConfig, Opts};
-
-    use crate::lower::js::ProgramPlans;
-    use crate::lower::plan::{Plan, NO_ORIGIN};
 
     fn def(n: u64) -> DefinitionId {
         DefinitionId {
@@ -2666,17 +2707,13 @@ mod tests {
             kind,
             layout,
             js: JsFacts {
-                int: None,
                 is_indirect,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -2778,21 +2815,22 @@ mod tests {
             let summary = empty_summary();
             for opts in [
                 Opts::default(),
-                Opts {
-                    optimizer: OptimizerConfig::on(),
-                    ..Opts::default()
-                },
+                Opts::default().with_optimizer(OptimizerConfig::on()),
             ] {
-                let mut cx = JsCx::with_plans(
+                let _plans_1 = crate::lower::WholeProgramPlans {
+                    drop_glue: &drop_glue,
+                    ..crate::lower::WholeProgramPlans::default()
+                };
+                let mut cx = JsCx::for_test(
                     &func,
                     &plan,
                     &interns.types,
                     &interns,
                     &opts,
                     &summary,
-                    ProgramPlans {
-                        drop_glue: &drop_glue,
-                        ..ProgramPlans::default()
+                    crate::lower::js::TestLowerConfig {
+                        plans: &_plans_1,
+                        ..crate::lower::js::TestLowerConfig::default()
                     },
                 );
                 assert!(
@@ -2936,11 +2974,13 @@ mod tests {
             TypeKind::Adt {
                 def: def(13),
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             true,
             true,
@@ -3097,17 +3137,21 @@ mod tests {
                 .expect("closure call op");
             let mut plan = Plan::default();
             plan.names.insert(cl_val, "cl".to_owned());
-            let mut cx = JsCx::with_plans(
+            let _plans_2 = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = JsCx::for_test(
                 &func,
                 &plan,
                 &interns.types,
                 &interns,
                 &opts,
                 &summary,
-                ProgramPlans {
-                    items: &items,
-                    drop_glue: &drop_glue,
-                    ..ProgramPlans::default()
+                crate::lower::js::TestLowerConfig {
+                    plans: &_plans_2,
+                    ..crate::lower::js::TestLowerConfig::default()
                 },
             );
             assert!(intercepts(&cx, op), "{section_name} must intercept");
@@ -3240,16 +3284,20 @@ mod tests {
             let mut plan = Plan::default();
             plan.names.insert(p_f, "f_env".to_owned());
             plan.names.insert(p_scope, "s_env".to_owned());
-            let mut cx = JsCx::with_plans(
+            let _plans_3 = crate::lower::WholeProgramPlans {
+                items: &items,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = JsCx::for_test(
                 &func,
                 &plan,
                 &interns.types,
                 &interns,
                 &opts_bytes,
                 &summary,
-                ProgramPlans {
-                    items: &items,
-                    ..ProgramPlans::default()
+                crate::lower::js::TestLowerConfig {
+                    plans: &_plans_3,
+                    ..crate::lower::js::TestLowerConfig::default()
                 },
             );
             let expr = lower_call(&mut cx, op).expect("scoped marker lowering should succeed");
@@ -3384,11 +3432,13 @@ mod tests {
             TypeKind::Adt {
                 def: def(40),
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             false,
             false,
@@ -3398,11 +3448,13 @@ mod tests {
             TypeKind::Adt {
                 def: def(41),
                 args: vec![ids.js_val],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             false,
             false,
@@ -3417,7 +3469,7 @@ mod tests {
             false,
             false,
         );
-        ref_str_desc.js.pointer_form = Some(PointerForm::Str);
+        ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
         interns.intern_type(ref_str_desc);
 
         interns.intern_type(type_desc(
@@ -3435,7 +3487,7 @@ mod tests {
             false,
             false,
         );
-        ref_slice_js.js.pointer_form = Some(PointerForm::FatSlice);
+        ref_slice_js.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.intern_type(ref_slice_js);
 
         interns.intern_type(type_desc(
@@ -3453,7 +3505,7 @@ mod tests {
             false,
             false,
         );
-        ref_slice_s.js.pointer_form = Some(PointerForm::FatSlice);
+        ref_slice_s.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.intern_type(ref_slice_s);
 
         let mut wrapped = type_desc(
@@ -3461,17 +3513,19 @@ mod tests {
             TypeKind::Adt {
                 def: def(48),
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             false,
             false,
         );
         wrapped.js.transparent = Some(TransparentField {
-            field: 0,
+            field: mires_object::jir::types::FieldIdx(0),
             ty: ids.ref_slice_js_val,
         });
         wrapped.js.peeled = ids.ref_slice_js_val;
@@ -3507,7 +3561,7 @@ mod tests {
             false,
             false,
         );
-        bad_ptr.js.pointer_form = Some(PointerForm::Slot);
+        bad_ptr.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(bad_ptr);
 
         (interns, ids)
@@ -3580,16 +3634,16 @@ mod tests {
             .next()
             .expect("extern call op");
         let summary = empty_summary();
-        let mut cx = JsCx::with_plans(
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             interns,
             case_opts.opts,
             &summary,
-            ProgramPlans {
+            crate::lower::js::TestLowerConfig {
                 str_repr: crate::lower::StrWireRepr::from_fat(case_opts.fat_str),
-                ..ProgramPlans::default()
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         lower_call(&mut cx, op).map(|expr| jsast::expr_to_string(&expr))
@@ -3665,7 +3719,7 @@ mod tests {
 
     #[test]
     fn raw_import_results_reject_stored_owned_values_but_not_handle_type_arguments() {
-        use mires_object::jir::types::{AdtKind, AdtMeta, BoundaryKind};
+        use mires_object::jir::types::StructBoundaryKind;
 
         let (mut interns, ids) = variadic_interns();
         let opts = Opts::default();
@@ -3674,21 +3728,23 @@ mod tests {
         let handle = TypeId(62);
         let named = interns.intern_str("String");
         for (id, boundary_kind, args) in [
-            (owned, BoundaryKind::String, vec![]),
-            (handle, BoundaryKind::Opaque, vec![owned]),
+            (owned, StructBoundaryKind::String, vec![]),
+            (handle, StructBoundaryKind::Opaque, vec![owned]),
         ] {
             interns.intern_type(type_desc(
                 id,
                 TypeKind::Adt {
                     def: def(id.0 as u64),
                     args,
-                    kind: AdtKind::Struct {
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
                         name: named,
-                        fields: vec![],
-                    },
-                    meta: AdtMeta {
-                        boundary_kind,
-                        ..AdtMeta::default()
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta {
+                            boundary_kind,
+                            ..mires_object::jir::types::StructMeta::default()
+                        },
                     },
                 },
                 false,
@@ -3718,13 +3774,17 @@ mod tests {
             TypeKind::Adt {
                 def: def(65),
                 args: vec![ids.js_val],
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: rc_name,
-                    fields: vec![],
-                },
-                meta: AdtMeta {
-                    candidate: mires_object::jir::types::RepresentationCandidate::Rc,
-                    ..AdtMeta::default()
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Rc(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             false,
@@ -3733,8 +3793,8 @@ mod tests {
         let host_hm = TypeId(66);
         let host_hs = TypeId(67);
         for (id, boundary_kind, label) in [
-            (host_hm, BoundaryKind::HostHashMap, "HashMap"),
-            (host_hs, BoundaryKind::HostHashSet, "HashSet"),
+            (host_hm, StructBoundaryKind::HostHashMap, "HashMap"),
+            (host_hs, StructBoundaryKind::HostHashSet, "HashSet"),
         ] {
             let sym = interns.intern_str(label);
             interns.intern_type(type_desc(
@@ -3742,13 +3802,15 @@ mod tests {
                 TypeKind::Adt {
                     def: def(id.0 as u64),
                     args: vec![ids.js_val],
-                    kind: AdtKind::Struct {
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
                         name: sym,
-                        fields: vec![],
-                    },
-                    meta: AdtMeta {
-                        boundary_kind,
-                        ..AdtMeta::default()
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta {
+                            boundary_kind,
+                            ..mires_object::jir::types::StructMeta::default()
+                        },
                     },
                 },
                 false,
@@ -4206,7 +4268,7 @@ console.log("VARIADIC_EXTERN_NODE_OK");
         let mk_int = |id: TypeId, signed: bool, bits: u32| {
             let width = mires_object::jir::types::IntWidth::from_bits(bits).unwrap();
             let mut d = type_desc(id, TypeKind::Integer { signed, width }, false, false);
-            d.js.int = Some(IntFacts { signed, width });
+            d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
             d
         };
         interns.intern_type(mk_int(MAP_HANDLE, false, 32));
@@ -4222,7 +4284,7 @@ console.log("VARIADIC_EXTERN_NODE_OK");
             false,
             false,
         );
-        ref_u32.js.pointer_form = Some(PointerForm::Slot);
+        ref_u32.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(ref_u32);
         let mut ref_i64 = type_desc(
             REF_I64,
@@ -4233,7 +4295,7 @@ console.log("VARIADIC_EXTERN_NODE_OK");
             false,
             false,
         );
-        ref_i64.js.pointer_form = Some(PointerForm::Slot);
+        ref_i64.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(ref_i64);
 
         let marker = interns.intern_str("has");
@@ -4270,7 +4332,10 @@ console.log("VARIADIC_EXTERN_NODE_OK");
         );
         let c42 = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 42,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32_TY,
             NO_ORIGIN,
         );
@@ -4324,10 +4389,7 @@ console.log("VARIADIC_EXTERN_NODE_OK");
         plan.inline.insert(c42);
 
         let summary = empty_summary();
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_optimizer(OptimizerConfig::on());
         let mut cx = JsCx::new(
             &func,
             &plan,
@@ -4424,7 +4486,7 @@ console.log("HOST_MAP_UNBOX_OK");
             false,
             false,
         );
-        u32_desc.js.int = Some(IntFacts {
+        u32_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: mires_object::jir::types::IntWidth::W32,
         });
@@ -4533,7 +4595,10 @@ console.log("HOST_MAP_UNBOX_OK");
         );
         let c_zero = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -4681,17 +4746,21 @@ console.log("HOST_MAP_UNBOX_OK");
 
         // Verify `fat_str = true` still recovers static keys without hoisting dead `$fs` constants.
         let items = ItemIndex::new();
-        let mut cx_fat = JsCx::with_plans(
+        let _plans_5 = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_fat = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_5,
                 str_repr: crate::lower::StrWireRepr::FatSlice,
-                ..ProgramPlans::default()
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let fat_obj = lower_call(&mut cx_fat, calls[1]).expect("fat_str objlit should lower");
@@ -4768,7 +4837,7 @@ console.log("FAST_AST_MARKERS_OK");
 
     #[test]
     fn vecarr_marker_lowers_cleanly() {
-        use mires_object::jir::types::{AllocatorIdentity, RepresentationCandidate};
+        use mires_object::jir::types::{HeapAllocator, StructCandidate};
 
         use crate::analysis::heap::HeapPlan;
 
@@ -4797,11 +4866,13 @@ console.log("FAST_AST_MARKERS_OK");
             TypeKind::Adt {
                 def: def(76),
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             false,
             false,
@@ -4814,13 +4885,12 @@ console.log("FAST_AST_MARKERS_OK");
             TypeKind::Adt {
                 def: def(78),
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    allocator: AllocatorIdentity::Global,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
             },
             false,
@@ -4834,17 +4904,18 @@ console.log("FAST_AST_MARKERS_OK");
             TypeKind::Adt {
                 def: def(77),
                 args: vec![JS_VAL, GLOBAL_ALLOC],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             true,
             true,
         );
-        vec_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        vec_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        vec_desc.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         interns.intern_type(vec_desc);
 
         let mut vec_u32_desc = type_desc(
@@ -4852,17 +4923,19 @@ console.log("FAST_AST_MARKERS_OK");
             TypeKind::Adt {
                 def: def(77),
                 args: vec![U32_TY, GLOBAL_ALLOC],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             true,
             true,
         );
-        vec_u32_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        vec_u32_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        vec_u32_desc.struct_meta_mut().unwrap().candidate =
+            StructCandidate::Vec(HeapAllocator::Global);
         interns.intern_type(vec_u32_desc);
 
         let s_vecarr = interns.intern_str("mires.host.vecarr");
@@ -4924,22 +4997,23 @@ console.log("FAST_AST_MARKERS_OK");
         assert!(!intercepts(&cx_off, &ops[1]));
 
         // With native_vec_enabled, JS-Array NativeVec intercepts, while TypedArray Vec<u32> does not.
-        let heap_on = HeapPlan {
-            native_vec_enabled: true,
-            ..HeapPlan::default()
-        };
+        let heap_on = HeapPlan::default().with_native_vec(true);
         let items = ItemIndex::new();
-        let mut cx_on = JsCx::with_plans(
+        let _plans_6 = crate::lower::WholeProgramPlans {
+            items: &items,
+            heap: &heap_on,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_on = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                heap: Some(&heap_on),
-                ..ProgramPlans::for_opts(&opts)
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_6,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         assert!(intercepts(&cx_on, &ops[0]));
@@ -5143,7 +5217,10 @@ console.log("FAST_AST_MARKERS_OK");
         // Loop block (IN loop): constructs fresh per-iteration env `loop_env` and creates callback.
         let one = b.op(
             loop_bb,
-            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         );
@@ -5201,16 +5278,20 @@ console.log("FAST_AST_MARKERS_OK");
         );
         let opts = Opts::default();
         let summary = empty_summary();
-        let mut cx = JsCx::with_plans(
+        let _plans_7 = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                ..ProgramPlans::for_opts(&opts)
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_7,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 
@@ -5350,8 +5431,7 @@ console.log("FAST_AST_MARKERS_OK");
         let mut plan = Plan::default();
         plan.names.insert(obj, "o".to_owned());
         plan.names.insert(key, "k".to_owned());
-        let mut opts = Opts::default();
-        opts.optimizer = crate::opts::OptimizerConfig::on();
+        let opts = Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
         let summary = empty_summary();
         let mut cx = JsCx::new(
             &func,
@@ -5394,8 +5474,8 @@ console.log("FAST_AST_MARKERS_OK");
     #[test]
     fn js_extern_option_parameters_unwrap_across_all_enum_reprs() {
         use mires_object::jir::types::{
-            AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
-            PointerForm, SpecializedEnumRepr, VariantDescriptor, WireEnumRepr,
+            EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, PointerForm, SpecializedEnumRepr,
+            VariantDescriptor, WireEnumRepr,
         };
 
         const I32: TypeId = TypeId(100);
@@ -5438,7 +5518,7 @@ console.log("FAST_AST_MARKERS_OK");
             false,
             false,
         );
-        ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.intern_type(ref_str_desc);
 
         let make_opt = |id: TypeId, inner: TypeId, wire: WireEnumRepr, payload: bool| {
@@ -5456,32 +5536,34 @@ console.log("FAST_AST_MARKERS_OK");
                 TypeKind::Adt {
                     def: def(id.0 as u64),
                     args: vec![inner],
-                    kind: AdtKind::Enum {
-                        variants: vec![
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Enum {
+                        variants: mires_object::index_vec::IndexVec::from(vec![
                             VariantDescriptor {
                                 name: s_none,
-                                fields: Vec::new(),
+                                fields: mires_object::index_vec::IndexVec::new(),
                                 logical_discr: 0,
                             },
                             VariantDescriptor {
                                 name: s_some,
-                                fields: some_fields,
+                                fields: mires_object::index_vec::IndexVec::from(some_fields),
                                 logical_discr: 1,
                             },
-                        ],
+                        ]),
                         tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                         result_ok_variant: None,
                         tag_key: None,
-                    },
-                    meta: AdtMeta {
-                        boundary_kind: BoundaryKind::Option,
-                        ..AdtMeta::default()
+                        meta: mires_object::jir::types::EnumMeta {
+                            boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                            ..mires_object::jir::types::EnumMeta::default()
+                        },
                     },
                 },
                 !wire.is_primitive(),
                 false,
             );
-            d.js.enum_repr = Some(wire);
+            d.js.shape = mires_object::jir::types::JsShape::Enum(wire);
             d
         };
 
@@ -5532,17 +5614,17 @@ console.log("FAST_AST_MARKERS_OK");
         interns.types.set_specialized_enum_repr(
             OPT_NULL_NICHE,
             SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
             },
         );
         interns.types.set_sentinel_none(Some("$sn".to_owned()));
         interns.types.set_specialized_enum_repr(
             OPT_SENTINEL,
             SpecializedEnumRepr::SentinelNiche {
-                none_variant: 0,
-                some_variant: 1,
-                some_field: 0,
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
+                some_field: mires_object::jir::types::FieldIdx(0),
             },
         );
 
@@ -5665,13 +5747,15 @@ console.log("FAST_AST_MARKERS_OK");
             TypeKind::Adt {
                 def: def(91),
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    candidate: mires_object::jir::types::RepresentationCandidate::String,
-                    ..mires_object::jir::types::AdtMeta::default()
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             true,
@@ -5685,11 +5769,13 @@ console.log("FAST_AST_MARKERS_OK");
             TypeKind::Adt {
                 def: def(92),
                 args: vec![JS_VAL],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             true,
             true,
@@ -5791,17 +5877,21 @@ console.log("FAST_AST_MARKERS_OK");
         let opts = Opts::default();
 
         // 1. Without native string / rcfree: emits `__rt.cb_fn` with drop glue.
-        let mut cx_base = JsCx::with_plans(
+        let _plans_8 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_base = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                drop_glue: &drop_glue,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_8,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         assert_eq!(
@@ -5810,24 +5900,26 @@ console.log("FAST_AST_MARKERS_OK");
         );
 
         // 2. With native string only (Rc NOT in rcfree): still keeps `__rt.cb_fn`.
-        let native_heap = crate::analysis::heap::HeapPlan {
-            native_string_enabled: true,
-            native_vec_enabled: true,
-            non_rc_raw_alloc_reachable: false,
-            ..crate::analysis::heap::HeapPlan::default()
+        let native_heap = crate::analysis::heap::HeapPlan::default()
+            .with_native_string(true)
+            .with_native_vec(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let _plans_9 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            heap: &native_heap,
+            ..crate::lower::WholeProgramPlans::default()
         };
-        let mut cx_str_only = JsCx::with_plans(
+        let mut cx_str_only = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                drop_glue: &drop_glue,
-                heap: Some(&native_heap),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_9,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         assert_eq!(
@@ -5836,19 +5928,27 @@ console.log("FAST_AST_MARKERS_OK");
         );
 
         // 3. With native string + committed rcfree Rc: elides `__rt.cb_fn` to bare arrow.
-        let mut cx_noop = JsCx::with_plans(
+        let _plans_10 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            heap: &native_heap,
+            repr: crate::lower::CommittedReprBundle {
+                rc_cell_ops: Some(&rc_ops),
+                has_rc_cell: true,
+                ..crate::lower::CommittedReprBundle::EMPTY
+            },
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_noop = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                drop_glue: &drop_glue,
-                heap: Some(&native_heap),
-                rc_cell_ops: Some(&rc_ops),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_10,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         assert_eq!(

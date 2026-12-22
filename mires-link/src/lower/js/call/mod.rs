@@ -38,7 +38,8 @@ use std::collections::BTreeSet;
 
 use crate::jir::decline::OpClass;
 use crate::plan::rc_cell::{
-    build_rc_same_alloc_expr, build_rc_slice_copy_stmts, wrap_rc_target, RcPayloadKind,
+    build_rc_same_alloc_expr, build_rc_slice_copy_stmts, wrap_rc_target, RcCellInlineOp,
+    RcPayloadKind,
 };
 use mires_jir_ssa::repr::{Dominators, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
@@ -58,6 +59,16 @@ pub(super) use native_vec::resolve_vec_call_target;
 
 /// The vtable slot holding the drop glue.
 pub const VTABLE_DROP_SLOT: f64 = 0.0;
+
+struct VirtualCallSite<'a> {
+    call_op: Option<&'a Op>,
+    slot: u32,
+    receiver_ty: crate::jir::types::TypeId,
+    arg_values: &'a [ValueId],
+    result: Option<ValueId>,
+    arguments: Vec<Expr>,
+    owned_virtual_receiver: bool,
+}
 
 /// What one call-shaped op became: statements that have to run first, and either a value or
 /// nothing.
@@ -202,10 +213,10 @@ impl JsCx<'_> {
                             && !self.is_inline(r)
                             && self.virtual_sentinel(r).is_none()
                     });
-                    let callee_ok = self
-                        .items
-                        .get(item)
-                        .is_some_and(|entry| entry.params == Some(arity) && !entry.caller_location);
+                    let callee_ok =
+                        self.plans.items.get(item).is_some_and(|entry| {
+                            entry.params == Some(arity) && !entry.caller_location
+                        });
                     if result_unused && callee_ok && arguments.len() == arity {
                         arguments.push(jsast::num(1));
                     }
@@ -238,15 +249,17 @@ impl JsCx<'_> {
                 }
                 Ok(Lowered::value(jsast::call(callee_expr, arguments)))
             }
-            RCallee::Virtual { slot, receiver } => self.emit_virtual_call_with_op(
-                Some(op),
-                *slot,
-                *receiver,
-                effective_args,
-                op.result,
-                arguments,
-                owned_virtual_receiver,
-            ),
+            RCallee::Virtual { slot, receiver } => {
+                self.emit_virtual_call_with_op(VirtualCallSite {
+                    call_op: Some(op),
+                    slot: *slot,
+                    receiver_ty: *receiver,
+                    arg_values: effective_args,
+                    result: op.result,
+                    arguments,
+                    owned_virtual_receiver,
+                })
+            }
             RCallee::Nop => unreachable!("handled above"),
         }
     }
@@ -346,7 +359,7 @@ impl JsCx<'_> {
         // `core::slice::<impl [T]>::{reverse,revswap}`, and unpadded `mires_pad_float` ->
         // `native_f64_to_string`/`native_f32_to_string` when optimized.
         if self.opts.is_optimized() {
-            if self.heap().native_string_enabled {
+            if self.heap().native_string_enabled() {
                 if let Some(lowered) = self.try_lower_unpadded_float_pad_call(op, callee, args)? {
                     return Ok(Some(lowered));
                 }
@@ -362,7 +375,7 @@ impl JsCx<'_> {
                         return Ok(Some(lowered));
                     }
                 }
-                if let Some(lowered) = self.lower_slice_reverse(op, callee, args)? {
+                if let Some(lowered) = self.lower_slice_reverse(op, callee, args, semantic)? {
                     return Ok(Some(lowered));
                 }
             }
@@ -401,7 +414,7 @@ impl JsCx<'_> {
                 _ => return false,
             },
             RCallee::Direct { item, .. } => {
-                match self.items.get(item).and_then(|entry| entry.standard) {
+                match self.plans.items.get(item).and_then(|entry| entry.standard) {
                     Some(operation)
                         if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(
                             operation,
@@ -448,16 +461,37 @@ impl JsCx<'_> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single dispatch table for all committed rcfree Rc/Arc and cell_form RefCell/Mutex/RwLock inline ops"
-    )]
+    fn deref_direct_slot_expr(&mut self, expr: Expr) -> (Vec<Stmt>, Expr) {
+        if matches!(&expr, Expr::Ident(_)) {
+            (
+                Vec::new(),
+                jsast::index(ptr::slot_buf(expr.clone()), ptr::slot_off(expr)),
+            )
+        } else {
+            let (stmt, id) = self.temp(expr);
+            (
+                vec![stmt],
+                jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
+            )
+        }
+    }
+
+    fn bind_ident_or_temp(&mut self, expr: Expr, prelude: &mut Vec<Stmt>) -> Expr {
+        if matches!(&expr, Expr::Ident(_)) {
+            expr
+        } else {
+            let (stmt, id) = self.temp(expr);
+            prelude.push(stmt);
+            id
+        }
+    }
+
     fn try_lower_rc_cell_call(
         &mut self,
         callee: &RCallee,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        let Some(rc_cell_ops) = self.rc_cell_ops else {
+        let Some(rc_cell_ops) = self.plans.repr.rc_cell_ops else {
             return Ok(None);
         };
         let RCallee::Direct { link_name, .. } = callee else {
@@ -469,6 +503,56 @@ impl JsCx<'_> {
         let Some(&inline) = rc_cell_ops.get(name) else {
             return Ok(None);
         };
+        match inline.op {
+            StandardOperation::RcNew
+            | StandardOperation::RcClone
+            | StandardOperation::RcDeref
+            | StandardOperation::RcDrop
+            | StandardOperation::RcFromVec
+            | StandardOperation::RcFromSliceCopy
+            | StandardOperation::RcFromBox
+            | StandardOperation::RcFromStr
+            | StandardOperation::RcFromString
+            | StandardOperation::RcSameAlloc => self.lower_rc_inline_op(inline, args),
+            StandardOperation::RefCellNew
+            | StandardOperation::MutexNew
+            | StandardOperation::RwLockNew
+            | StandardOperation::RefCellBorrow
+            | StandardOperation::RefCellBorrowMut
+            | StandardOperation::MutexLock
+            | StandardOperation::MutexTryLock
+            | StandardOperation::RwLockRead
+            | StandardOperation::RwLockTryRead
+            | StandardOperation::RwLockWrite
+            | StandardOperation::RwLockTryWrite
+            | StandardOperation::RefCellIntoInner
+            | StandardOperation::MutexIntoInner
+            | StandardOperation::RwLockIntoInner
+            | StandardOperation::RefCellGetMut
+            | StandardOperation::MutexGetMut
+            | StandardOperation::RwLockGetMut
+            | StandardOperation::MutexIsPoisoned
+            | StandardOperation::RwLockIsPoisoned
+            | StandardOperation::MutexClearPoison
+            | StandardOperation::RwLockClearPoison
+            | StandardOperation::RefCellRefDeref
+            | StandardOperation::RefCellRefMutDeref
+            | StandardOperation::RefCellRefMutDerefMut
+            | StandardOperation::MutexGuardDeref
+            | StandardOperation::MutexGuardDerefMut
+            | StandardOperation::RwLockReadGuardDeref
+            | StandardOperation::RwLockWriteGuardDeref
+            | StandardOperation::RwLockWriteGuardDerefMut
+            | StandardOperation::RefCellReplace => self.lower_cell_inline_op(inline, args),
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_rc_inline_op(
+        &mut self,
+        inline: RcCellInlineOp,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         match inline.op {
             StandardOperation::RcNew => {
                 let [val] = args else {
@@ -494,18 +578,12 @@ impl JsCx<'_> {
                 };
                 let r = self.expr_of(*recv)?;
                 if inline.rc_direct {
-                    if matches!(&r, Expr::Ident(_)) {
-                        Ok(Some(Lowered::value(jsast::index(
-                            ptr::slot_buf(r.clone()),
-                            ptr::slot_off(r),
-                        ))))
+                    let (prelude, val) = self.deref_direct_slot_expr(r);
+                    Ok(Some(if prelude.is_empty() {
+                        Lowered::value(val)
                     } else {
-                        let (stmt, id) = self.temp(r);
-                        Ok(Some(Lowered::Value(
-                            vec![stmt],
-                            jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
-                        )))
-                    }
+                        Lowered::Value(prelude, val)
+                    }))
                 } else {
                     Ok(Some(Lowered::value(jsast::object_of(vec![(
                         "ptr",
@@ -519,167 +597,20 @@ impl JsCx<'_> {
                 };
                 let r = self.expr_of(*recv)?;
                 if inline.rc_direct {
-                    if matches!(&r, Expr::Ident(_)) {
-                        Ok(Some(Lowered::value(jsast::index(
-                            ptr::slot_buf(r.clone()),
-                            ptr::slot_off(r),
-                        ))))
+                    let (prelude, val) = self.deref_direct_slot_expr(r);
+                    Ok(Some(if prelude.is_empty() {
+                        Lowered::value(val)
                     } else {
-                        let (stmt, id) = self.temp(r);
-                        Ok(Some(Lowered::Value(
-                            vec![stmt],
-                            jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
-                        )))
-                    }
+                        Lowered::Value(prelude, val)
+                    }))
                 } else {
                     Ok(Some(Lowered::value(jsast::member(r, "ptr"))))
                 }
             }
             StandardOperation::RcDrop => Ok(Some(Lowered::Done(Vec::new()))),
-            StandardOperation::RcFromVec => {
-                let [v_arg] = args else {
-                    return Ok(None);
-                };
-                let Some(RcPayloadKind::Slice {
-                    elem_zst,
-                    elem_align,
-                    elem_utf16_str,
-                    ..
-                }) = inline.rc_payload
-                else {
-                    return Ok(None);
-                };
-                let v = self.expr_of(*v_arg)?;
-                if elem_utf16_str {
-                    return Ok(Some(Lowered::value(wrap_rc_target(
-                        inline.rc_direct,
-                        jsast::member(v, "buf"),
-                    ))));
-                }
-                let mut prelude = Vec::new();
-                let v_ref = if matches!(&v, Expr::Ident(_)) {
-                    v
-                } else {
-                    let (stmt, id) = self.temp(v);
-                    prelude.push(stmt);
-                    id
-                };
-                let buf = if elem_zst {
-                    jsast::num(elem_align as f64)
-                } else {
-                    jsast::member(v_ref.clone(), "buf")
-                };
-                let target = ptr::fat_slice(buf, jsast::num(0), jsast::member(v_ref, "len"));
-                Ok(Some(Lowered::Value(
-                    prelude,
-                    wrap_rc_target(inline.rc_direct, target),
-                )))
-            }
-            StandardOperation::RcFromSliceCopy => {
-                let [s_arg] = args else {
-                    return Ok(None);
-                };
-                let Some(RcPayloadKind::Slice {
-                    elem_zst,
-                    elem_align,
-                    elem_ta,
-                    elem_utf16_str,
-                    ..
-                }) = inline.rc_payload
-                else {
-                    return Ok(None);
-                };
-                let s = self.expr_of(*s_arg)?;
-                if elem_utf16_str {
-                    return Ok(Some(Lowered::value(wrap_rc_target(inline.rc_direct, s))));
-                }
-                if elem_zst {
-                    let target = ptr::fat_slice(
-                        jsast::num(elem_align as f64),
-                        jsast::num(0),
-                        ptr::slot_len(s),
-                    );
-                    return Ok(Some(Lowered::value(wrap_rc_target(
-                        inline.rc_direct,
-                        target,
-                    ))));
-                }
-                let mut prelude = Vec::new();
-                let s_ref = if matches!(&s, Expr::Ident(_)) {
-                    s
-                } else {
-                    let (stmt, id) = self.temp(s);
-                    prelude.push(stmt);
-                    id
-                };
-                let l_name = self.alloc_temp();
-                let dst_name = self.alloc_temp();
-                let sb_name = self.alloc_temp();
-                let so_name = self.alloc_temp();
-                let i_name = self.alloc_temp();
-                let (mut copy_stmts, target) = build_rc_slice_copy_stmts(
-                    s_ref, elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name,
-                );
-                prelude.append(&mut copy_stmts);
-                Ok(Some(Lowered::Value(
-                    prelude,
-                    wrap_rc_target(inline.rc_direct, target),
-                )))
-            }
-            StandardOperation::RcFromBox => {
-                let [b_arg] = args else {
-                    return Ok(None);
-                };
-                let Some(payload) = inline.rc_payload else {
-                    return Ok(None);
-                };
-                let b = self.expr_of(*b_arg)?;
-                let mut prelude = Vec::new();
-                let target = match payload {
-                    RcPayloadKind::Slice { .. }
-                    | RcPayloadKind::Sized {
-                        indirect: false,
-                        zst: false,
-                    } => b,
-                    RcPayloadKind::Str => {
-                        let b_ref = if matches!(&b, Expr::Ident(_)) {
-                            b
-                        } else {
-                            let (stmt, id) = self.temp(b);
-                            prelude.push(stmt);
-                            id
-                        };
-                        shim_call(
-                            ShimHelper::BstrOf,
-                            vec![
-                                ptr::slot_buf(b_ref.clone()),
-                                ptr::slot_off(b_ref.clone()),
-                                ptr::slot_len(b_ref),
-                            ],
-                        )
-                    }
-                    RcPayloadKind::Sized { zst: true, .. } => {
-                        if !jsast::is_droppable(&b) {
-                            prelude.push(jsast::expr_stmt(b));
-                        }
-                        ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
-                    }
-                    RcPayloadKind::Sized { indirect: true, .. } => {
-                        let b_ref = if matches!(&b, Expr::Ident(_)) {
-                            b
-                        } else {
-                            let (stmt, id) = self.temp(b);
-                            prelude.push(stmt);
-                            id
-                        };
-                        ptr::slot_element(b_ref)
-                    }
-                };
-                Ok(Some(Lowered::Value(
-                    prelude,
-                    wrap_rc_target(inline.rc_direct, target),
-                )))
-            }
+            StandardOperation::RcFromVec => self.lower_rc_from_vec(inline, args),
+            StandardOperation::RcFromSliceCopy => self.lower_rc_from_slice_copy(inline, args),
+            StandardOperation::RcFromBox => self.lower_rc_from_box(inline, args),
             StandardOperation::RcFromStr => {
                 let [s_arg] = args else {
                     return Ok(None);
@@ -697,52 +628,197 @@ impl JsCx<'_> {
                     jsast::member(s, "s"),
                 ))))
             }
-            StandardOperation::RcSameAlloc => {
-                let [a_arg, b_arg] = args else {
-                    return Ok(None);
-                };
-                let Some(payload) = inline.rc_payload else {
-                    return Ok(None);
-                };
-                let a = self.expr_of(*a_arg)?;
-                let b = self.expr_of(*b_arg)?;
-                let mut prelude = Vec::new();
-                let unwrap = |this: &mut Self, arg: Expr, pre: &mut Vec<Stmt>| -> Expr {
-                    if inline.rc_direct {
-                        let r = if matches!(&arg, Expr::Ident(_)) {
-                            arg
-                        } else {
-                            let (stmt, id) = this.temp(arg);
-                            pre.push(stmt);
-                            id
-                        };
-                        jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r))
-                    } else {
-                        jsast::member(arg, "ptr")
-                    }
-                };
-                let ta = unwrap(self, a, &mut prelude);
-                let tb = unwrap(self, b, &mut prelude);
-                let (ta_id, tb_id) = match payload {
-                    RcPayloadKind::Str
-                    | RcPayloadKind::Sized { indirect: true, .. }
-                    | RcPayloadKind::Slice {
-                        elem_utf16_str: true,
-                        ..
-                    } => (ta, tb),
-                    _ => {
-                        let (sa, ida) = self.temp(ta);
-                        let (sb, idb) = self.temp(tb);
-                        prelude.push(sa);
-                        prelude.push(sb);
-                        (ida, idb)
-                    }
-                };
-                Ok(Some(Lowered::Value(
-                    prelude,
-                    build_rc_same_alloc_expr(payload, ta_id, tb_id),
-                )))
+            StandardOperation::RcSameAlloc => self.lower_rc_same_alloc(inline, args),
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_rc_from_vec(
+        &mut self,
+        inline: RcCellInlineOp,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [v_arg] = args else {
+            return Ok(None);
+        };
+        let Some(RcPayloadKind::Slice {
+            elem_zst,
+            elem_align,
+            elem_utf16_str,
+            ..
+        }) = inline.rc_payload
+        else {
+            return Ok(None);
+        };
+        let v = self.expr_of(*v_arg)?;
+        if elem_utf16_str {
+            return Ok(Some(Lowered::value(wrap_rc_target(
+                inline.rc_direct,
+                jsast::member(v, "buf"),
+            ))));
+        }
+        let mut prelude = Vec::new();
+        let v_ref = self.bind_ident_or_temp(v, &mut prelude);
+        let buf = if elem_zst {
+            jsast::num(elem_align as f64)
+        } else {
+            jsast::member(v_ref.clone(), "buf")
+        };
+        let target = ptr::fat_slice(buf, jsast::num(0), jsast::member(v_ref, "len"));
+        Ok(Some(Lowered::Value(
+            prelude,
+            wrap_rc_target(inline.rc_direct, target),
+        )))
+    }
+
+    fn lower_rc_from_slice_copy(
+        &mut self,
+        inline: RcCellInlineOp,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [s_arg] = args else {
+            return Ok(None);
+        };
+        let Some(RcPayloadKind::Slice {
+            elem_zst,
+            elem_align,
+            elem_ta,
+            elem_utf16_str,
+            ..
+        }) = inline.rc_payload
+        else {
+            return Ok(None);
+        };
+        let s = self.expr_of(*s_arg)?;
+        if elem_utf16_str {
+            return Ok(Some(Lowered::value(wrap_rc_target(inline.rc_direct, s))));
+        }
+        if elem_zst {
+            let target = ptr::fat_slice(
+                jsast::num(elem_align as f64),
+                jsast::num(0),
+                ptr::slot_len(s),
+            );
+            return Ok(Some(Lowered::value(wrap_rc_target(
+                inline.rc_direct,
+                target,
+            ))));
+        }
+        let mut prelude = Vec::new();
+        let s_ref = self.bind_ident_or_temp(s, &mut prelude);
+        let l_name = self.alloc_temp();
+        let dst_name = self.alloc_temp();
+        let sb_name = self.alloc_temp();
+        let so_name = self.alloc_temp();
+        let i_name = self.alloc_temp();
+        let (mut copy_stmts, target) = build_rc_slice_copy_stmts(
+            s_ref, elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name,
+        );
+        prelude.append(&mut copy_stmts);
+        Ok(Some(Lowered::Value(
+            prelude,
+            wrap_rc_target(inline.rc_direct, target),
+        )))
+    }
+
+    fn lower_rc_from_box(
+        &mut self,
+        inline: RcCellInlineOp,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [b_arg] = args else {
+            return Ok(None);
+        };
+        let Some(payload) = inline.rc_payload else {
+            return Ok(None);
+        };
+        let b = self.expr_of(*b_arg)?;
+        let mut prelude = Vec::new();
+        let target = match payload {
+            RcPayloadKind::Slice { .. }
+            | RcPayloadKind::Sized {
+                indirect: false,
+                zst: false,
+            } => b,
+            RcPayloadKind::Str => {
+                let b_ref = self.bind_ident_or_temp(b, &mut prelude);
+                shim_call(
+                    ShimHelper::BstrOf,
+                    vec![
+                        ptr::slot_buf(b_ref.clone()),
+                        ptr::slot_off(b_ref.clone()),
+                        ptr::slot_len(b_ref),
+                    ],
+                )
             }
+            RcPayloadKind::Sized { zst: true, .. } => {
+                if !jsast::is_droppable(&b) {
+                    prelude.push(jsast::expr_stmt(b));
+                }
+                ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
+            }
+            RcPayloadKind::Sized { indirect: true, .. } => {
+                let b_ref = self.bind_ident_or_temp(b, &mut prelude);
+                ptr::slot_element(b_ref)
+            }
+        };
+        Ok(Some(Lowered::Value(
+            prelude,
+            wrap_rc_target(inline.rc_direct, target),
+        )))
+    }
+
+    fn lower_rc_same_alloc(
+        &mut self,
+        inline: RcCellInlineOp,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [a_arg, b_arg] = args else {
+            return Ok(None);
+        };
+        let Some(payload) = inline.rc_payload else {
+            return Ok(None);
+        };
+        let a = self.expr_of(*a_arg)?;
+        let b = self.expr_of(*b_arg)?;
+        let mut prelude = Vec::new();
+        let unwrap = |this: &mut Self, arg: Expr, pre: &mut Vec<Stmt>| -> Expr {
+            if inline.rc_direct {
+                let r = this.bind_ident_or_temp(arg, pre);
+                jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r))
+            } else {
+                jsast::member(arg, "ptr")
+            }
+        };
+        let ta = unwrap(self, a, &mut prelude);
+        let tb = unwrap(self, b, &mut prelude);
+        let (ta_id, tb_id) = match payload {
+            RcPayloadKind::Str
+            | RcPayloadKind::Sized { indirect: true, .. }
+            | RcPayloadKind::Slice {
+                elem_utf16_str: true,
+                ..
+            } => (ta, tb),
+            _ => {
+                let (sa, ida) = self.temp(ta);
+                let (sb, idb) = self.temp(tb);
+                prelude.push(sa);
+                prelude.push(sb);
+                (ida, idb)
+            }
+        };
+        Ok(Some(Lowered::Value(
+            prelude,
+            build_rc_same_alloc_expr(payload, ta_id, tb_id),
+        )))
+    }
+
+    fn lower_cell_inline_op(
+        &mut self,
+        inline: RcCellInlineOp,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        match inline.op {
             StandardOperation::RefCellNew
             | StandardOperation::MutexNew
             | StandardOperation::RwLockNew => {
@@ -837,18 +913,7 @@ impl JsCx<'_> {
                 };
                 let r = self.expr_of(*recv)?;
                 let (prelude, cell_obj) = if inline.guard_direct {
-                    if matches!(&r, Expr::Ident(_)) {
-                        (
-                            Vec::new(),
-                            jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r)),
-                        )
-                    } else {
-                        let (stmt, id) = self.temp(r);
-                        (
-                            vec![stmt],
-                            jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
-                        )
-                    }
+                    self.deref_direct_slot_expr(r)
                 } else {
                     (Vec::new(), r)
                 };
@@ -874,13 +939,7 @@ impl JsCx<'_> {
                     self.expr_of(*val)?
                 };
                 let mut prelude = Vec::with_capacity(3);
-                let cell_id = if matches!(&r, Expr::Ident(_)) {
-                    r
-                } else {
-                    let (stmt, id) = self.temp(r);
-                    prelude.push(stmt);
-                    id
-                };
+                let cell_id = self.bind_ident_or_temp(r, &mut prelude);
                 let val_id = if matches!(
                     &new_v,
                     Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined
@@ -933,7 +992,7 @@ impl JsCx<'_> {
         // Opt-in exact numeric storage is value-local, so it is intercepted at the prepared caller
         // rather than changing the shared `Vec::with_capacity`/`Vec::push` bodies for every vector
         // of the same element type.
-        if *operation == StandardOperation::VecAsSlice && self.heap().native_vec_enabled {
+        if *operation == StandardOperation::VecAsSlice && self.heap().native_vec_enabled() {
             if let Some(lowered) =
                 self.lower_soa_vec_call(op, StandardOperation::NativeVecAsSlice, args)?
             {
@@ -952,7 +1011,7 @@ impl JsCx<'_> {
             let [receiver] = args else {
                 return Err(decline(OpClass::Call, "String::deref with the wrong arity"));
             };
-            if self.heap().native_string_enabled {
+            if self.heap().native_string_enabled() {
                 let receiver = self.expr_of(*receiver)?;
                 return Ok(Some(Lowered::value(jsast::member(receiver, "s"))));
             }
@@ -965,12 +1024,12 @@ impl JsCx<'_> {
             }
         }
 
-        if self.heap().native_string_enabled && *operation == StandardOperation::F64SpecToString {
+        if self.heap().native_string_enabled() && *operation == StandardOperation::F64SpecToString {
             if let Some(lowered) = self.try_lower_f64_spec_to_string(op, args)? {
                 return Ok(Some(lowered));
             }
         }
-        if self.heap().native_string_enabled
+        if self.heap().native_string_enabled()
             && (operation.is_native_string()
                 || matches!(
                     operation,
@@ -997,7 +1056,7 @@ impl JsCx<'_> {
 
         // Universal flat `Vec<T, Global>` hooks (`opts.is_optimized()` + `Default` allocator +
         // `!byte_views` + `!non_rc_raw_alloc_reachable`).
-        if self.heap().native_vec_enabled {
+        if self.heap().native_vec_enabled() {
             if operation.is_native_vec() {
                 if let Some(lowered) = self.lower_soa_vec_call(op, *operation, args)? {
                     return Ok(Some(lowered));
@@ -1392,31 +1451,27 @@ impl JsCx<'_> {
         arguments: Vec<Expr>,
         owned_virtual_receiver: bool,
     ) -> Res<Lowered> {
-        self.emit_virtual_call_with_op(
-            None,
+        self.emit_virtual_call_with_op(VirtualCallSite {
+            call_op: None,
             slot,
             receiver_ty,
             arg_values,
             result,
             arguments,
             owned_virtual_receiver,
-        )
+        })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors emit_virtual_call with optional Op handle for block identification"
-    )]
-    fn emit_virtual_call_with_op(
-        &mut self,
-        call_op: Option<&Op>,
-        slot: u32,
-        receiver_ty: crate::jir::types::TypeId,
-        arg_values: &[ValueId],
-        result: Option<ValueId>,
-        arguments: Vec<Expr>,
-        owned_virtual_receiver: bool,
-    ) -> Res<Lowered> {
+    fn emit_virtual_call_with_op(&mut self, site: VirtualCallSite<'_>) -> Res<Lowered> {
+        let VirtualCallSite {
+            call_op,
+            slot,
+            receiver_ty,
+            arg_values,
+            result,
+            arguments,
+            owned_virtual_receiver,
+        } = site;
         let Some((receiver, rest)) = arguments.split_first() else {
             return Err(decline(
                 OpClass::Call,
@@ -1433,14 +1488,14 @@ impl JsCx<'_> {
         let mut prelude: Vec<Stmt> = setup.map(jsast::expr_stmt).into_iter().collect();
 
         if matches!(
-            self.opts.profile,
+            self.opts.profile(),
             Some(mires_object::opts::Profile::ReleaseSpeed)
         ) && slot >= 3
-            && !self.vtable_pics.is_empty()
+            && !self.plans.vtable_pics.is_empty()
             && arg_values.len() == arguments.len()
         {
             if let Some(principal) = self.dyn_principal_of(receiver_ty) {
-                if let Some(entries) = self.env.vtable_pics.get(&principal) {
+                if let Some(entries) = self.env.plans.vtable_pics.get(&principal) {
                     let call_arg_tys: Option<Vec<crate::jir::types::TypeId>> = arg_values
                         .iter()
                         .skip(1)
@@ -1625,6 +1680,7 @@ impl JsCx<'_> {
     ) -> Res<Option<Expr>> {
         if let RCallee::Direct { item, .. } = callee {
             if self
+                .plans
                 .items
                 .get(item)
                 .is_some_and(|entry| !entry.caller_location)
@@ -1676,7 +1732,7 @@ impl JsCx<'_> {
     /// Whether the callee item takes a trailing caller `Location`, checked against its parameter
     /// count.
     fn callee_takes_caller_location(&self, item: ItemId, args: usize) -> Res<bool> {
-        let Some(entry) = self.items.get(&item) else {
+        let Some(entry) = self.plans.items.get(&item) else {
             // The callee is not in the program at all: typically a `ub_checks` precondition shim
             // that mono collection never emitted, left behind in an unreachable branch. Forward
             // `$loc` to match the `#[track_caller]` shim ABI; reaching the call is a
@@ -2010,7 +2066,7 @@ impl JsCx<'_> {
         let RCallee::Direct { item, .. } = callee else {
             return Ok(None);
         };
-        let Some(entry) = self.items.get(item) else {
+        let Some(entry) = self.plans.items.get(item) else {
             return Ok(None);
         };
         if !entry.is_core || !crate::lower::js::emit::names_lang_fn(&entry.name, "mires_pad_float")
@@ -2227,7 +2283,7 @@ impl JsCx<'_> {
 
     /// A `Drop` op: the glue called with a reference to the place.
     fn lower_drop(&mut self, root: &Root, path: &[Proj], glue: DropGlue) -> Res<Lowered> {
-        let drop_noop_nstr = self.heap().native_string_enabled
+        let drop_noop_nstr = self.heap().native_string_enabled()
             && crate::analysis::heap::drop_targets_native_string(self.func, self.table, root, path);
         let drop_noop_nvec = crate::analysis::heap::drop_targets_noop_native_vec_for_heap(
             self.func,
@@ -2321,7 +2377,9 @@ impl JsCx<'_> {
                         (desc.boundary_kind() == mires_object::jir::types::BoundaryKind::Option
                             && matches!(
                                 self.table.enum_repr(ty),
-                                Some(mires_object::jir::types::EnumRepr::NullNiche { .. })
+                                Some(mires_object::jir::types::EnumRepr::Specialized(
+                                    mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
+                                ))
                             ))
                         .then_some(expr)
                     })
@@ -2380,7 +2438,7 @@ impl JsCx<'_> {
                 OpKind::Const(mires_object::jir::semantic::ConstTree::Variant {
                     variant,
                     fields,
-                }) => return *variant == none_var && fields.is_empty(),
+                }) => return variant.as_u32() == none_var && fields.is_empty(),
                 _ => return false,
             }
         }
@@ -2749,7 +2807,7 @@ mod pic_suppression_tests {
     use mires_object::opts::{OptimizerConfig, Opts, Profile};
 
     use super::super::unsize::{VtablePicEntry, VtablePicIndex, VtablePicMethod};
-    use super::super::{JsCx, ProgramPlans};
+    use super::super::JsCx;
     use super::Lowered;
 
     fn make_base_interns(principal: DefinitionId) -> (Interns, TypeId, TypeId, TypeId, TypeId) {
@@ -2757,17 +2815,13 @@ mod pic_suppression_tests {
         let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
         let align1 = std::num::NonZeroU64::new(1).expect("non-zero");
         let base_js = |id: TypeId| JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         };
 
         let t_bool = TypeId(1);
@@ -2791,7 +2845,7 @@ mod pic_suppression_tests {
             },
             layout: LayoutFacts::sized(4, align4),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
@@ -2817,7 +2871,7 @@ mod pic_suppression_tests {
             },
             layout: LayoutFacts::sized(8, align4),
             js: JsFacts {
-                pointer_form: Some(PointerForm::FatDyn),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn),
                 ..base_js(t_ref_dyn)
             },
         });
@@ -2836,42 +2890,33 @@ mod pic_suppression_tests {
         out
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers 2-arm SSA PIC fallback suppression, partial exclusion, flipped 0-arm void call, and post-merge soundness"
-    )]
-    fn double_pic_suppression_excludes_dominating_vtable_eq_false_arms() {
-        let principal = DefinitionId {
-            crate_id: 9,
-            local_hash: 42,
+    fn build_two_arm_pic_func(
+        t_bool: TypeId,
+        t_u32: TypeId,
+        t_dyn: TypeId,
+        t_ref_dyn: TypeId,
+        vt_a_str: mires_object::jir::interns::StrId,
+        vt_b_str: mires_object::jir::interns::StrId,
+    ) -> Func {
+        let vd = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
         };
-        let (mut interns, t_bool, t_u32, t_dyn, t_ref_dyn) = make_base_interns(principal);
-        let vt_a_str = interns.intern_str("vt_a");
-        let vt_b_str = interns.intern_str("vt_b");
-
-        let method_sig = |name: &str, ret_ty: Option<TypeId>| VtablePicMethod {
-            name: name.to_owned(),
-            param_count: 2,
-            arg_tys: vec![t_u32],
-            ret_ty,
+        let vcall = |result| Op {
+            result,
+            origin: OriginId(0),
+            kind: OpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: t_dyn,
+                },
+                semantic: CallSemantic::Ordinary,
+                args: vec![ValueId(0), ValueId(1)],
+                track_caller: CallerLocation::None,
+            },
         };
-        let speed_opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
-        let summary = ItemSummary::synthetic_available(JsName::from("dispatch"), None);
-
-        // 1. Standard 2-arm SSA PIC chain (`1 -> direct, default -> next_check/fallback`)
-        //    plus a post-PIC merge block with a second virtual call on the same receiver.
-        //    bb0: c0 = VtableEq(fat, vt_a); Switch(c0) { 1 -> bb_arm_a, default -> bb1 }
-        //    bb1: c1 = VtableEq(fat, vt_b); Switch(c1) { 1 -> bb_arm_b, default -> bb_fb }
-        //    bb_arm_a: Goto(bb_merge)
-        //    bb_arm_b: Goto(bb_merge)
-        //    bb_fb:    r_fb = Call(Virtual(slot 3, fat, x)); Goto(bb_merge)
-        //    bb_merge: r_m  = Call(Virtual(slot 3, fat, x)); Return(r_m)
-        let func = Func {
+        Func {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 9,
@@ -2885,36 +2930,12 @@ mod pic_suppression_tests {
                 abi: AbiSignature::default(),
             },
             values: IndexVec::from(vec![
-                ValueDef {
-                    ty: t_ref_dyn,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_u32,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_bool,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_bool,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_u32,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_u32,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
+                vd(t_ref_dyn),
+                vd(t_u32),
+                vd(t_bool),
+                vd(t_bool),
+                vd(t_u32),
+                vd(t_u32),
             ]),
             cells: IndexVec::new(),
             blocks: IndexVec::from(vec![
@@ -2970,144 +2991,31 @@ mod pic_suppression_tests {
                 },
                 RBlock {
                     params: Vec::new(),
-                    plain_ops: vec![Op {
-                        result: Some(ValueId(4)),
-                        origin: OriginId(0),
-                        kind: OpKind::Call {
-                            callee: RCallee::Virtual {
-                                slot: 3,
-                                receiver: t_dyn,
-                            },
-                            semantic: CallSemantic::Ordinary,
-                            args: vec![ValueId(0), ValueId(1)],
-                            track_caller: CallerLocation::None,
-                        },
-                    }],
+                    plain_ops: vec![vcall(Some(ValueId(4)))],
                     term: RTerm::Goto(BlockTarget::bare(RBlockId(5))),
                 },
                 RBlock {
                     params: Vec::new(),
-                    plain_ops: vec![Op {
-                        result: Some(ValueId(5)),
-                        origin: OriginId(0),
-                        kind: OpKind::Call {
-                            callee: RCallee::Virtual {
-                                slot: 3,
-                                receiver: t_dyn,
-                            },
-                            semantic: CallSemantic::Ordinary,
-                            args: vec![ValueId(0), ValueId(1)],
-                            track_caller: CallerLocation::None,
-                        },
-                    }],
+                    plain_ops: vec![vcall(Some(ValueId(5)))],
                     term: RTerm::Return(Some(ValueId(5))),
                 },
             ]),
+        }
+    }
+
+    fn build_flipped_void_pic_func(
+        t_bool: TypeId,
+        t_u32: TypeId,
+        t_dyn: TypeId,
+        t_ref_dyn: TypeId,
+        vt_a_str: mires_object::jir::interns::StrId,
+    ) -> Func {
+        let vd = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
         };
-
-        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &speed_opts);
-
-        // 1a. All CHA targets (`vt_a`, `vt_b`) already checked on the SSA path -> bare fallback!
-        let mut pics_ab = VtablePicIndex::new();
-        pics_ab.insert(
-            principal,
-            vec![
-                VtablePicEntry {
-                    vtable: "vt_a".to_owned(),
-                    methods: BTreeMap::from([(3, method_sig("fn_a", Some(t_u32)))]),
-                },
-                VtablePicEntry {
-                    vtable: "vt_b".to_owned(),
-                    methods: BTreeMap::from([(3, method_sig("fn_b", Some(t_u32)))]),
-                },
-            ],
-        );
-        let mut cx = JsCx::with_plans(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &speed_opts,
-            &summary,
-            ProgramPlans {
-                vtable_pics: &pics_ab,
-                ..ProgramPlans::default()
-            },
-        );
-        let fb_js = render_lowered(
-            cx.emit_virtual_call(
-                3,
-                t_dyn,
-                &[ValueId(0), ValueId(1)],
-                Some(ValueId(4)),
-                vec![jsast::id("r"), jsast::id("x")],
-                false,
-            )
-            .expect("fallback lowers"),
-        );
-        assert!(
-            !fb_js.contains("vt_a") && !fb_js.contains("vt_b") && fb_js.contains(".$m[3]("),
-            "fallback dominated by VtableEq(vt_a)==0 and VtableEq(vt_b)==0 must emit bare dispatch: {fb_js}"
-        );
-
-        // 1b. Post-PIC merge block (multiple predecessors) must NOT exclude `vt_a` or `vt_b`!
-        let merge_js = render_lowered(
-            cx.emit_virtual_call(
-                3,
-                t_dyn,
-                &[ValueId(0), ValueId(1)],
-                Some(ValueId(5)),
-                vec![jsast::id("r"), jsast::id("x")],
-                false,
-            )
-            .expect("merge call lowers"),
-        );
-        assert!(
-            merge_js.contains("vt_a") && merge_js.contains("vt_b"),
-            "post-merge virtual call must retain vt_a and vt_b PIC arms: {merge_js}"
-        );
-
-        // 1c. When `vt_c` was NOT checked on the SSA path, emit ONLY `vt_c` (exclude `vt_a`, `vt_b`).
-        let mut pics_abc = pics_ab.clone();
-        pics_abc.get_mut(&principal).unwrap().push(VtablePicEntry {
-            vtable: "vt_c".to_owned(),
-            methods: BTreeMap::from([(3, method_sig("fn_c", Some(t_u32)))]),
-        });
-        let mut cx_abc = JsCx::with_plans(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &speed_opts,
-            &summary,
-            ProgramPlans {
-                vtable_pics: &pics_abc,
-                ..ProgramPlans::default()
-            },
-        );
-        let partial_js = render_lowered(
-            cx_abc
-                .emit_virtual_call(
-                    3,
-                    t_dyn,
-                    &[ValueId(0), ValueId(1)],
-                    Some(ValueId(4)),
-                    vec![jsast::id("r"), jsast::id("x")],
-                    false,
-                )
-                .expect("partial fallback lowers"),
-        );
-        assert!(
-            !partial_js.contains("vt_a")
-                && !partial_js.contains("vt_b")
-                && partial_js.contains("vt_c")
-                && partial_js.contains("fn_c("),
-            "partial exclusion must skip vt_a/vt_b and keep only unchecked vt_c: {partial_js}"
-        );
-
-        // 2. Flipped `Switch(VtableEq(fat, vt_a)) { 0 -> fallback, default -> arm_a }` with a
-        //    void-returning (`result: None`) virtual call lowered via `lower_call`:
-        let void_func = Func {
+        Func {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 9,
@@ -3120,23 +3028,7 @@ mod pic_suppression_tests {
                 result: t_u32,
                 abi: AbiSignature::default(),
             },
-            values: IndexVec::from(vec![
-                ValueDef {
-                    ty: t_ref_dyn,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_u32,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_bool,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-            ]),
+            values: IndexVec::from(vec![vd(t_ref_dyn), vd(t_u32), vd(t_bool)]),
             cells: IndexVec::new(),
             blocks: IndexVec::from(vec![
                 RBlock {
@@ -3182,9 +3074,146 @@ mod pic_suppression_tests {
                     term: RTerm::Return(None),
                 },
             ]),
+        }
+    }
+
+    #[test]
+    fn double_pic_suppression_excludes_dominating_vtable_eq_false_arms() {
+        let principal = DefinitionId {
+            crate_id: 9,
+            local_hash: 42,
         };
+        let (mut interns, t_bool, t_u32, t_dyn, t_ref_dyn) = make_base_interns(principal);
+        let vt_a_str = interns.intern_str("vt_a");
+        let vt_b_str = interns.intern_str("vt_b");
+
+        let method_sig = |name: &str, ret_ty: Option<TypeId>| VtablePicMethod {
+            name: name.to_owned(),
+            param_count: 2,
+            arg_tys: vec![t_u32],
+            ret_ty,
+        };
+        let speed_opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let summary = ItemSummary::synthetic_available(JsName::from("dispatch"), None);
+
+        // 1. Standard 2-arm SSA PIC chain (`1 -> direct, default -> next_check/fallback`)
+        //    plus a post-PIC merge block with a second virtual call on the same receiver.
+        let func = build_two_arm_pic_func(t_bool, t_u32, t_dyn, t_ref_dyn, vt_a_str, vt_b_str);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &speed_opts);
+
+        // 1a. All CHA targets (`vt_a`, `vt_b`) already checked on the SSA path -> bare fallback!
+        let mut pics_ab = VtablePicIndex::new();
+        pics_ab.insert(
+            principal,
+            vec![
+                VtablePicEntry {
+                    vtable: "vt_a".to_owned(),
+                    methods: BTreeMap::from([(3, method_sig("fn_a", Some(t_u32)))]),
+                },
+                VtablePicEntry {
+                    vtable: "vt_b".to_owned(),
+                    methods: BTreeMap::from([(3, method_sig("fn_b", Some(t_u32)))]),
+                },
+            ],
+        );
+        let plans_1 = crate::lower::WholeProgramPlans {
+            vtable_pics: &pics_ab,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &speed_opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let fb_js = render_lowered(
+            cx.emit_virtual_call(
+                3,
+                t_dyn,
+                &[ValueId(0), ValueId(1)],
+                Some(ValueId(4)),
+                vec![jsast::id("r"), jsast::id("x")],
+                false,
+            )
+            .expect("fallback lowers"),
+        );
+        assert!(
+            !fb_js.contains("vt_a") && !fb_js.contains("vt_b") && fb_js.contains(".$m[3]("),
+            "fallback dominated by VtableEq(vt_a)==0 and VtableEq(vt_b)==0 must emit bare dispatch: {fb_js}"
+        );
+
+        // 1b. Post-PIC merge block (multiple predecessors) must NOT exclude `vt_a` or `vt_b`!
+        let merge_js = render_lowered(
+            cx.emit_virtual_call(
+                3,
+                t_dyn,
+                &[ValueId(0), ValueId(1)],
+                Some(ValueId(5)),
+                vec![jsast::id("r"), jsast::id("x")],
+                false,
+            )
+            .expect("merge call lowers"),
+        );
+        assert!(
+            merge_js.contains("vt_a") && merge_js.contains("vt_b"),
+            "post-merge virtual call must retain vt_a and vt_b PIC arms: {merge_js}"
+        );
+
+        // 1c. When `vt_c` was NOT checked on the SSA path, emit ONLY `vt_c` (exclude `vt_a`, `vt_b`).
+        let mut pics_abc = pics_ab.clone();
+        pics_abc.get_mut(&principal).unwrap().push(VtablePicEntry {
+            vtable: "vt_c".to_owned(),
+            methods: BTreeMap::from([(3, method_sig("fn_c", Some(t_u32)))]),
+        });
+        let plans_2 = crate::lower::WholeProgramPlans {
+            vtable_pics: &pics_abc,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_abc = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &speed_opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_2,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let partial_js = render_lowered(
+            cx_abc
+                .emit_virtual_call(
+                    3,
+                    t_dyn,
+                    &[ValueId(0), ValueId(1)],
+                    Some(ValueId(4)),
+                    vec![jsast::id("r"), jsast::id("x")],
+                    false,
+                )
+                .expect("partial fallback lowers"),
+        );
+        assert!(
+            !partial_js.contains("vt_a")
+                && !partial_js.contains("vt_b")
+                && partial_js.contains("vt_c")
+                && partial_js.contains("fn_c("),
+            "partial exclusion must skip vt_a/vt_b and keep only unchecked vt_c: {partial_js}"
+        );
+
+        // 2. Flipped `Switch(VtableEq(fat, vt_a)) { 0 -> fallback, default -> arm_a }` with a
+        //    void-returning (`result: None`) virtual call lowered via `lower_call`:
+        let void_func = build_flipped_void_pic_func(t_bool, t_u32, t_dyn, t_ref_dyn, vt_a_str);
         let void_plan =
-            crate::lower::fuse::plan(&void_func, None, &interns.types, &interns, &speed_opts);
+            crate::lower::fuse::plan_raw(&void_func, None, &interns.types, &interns, &speed_opts);
         let mut void_pics = VtablePicIndex::new();
         void_pics.insert(
             principal,
@@ -3199,16 +3228,20 @@ mod pic_suppression_tests {
                 },
             ],
         );
-        let mut void_cx = JsCx::with_plans(
+        let plans_3 = crate::lower::WholeProgramPlans {
+            vtable_pics: &void_pics,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut void_cx = JsCx::for_test(
             &void_func,
             &void_plan,
             &interns.types,
             &interns,
             &speed_opts,
             &summary,
-            ProgramPlans {
-                vtable_pics: &void_pics,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_3,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let void_op = &void_func.blocks[RBlockId(1)].plain_ops[0];
@@ -3219,400 +3252,481 @@ mod pic_suppression_tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "unit test builds Formatter/String/mires_pad_float/mires_fmt_float_parts JIR fixtures inline"
-    )]
-    fn f64_spec_to_string_and_unpadded_mires_pad_float_lower_via_native_f64_to_string() {
-        use crate::analysis::heap::HeapPlan;
-        use crate::lower::js::host::{ItemEntry, ItemIndex};
-        use crate::opts::{OptimizerConfig, Opts, Profile};
-        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm, Root};
-        use mires_object::index_vec::IndexVec;
-        use mires_object::item::{ItemSummary, JsName};
-        use mires_object::jir::interns::Interns;
-        use mires_object::jir::origin::{
-            CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact,
-        };
-        use mires_object::jir::semantic::{
-            AbiSignature, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId,
-            FnBody, ItemId, Signature, StandardOperation,
-        };
-        use mires_object::jir::types::{
-            AdtKind, AdtMeta, AllocatorIdentity, EnumTagLayout, FieldDescriptor, FieldKey,
-            FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
-            RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
-            WireEnumRepr,
-        };
+    struct FmtFloatFixture {
+        interns: mires_object::jir::interns::Interns,
+        items: crate::lower::js::host::ItemIndex,
+        vtables: crate::lower::js::unsize::VtableIndex,
+        heap: crate::analysis::heap::HeapPlan,
+        opts: crate::opts::Opts,
+        origins: mires_object::jir::origin::OriginTable,
+        fact_id: mires_object::jir::origin::SourceFactId,
+        unit: TypeId,
+        u8_ty: TypeId,
+        u16_ty: TypeId,
+        u32_ty: TypeId,
+        f64_ty: TypeId,
+        string_ty: TypeId,
+        ref_mut_string: TypeId,
+        ref_mut_dyn: TypeId,
+        fmt_opts_ty: TypeId,
+        formatter_ty: TypeId,
+        ref_mut_formatter: TypeId,
+        fmt_res_ty: TypeId,
+        ref_f64: TypeId,
+        pad_item: ItemId,
+        pad_sym: mires_object::jir::interns::StrId,
+        spec_item: ItemId,
+        spec_sym: mires_object::jir::interns::StrId,
+        no_loc_item: ItemId,
+        no_loc_sym: mires_object::jir::interns::StrId,
+        fmt_parts_sym: mires_object::jir::interns::StrId,
+    }
 
-        const O: OriginId = OriginId(0);
-        let mut interns = Interns::new();
-        let file_id = interns.intern_str("/Users/secret-host/src/app.rs");
-        let fact_id = interns.intern_source_fact(SourceFact {
-            file: file_id,
-            line: 10,
-            col: 1,
-        });
-
-        let unit = TypeId(1);
-        let u8_ty = TypeId(2);
-        let u16_ty = TypeId(3);
-        let u32_ty = TypeId(4);
-        let f64_ty = TypeId(5);
-        let string_ty = TypeId(6);
-        let ref_mut_string = TypeId(7);
-        let dyn_write = TypeId(8);
-        let ref_mut_dyn = TypeId(9);
-        let fmt_opts_ty = TypeId(10);
-        let formatter_ty = TypeId(11);
-        let ref_mut_formatter = TypeId(12);
-        let fmt_res_ty = TypeId(13);
-        let ref_f64 = TypeId(14);
-
-        let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
-            int: None,
-            is_indirect,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
-        let mk_int = |id: TypeId, width: IntWidth, size: u64| {
-            let mut js = mk_js(id, false);
-            js.int = Some(IntFacts {
-                signed: false,
-                width,
+    impl FmtFloatFixture {
+        fn build_formatter_types(
+            interns: &mut mires_object::jir::interns::Interns,
+            ids: (TypeId, TypeId, TypeId, TypeId, TypeId, TypeId, TypeId),
+        ) {
+            use mires_object::jir::types::{
+                EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+                PointerForm, TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+            };
+            let (unit, u16_ty, u32_ty, ref_mut_dyn, fmt_opts_ty, formatter_ty, fmt_res_ty) = ids;
+            let ref_mut_formatter = TypeId(12);
+            let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape: mires_object::jir::types::JsShape::Plain,
+            };
+            let k_flags = FieldKey::Name(interns.intern_str("flags"));
+            let k_width = FieldKey::Name(interns.intern_str("width"));
+            let k_precision = FieldKey::Name(interns.intern_str("precision"));
+            let opts_name = interns.intern_str("core::fmt::FormattingOptions");
+            let opts_short = interns.intern_str("FormattingOptions");
+            interns.types.insert(TypeDescriptor {
+                id: fmt_opts_ty,
+                name: Some(opts_name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 20,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: opts_short,
+                        fields: mires_object::index_vec::IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: k_flags,
+                                ty: u32_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: k_width,
+                                ty: u16_ty,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: k_precision,
+                                ty: u16_ty,
+                                offset: 6,
+                            },
+                        ]),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(fmt_opts_ty, true),
             });
-            TypeDescriptor {
-                id,
+            let k_options = FieldKey::Name(interns.intern_str("options"));
+            let k_buf = FieldKey::Name(interns.intern_str("buf"));
+            let fmt_name = interns.intern_str("core::fmt::Formatter");
+            let fmt_short = interns.intern_str("Formatter");
+            interns.types.insert(TypeDescriptor {
+                id: formatter_ty,
+                name: Some(fmt_name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 21,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: fmt_short,
+                        fields: mires_object::index_vec::IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: k_options,
+                                ty: fmt_opts_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: k_buf,
+                                ty: ref_mut_dyn,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(formatter_ty, true),
+            });
+            let mut r_mut_fmt_js = mk_js(ref_mut_formatter, false);
+            r_mut_fmt_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: ref_mut_formatter,
                 name: None,
-                kind: TypeKind::Integer {
+                kind: TypeKind::Reference {
+                    pointee: formatter_ty,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: r_mut_fmt_js,
+            });
+            let ok_name = interns.intern_str("Ok");
+            let err_name = interns.intern_str("Err");
+            let k_0 = FieldKey::Name(interns.intern_str("_0"));
+            let mut res_js = mk_js(fmt_res_ty, true);
+            res_js.shape =
+                mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.types.insert(TypeDescriptor {
+                id: fmt_res_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 22,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Enum {
+                        variants: mires_object::index_vec::IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: ok_name,
+                                fields: mires_object::index_vec::IndexVec::from(vec![
+                                    FieldDescriptor {
+                                        key: k_0,
+                                        ty: unit,
+                                        offset: 0,
+                                    },
+                                ]),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: err_name,
+                                fields: mires_object::index_vec::IndexVec::from(vec![
+                                    FieldDescriptor {
+                                        key: k_0,
+                                        ty: unit,
+                                        offset: 0,
+                                    },
+                                ]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
+                        tag_key: None,
+                        meta: mires_object::jir::types::EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+                js: res_js,
+            });
+        }
+
+        fn insert_base_types(interns: &mut mires_object::jir::interns::Interns) {
+            use mires_object::jir::types::{
+                FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+                TypeKind,
+            };
+            let (unit, u8_ty, u16_ty, u32_ty, f64_ty) =
+                (TypeId(1), TypeId(2), TypeId(3), TypeId(4), TypeId(5));
+            let (string_ty, ref_mut_string, dyn_write, ref_mut_dyn) =
+                (TypeId(6), TypeId(7), TypeId(8), TypeId(9));
+            let (fmt_opts_ty, formatter_ty, _ref_mut_formatter, fmt_res_ty, ref_f64) =
+                (TypeId(10), TypeId(11), TypeId(12), TypeId(13), TypeId(14));
+
+            let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape: mires_object::jir::types::JsShape::Plain,
+            };
+            let mk_int = |id: TypeId, width: IntWidth, size: u64| {
+                let mut js = mk_js(id, false);
+                js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width,
+                });
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Integer {
+                        signed: false,
+                        width,
+                    },
+                    layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
+                    js,
+                }
+            };
+            interns.types.insert(TypeDescriptor {
+                id: unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+                js: mk_js(unit, false),
+            });
+            interns.types.insert(mk_int(u8_ty, IntWidth::W8, 1));
+            interns.types.insert(mk_int(u16_ty, IntWidth::W16, 2));
+            interns.types.insert(mk_int(u32_ty, IntWidth::W32, 4));
+            interns.types.insert(TypeDescriptor {
+                id: f64_ty,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+                js: mk_js(f64_ty, false),
+            });
+            let mut r_f64_js = mk_js(ref_f64, false);
+            r_f64_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: ref_f64,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: f64_ty,
+                    mutable: false,
                 },
-                layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
-                js,
-            }
-        };
-        interns.types.insert(TypeDescriptor {
-            id: unit,
-            name: None,
-            kind: TypeKind::Tuple(Vec::new()),
-            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
-            js: mk_js(unit, false),
-        });
-        interns.types.insert(mk_int(u8_ty, IntWidth::W8, 1));
-        interns.types.insert(mk_int(u16_ty, IntWidth::W16, 2));
-        interns.types.insert(mk_int(u32_ty, IntWidth::W32, 4));
-        interns.types.insert(TypeDescriptor {
-            id: f64_ty,
-            name: None,
-            kind: TypeKind::Float(FloatWidth::F64),
-            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
-            js: mk_js(f64_ty, false),
-        });
-        let mut r_f64_js = mk_js(ref_f64, false);
-        r_f64_js.pointer_form = Some(PointerForm::Slot);
-        interns.types.insert(TypeDescriptor {
-            id: ref_f64,
-            name: None,
-            kind: TypeKind::Reference {
-                pointee: f64_ty,
-                mutable: false,
-            },
-            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: r_f64_js,
-        });
-        let str_name = interns.intern_str("alloc::string::String");
-        let str_short = interns.intern_str("String");
-        interns.types.insert(TypeDescriptor {
-            id: string_ty,
-            name: Some(str_name),
-            kind: TypeKind::Adt {
-                def: DefinitionId {
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: r_f64_js,
+            });
+            let str_name = interns.intern_str("alloc::string::String");
+            let str_short = interns.intern_str("String");
+            interns.types.insert(TypeDescriptor {
+                id: string_ty,
+                name: Some(str_name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 1,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: str_short,
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta {
+                            candidate: mires_object::jir::types::StructCandidate::String,
+                            ..mires_object::jir::types::StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(string_ty, true),
+            });
+            let mut r_mut_str_js = mk_js(ref_mut_string, false);
+            r_mut_str_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: ref_mut_string,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: string_ty,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: r_mut_str_js,
+            });
+            interns.types.insert(TypeDescriptor {
+                id: dyn_write,
+                name: None,
+                kind: TypeKind::Dynamic {
+                    principal: Some(DefinitionId {
+                        crate_id: 0,
+                        local_hash: 77,
+                    }),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(dyn_write, true),
+            });
+            let mut r_mut_dyn_js = mk_js(ref_mut_dyn, false);
+            r_mut_dyn_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
+            interns.types.insert(TypeDescriptor {
+                id: ref_mut_dyn,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: dyn_write,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: r_mut_dyn_js,
+            });
+            Self::build_formatter_types(
+                interns,
+                (
+                    unit,
+                    u16_ty,
+                    u32_ty,
+                    ref_mut_dyn,
+                    fmt_opts_ty,
+                    formatter_ty,
+                    fmt_res_ty,
+                ),
+            );
+        }
+
+        fn new() -> Self {
+            use crate::analysis::heap::HeapPlan;
+            use crate::lower::js::host::{ItemEntry, ItemIndex};
+            use crate::opts::{OptimizerConfig, Opts, Profile};
+            use mires_object::jir::interns::Interns;
+            use mires_object::jir::origin::{Origin, OriginKind, OriginTable, SourceFact};
+
+            let mut interns = Interns::new();
+            let file_id = interns.intern_str("/Users/secret-host/src/app.rs");
+            let fact_id = interns.intern_source_fact(SourceFact {
+                file: file_id,
+                line: 10,
+                col: 1,
+            });
+            let (unit, u8_ty, u16_ty, u32_ty, f64_ty) =
+                (TypeId(1), TypeId(2), TypeId(3), TypeId(4), TypeId(5));
+            let (string_ty, ref_mut_string, _dyn_write, ref_mut_dyn) =
+                (TypeId(6), TypeId(7), TypeId(8), TypeId(9));
+            let (fmt_opts_ty, formatter_ty, ref_mut_formatter, fmt_res_ty, ref_f64) =
+                (TypeId(10), TypeId(11), TypeId(12), TypeId(13), TypeId(14));
+            Self::insert_base_types(&mut interns);
+
+            let pad_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 300,
+                },
+                instantiation: 0,
+            };
+            let pad_sym_name = "core$fmt$float$mires_pad_float$hba3b1a028411272a";
+            let pad_sym = interns.intern_str(pad_sym_name);
+            let spec_item = ItemId {
+                definition: DefinitionId {
                     crate_id: 2,
-                    local_hash: 1,
+                    local_hash: 301,
                 },
-                args: Vec::new(),
-                kind: AdtKind::Struct {
-                    name: str_short,
-                    fields: Vec::new(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::String,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
-                },
-            },
-            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
-            js: mk_js(string_ty, true),
-        });
-        let mut r_mut_str_js = mk_js(ref_mut_string, false);
-        r_mut_str_js.pointer_form = Some(PointerForm::Slot);
-        interns.types.insert(TypeDescriptor {
-            id: ref_mut_string,
-            name: None,
-            kind: TypeKind::Reference {
-                pointee: string_ty,
-                mutable: true,
-            },
-            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: r_mut_str_js,
-        });
-        interns.types.insert(TypeDescriptor {
-            id: dyn_write,
-            name: None,
-            kind: TypeKind::Dynamic {
-                principal: Some(DefinitionId {
+                instantiation: 0,
+            };
+            let spec_sym = interns.intern_str("alloc$string$f64_spec_to_string");
+            let no_loc_item = ItemId {
+                definition: DefinitionId {
                     crate_id: 0,
-                    local_hash: 77,
-                }),
-                auto: Vec::new(),
-            },
-            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
-            js: mk_js(dyn_write, true),
-        });
-        let mut r_mut_dyn_js = mk_js(ref_mut_dyn, false);
-        r_mut_dyn_js.pointer_form = Some(PointerForm::FatDyn);
-        interns.types.insert(TypeDescriptor {
-            id: ref_mut_dyn,
-            name: None,
-            kind: TypeKind::Reference {
-                pointee: dyn_write,
-                mutable: true,
-            },
-            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
-            js: r_mut_dyn_js,
-        });
+                    local_hash: 302,
+                },
+                instantiation: 0,
+            };
+            let no_loc_sym = interns.intern_str("core$panicking$panic_explicit$h0000000000000001");
+            let fmt_parts_sym = interns.intern_str("mires_fmt_float_parts");
 
-        let k_flags = FieldKey::Name(interns.intern_str("flags"));
-        let k_width = FieldKey::Name(interns.intern_str("width"));
-        let k_precision = FieldKey::Name(interns.intern_str("precision"));
-        let opts_name = interns.intern_str("core::fmt::FormattingOptions");
-        let opts_short = interns.intern_str("FormattingOptions");
-        interns.types.insert(TypeDescriptor {
-            id: fmt_opts_ty,
-            name: Some(opts_name),
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 0,
-                    local_hash: 20,
+            let mut items = ItemIndex::new();
+            items.insert(
+                pad_item,
+                ItemEntry {
+                    name: pad_sym_name.to_owned(),
+                    params: Some(5),
+                    result: Some(fmt_res_ty),
+                    arguments: vec![ref_mut_formatter, f64_ty, u8_ty, u8_ty, u16_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: None,
                 },
-                args: Vec::new(),
-                kind: AdtKind::Struct {
-                    name: opts_short,
-                    fields: vec![
-                        FieldDescriptor {
-                            key: k_flags,
-                            ty: u32_ty,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: k_width,
-                            ty: u16_ty,
-                            offset: 4,
-                        },
-                        FieldDescriptor {
-                            key: k_precision,
-                            ty: u16_ty,
-                            offset: 6,
-                        },
-                    ],
+            );
+            items.insert(
+                no_loc_item,
+                ItemEntry {
+                    name: "core$panicking$panic_explicit$h0000000000000001".to_owned(),
+                    params: Some(0),
+                    result: Some(unit),
+                    arguments: Vec::new(),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: None,
                 },
-                meta: AdtMeta::default(),
-            },
-            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
-            js: mk_js(fmt_opts_ty, true),
-        });
-        let k_options = FieldKey::Name(interns.intern_str("options"));
-        let k_buf = FieldKey::Name(interns.intern_str("buf"));
-        let fmt_name = interns.intern_str("core::fmt::Formatter");
-        let fmt_short = interns.intern_str("Formatter");
-        interns.types.insert(TypeDescriptor {
-            id: formatter_ty,
-            name: Some(fmt_name),
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 0,
-                    local_hash: 21,
-                },
-                args: Vec::new(),
-                kind: AdtKind::Struct {
-                    name: fmt_short,
-                    fields: vec![
-                        FieldDescriptor {
-                            key: k_options,
-                            ty: fmt_opts_ty,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: k_buf,
-                            ty: ref_mut_dyn,
-                            offset: 8,
-                        },
-                    ],
-                },
-                meta: AdtMeta::default(),
-            },
-            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
-            js: mk_js(formatter_ty, true),
-        });
-        let mut r_mut_fmt_js = mk_js(ref_mut_formatter, false);
-        r_mut_fmt_js.pointer_form = Some(PointerForm::Slot);
-        interns.types.insert(TypeDescriptor {
-            id: ref_mut_formatter,
-            name: None,
-            kind: TypeKind::Reference {
-                pointee: formatter_ty,
-                mutable: true,
-            },
-            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: r_mut_fmt_js,
-        });
-        let ok_name = interns.intern_str("Ok");
-        let err_name = interns.intern_str("Err");
-        let k_0 = FieldKey::Name(interns.intern_str("_0"));
-        let mut res_js = mk_js(fmt_res_ty, true);
-        res_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
-        interns.types.insert(TypeDescriptor {
-            id: fmt_res_ty,
-            name: None,
-            kind: TypeKind::Adt {
-                def: DefinitionId {
-                    crate_id: 0,
-                    local_hash: 22,
-                },
-                args: Vec::new(),
-                kind: AdtKind::Enum {
-                    variants: vec![
-                        VariantDescriptor {
-                            name: ok_name,
-                            fields: vec![FieldDescriptor {
-                                key: k_0,
-                                ty: unit,
-                                offset: 0,
-                            }],
-                            logical_discr: 0,
-                        },
-                        VariantDescriptor {
-                            name: err_name,
-                            fields: vec![FieldDescriptor {
-                                key: k_0,
-                                ty: unit,
-                                offset: 0,
-                            }],
-                            logical_discr: 1,
-                        },
-                    ],
-                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                    result_ok_variant: Some(0),
-                    tag_key: None,
-                },
-                meta: AdtMeta::default(),
-            },
-            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
-            js: res_js,
-        });
+            );
 
-        let pad_item = ItemId {
-            definition: DefinitionId {
-                crate_id: 0,
-                local_hash: 300,
-            },
-            instantiation: 0,
-        };
-        let pad_sym_name = "core$fmt$float$mires_pad_float$hba3b1a028411272a";
-        let pad_sym = interns.intern_str(pad_sym_name);
-        let spec_item = ItemId {
-            definition: DefinitionId {
-                crate_id: 2,
-                local_hash: 301,
-            },
-            instantiation: 0,
-        };
-        let spec_sym = interns.intern_str("alloc$string$f64_spec_to_string");
-        let no_loc_item = ItemId {
-            definition: DefinitionId {
-                crate_id: 0,
-                local_hash: 302,
-            },
-            instantiation: 0,
-        };
-        let no_loc_sym = interns.intern_str("core$panicking$panic_explicit$h0000000000000001");
-        let fmt_parts_sym = interns.intern_str("mires_fmt_float_parts");
-
-        let mut items = ItemIndex::new();
-        items.insert(
-            pad_item,
-            ItemEntry {
-                name: pad_sym_name.to_owned(),
-                params: Some(5),
-                result: Some(fmt_res_ty),
-                arguments: vec![ref_mut_formatter, f64_ty, u8_ty, u8_ty, u16_ty],
-                caller_location: false,
-                caller_location_def: None,
-                is_core: true,
-                is_zst_closure_receiver: false,
-                standard: None,
-            },
-        );
-        items.insert(
-            no_loc_item,
-            ItemEntry {
-                name: "core$panicking$panic_explicit$h0000000000000001".to_owned(),
-                params: Some(0),
-                result: Some(unit),
-                arguments: Vec::new(),
-                caller_location: false,
-                caller_location_def: None,
-                is_core: true,
-                is_zst_closure_receiver: false,
-                standard: None,
-            },
-        );
-
-        let mut vtables = crate::lower::js::unsize::VtableIndex::new();
-        vtables.insert(
-            (
+            let mut vtables = crate::lower::js::unsize::VtableIndex::new();
+            vtables.insert(
+                (
+                    string_ty,
+                    Some(DefinitionId {
+                        crate_id: 0,
+                        local_hash: 77,
+                    }),
+                ),
+                "vtable$String$Write".to_owned(),
+            );
+            let heap = HeapPlan::default().with_native_string(true);
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSize));
+            let item_path = interns.intern_str("pad_float_test");
+            let origins = OriginTable {
+                root: Some(fact_id),
+                item_path,
+                origins: IndexVec::from(vec![Origin {
+                    kind: OriginKind::Statement,
+                    source: Some(fact_id),
+                    local_name: None,
+                    inline_stack: Vec::new(),
+                }]),
+                statements: Vec::new(),
+                terminators: IndexVec::new(),
+                locals: IndexVec::new(),
+            };
+            Self {
+                interns,
+                items,
+                vtables,
+                heap,
+                opts,
+                origins,
+                fact_id,
+                unit,
+                u8_ty,
+                u16_ty,
+                u32_ty,
+                f64_ty,
                 string_ty,
-                Some(DefinitionId {
-                    crate_id: 0,
-                    local_hash: 77,
-                }),
-            ),
-            "vtable$String$Write".to_owned(),
-        );
-        let heap = HeapPlan {
-            native_string_enabled: true,
-            ..HeapPlan::default()
-        };
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSize),
-            ..Opts::default()
-        };
-        let item_path = interns.intern_str("pad_float_test");
-        let origins = OriginTable {
-            root: Some(fact_id),
-            item_path,
-            origins: IndexVec::from(vec![Origin {
-                kind: OriginKind::Statement,
-                source: Some(fact_id),
-                local_name: None,
-                inline_stack: Vec::new(),
-            }]),
-            statements: Vec::new(),
-            terminators: IndexVec::new(),
-            locals: IndexVec::new(),
-        };
+                ref_mut_string,
+                ref_mut_dyn,
+                fmt_opts_ty,
+                formatter_ty,
+                ref_mut_formatter,
+                fmt_res_ty,
+                ref_f64,
+                pad_item,
+                pad_sym,
+                spec_item,
+                spec_sym,
+                no_loc_item,
+                no_loc_sym,
+                fmt_parts_sym,
+            }
+        }
 
-        let lower_js = |name: &str, func: &mires_jir_ssa::repr::Func| {
+        fn lower_js(&self, name: &str, func: &mires_jir_ssa::repr::Func) -> String {
+            use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
             let js_name = JsName::new(name.to_owned());
             let summary = ItemSummary::synthetic_available(JsName::from(name), None);
             let dummy_body = Body::Function(FnBody {
@@ -3622,77 +3736,42 @@ mod pic_suppression_tests {
                 blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
             });
+            let plans_1 = crate::lower::WholeProgramPlans {
+                items: &self.items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &self.vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &self.heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = crate::lower::LowerInput {
                 name: &js_name,
                 body: crate::item::BodyRef::Decoded(&dummy_body),
-                origins: Some(&origins),
-                interns: &interns,
-                table: &interns.types,
+                origins: Some(&self.origins),
+                interns: &self.interns,
+                table: &self.interns.types,
                 summary: &summary,
-                opts: &opts,
-                items: &items,
-                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-                vtables: &vtables,
-                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
-                heap: Some(&heap),
+                opts: &self.opts,
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                track_panic_unwind: false,
-                nested_clone: crate::lower::NestedClone::default(),
+                origin_object: None,
+                plans: &plans_1,
+                ascii: None,
             };
             let verified = func
                 .clone()
-                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&self.interns.types)
                 .expect("func verifies")
                 .into_abi_rewritten_unchanged();
-            let lowered = crate::lower::lower_func(&input, &verified).expect("lowers");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
             jsast::stmt_to_string(&lowered.decl)
-        };
+        }
 
-        // 1. Direct `StandardOperation::F64SpecToString` -> `__rt.native_f64_to_string`.
-        let mut b_spec = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 1,
-                    local_hash: 400,
-                },
-                instantiation: 0,
-            },
-            Signature {
-                abi: AbiSignature {
-                    parameters: 1,
-                    ..AbiSignature::default()
-                },
-                arguments: vec![ref_f64],
-                result: string_ty,
-            },
-        );
-        let e = FuncBuilder::ENTRY;
-        let x = b_spec.param(ref_f64, O);
-        let s = b_spec.op(
-            e,
-            OpKind::Call {
-                callee: RCallee::Direct {
-                    item: spec_item,
-                    link_name: spec_sym,
-                },
-                semantic: CallSemantic::Standard(StandardOperation::F64SpecToString),
-                args: vec![x],
-                track_caller: CallerLocation::NotTracked,
-            },
-            string_ty,
-            O,
-        );
-        b_spec.terminate(e, RTerm::Return(Some(s)));
-        let js_spec = lower_js("f64_spec", &b_spec.finish());
-        assert!(
-            js_spec.contains("__rt.native_f64_to_string("),
-            "F64SpecToString must lower via __rt.native_f64_to_string:\n{js_spec}"
-        );
-
-        // 2. MIR-inlined default-Formatter `mires_pad_float(&mut fmt, x, 0, 1, 0)` vs non-default.
-        let build_pad = |flags: u128, width: u128, mode: u128, hash: u64| {
+        fn build_pad_func(&self, flags: u128, width: u128, mode: u128, hash: u64) -> Func {
+            use mires_jir_ssa::repr::{FuncBuilder, Root};
+            use mires_object::jir::semantic::{CastKind, ConstTree};
+            const O: OriginId = OriginId(0);
             let mut b = FuncBuilder::new(
                 ItemId {
                     definition: DefinitionId {
@@ -3706,23 +3785,23 @@ mod pic_suppression_tests {
                         parameters: 1,
                         ..AbiSignature::default()
                     },
-                    arguments: vec![f64_ty],
-                    result: fmt_res_ty,
+                    arguments: vec![self.f64_ty],
+                    result: self.fmt_res_ty,
                 },
             );
             let e = FuncBuilder::ENTRY;
-            let val = b.param(f64_ty, O);
-            let c_str = b.cell(string_ty, false, O);
+            let val = b.param(self.f64_ty, O);
+            let c_str = b.cell(self.string_ty, false, O);
             b.effect(e, OpKind::CellAlloc(c_str), O);
             let init_str = b.op(
                 e,
                 OpKind::Aggregate {
-                    ty: string_ty,
+                    ty: self.string_ty,
                     variant: 0,
                     fields: Vec::new(),
                     active_field: None,
                 },
-                string_ty,
+                self.string_ty,
                 O,
             );
             b.effect(
@@ -3740,7 +3819,7 @@ mod pic_suppression_tests {
                     path: Vec::new(),
                     mutable: true,
                 },
-                ref_mut_string,
+                self.ref_mut_string,
                 O,
             );
             let dyn_buf = b.op(
@@ -3748,59 +3827,62 @@ mod pic_suppression_tests {
                 OpKind::Cast {
                     kind: CastKind::PointerCoercion,
                     v: r_str,
-                    from: ref_mut_string,
-                    to: ref_mut_dyn,
+                    from: self.ref_mut_string,
+                    to: self.ref_mut_dyn,
                 },
-                ref_mut_dyn,
+                self.ref_mut_dyn,
                 O,
             );
             let c_flags = b.op(
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: flags,
-                    bytes: 4,
+                    width: mires_object::jir::types::IntWidth::W32,
                 }),
-                u32_ty,
+                self.u32_ty,
                 O,
             );
             let c_width = b.op(
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: width,
-                    bytes: 2,
+                    width: mires_object::jir::types::IntWidth::W16,
                 }),
-                u16_ty,
+                self.u16_ty,
                 O,
             );
             let c_prec = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
-                u16_ty,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W16,
+                }),
+                self.u16_ty,
                 O,
             );
             let fopts = b.op(
                 e,
                 OpKind::Aggregate {
-                    ty: fmt_opts_ty,
+                    ty: self.fmt_opts_ty,
                     variant: 0,
                     fields: vec![c_flags, c_width, c_prec],
                     active_field: None,
                 },
-                fmt_opts_ty,
+                self.fmt_opts_ty,
                 O,
             );
             let fmt_val = b.op(
                 e,
                 OpKind::Aggregate {
-                    ty: formatter_ty,
+                    ty: self.formatter_ty,
                     variant: 0,
                     fields: vec![fopts, dyn_buf],
                     active_field: None,
                 },
-                formatter_ty,
+                self.formatter_ty,
                 O,
             );
-            let c_fmt = b.cell(formatter_ty, false, O);
+            let c_fmt = b.cell(self.formatter_ty, false, O);
             b.effect(e, OpKind::CellAlloc(c_fmt), O);
             b.effect(
                 e,
@@ -3817,62 +3899,216 @@ mod pic_suppression_tests {
                     path: Vec::new(),
                     mutable: true,
                 },
-                ref_mut_formatter,
+                self.ref_mut_formatter,
                 O,
             );
             let is_f32 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
-                u8_ty,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
+                self.u8_ty,
                 O,
             );
             let mode_v = b.op(
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: mode,
-                    bytes: 1,
+                    width: mires_object::jir::types::IntWidth::W8,
                 }),
-                u8_ty,
+                self.u8_ty,
                 O,
             );
             let param_v = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
-                u16_ty,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W16,
+                }),
+                self.u16_ty,
                 O,
             );
             let res = b.op(
                 e,
                 OpKind::Call {
                     callee: RCallee::Direct {
-                        item: pad_item,
-                        link_name: pad_sym,
+                        item: self.pad_item,
+                        link_name: self.pad_sym,
                     },
                     semantic: CallSemantic::Ordinary,
                     args: vec![r_fmt, val, is_f32, mode_v, param_v],
                     track_caller: CallerLocation::NotTracked,
                 },
-                fmt_res_ty,
+                self.fmt_res_ty,
                 O,
             );
             b.terminate(e, RTerm::Return(Some(res)));
             b.finish()
-        };
+        }
 
-        let js_pad_default = lower_js("pad_default", &build_pad(0x6000_0020, 0, 1, 401));
+        fn build_fmt_parts_func(&self, const_is_f32: Option<u128>, hash: u64) -> Func {
+            use mires_jir_ssa::repr::FuncBuilder;
+            use mires_object::jir::semantic::ConstTree;
+            const O: OriginId = OriginId(0);
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![self.f64_ty, self.u8_ty],
+                    result: self.unit,
+                },
+            );
+            let ef = FuncBuilder::ENTRY;
+            let val = b.param(self.f64_ty, O);
+            let dyn_f32 = b.param(self.u8_ty, O);
+            let is_f32_v = match const_is_f32 {
+                Some(v) => b.op(
+                    ef,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: v,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    }),
+                    self.u8_ty,
+                    O,
+                ),
+                None => dyn_f32,
+            };
+            let mode_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
+                self.u8_ty,
+                O,
+            );
+            let param_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W16,
+                }),
+                self.u16_ty,
+                O,
+            );
+            let sign_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
+                self.u8_ty,
+                O,
+            );
+            let out_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
+                self.u32_ty,
+                O,
+            );
+            let meta_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
+                self.u32_ty,
+                O,
+            );
+            b.effect(
+                ef,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: self.fmt_parts_sym,
+                        sysroot: true,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![val, is_f32_v, mode_v, param_v, sign_v, out_v, meta_v],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            b.terminate(ef, RTerm::Return(None));
+            b.finish()
+        }
+    }
+
+    #[test]
+    fn f64_spec_to_string_and_unpadded_mires_pad_float_lower_via_native_f64_to_string() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::semantic::StandardOperation;
+        const O: OriginId = OriginId(0);
+        let fx = FmtFloatFixture::new();
+
+        // 1. Direct `StandardOperation::F64SpecToString` -> `__rt.native_f64_to_string`.
+        let mut b_spec = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 400,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![fx.ref_f64],
+                result: fx.string_ty,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b_spec.param(fx.ref_f64, O);
+        let s = b_spec.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fx.spec_item,
+                    link_name: fx.spec_sym,
+                },
+                semantic: CallSemantic::Standard(StandardOperation::F64SpecToString),
+                args: vec![x],
+                track_caller: CallerLocation::NotTracked,
+            },
+            fx.string_ty,
+            O,
+        );
+        b_spec.terminate(e, RTerm::Return(Some(s)));
+        let js_spec = fx.lower_js("f64_spec", &b_spec.finish());
+        assert!(
+            js_spec.contains("__rt.native_f64_to_string("),
+            "F64SpecToString must lower via __rt.native_f64_to_string:\n{js_spec}"
+        );
+
+        // 2. MIR-inlined default-Formatter `mires_pad_float(&mut fmt, x, 0, 1, 0)` vs non-default.
+        let js_pad_default = fx.lower_js("pad_default", &fx.build_pad_func(0x6000_0020, 0, 1, 401));
         assert!(
             js_pad_default.contains("__rt.native_f64_to_string(")
                 && !js_pad_default.contains("mires_pad_float"),
             "default Formatter mires_pad_float must lower via __rt.native_f64_to_string:\n{js_pad_default}"
         );
 
-        let js_pad_width = lower_js("pad_width", &build_pad(0x6000_0020, 8, 1, 402));
+        let js_pad_width = fx.lower_js("pad_width", &fx.build_pad_func(0x6000_0020, 8, 1, 402));
         assert!(
             js_pad_width.contains("mires_pad_float"),
             "non-zero width must keep calling mires_pad_float:\n{js_pad_width}"
         );
 
-        let js_pad_mode = lower_js("pad_mode", &build_pad(0x6000_0020, 0, 0, 403));
+        let js_pad_mode = fx.lower_js("pad_mode", &fx.build_pad_func(0x6000_0020, 0, 0, 403));
         assert!(
             js_pad_mode.contains("mires_pad_float"),
             "mode != 1 (explicit precision/exp) must keep calling mires_pad_float:\n{js_pad_mode}"
@@ -3891,7 +4127,7 @@ mod pic_suppression_tests {
             Signature {
                 abi: AbiSignature::default(),
                 arguments: Vec::new(),
-                result: unit,
+                result: fx.unit,
             },
         );
         let en = FuncBuilder::ENTRY;
@@ -3899,18 +4135,18 @@ mod pic_suppression_tests {
             en,
             OpKind::Call {
                 callee: RCallee::Direct {
-                    item: no_loc_item,
-                    link_name: no_loc_sym,
+                    item: fx.no_loc_item,
+                    link_name: fx.no_loc_sym,
                 },
                 semantic: CallSemantic::Ordinary,
                 args: Vec::new(),
-                track_caller: CallerLocation::Site(fact_id),
+                track_caller: CallerLocation::Site(fx.fact_id),
             },
-            unit,
+            fx.unit,
             O,
         );
         b_noloc.terminate(en, RTerm::Return(None));
-        let js_noloc = lower_js("call_no_loc", &b_noloc.finish());
+        let js_noloc = fx.lower_js("call_no_loc", &b_noloc.finish());
         assert!(
             !js_noloc.contains("secret-host") && !js_noloc.contains("filename"),
             "call to callee with entry.caller_location == false must omit Location:\n{js_noloc}"
@@ -3918,95 +4154,19 @@ mod pic_suppression_tests {
 
         // 4. `mires_fmt_float_parts` with constant `is_f32` specializes to `mires_fmt_f64_parts` /
         //    `mires_fmt_f32_parts`, while dynamic `is_f32` retains `mires_fmt_float_parts`.
-        let build_fmt_parts = |const_is_f32: Option<u128>, hash: u64| {
-            let mut b = FuncBuilder::new(
-                ItemId {
-                    definition: DefinitionId {
-                        crate_id: 1,
-                        local_hash: hash,
-                    },
-                    instantiation: 0,
-                },
-                Signature {
-                    abi: AbiSignature {
-                        parameters: 2,
-                        ..AbiSignature::default()
-                    },
-                    arguments: vec![f64_ty, u8_ty],
-                    result: unit,
-                },
-            );
-            let ef = FuncBuilder::ENTRY;
-            let val = b.param(f64_ty, O);
-            let dyn_f32 = b.param(u8_ty, O);
-            let is_f32_v = match const_is_f32 {
-                Some(v) => b.op(
-                    ef,
-                    OpKind::Const(ConstTree::Scalar { bits: v, bytes: 1 }),
-                    u8_ty,
-                    O,
-                ),
-                None => dyn_f32,
-            };
-            let mode_v = b.op(
-                ef,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
-                u8_ty,
-                O,
-            );
-            let param_v = b.op(
-                ef,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
-                u16_ty,
-                O,
-            );
-            let sign_v = b.op(
-                ef,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
-                u8_ty,
-                O,
-            );
-            let out_v = b.op(
-                ef,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
-                u32_ty,
-                O,
-            );
-            let meta_v = b.op(
-                ef,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
-                u32_ty,
-                O,
-            );
-            b.effect(
-                ef,
-                OpKind::Call {
-                    callee: RCallee::Runtime {
-                        member: fmt_parts_sym,
-                        sysroot: true,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    args: vec![val, is_f32_v, mode_v, param_v, sign_v, out_v, meta_v],
-                    track_caller: CallerLocation::NotTracked,
-                },
-                O,
-            );
-            b.terminate(ef, RTerm::Return(None));
-            b.finish()
-        };
-        let js_f64_parts = lower_js("fmt_f64_parts", &build_fmt_parts(Some(0), 405));
+        let js_f64_parts = fx.lower_js("fmt_f64_parts", &fx.build_fmt_parts_func(Some(0), 405));
         assert!(
             js_f64_parts.contains("__rt.mires_fmt_f64_parts(")
                 && !js_f64_parts.contains("mires_fmt_float_parts"),
             "const is_f32=0 must specialize to __rt.mires_fmt_f64_parts:\n{js_f64_parts}"
         );
-        let js_f32_parts = lower_js("fmt_f32_parts", &build_fmt_parts(Some(1), 406));
+        let js_f32_parts = fx.lower_js("fmt_f32_parts", &fx.build_fmt_parts_func(Some(1), 406));
         assert!(
             js_f32_parts.contains("__rt.mires_fmt_f32_parts(")
                 && !js_f32_parts.contains("mires_fmt_float_parts"),
             "const is_f32=1 must specialize to __rt.mires_fmt_f32_parts:\n{js_f32_parts}"
         );
-        let js_dyn_parts = lower_js("fmt_dyn_parts", &build_fmt_parts(None, 407));
+        let js_dyn_parts = fx.lower_js("fmt_dyn_parts", &fx.build_fmt_parts_func(None, 407));
         assert!(
             js_dyn_parts.contains("__rt.mires_fmt_float_parts("),
             "dynamic is_f32 must retain __rt.mires_fmt_float_parts:\n{js_dyn_parts}"

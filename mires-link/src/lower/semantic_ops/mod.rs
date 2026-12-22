@@ -7,7 +7,7 @@ pub mod fmt_kernel;
 pub mod map;
 pub mod num;
 
-pub use map::MapLowerConfig;
+pub use map::{JsMapValueMode, MapLowerConfig};
 
 use std::collections::BTreeSet;
 
@@ -37,9 +37,9 @@ pub struct LowerCx<'a> {
     /// Whether universal flat `{ buf, len }` `Vec<T, Global>` representation
     /// (`HeapPlan::native_vec_enabled`) is active for this program.
     pub native_vec_enabled: bool,
-    /// Whether selective `&str` provenance promoted `&str` to `{ $b, $o, $l }` fat slices.
-    pub fat_str: bool,
-    /// Whether whole-program lossless UTF-16 JS-string carrier (`Utf16StrPlan`) is active.
+    /// Wire representation of `&str` (`Bytes`, `FatSlice`, or `HostUtf16`).
+    pub str_repr: crate::lower::StrWireRepr,
+    /// Whether whole-program lossless UTF-16 JS-string carrier (`Utf16StrPlan`) is active for `[u16]`.
     pub utf16_str_enabled: bool,
 }
 
@@ -720,7 +720,7 @@ pub fn validate(cx: &LowerCx<'_>) -> Result<&'static SemanticOp, SemanticDecline
         element_glue: cx.element_glue.or(Some(&proof_glue)),
         native_string_enabled: cx.native_string_enabled,
         native_vec_enabled: cx.native_vec_enabled,
-        fat_str: cx.fat_str,
+        str_repr: cx.str_repr,
         utf16_str_enabled: cx.utf16_str_enabled,
     };
     match slots.first() {
@@ -781,18 +781,18 @@ pub fn rewrite(cx: &LowerCx<'_>, selected: &[Carrier]) -> Result<Rewrite, Semant
 }
 
 /// Builds a native `BTreeMap` or `btree_map::{Iter, Keys, Values, IntoIter}` replacement body
-/// using the whole-map configuration (`bstr` string ordering and `preserve_key` entry layout).
+/// using the whole-map configuration (`str_repr` string ordering and `preserve_key` entry layout).
 #[cfg(test)]
 pub fn rewrite_map(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<Rewrite, SemanticDecline> {
-    rewrite_map_with_opts(cx, cfg, false)
+    rewrite_map_with_value_mode(cx, cfg, JsMapValueMode::BoxedSlot)
 }
 
 /// Builds a native `BTreeMap` or `btree_map::{Iter, Keys, Values, IntoIter}` replacement body
-/// using both the ordered-map configuration (`bstr`, `preserve_key`) and the unboxed-value flag.
-pub(crate) fn rewrite_map_with_opts(
+/// using both the ordered-map configuration (`str_repr`, `preserve_key`) and [`JsMapValueMode`].
+pub(crate) fn rewrite_map_with_value_mode(
     cx: &LowerCx<'_>,
     cfg: MapLowerConfig,
-    unboxed_values: bool,
+    values: JsMapValueMode,
 ) -> Result<Rewrite, SemanticDecline> {
     let (op, slots) = support_of(cx)?;
     if !op.id.is_btree_map_op() {
@@ -807,11 +807,11 @@ pub(crate) fn rewrite_map_with_opts(
         .collect();
     let mut runtime_helpers = BTreeSet::new();
     let mut item_references = BTreeSet::new();
-    let statements = map::lower_with_opts(
+    let statements = map::lower_with_value_mode(
         cx,
         op.id,
         cfg,
-        unboxed_values,
+        values,
         &mut runtime_helpers,
         &mut item_references,
     )?;

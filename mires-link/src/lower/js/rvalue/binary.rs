@@ -56,6 +56,8 @@ pub struct BinaryArgs {
     pub result_ty: TypeId,
     pub lhs: Expr,
     pub rhs: Expr,
+    pub lhs_val: Option<ValueId>,
+    pub rhs_val: Option<ValueId>,
     pub norm: U32Norm,
 }
 
@@ -407,6 +409,8 @@ impl<'a> JsCx<'a> {
             rhs_ty,
             lhs,
             rhs,
+            lhs_val,
+            rhs_val,
             norm,
             ..
         } = args;
@@ -414,7 +418,7 @@ impl<'a> JsCx<'a> {
         let compare = |js_op: JsBinOp| jsast::binary(js_op, lhs.clone(), rhs.clone());
 
         if value::is_pointer(table, ty) {
-            return self.pointer_binop(op, ty, lhs, rhs);
+            return self.pointer_binop(op, ty, lhs, rhs, lhs_val, rhs_val);
         }
 
         match op {
@@ -678,17 +682,28 @@ impl<'a> JsCx<'a> {
     }
 
     /// Binary operators on pointer operands (`Offset`, equality, relational comparisons).
-    fn pointer_binop(&mut self, op: BinaryOp, ty: TypeId, lhs: Expr, rhs: Expr) -> Res<Expr> {
+    fn pointer_binop(
+        &mut self,
+        op: BinaryOp,
+        ty: TypeId,
+        lhs: Expr,
+        rhs: Expr,
+        lhs_val: Option<ValueId>,
+        rhs_val: Option<ValueId>,
+    ) -> Res<Expr> {
         let pointee = value::pointee_of(self.table, ty).unwrap_or(ty);
-        let ptr_op = |js_op: JsBinOp| self.ptr_cmp(ty, js_op, lhs.clone(), rhs.clone());
+        if op == BinaryOp::Offset {
+            return Ok(self.ptr_add_val(pointee, lhs, lhs_val, rhs));
+        }
+        let lhs_op = super::super::ptr::PtrOperand::with_val(self, lhs, lhs_val);
+        let rhs_op = super::super::ptr::PtrOperand::with_val(self, rhs, rhs_val);
         match op {
-            BinaryOp::Offset => Ok(self.ptr_add(pointee, lhs, rhs)),
-            BinaryOp::Eq => Ok(self.ptr_eq(ty, lhs, rhs)),
-            BinaryOp::Ne => Ok(jsast::not(self.ptr_eq(ty, lhs, rhs))),
-            BinaryOp::Lt => Ok(ptr_op(JsBinOp::Lt)),
-            BinaryOp::Le => Ok(ptr_op(JsBinOp::Le)),
-            BinaryOp::Gt => Ok(ptr_op(JsBinOp::Gt)),
-            BinaryOp::Ge => Ok(ptr_op(JsBinOp::Ge)),
+            BinaryOp::Eq => Ok(self.ptr_eq_operands(ty, lhs_op, rhs_op)),
+            BinaryOp::Ne => Ok(jsast::not(self.ptr_eq_operands(ty, lhs_op, rhs_op))),
+            BinaryOp::Lt => Ok(self.ptr_cmp_operands(ty, JsBinOp::Lt, lhs_op, rhs_op)),
+            BinaryOp::Le => Ok(self.ptr_cmp_operands(ty, JsBinOp::Le, lhs_op, rhs_op)),
+            BinaryOp::Gt => Ok(self.ptr_cmp_operands(ty, JsBinOp::Gt, lhs_op, rhs_op)),
+            BinaryOp::Ge => Ok(self.ptr_cmp_operands(ty, JsBinOp::Ge, lhs_op, rhs_op)),
             _ => Err(decline(
                 OpClass::Rvalue,
                 format!("`{op:?}` on a pointer operand"),

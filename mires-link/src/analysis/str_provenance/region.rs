@@ -248,16 +248,11 @@ fn any_const_or_static_str_in_demands(
         for &b_idx in facts.flow.reached_blocks() {
             for (o_idx, op) in func.blocks[b_idx].all_ops().enumerate() {
                 if let Some(hit) = check_demand_op(
-                    func,
-                    af.interns,
-                    &af.interns.types,
-                    facts,
-                    &val_taint,
-                    &addr_taint,
+                    af,
+                    (&val_taint, &addr_taint),
                     &mut flags,
                     summaries,
-                    b_idx,
-                    o_idx,
+                    (b_idx, o_idx),
                     op,
                 ) {
                     if hit.may_observe_string {
@@ -288,7 +283,7 @@ pub fn compute_fat_region<F: std::borrow::Borrow<Func>>(
     native_string_enabled: bool,
     fast_str_hooks_enabled: bool,
 ) -> FatStrRegion {
-    compute_fat_region_with_mode(
+    compute_fat_region_with_mode(&FatRegionConfig {
         table,
         funcs,
         native_bodies,
@@ -296,8 +291,8 @@ pub fn compute_fat_region<F: std::borrow::Borrow<Func>>(
         extra_roots,
         native_string_enabled,
         fast_str_hooks_enabled,
-        env_mode(),
-    )
+        mode: env_mode(),
+    })
 }
 
 struct FuncRegionRefs<'a, 'n> {
@@ -407,53 +402,24 @@ fn collect_func_region_refs<'a, 'n>(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "explicit mode parameter for unit testing region soundness"
-)]
-pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    native_bodies: &BTreeMap<JsName, NativeBody>,
-    vtables_index: &crate::lower::js::unsize::VtableIndex,
-    extra_roots: &[String],
-    native_string_enabled: bool,
-    fast_str_hooks_enabled: bool,
-    mode: StrProvenanceMode,
-) -> FatStrRegion {
-    if mode != StrProvenanceMode::Auto || region_disabled_by_env() {
-        return FatStrRegion::default();
-    }
-    let debug = str_prov_debug_enabled();
-    let AnalysisState {
-        plan,
-        std_crate_ids,
-        active_funcs,
-        host_delegated_funcs,
-        mut summaries,
-    } = analyze_plan_with_state(table, funcs, native_bodies, extra_roots, mode, true);
-    let Some((string_provenance_observed, trigger_funcs)) = plan.fat_details() else {
-        return FatStrRegion::Disabled;
-    };
-    if trigger_funcs.is_empty() {
-        return FatStrRegion::Disabled;
-    }
+pub struct FatRegionConfig<'a, F> {
+    pub table: &'a BTreeMap<JsName, LinkItem>,
+    pub funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    pub native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    pub vtables_index: &'a crate::lower::js::unsize::VtableIndex,
+    pub extra_roots: &'a [String],
+    pub native_string_enabled: bool,
+    pub fast_str_hooks_enabled: bool,
+    pub mode: StrProvenanceMode,
+}
 
-    for af in &host_delegated_funcs {
-        summaries.insert_default(af.name.as_str());
-    }
-    let active_funcs = merge_sorted_active_funcs(active_funcs, host_delegated_funcs);
-    if active_funcs.is_empty() {
-        return FatStrRegion::default();
-    }
+struct TableRegionMeta<'a> {
+    all_vtable_names: HashSet<&'a str>,
+    all_static_names: HashSet<&'a str>,
+    address_taken: HashSet<&'a str>,
+}
 
-    let by_name: HashMap<&str, &ActiveFunc<'_>> = active_funcs
-        .iter()
-        .map(|af| (af.name.as_str(), af))
-        .collect();
-
-    // Build all live vtable & static metadata, plus address-taken functions from vtables/statics.
+fn collect_table_region_meta(table: &BTreeMap<JsName, LinkItem>) -> TableRegionMeta<'_> {
     let mut all_vtable_names: HashSet<&str> = HashSet::new();
     let mut all_static_names: HashSet<&str> = HashSet::new();
     let mut address_taken: HashSet<&str> = HashSet::new();
@@ -490,63 +456,153 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             Body::Function(_) => {}
         }
     }
+    TableRegionMeta {
+        all_vtable_names,
+        all_static_names,
+        address_taken,
+    }
+}
 
-    // Build call graph (including `DropGlue::Direct`), per-func vtable refs, static refs,
-    // bare fn-pointer refs, and address-taken function set in parallel across all active funcs.
-    let per_func_refs = collect_func_region_refs(
-        &active_funcs,
-        &by_name,
-        native_bodies,
-        vtables_index,
-        &all_vtable_names,
-    );
-    let mut callers_of: HashMap<&str, BTreeSet<&str>> = HashMap::with_capacity(active_funcs.len());
-    let mut callees_of: HashMap<&str, BTreeSet<&str>> = HashMap::with_capacity(active_funcs.len());
-    let mut func_vtables: HashMap<&str, BTreeSet<&str>> =
-        HashMap::with_capacity(active_funcs.len());
-    let mut func_statics: HashMap<&str, BTreeSet<&str>> =
-        HashMap::with_capacity(active_funcs.len());
-    let mut func_fn_ptrs: HashMap<&str, BTreeSet<&str>> =
-        HashMap::with_capacity(active_funcs.len());
-    let mut func_repr_refs: HashMap<&str, BTreeSet<&str>> =
-        HashMap::with_capacity(active_funcs.len());
+struct VtableRegionInfo<'a> {
+    carries_str: bool,
+    has_unmanaged_str_method: bool,
+    methods: Vec<&'a str>,
+    supers: Vec<&'a str>,
+}
 
-    for (af, refs) in active_funcs.iter().zip(per_func_refs) {
-        let fname = af.name.as_str();
-        for &callee in &refs.callees {
-            callers_of.entry(callee).or_default().insert(fname);
+struct BstrClosure<'a> {
+    funcs: BTreeSet<&'a str>,
+    vtables: BTreeSet<&'a str>,
+    vtable_methods: BTreeSet<&'a str>,
+    statics: BTreeSet<&'a str>,
+    fn_ptrs: BTreeSet<&'a str>,
+}
+
+struct DownwardClosure<'a> {
+    r_all: BTreeSet<&'a str>,
+    fat_vtables_all: BTreeSet<&'a str>,
+    exit_str_params: BTreeMap<JsName, usize>,
+}
+
+struct FatRegionBuilder<'a, 'b, F> {
+    cfg: &'b FatRegionConfig<'a, F>,
+    active_funcs: &'b [ActiveFunc<'a>],
+    summaries: &'b SummaryTable<'a>,
+    by_name: HashMap<&'a str, &'b ActiveFunc<'a>>,
+    all_vtable_names: HashSet<&'a str>,
+    all_static_names: HashSet<&'a str>,
+    address_taken: HashSet<&'a str>,
+    callers_of: HashMap<&'a str, BTreeSet<&'a str>>,
+    callees_of: HashMap<&'a str, BTreeSet<&'a str>>,
+    func_vtables: HashMap<&'a str, BTreeSet<&'a str>>,
+    func_statics: HashMap<&'a str, BTreeSet<&'a str>>,
+    func_fn_ptrs: HashMap<&'a str, BTreeSet<&'a str>>,
+    func_repr_refs: HashMap<&'a str, BTreeSet<&'a str>>,
+    leaf_cache: StrLeafCache<'a>,
+    string_provenance_observed: bool,
+    const_str_in_demands: bool,
+    debug: bool,
+}
+
+impl<'a, 'b, F: std::borrow::Borrow<Func>> FatRegionBuilder<'a, 'b, F> {
+    fn new(
+        cfg: &'b FatRegionConfig<'a, F>,
+        active_funcs: &'b [ActiveFunc<'a>],
+        summaries: &'b SummaryTable<'a>,
+        string_provenance_observed: bool,
+        const_str_in_demands: bool,
+        debug: bool,
+    ) -> Self {
+        let by_name: HashMap<&'a str, &'b ActiveFunc<'a>> = active_funcs
+            .iter()
+            .map(|af| (af.name.as_str(), af))
+            .collect();
+
+        // Build all live vtable & static metadata, plus address-taken functions from vtables/statics.
+        let TableRegionMeta {
+            all_vtable_names,
+            all_static_names,
+            mut address_taken,
+        } = collect_table_region_meta(cfg.table);
+
+        // Build call graph (including `DropGlue::Direct`), per-func vtable refs, static refs,
+        // bare fn-pointer refs, and address-taken function set in parallel across all active funcs.
+        let per_func_refs = collect_func_region_refs(
+            active_funcs,
+            &by_name,
+            cfg.native_bodies,
+            cfg.vtables_index,
+            &all_vtable_names,
+        );
+        let n = active_funcs.len();
+        let mut callers_of: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::with_capacity(n);
+        let mut callees_of: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::with_capacity(n);
+        let mut func_vtables: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::with_capacity(n);
+        let mut func_statics: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::with_capacity(n);
+        let mut func_fn_ptrs: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::with_capacity(n);
+        let mut func_repr_refs: HashMap<&'a str, BTreeSet<&'a str>> = HashMap::with_capacity(n);
+
+        for (af, refs) in active_funcs.iter().zip(per_func_refs) {
+            let fname = af.name.as_str();
+            for &callee in &refs.callees {
+                callers_of.entry(callee).or_default().insert(fname);
+            }
+            if !refs.callees.is_empty() {
+                callees_of.insert(fname, refs.callees);
+            }
+            for &fp in &refs.fn_ptrs {
+                address_taken.insert(fp);
+            }
+            if !refs.vtables.is_empty() {
+                func_vtables.insert(fname, refs.vtables);
+            }
+            if !refs.statics.is_empty() {
+                func_statics.insert(fname, refs.statics);
+            }
+            if !refs.fn_ptrs.is_empty() {
+                func_fn_ptrs.insert(fname, refs.fn_ptrs);
+            }
+            if !refs.repr_refs.is_empty() {
+                func_repr_refs.insert(fname, refs.repr_refs);
+            }
         }
-        if !refs.callees.is_empty() {
-            callees_of.insert(fname, refs.callees);
-        }
-        for &fp in &refs.fn_ptrs {
-            address_taken.insert(fp);
-        }
-        if !refs.vtables.is_empty() {
-            func_vtables.insert(fname, refs.vtables);
-        }
-        if !refs.statics.is_empty() {
-            func_statics.insert(fname, refs.statics);
-        }
-        if !refs.fn_ptrs.is_empty() {
-            func_fn_ptrs.insert(fname, refs.fn_ptrs);
-        }
-        if !refs.repr_refs.is_empty() {
-            func_repr_refs.insert(fname, refs.repr_refs);
+
+        Self {
+            cfg,
+            active_funcs,
+            summaries,
+            by_name,
+            all_vtable_names,
+            all_static_names,
+            address_taken,
+            callers_of,
+            callees_of,
+            func_vtables,
+            func_statics,
+            func_fn_ptrs,
+            func_repr_refs,
+            leaf_cache: StrLeafCache::default(),
+            string_provenance_observed,
+            const_str_in_demands,
+            debug,
         }
     }
 
-    // Helper: is `callee` a bridged `NativeString` or `fast_str_op` standard operation whose body
-    // is handled per-region without pulling its Rust fallback into `R`?
-    let is_bridged_std_op = |name: &str| -> bool {
-        let Some(item) = by_name.get(name).and_then(|af| table.get(af.name)) else {
+    /// Whether `callee` is a bridged `NativeString` or `fast_str_op` standard operation whose body
+    /// is handled per-region without pulling its Rust fallback into `R`.
+    fn is_bridged_std_op(&self, name: &str) -> bool {
+        let Some(item) = self
+            .by_name
+            .get(name)
+            .and_then(|af| self.cfg.table.get(af.name))
+        else {
             return false;
         };
         matches!(
             item.jir.semantic(),
             Some(BodySemantic::Standard(op))
-                if (fast_str_hooks_enabled && op.is_fast_str_op())
-                    || (native_string_enabled
+                if (self.cfg.fast_str_hooks_enabled && op.is_fast_str_op())
+                    || (self.cfg.native_string_enabled
                         && (op.is_native_string()
                             || matches!(
                                 op,
@@ -555,36 +611,24 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                                     | StandardOperation::StrToUppercase
                             )))
         )
-    };
+    }
 
-    let is_root_or_exported = |name: &str| -> bool {
-        extra_roots.iter().any(|r| r == name)
-            || by_name
+    fn is_root_or_exported(&self, name: &str) -> bool {
+        self.cfg.extra_roots.iter().any(|r| r == name)
+            || self
+                .by_name
                 .get(name)
-                .and_then(|af| table.get(af.name))
+                .and_then(|af| self.cfg.table.get(af.name))
                 .is_some_and(|item| item.linkage.is_exported())
-    };
+    }
 
-    let const_str_in_demands = !string_provenance_observed
-        && any_const_or_static_str_in_demands(
-            &active_funcs,
-            trigger_funcs,
-            &std_crate_ids,
-            &summaries,
-        );
-
-    // Valid `!R -> R` entry check: non-addr-taken, non-exported, zero or one direct `&str` param,
-    // zero `&mut` `&str`-carrying params, zero `&str` in return type, and no cross-parameter or
-    // absolute-address provenance observations that a `$b2f` entry adapter could alter.
-    let mut leaf_cache = StrLeafCache::default();
-    let entry_direct_str_param = |name: &str,
-                                  leaf_cache: &mut StrLeafCache|
-     -> Option<Option<usize>> {
-        let af = *by_name.get(name)?;
-        if address_taken.contains(name) || is_root_or_exported(name) {
-            return None;
-        }
-        if func_has_mut_str_param(af) || func_param_str_leaves_cached(af, leaf_cache).is_many() {
+    /// Checks shared signature eligibility for `!R <-> R` boundary adapters: no `&mut`
+    /// `&str`-carrying params, at most one `&str` leaf, no `&str` in return type, no ZST closure
+    /// receiver, and at most one direct `&str` parameter (returning its index).
+    fn single_direct_str_param_sig(&mut self, af: &ActiveFunc<'a>) -> Option<Option<usize>> {
+        if func_has_mut_str_param(af)
+            || func_param_str_leaves_cached(af, &mut self.leaf_cache).is_many()
+        {
             return None;
         }
         if ty_may_carry_str(&af.interns.types, af.func.sig.result) {
@@ -610,7 +654,19 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                 str_param_idx = Some(idx);
             }
         }
-        let sum = summaries.get(af.name.as_str());
+        Some(str_param_idx)
+    }
+
+    /// Valid `!R -> R` entry check: non-addr-taken, non-exported, zero or one direct `&str` param,
+    /// zero `&mut` `&str`-carrying params, zero `&str` in return type, and no cross-parameter or
+    /// absolute-address provenance observations that a `$b2f` entry adapter could alter.
+    fn entry_direct_str_param(&mut self, name: &str) -> Option<Option<usize>> {
+        let af = *self.by_name.get(name)?;
+        if self.address_taken.contains(name) || self.is_root_or_exported(name) {
+            return None;
+        }
+        let str_param_idx = self.single_direct_str_param_sig(af)?;
+        let sum = self.summaries.get(af.name.as_str());
         if sum.is_some_and(|s| s.param_pair_obs.iter().any(|&(a, b)| a != b)) {
             return None;
         }
@@ -618,8 +674,8 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             if s.param_solo_obs != 0 {
                 let single_buffer_internal_only = str_param_idx.is_some_and(|idx| {
                     idx < 64
-                        && !string_provenance_observed
-                        && !const_str_in_demands
+                        && !self.string_provenance_observed
+                        && !self.const_str_in_demands
                         && (s.param_solo_obs & !(1u64 << idx)) == 0
                         && s.param_ret_addr == 0
                         && s.param_ret_str_raw == 0
@@ -631,10 +687,10 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                         })
                 });
                 if !single_buffer_internal_only {
-                    if debug {
+                    if self.debug {
                         eprintln!(
-                            "[str-prov.region] entry reject `{name}`: solo={:#x} pair={:?} const_obs={const_str_in_demands}",
-                            s.param_solo_obs, s.param_pair_obs
+                            "[str-prov.region] entry reject `{name}`: solo={:#x} pair={:?} const_obs={}",
+                            s.param_solo_obs, s.param_pair_obs, self.const_str_in_demands
                         );
                     }
                     return None;
@@ -642,57 +698,59 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             }
         }
         Some(str_param_idx)
-    };
-
-    // Step 1: Upward provenance closure (`r_up`).
-    let mut r_up: BTreeSet<&str> = trigger_funcs
-        .iter()
-        .filter_map(|n| by_name.get(n.as_str()).map(|af| af.name.as_str()))
-        .collect();
-    if r_up.is_empty() {
-        return FatStrRegion::default();
     }
-    let mut up_q: VecDeque<&str> = r_up.iter().copied().collect();
-    while let Some(cur) = up_q.pop_front() {
-        if entry_direct_str_param(cur, &mut leaf_cache).is_some() {
-            continue;
+
+    /// Valid `R -> !R` exit adapter candidate check: keeps large shared single-`&str`-param
+    /// downward callees outside `R` behind thin `$f2b` adapters instead of duplicating their
+    /// bodies into `shared_clones`.
+    fn exit_direct_str_param(&mut self, name: &str, r_up: &BTreeSet<&'a str>) -> Option<usize> {
+        const EXIT_ADAPTER_MIN_BLOCKS: usize = 24;
+        let af = *self.by_name.get(name)?;
+        if r_up.contains(name)
+            || self.address_taken.contains(name)
+            || self.is_root_or_exported(name)
+            || self.cfg.native_bodies.contains_key(af.name)
+            || af.func.blocks.len() < EXIT_ADAPTER_MIN_BLOCKS
+            || self
+                .cfg
+                .table
+                .get(af.name)
+                .is_some_and(|item| reach::is_host_delegated_body(item, true))
+        {
+            return None;
         }
-        if address_taken.contains(cur) || is_root_or_exported(cur) {
-            if debug {
-                eprintln!(
-                    "[str-prov.region] fail-closed: non-entry `{cur}` is addr-taken/exported"
-                );
-            }
-            return FatStrRegion::default();
+        let idx = self.single_direct_str_param_sig(af)??;
+        let sum = self.summaries.get(af.name.as_str())?;
+        if sum.param_solo_obs != 0
+            || !sum.param_pair_obs.is_empty()
+            || sum.param_ret_addr != 0
+            || sum.param_ret_str_raw != 0
+            || sum.param_ret_str_bytes != 0
+            || sum.returns_str_raw
+        {
+            return None;
         }
-        let Some(callers) = callers_of.get(cur) else {
-            if debug {
-                eprintln!("[str-prov.region] fail-closed: non-entry `{cur}` has no direct callers");
-            }
-            return FatStrRegion::default();
+        Some(idx)
+    }
+
+    /// Inspects a vtable item's methods/super-vtables and whether it carries `&str`.
+    /// Records `has_unmanaged_str_method` if any `&str`-carrying method is absent from `by_name`
+    /// (e.g. declined or pre-committed native body) so region analysis fails closed.
+    fn vtable_info(&self, vname: &str) -> VtableRegionInfo<'a> {
+        let empty = VtableRegionInfo {
+            carries_str: false,
+            has_unmanaged_str_method: false,
+            methods: Vec::new(),
+            supers: Vec::new(),
         };
-        if callers.is_empty() {
-            return FatStrRegion::default();
-        }
-        for &caller in callers {
-            if r_up.insert(caller) {
-                up_q.push_back(caller);
-            }
-        }
-    }
-
-    // Helper: inspect a vtable item's methods/super-vtables and whether it carries `&str`.
-    // Also records `has_unmanaged_str_method` if any `&str`-carrying method is absent from
-    // `by_name` (e.g. declined or pre-committed native body) so region analysis fails closed.
-    let vtable_info = |vname: &str| -> (bool, bool, Vec<&str>, Vec<&str>) {
-        let Some((_, item)) = table.get_key_value(vname) else {
-            return (false, false, Vec::new(), Vec::new());
+        let Some((_, item)) = self.cfg.table.get_key_value(vname) else {
+            return empty;
         };
         let (Some(vtable), Some(interns)) = (
             item.jir.body().and_then(Body::as_vtable),
             item.jir.interns(),
         ) else {
-            return (false, false, Vec::new(), Vec::new());
+            return empty;
         };
         let mut carries_str = ty_may_carry_str(&interns.types, vtable.concrete);
         let mut has_unmanaged_str_method = false;
@@ -700,12 +758,12 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         let mut supers = Vec::new();
         let mut record_method = |link_name| {
             if let Some(mname) = interns.str(link_name) {
-                if let Some(&maf) = by_name.get(mname) {
+                if let Some(&maf) = self.by_name.get(mname) {
                     if func_sig_may_carry_str(maf) {
                         carries_str = true;
                     }
                     methods.push(maf.name.as_str());
-                } else if let Some(mitem) = table.get(mname) {
+                } else if let Some(mitem) = self.cfg.table.get(mname) {
                     let sig_carries = mitem
                         .jir
                         .body()
@@ -734,7 +792,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                 VtableMethod::Method(d) => record_method(d.link_name),
                 VtableMethod::TraitVPtr(sv) => {
                     if let Some(sname) = interns.str(*sv) {
-                        if let Some(&k) = all_vtable_names.get(sname) {
+                        if let Some(&k) = self.all_vtable_names.get(sname) {
                             supers.push(k);
                         }
                     }
@@ -742,77 +800,75 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                 VtableMethod::Vacant => {}
             }
         }
-        (carries_str, has_unmanaged_str_method, methods, supers)
-    };
+        VtableRegionInfo {
+            carries_str,
+            has_unmanaged_str_method,
+            methods,
+            supers,
+        }
+    }
 
-    // Step 2: Downward + vtable + fn-ptr closure (`r_all`), with a second pass that keeps large
-    // shared single-`&str`-param downward callees outside `R` behind thin `$f2b` adapters instead
-    // of duplicating their entire bodies into `shared_clones`.
-    const EXIT_ADAPTER_MIN_BLOCKS: usize = 24;
-    let exit_direct_str_param = |name: &str, leaf_cache: &mut StrLeafCache| -> Option<usize> {
-        let af = *by_name.get(name)?;
-        if r_up.contains(name)
-            || address_taken.contains(name)
-            || is_root_or_exported(name)
-            || native_bodies.contains_key(af.name)
-            || af.func.blocks.len() < EXIT_ADAPTER_MIN_BLOCKS
-            || table
-                .get(af.name)
-                .is_some_and(|item| reach::is_host_delegated_body(item, true))
-        {
+    /// Step 1: Upward provenance closure (`r_up`).
+    fn compute_upward_closure(
+        &mut self,
+        trigger_funcs: &BTreeSet<JsName>,
+    ) -> Option<BTreeSet<&'a str>> {
+        let mut r_up: BTreeSet<&'a str> = trigger_funcs
+            .iter()
+            .filter_map(|n| self.by_name.get(n.as_str()).map(|af| af.name.as_str()))
+            .collect();
+        if r_up.is_empty() {
             return None;
         }
-        if func_has_mut_str_param(af) || func_param_str_leaves_cached(af, leaf_cache).is_many() {
-            return None;
-        }
-        if ty_may_carry_str(&af.interns.types, af.func.sig.result) {
-            return None;
-        }
-        if af.func.params().first().is_some_and(|&p| {
-            let ty = af.func.values[p].ty;
-            af.interns.types.is_zst(ty)
-                && matches!(
-                    value::kind(&af.interns.types, af.interns.types.peeled(ty)),
-                    Some(TypeKind::Closure { .. })
-                )
-        }) {
-            return None;
-        }
-        let mut str_param_idx = None;
-        for (idx, &p) in af.func.params().iter().enumerate() {
-            let pty = af.func.values[p].ty;
-            if ty_may_carry_str(&af.interns.types, pty) {
-                if !is_const_str_ref(&af.interns.types, pty) || str_param_idx.is_some() {
-                    return None;
+        let mut up_q: VecDeque<&'a str> = r_up.iter().copied().collect();
+        while let Some(cur) = up_q.pop_front() {
+            if self.entry_direct_str_param(cur).is_some() {
+                continue;
+            }
+            if self.address_taken.contains(cur) || self.is_root_or_exported(cur) {
+                if self.debug {
+                    eprintln!(
+                        "[str-prov.region] fail-closed: non-entry `{cur}` is addr-taken/exported"
+                    );
                 }
-                str_param_idx = Some(idx);
+                return None;
+            }
+            let Some(callers) = self.callers_of.get(cur) else {
+                if self.debug {
+                    eprintln!(
+                        "[str-prov.region] fail-closed: non-entry `{cur}` has no direct callers"
+                    );
+                }
+                return None;
+            };
+            if callers.is_empty() {
+                return None;
+            }
+            for &caller in callers {
+                if r_up.insert(caller) {
+                    up_q.push_back(caller);
+                }
             }
         }
-        let idx = str_param_idx?;
-        let sum = summaries.get(af.name.as_str())?;
-        if sum.param_solo_obs != 0
-            || !sum.param_pair_obs.is_empty()
-            || sum.param_ret_addr != 0
-            || sum.param_ret_str_raw != 0
-            || sum.param_ret_str_bytes != 0
-            || sum.returns_str_raw
-        {
-            return None;
-        }
-        Some(idx)
-    };
+        Some(r_up)
+    }
 
-    let run_downward = |skip_exits: &BTreeSet<&str>| -> (BTreeSet<&str>, BTreeSet<&str>) {
+    fn run_downward(
+        &self,
+        r_up: &BTreeSet<&'a str>,
+        skip_exits: &BTreeSet<&str>,
+    ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
         let mut r_all = r_up.clone();
-        let mut fat_vtables_all: BTreeSet<&str> = BTreeSet::new();
-        let mut down_q: VecDeque<&str> = r_all.iter().copied().collect();
+        let mut fat_vtables_all: BTreeSet<&'a str> = BTreeSet::new();
+        let mut down_q: VecDeque<&'a str> = r_all.iter().copied().collect();
         while let Some(cur) = down_q.pop_front() {
-            if let Some(callees) = callees_of.get(cur) {
+            if let Some(callees) = self.callees_of.get(cur) {
                 for &callee in callees {
-                    if is_bridged_std_op(callee) || skip_exits.contains(callee) {
+                    if self.is_bridged_std_op(callee) || skip_exits.contains(callee) {
                         continue;
                     }
-                    if by_name
+                    if self
+                        .by_name
                         .get(callee)
                         .is_some_and(|af| func_sig_may_carry_str(af))
                         && r_all.insert(callee)
@@ -821,36 +877,42 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                     }
                 }
             }
-            if let Some(fps) = func_fn_ptrs.get(cur) {
+            if let Some(fps) = self.func_fn_ptrs.get(cur) {
                 for &fp in fps {
-                    if is_bridged_std_op(fp) || skip_exits.contains(fp) {
+                    if self.is_bridged_std_op(fp) || skip_exits.contains(fp) {
                         continue;
                     }
-                    if by_name.get(fp).is_some_and(|af| func_sig_may_carry_str(af))
+                    if self
+                        .by_name
+                        .get(fp)
+                        .is_some_and(|af| func_sig_may_carry_str(af))
                         && r_all.insert(fp)
                     {
                         down_q.push_back(fp);
                     }
                 }
             }
-            if let Some(vts) = func_vtables.get(cur) {
-                let mut vt_q: VecDeque<&str> = vts.iter().copied().collect();
+            if let Some(vts) = self.func_vtables.get(cur) {
+                let mut vt_q: VecDeque<&'a str> = vts.iter().copied().collect();
                 while let Some(vt) = vt_q.pop_front() {
-                    let (carries_str, _, methods, supers) = vtable_info(vt);
-                    if !carries_str {
+                    let info = self.vtable_info(vt);
+                    if !info.carries_str {
                         continue;
                     }
                     if fat_vtables_all.insert(vt) {
-                        for m in methods {
-                            if !is_bridged_std_op(m)
+                        for m in info.methods {
+                            if !self.is_bridged_std_op(m)
                                 && !skip_exits.contains(m)
-                                && by_name.get(m).is_some_and(|af| func_sig_may_carry_str(af))
+                                && self
+                                    .by_name
+                                    .get(m)
+                                    .is_some_and(|af| func_sig_may_carry_str(af))
                                 && r_all.insert(m)
                             {
                                 down_q.push_back(m);
                             }
                         }
-                        for sv in supers {
+                        for sv in info.supers {
                             vt_q.push_back(sv);
                         }
                     }
@@ -858,217 +920,240 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             }
         }
         (r_all, fat_vtables_all)
-    };
+    }
 
-    let (r_all_pass1, fat_vtables_pass1) = run_downward(&BTreeSet::new());
-    let debug_verbose = str_prov_debug_level() >= 2;
-    let mut exit_candidates: BTreeMap<&str, usize> = BTreeMap::new();
-    for &f in &r_all_pass1 {
-        let called_from_outside = callers_of
-            .get(f)
-            .is_some_and(|cs| cs.iter().any(|c| !r_all_pass1.contains(c)));
-        if called_from_outside {
-            if let Some(pidx) = exit_direct_str_param(f, &mut leaf_cache) {
-                exit_candidates.insert(f, pidx);
-            } else if debug_verbose && by_name.get(f).is_some_and(|af| af.func.blocks.len() >= 24) {
-                let af = by_name[f];
-                eprintln!(
-                    "[str-prov.region] exit reject `{f}` (blks={}): r_up={} addr={} mut={} leaves={:?} ret_str={} sum={:?}",
-                    af.func.blocks.len(),
-                    r_up.contains(f),
-                    address_taken.contains(f),
-                    func_has_mut_str_param(af),
-                    func_param_str_leaves_cached(af, &mut leaf_cache),
-                    ty_may_carry_str(&af.interns.types, af.func.sig.result),
-                    summaries.get(af.name.as_str()),
-                );
+    /// Step 2: Downward + vtable + fn-ptr closure (`r_all`), with a second pass that keeps large
+    /// shared single-`&str`-param downward callees outside `R` behind thin `$f2b` adapters.
+    fn compute_downward_with_exits(&mut self, r_up: &BTreeSet<&'a str>) -> DownwardClosure<'a> {
+        let (r_all_pass1, fat_vtables_pass1) = self.run_downward(r_up, &BTreeSet::new());
+        let debug_verbose = str_prov_debug_level() >= 2;
+        let mut exit_candidates: BTreeMap<&'a str, usize> = BTreeMap::new();
+        for &f in &r_all_pass1 {
+            let called_from_outside = self
+                .callers_of
+                .get(f)
+                .is_some_and(|cs| cs.iter().any(|c| !r_all_pass1.contains(c)));
+            if called_from_outside {
+                if let Some(pidx) = self.exit_direct_str_param(f, r_up) {
+                    exit_candidates.insert(f, pidx);
+                } else if debug_verbose
+                    && self
+                        .by_name
+                        .get(f)
+                        .is_some_and(|af| af.func.blocks.len() >= 24)
+                {
+                    let af = self.by_name[f];
+                    eprintln!(
+                        "[str-prov.region] exit reject `{f}` (blks={}): r_up={} addr={} mut={} leaves={:?} ret_str={} sum={:?}",
+                        af.func.blocks.len(),
+                        r_up.contains(f),
+                        self.address_taken.contains(f),
+                        func_has_mut_str_param(af),
+                        func_param_str_leaves_cached(af, &mut self.leaf_cache),
+                        ty_may_carry_str(&af.interns.types, af.func.sig.result),
+                        self.summaries.get(af.name.as_str()),
+                    );
+                }
             }
         }
-    }
-    let (r_all, fat_vtables_all, exit_str_params) = if exit_candidates.is_empty() {
-        (r_all_pass1, fat_vtables_pass1, BTreeMap::new())
-    } else {
+        if exit_candidates.is_empty() {
+            return DownwardClosure {
+                r_all: r_all_pass1,
+                fat_vtables_all: fat_vtables_pass1,
+                exit_str_params: BTreeMap::new(),
+            };
+        }
         let skip_set: BTreeSet<&str> = exit_candidates.keys().copied().collect();
-        let (r_all_2, fat_vtables_2) = run_downward(&skip_set);
+        let (r_all_2, fat_vtables_2) = self.run_downward(r_up, &skip_set);
         let mut live_exits: BTreeMap<JsName, usize> = BTreeMap::new();
         for (&f, &pidx) in &exit_candidates {
-            let called_from_r = callers_of
+            let called_from_r = self
+                .callers_of
                 .get(f)
                 .is_some_and(|cs| cs.iter().any(|c| r_all_2.contains(c)));
             if called_from_r && !r_all_2.contains(f) {
-                live_exits.insert(by_name[f].name.clone(), pidx);
+                live_exits.insert(self.by_name[f].name.clone(), pidx);
             }
         }
-        (r_all_2, fat_vtables_2, live_exits)
-    };
-
-    // Step 3: Fail-closed soundness validation.
-    if r_all.len() >= active_funcs.len() {
-        return FatStrRegion::default();
-    }
-    for &f in &r_all {
-        if is_root_or_exported(f) {
-            if debug {
-                eprintln!("[str-prov.region] fail-closed: exported/root `{f}` is in R");
-            }
-            return FatStrRegion::default();
+        DownwardClosure {
+            r_all: r_all_2,
+            fat_vtables_all: fat_vtables_2,
+            exit_str_params: live_exits,
         }
     }
 
-    // Collect all functions that stay in `!R` (`bstr`), plus their vtables, statics, and bare
-    // fn-ptrs. Crucially, any `f ∈ r_all \ r_up` called from `!R` becomes a `shared_clone` whose
-    // original body stays in `!R` (`fat_str = false`), so its callees, vtables, statics, and
-    // fn-ptrs are ALSO reachable in `!R` and must be closed transitively.
-    let mut bstr_funcs: BTreeSet<&str> = BTreeSet::new();
-    let mut bstr_q: VecDeque<&str> = VecDeque::new();
-    for af in &active_funcs {
-        if !r_all.contains(af.name.as_str()) && bstr_funcs.insert(af.name.as_str()) {
-            bstr_q.push_back(af.name.as_str());
+    /// Collects all functions staying in `!R` (`bstr`), plus their vtables, statics, and bare
+    /// fn-ptrs. Any `f ∈ r_all \ r_up` called from `!R` becomes a `shared_clone` whose original
+    /// body stays in `!R` (`fat_str = false`), so its callees, vtables, statics, and fn-ptrs are
+    /// closed transitively in `!R`.
+    fn collect_bstr_closure(
+        &self,
+        r_up: &BTreeSet<&'a str>,
+        r_all: &BTreeSet<&'a str>,
+    ) -> BstrClosure<'a> {
+        let mut funcs: BTreeSet<&'a str> = BTreeSet::new();
+        let mut bstr_q: VecDeque<&'a str> = VecDeque::new();
+        for af in self.active_funcs {
+            if !r_all.contains(af.name.as_str()) && funcs.insert(af.name.as_str()) {
+                bstr_q.push_back(af.name.as_str());
+            }
         }
-    }
-    let mut bstr_vtables: BTreeSet<&str> = BTreeSet::new();
-    let mut bstr_vtable_methods: BTreeSet<&str> = BTreeSet::new();
-    let mut bstr_statics: BTreeSet<&str> = BTreeSet::new();
-    let mut bstr_fn_ptrs: BTreeSet<&str> = BTreeSet::new();
-    let mut bstr_vt_q: VecDeque<&str> = VecDeque::new();
-    let mut bstr_st_q: VecDeque<&str> = VecDeque::new();
-    loop {
-        let mut progressed = false;
-        while let Some(cur) = bstr_q.pop_front() {
-            progressed = true;
-            if let Some(vts) = func_vtables.get(cur) {
-                for &vt in vts {
-                    if bstr_vtables.insert(vt) {
-                        bstr_vt_q.push_back(vt);
+        let mut vtables: BTreeSet<&'a str> = BTreeSet::new();
+        let mut vtable_methods: BTreeSet<&'a str> = BTreeSet::new();
+        let mut statics: BTreeSet<&'a str> = BTreeSet::new();
+        let mut fn_ptrs: BTreeSet<&'a str> = BTreeSet::new();
+        let mut vt_q: VecDeque<&'a str> = VecDeque::new();
+        let mut st_q: VecDeque<&'a str> = VecDeque::new();
+        loop {
+            let mut progressed = false;
+            while let Some(cur) = bstr_q.pop_front() {
+                progressed = true;
+                if let Some(vts) = self.func_vtables.get(cur) {
+                    for &vt in vts {
+                        if vtables.insert(vt) {
+                            vt_q.push_back(vt);
+                        }
+                    }
+                }
+                if let Some(sts) = self.func_statics.get(cur) {
+                    for &st in sts {
+                        if statics.insert(st) {
+                            st_q.push_back(st);
+                        }
+                    }
+                }
+                if let Some(fps) = self.func_fn_ptrs.get(cur) {
+                    for &fp in fps {
+                        fn_ptrs.insert(fp);
+                        if r_all.contains(fp) && !r_up.contains(fp) && funcs.insert(fp) {
+                            bstr_q.push_back(fp);
+                        }
+                    }
+                }
+                if let Some(callees) = self.callees_of.get(cur) {
+                    for &callee in callees {
+                        if r_all.contains(callee) && !r_up.contains(callee) && funcs.insert(callee)
+                        {
+                            bstr_q.push_back(callee);
+                        }
                     }
                 }
             }
-            if let Some(sts) = func_statics.get(cur) {
+            while let Some(vt) = vt_q.pop_front() {
+                progressed = true;
+                let info = self.vtable_info(vt);
+                for m in info.methods {
+                    vtable_methods.insert(m);
+                    if r_all.contains(m) && !r_up.contains(m) && funcs.insert(m) {
+                        bstr_q.push_back(m);
+                    }
+                }
+                for sv in info.supers {
+                    if vtables.insert(sv) {
+                        vt_q.push_back(sv);
+                    }
+                }
+            }
+            while let Some(st) = st_q.pop_front() {
+                progressed = true;
+                let Some(st_item) = self.cfg.table.get(st) else {
+                    continue;
+                };
+                let Some((body, interns)) = st_item.jir.body().zip(st_item.jir.interns()) else {
+                    continue;
+                };
+                if let Some(static_body) = body.as_static() {
+                    let mut init_vts = BTreeSet::new();
+                    let mut init_sts = BTreeSet::new();
+                    let mut init_fps = BTreeSet::new();
+                    collect_const_region_refs(
+                        &static_body.init,
+                        interns,
+                        &mut init_vts,
+                        &mut init_sts,
+                        &mut init_fps,
+                    );
+                    for vt in init_vts {
+                        if let Some(&k) = self.all_vtable_names.get(vt) {
+                            if vtables.insert(k) {
+                                vt_q.push_back(k);
+                            }
+                        }
+                    }
+                    for sub_st in init_sts {
+                        if let Some(&k) = self.all_static_names.get(sub_st) {
+                            if statics.insert(k) {
+                                st_q.push_back(k);
+                            }
+                        }
+                    }
+                    for fp in init_fps {
+                        if let Some(af) = self.by_name.get(fp) {
+                            let k = af.name.as_str();
+                            fn_ptrs.insert(k);
+                            if r_all.contains(k) && !r_up.contains(k) && funcs.insert(k) {
+                                bstr_q.push_back(k);
+                            }
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        BstrClosure {
+            funcs,
+            vtables,
+            vtable_methods,
+            statics,
+            fn_ptrs,
+        }
+    }
+
+    /// Checks statics whose type carries `&str`: must not be shared between `R` and `!R`, and must
+    /// not reference uncloned vtables or `!R` `&str`-carrying functions in their initializer.
+    fn validate_and_collect_fat_statics(
+        &self,
+        r_all: &BTreeSet<&'a str>,
+        fat_vtables_all: &BTreeSet<&'a str>,
+        bstr_statics: &BTreeSet<&'a str>,
+    ) -> Option<BTreeSet<JsName>> {
+        let mut fat_statics_set: BTreeSet<JsName> = BTreeSet::new();
+        let mut static_q: VecDeque<&'a str> = VecDeque::new();
+        for &f in r_all {
+            if let Some(sts) = self.func_statics.get(f) {
                 for &st in sts {
-                    if bstr_statics.insert(st) {
-                        bstr_st_q.push_back(st);
-                    }
-                }
-            }
-            if let Some(fps) = func_fn_ptrs.get(cur) {
-                for &fp in fps {
-                    bstr_fn_ptrs.insert(fp);
-                    if r_all.contains(fp) && !r_up.contains(fp) && bstr_funcs.insert(fp) {
-                        bstr_q.push_back(fp);
-                    }
-                }
-            }
-            if let Some(callees) = callees_of.get(cur) {
-                for &callee in callees {
-                    if r_all.contains(callee) && !r_up.contains(callee) && bstr_funcs.insert(callee)
-                    {
-                        bstr_q.push_back(callee);
-                    }
+                    static_q.push_back(st);
                 }
             }
         }
-        while let Some(vt) = bstr_vt_q.pop_front() {
-            progressed = true;
-            let (_, _, methods, supers) = vtable_info(vt);
-            for m in methods {
-                bstr_vtable_methods.insert(m);
-                if r_all.contains(m) && !r_up.contains(m) && bstr_funcs.insert(m) {
-                    bstr_q.push_back(m);
-                }
+        let mut seen_fat_statics: BTreeSet<&'a str> = BTreeSet::new();
+        while let Some(st) = static_q.pop_front() {
+            if !seen_fat_statics.insert(st) {
+                continue;
             }
-            for sv in supers {
-                if bstr_vtables.insert(sv) {
-                    bstr_vt_q.push_back(sv);
-                }
-            }
-        }
-        while let Some(st) = bstr_st_q.pop_front() {
-            progressed = true;
-            let Some(st_item) = table.get(st) else {
+            let Some((st_key, st_item)) = self.cfg.table.get_key_value(st) else {
                 continue;
             };
-            let Some((body, interns)) = st_item.jir.body().zip(st_item.jir.interns()) else {
+            let Some((static_body, interns)) = st_item
+                .jir
+                .body()
+                .and_then(Body::as_static)
+                .zip(st_item.jir.interns())
+            else {
                 continue;
             };
-            if let Some(static_body) = body.as_static() {
-                let mut init_vts = BTreeSet::new();
-                let mut init_sts = BTreeSet::new();
-                let mut init_fps = BTreeSet::new();
-                collect_const_region_refs(
-                    &static_body.init,
-                    interns,
-                    &mut init_vts,
-                    &mut init_sts,
-                    &mut init_fps,
-                );
-                for vt in init_vts {
-                    if let Some(&k) = all_vtable_names.get(vt) {
-                        if bstr_vtables.insert(k) {
-                            bstr_vt_q.push_back(k);
-                        }
-                    }
-                }
-                for sub_st in init_sts {
-                    if let Some(&k) = all_static_names.get(sub_st) {
-                        if bstr_statics.insert(k) {
-                            bstr_st_q.push_back(k);
-                        }
-                    }
-                }
-                for fp in init_fps {
-                    if let Some(af) = by_name.get(fp) {
-                        let k = af.name.as_str();
-                        bstr_fn_ptrs.insert(k);
-                        if r_all.contains(k) && !r_up.contains(k) && bstr_funcs.insert(k) {
-                            bstr_q.push_back(k);
-                        }
-                    }
-                }
+            if !ty_may_carry_str(&interns.types, static_body.ty) {
+                continue;
             }
-        }
-        if !progressed {
-            break;
-        }
-    }
-
-    // Check statics whose type carries `&str`: must not be shared between `R` and `!R`, and must
-    // not reference uncloned vtables or shared `&str` statics in their own initializer.
-    let mut fat_statics_set: BTreeSet<JsName> = BTreeSet::new();
-    let mut static_q: VecDeque<&str> = VecDeque::new();
-    for &f in &r_all {
-        if let Some(sts) = func_statics.get(f) {
-            for &st in sts {
-                static_q.push_back(st);
+            if bstr_statics.contains(st) {
+                if self.debug {
+                    eprintln!("[str-prov.region] fail-closed: shared `&str` static `{st}`");
+                }
+                return None;
             }
-        }
-    }
-    let mut seen_fat_statics: BTreeSet<&str> = BTreeSet::new();
-    while let Some(st) = static_q.pop_front() {
-        if !seen_fat_statics.insert(st) {
-            continue;
-        }
-        let Some((st_key, st_item)) = table.get_key_value(st) else {
-            continue;
-        };
-        let Some((static_body, interns)) = st_item
-            .jir
-            .body()
-            .and_then(Body::as_static)
-            .zip(st_item.jir.interns())
-        else {
-            continue;
-        };
-        if !ty_may_carry_str(&interns.types, static_body.ty) {
-            continue;
-        }
-        if bstr_statics.contains(st) {
-            if debug {
-                eprintln!("[str-prov.region] fail-closed: shared `&str` static `{st}`");
-            }
-            return FatStrRegion::default();
-        }
-        fat_statics_set.insert(st_key.clone());
-        {
+            fat_statics_set.insert(st_key.clone());
             let mut init_vts = BTreeSet::new();
             let mut init_sts = BTreeSet::new();
             let mut init_fps = BTreeSet::new();
@@ -1080,252 +1165,383 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                 &mut init_fps,
             );
             for vt in init_vts {
-                let (carries, _, _, _) = vtable_info(vt);
-                if carries && !fat_vtables_all.contains(vt) {
-                    if debug {
+                if self.vtable_info(vt).carries_str && !fat_vtables_all.contains(vt) {
+                    if self.debug {
                         eprintln!(
                             "[str-prov.region] fail-closed: fat static `{st}` references vtable `{vt}`"
                         );
                     }
-                    return FatStrRegion::default();
+                    return None;
                 }
             }
             for fp in init_fps {
-                if let Some(af) = by_name.get(fp) {
+                if let Some(af) = self.by_name.get(fp) {
                     if func_sig_may_carry_str(af) && !r_all.contains(af.name.as_str()) {
-                        if debug {
+                        if self.debug {
                             eprintln!(
                                 "[str-prov.region] fail-closed: fat static `{st}` references !R fn `{fp}`"
                             );
                         }
-                        return FatStrRegion::default();
+                        return None;
                     }
                 }
             }
             for sub_st in init_sts {
-                if let Some(&k) = all_static_names.get(sub_st) {
+                if let Some(&k) = self.all_static_names.get(sub_st) {
                     static_q.push_back(k);
                 }
             }
         }
+        Some(fat_statics_set)
     }
 
-    // Check bridged std ops: fail closed if any bridged op is address-taken in `!R` or `R`.
-    for &fp in bstr_fn_ptrs.iter().chain(bstr_vtable_methods.iter()) {
-        if is_bridged_std_op(fp) {
-            if debug {
-                eprintln!("[str-prov.region] fail-closed: bridged op `{fp}` addr-taken in !R");
+    /// Checks bridged std ops (never address-taken in `R` or `!R`), unmanaged vtable methods, and
+    /// already-committed `native_bodies` referenced from `!R`.
+    fn validate_bridged_and_native_bodies(
+        &self,
+        r_all: &BTreeSet<&'a str>,
+        fat_vtables_all: &BTreeSet<&'a str>,
+        bstr: &BstrClosure<'a>,
+    ) -> bool {
+        for &fp in bstr.fn_ptrs.iter().chain(bstr.vtable_methods.iter()) {
+            if self.is_bridged_std_op(fp) {
+                if self.debug {
+                    eprintln!("[str-prov.region] fail-closed: bridged op `{fp}` addr-taken in !R");
+                }
+                return false;
             }
-            return FatStrRegion::default();
         }
-    }
-    for &f in &r_all {
-        if let Some(fps) = func_fn_ptrs.get(f) {
-            for &fp in fps {
-                if is_bridged_std_op(fp) {
-                    if debug {
-                        eprintln!(
-                            "[str-prov.region] fail-closed: bridged op `{fp}` addr-taken in R"
-                        );
+        for &f in r_all {
+            if let Some(fps) = self.func_fn_ptrs.get(f) {
+                for &fp in fps {
+                    if self.is_bridged_std_op(fp) {
+                        if self.debug {
+                            eprintln!(
+                                "[str-prov.region] fail-closed: bridged op `{fp}` addr-taken in R"
+                            );
+                        }
+                        return false;
                     }
-                    return FatStrRegion::default();
                 }
             }
         }
+        for &vt in fat_vtables_all {
+            let info = self.vtable_info(vt);
+            if info.has_unmanaged_str_method {
+                if self.debug {
+                    eprintln!(
+                        "[str-prov.region] fail-closed: unmanaged `&str` method in R vtable `{vt}`"
+                    );
+                }
+                return false;
+            }
+            for m in info.methods {
+                if self.is_bridged_std_op(m) {
+                    if self.debug {
+                        eprintln!(
+                            "[str-prov.region] fail-closed: bridged op `{m}` in R vtable `{vt}`"
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
+
+        // Already-committed `native_bodies` (e.g. `NativeMap` / `NativeBox`) were emitted against
+        // `fat_str = true`, so `!R` must never reference one whose signature carries `&str`.
+        for af in self.active_funcs {
+            if !bstr.funcs.contains(af.name.as_str()) {
+                continue;
+            }
+            let Some(rrefs) = self.func_repr_refs.get(af.name.as_str()) else {
+                continue;
+            };
+            for &rname in rrefs {
+                let carries = self
+                    .cfg
+                    .table
+                    .get(rname)
+                    .and_then(|item| {
+                        item.jir
+                            .body()
+                            .and_then(Body::as_fn)
+                            .zip(item.jir.interns())
+                    })
+                    .is_some_and(|(b, i)| {
+                        ty_may_carry_str(&i.types, b.signature.result)
+                            || b.signature
+                                .arguments
+                                .iter()
+                                .any(|&a| ty_may_carry_str(&i.types, a))
+                    });
+                if carries {
+                    if self.debug {
+                        eprintln!(
+                            "[str-prov.region] fail-closed: !R `{}` calls `&str`-carrying native body `{rname}`",
+                            af.name.as_str()
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
+        true
     }
-    for &vt in &fat_vtables_all {
-        let (_, has_unmanaged_str_method, methods, _) = vtable_info(vt);
-        if has_unmanaged_str_method {
-            if debug {
+
+    fn classify_and_finalize(
+        &mut self,
+        r_up: &BTreeSet<&'a str>,
+        downward: DownwardClosure<'a>,
+        fat_statics: BTreeSet<JsName>,
+        bstr: &BstrClosure<'a>,
+    ) -> FatStrRegion {
+        let DownwardClosure {
+            r_all,
+            fat_vtables_all,
+            exit_str_params,
+        } = downward;
+        let mut fat_only: BTreeSet<JsName> = BTreeSet::new();
+        let mut shared_clones: BTreeSet<JsName> = BTreeSet::new();
+        let mut entry_str_params: BTreeMap<JsName, usize> = BTreeMap::new();
+
+        for &f in &r_all {
+            let af = self.by_name[f];
+            let called_from_bstr = bstr.funcs.contains(f)
+                || self
+                    .callers_of
+                    .get(f)
+                    .is_some_and(|cs| cs.iter().any(|c| bstr.funcs.contains(c)))
+                || bstr.vtable_methods.contains(f)
+                || bstr.fn_ptrs.contains(f);
+            if r_up.contains(f) {
+                if called_from_bstr {
+                    let Some(param_opt) = self.entry_direct_str_param(f) else {
+                        if self.debug {
+                            eprintln!(
+                                "[str-prov.region] fail-closed: invalid entry `{f}` called from !R"
+                            );
+                        }
+                        return FatStrRegion::default();
+                    };
+                    if let Some(pidx) = param_opt {
+                        entry_str_params.insert(af.name.clone(), pidx);
+                    }
+                }
+                fat_only.insert(af.name.clone());
+            } else if called_from_bstr {
+                if self.cfg.native_bodies.contains_key(af.name)
+                    || !self.cfg.funcs.get(af.name).is_some_and(Result::is_ok)
+                {
+                    if self.debug {
+                        eprintln!("[str-prov.region] fail-closed: unclonable shared callee `{f}`");
+                    }
+                    return FatStrRegion::default();
+                }
+                shared_clones.insert(af.name.clone());
+            } else {
+                fat_only.insert(af.name.clone());
+            }
+        }
+
+        // Guard clone budget to prevent pathological code bloat.
+        if shared_clones.len() > 96 {
+            if self.debug {
                 eprintln!(
-                    "[str-prov.region] fail-closed: unmanaged `&str` method in R vtable `{vt}`"
+                    "[str-prov.region] fail-closed: shared_clones={} exceeds budget",
+                    shared_clones.len()
                 );
             }
             return FatStrRegion::default();
         }
-        for m in methods {
-            if is_bridged_std_op(m) {
-                if debug {
-                    eprintln!("[str-prov.region] fail-closed: bridged op `{m}` in R vtable `{vt}`");
-                }
-                return FatStrRegion::default();
-            }
-        }
-    }
 
-    // Check already-committed `native_bodies` (e.g. `NativeMap` / `NativeBox`): they were emitted
-    // against `fat_str = true`, so `!R` must never reference one whose signature carries `&str`.
-    for af in &active_funcs {
-        if !bstr_funcs.contains(af.name.as_str()) {
-            continue;
-        }
-        let Some(rrefs) = func_repr_refs.get(af.name.as_str()) else {
-            continue;
-        };
-        for &rname in rrefs {
-            let carries = table
-                .get(rname)
-                .and_then(|item| {
-                    item.jir
-                        .body()
-                        .and_then(Body::as_fn)
-                        .zip(item.jir.interns())
-                })
-                .is_some_and(|(b, i)| {
-                    ty_may_carry_str(&i.types, b.signature.result)
-                        || b.signature
-                            .arguments
-                            .iter()
-                            .any(|&a| ty_may_carry_str(&i.types, a))
-                });
-            if carries {
-                if debug {
-                    eprintln!(
-                        "[str-prov.region] fail-closed: !R `{}` calls `&str`-carrying native body `{rname}`",
-                        af.name.as_str()
-                    );
-                }
-                return FatStrRegion::default();
-            }
-        }
-    }
-
-    // Classify every `f ∈ r_all`: `fat_only` vs `shared_clones`, and record `entry_str_params`.
-    let mut fat_only: BTreeSet<JsName> = BTreeSet::new();
-    let mut shared_clones: BTreeSet<JsName> = BTreeSet::new();
-    let mut entry_str_params: BTreeMap<JsName, usize> = BTreeMap::new();
-
-    for &f in &r_all {
-        let af = by_name[f];
-        let called_from_bstr = bstr_funcs.contains(f)
-            || callers_of
-                .get(f)
-                .is_some_and(|cs| cs.iter().any(|c| bstr_funcs.contains(c)))
-            || bstr_vtable_methods.contains(f)
-            || bstr_fn_ptrs.contains(f);
-        if r_up.contains(f) {
-            if called_from_bstr {
-                let Some(param_opt) = entry_direct_str_param(f, &mut leaf_cache) else {
-                    if debug {
+        // Fail closed if any pre-committed `native_bodies` (e.g. `NativeBox` drop glue) directly
+        // calls a `shared_clones` item whose `&str` ABI splits across `R` and `!R`.
+        if !shared_clones.is_empty() {
+            for (rname, body) in self.cfg.native_bodies {
+                if native_body_mentions_any(&body.statements, &shared_clones) {
+                    if self.debug {
                         eprintln!(
-                            "[str-prov.region] fail-closed: invalid entry `{f}` called from !R"
+                            "[str-prov.region] fail-closed: native body `{}` references shared clone",
+                            rname.as_str()
                         );
                     }
                     return FatStrRegion::default();
-                };
-                if let Some(pidx) = param_opt {
-                    entry_str_params.insert(af.name.clone(), pidx);
                 }
             }
-            fat_only.insert(af.name.clone());
-        } else if called_from_bstr {
-            if native_bodies.contains_key(af.name) || !funcs.get(af.name).is_some_and(Result::is_ok)
-            {
-                if debug {
-                    eprintln!("[str-prov.region] fail-closed: unclonable shared callee `{f}`");
+        }
+
+        let mut fat_only_vtables: BTreeSet<JsName> = BTreeSet::new();
+        let mut shared_vtables: BTreeSet<JsName> = BTreeSet::new();
+        for &vt in &fat_vtables_all {
+            if let Some((vt_key, _)) = self.cfg.table.get_key_value(vt) {
+                if bstr.vtables.contains(vt) {
+                    shared_vtables.insert(vt_key.clone());
+                } else {
+                    fat_only_vtables.insert(vt_key.clone());
+                }
+            }
+        }
+
+        // Check that no `fat_only` function is inside a `!R` vtable or `!R` bare fn-ptr.
+        for &m in bstr.vtable_methods.iter().chain(bstr.fn_ptrs.iter()) {
+            if let Some(af) = self.by_name.get(m) {
+                if fat_only.contains(af.name) {
+                    if self.debug {
+                        eprintln!(
+                            "[str-prov.region] fail-closed: fat_only `{m}` in !R vtable/fn-ptr"
+                        );
+                    }
+                    return FatStrRegion::default();
+                }
+            }
+        }
+
+        if self.debug {
+            eprintln!(
+                "[str-prov.region] ENABLED: fat_only={} shared_clones={} bstr_funcs={} entry_adapters={} exit_adapters={} fat_vtables={} shared_vtables={} fat_statics={}",
+                fat_only.len(),
+                shared_clones.len(),
+                self.active_funcs.len() - fat_only.len(),
+                entry_str_params.len(),
+                exit_str_params.len(),
+                fat_only_vtables.len(),
+                shared_vtables.len(),
+                fat_statics.len(),
+            );
+            if str_prov_debug_level() >= 2 {
+                for sc in &shared_clones {
+                    let blks = self
+                        .cfg
+                        .funcs
+                        .get(sc)
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(0, |f| f.borrow().blocks.len());
+                    eprintln!(
+                        "[str-prov.region]   shared_clone: {} ({blks} blocks)",
+                        sc.as_str()
+                    );
+                }
+                for (ex, pidx) in &exit_str_params {
+                    let blks = self
+                        .cfg
+                        .funcs
+                        .get(ex)
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(0, |f| f.borrow().blocks.len());
+                    eprintln!(
+                        "[str-prov.region]   exit_adapter: {} (param {pidx}, {blks} blocks)",
+                        ex.as_str()
+                    );
+                }
+            }
+        }
+
+        FatStrRegion::Active(Box::new(ActiveFatStrRegion {
+            fat_only,
+            shared_clones,
+            entry_str_params,
+            exit_str_params,
+            fat_statics,
+            fat_only_vtables,
+            shared_vtables,
+        }))
+    }
+
+    fn build(mut self, trigger_funcs: &BTreeSet<JsName>) -> FatStrRegion {
+        let Some(r_up) = self.compute_upward_closure(trigger_funcs) else {
+            return FatStrRegion::default();
+        };
+        let downward = self.compute_downward_with_exits(&r_up);
+
+        // Step 3: Fail-closed soundness validation.
+        if downward.r_all.len() >= self.active_funcs.len() {
+            return FatStrRegion::default();
+        }
+        for &f in &downward.r_all {
+            if self.is_root_or_exported(f) {
+                if self.debug {
+                    eprintln!("[str-prov.region] fail-closed: exported/root `{f}` is in R");
                 }
                 return FatStrRegion::default();
             }
-            shared_clones.insert(af.name.clone());
-        } else {
-            fat_only.insert(af.name.clone());
         }
+
+        let bstr = self.collect_bstr_closure(&r_up, &downward.r_all);
+        let Some(fat_statics) = self.validate_and_collect_fat_statics(
+            &downward.r_all,
+            &downward.fat_vtables_all,
+            &bstr.statics,
+        ) else {
+            return FatStrRegion::default();
+        };
+        if !self.validate_bridged_and_native_bodies(
+            &downward.r_all,
+            &downward.fat_vtables_all,
+            &bstr,
+        ) {
+            return FatStrRegion::default();
+        }
+        self.classify_and_finalize(&r_up, downward, fat_statics, &bstr)
+    }
+}
+
+fn compute_fat_region_from_config<F: std::borrow::Borrow<Func>>(
+    cfg: &FatRegionConfig<'_, F>,
+) -> FatStrRegion {
+    if cfg.mode != StrProvenanceMode::Auto || region_disabled_by_env() {
+        return FatStrRegion::default();
+    }
+    let debug = str_prov_debug_enabled();
+    let AnalysisState {
+        plan,
+        std_crate_ids,
+        active_funcs,
+        host_delegated_funcs,
+        mut summaries,
+    } = analyze_plan_with_state(
+        cfg.table,
+        cfg.funcs,
+        cfg.native_bodies,
+        cfg.extra_roots,
+        cfg.mode,
+        true,
+    );
+    let Some((string_provenance_observed, trigger_funcs)) = plan.fat_details() else {
+        return FatStrRegion::Disabled;
+    };
+    if trigger_funcs.is_empty() {
+        return FatStrRegion::Disabled;
     }
 
-    // Guard clone budget to prevent pathological code bloat.
-    if shared_clones.len() > 96 {
-        if debug {
-            eprintln!(
-                "[str-prov.region] fail-closed: shared_clones={} exceeds budget",
-                shared_clones.len()
-            );
-        }
+    for af in &host_delegated_funcs {
+        summaries.insert_default(af.name.as_str());
+    }
+    let active_funcs = merge_sorted_active_funcs(active_funcs, host_delegated_funcs);
+    if active_funcs.is_empty() {
         return FatStrRegion::default();
     }
 
-    // Fail closed if any pre-committed `native_bodies` (e.g. `NativeBox` drop glue) directly
-    // calls a `shared_clones` item whose `&str` ABI splits across `R` and `!R`.
-    if !shared_clones.is_empty() {
-        for (rname, body) in native_bodies {
-            if native_body_mentions_any(&body.statements, &shared_clones) {
-                if debug {
-                    eprintln!(
-                        "[str-prov.region] fail-closed: native body `{}` references shared clone",
-                        rname.as_str()
-                    );
-                }
-                return FatStrRegion::default();
-            }
-        }
-    }
-
-    let mut fat_only_vtables: BTreeSet<JsName> = BTreeSet::new();
-    let mut shared_vtables: BTreeSet<JsName> = BTreeSet::new();
-    for &vt in &fat_vtables_all {
-        if let Some((vt_key, _)) = table.get_key_value(vt) {
-            if bstr_vtables.contains(vt) {
-                shared_vtables.insert(vt_key.clone());
-            } else {
-                fat_only_vtables.insert(vt_key.clone());
-            }
-        }
-    }
-
-    // Check that no `fat_only` function is inside a `!R` vtable or `!R` bare fn-ptr.
-    for &m in bstr_vtable_methods.iter().chain(bstr_fn_ptrs.iter()) {
-        if let Some(af) = by_name.get(m) {
-            if fat_only.contains(af.name) {
-                if debug {
-                    eprintln!("[str-prov.region] fail-closed: fat_only `{m}` in !R vtable/fn-ptr");
-                }
-                return FatStrRegion::default();
-            }
-        }
-    }
-
-    if debug {
-        eprintln!(
-            "[str-prov.region] ENABLED: fat_only={} shared_clones={} bstr_funcs={} entry_adapters={} exit_adapters={} fat_vtables={} shared_vtables={} fat_statics={}",
-            fat_only.len(),
-            shared_clones.len(),
-            active_funcs.len() - fat_only.len(),
-            entry_str_params.len(),
-            exit_str_params.len(),
-            fat_only_vtables.len(),
-            shared_vtables.len(),
-            fat_statics_set.len(),
+    let const_str_in_demands = !string_provenance_observed
+        && any_const_or_static_str_in_demands(
+            &active_funcs,
+            trigger_funcs,
+            &std_crate_ids,
+            &summaries,
         );
-        if str_prov_debug_level() >= 2 {
-            for sc in &shared_clones {
-                let blks = funcs
-                    .get(sc)
-                    .and_then(|r| r.as_ref().ok())
-                    .map_or(0, |f| f.borrow().blocks.len());
-                eprintln!(
-                    "[str-prov.region]   shared_clone: {} ({blks} blocks)",
-                    sc.as_str()
-                );
-            }
-            for (ex, pidx) in &exit_str_params {
-                let blks = funcs
-                    .get(ex)
-                    .and_then(|r| r.as_ref().ok())
-                    .map_or(0, |f| f.borrow().blocks.len());
-                eprintln!(
-                    "[str-prov.region]   exit_adapter: {} (param {pidx}, {blks} blocks)",
-                    ex.as_str()
-                );
-            }
-        }
-    }
 
-    FatStrRegion::Active(Box::new(ActiveFatStrRegion {
-        fat_only,
-        shared_clones,
-        entry_str_params,
-        exit_str_params,
-        fat_statics: fat_statics_set,
-        fat_only_vtables,
-        shared_vtables,
-    }))
+    FatRegionBuilder::new(
+        cfg,
+        &active_funcs,
+        &summaries,
+        string_provenance_observed,
+        const_str_in_demands,
+        debug,
+    )
+    .build(trigger_funcs)
+}
+
+pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
+    cfg: &FatRegionConfig<'_, F>,
+) -> FatStrRegion {
+    compute_fat_region_from_config(cfg)
 }

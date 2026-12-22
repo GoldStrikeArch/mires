@@ -21,7 +21,8 @@ use super::cast::{type_fp, CAST_DEPTH};
 use super::{
     is_non_object_literal, parse_slot_literal, peel_seq, peel_seq_ref, prop_access,
     ptr_addr_stride, sequenced, sequenced_vec, unwrap_offset_cond, unwrap_rt_box, FatSliceExpr,
-    RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, SlotLiteralKind, WindowSlotExpr,
+    PtrForm, PtrOperand, RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, SlotLiteralKind,
+    WindowSlotExpr,
 };
 
 impl<'a> JsCx<'a> {
@@ -58,6 +59,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `pointer.add(count)` (`ptr.rs::add`).
+    #[cfg(test)]
     pub fn ptr_add(&mut self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
         self.ptr_add_val(pointee, pointer, None, count)
     }
@@ -203,7 +205,7 @@ impl<'a> JsCx<'a> {
             ptr_expr = sequenced_vec(prefix, tail);
         }
         let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
-        let keep_scale = size == Some(1) && !self.byte_views.elide_scale_scalar();
+        let keep_scale = size == Some(1) && !self.plans.byte_views.elide_scale_scalar();
         let reads: &[&str] = if is_array {
             &[BUF, OFF, ptr::WINDOW]
         } else if keep_scale {
@@ -246,7 +248,7 @@ impl<'a> JsCx<'a> {
         let pointer_proven_numeric_slot = !is_array
             && !keep_scale
             && !needs_w2_guard
-            && self.byte_views.proxy_free()
+            && self.plans.byte_views.proxy_free()
             && matches!(
                 &pointer,
                 Expr::Ident(name)
@@ -378,18 +380,29 @@ impl<'a> JsCx<'a> {
         lhs_val: Option<ValueId>,
         rhs_val: Option<ValueId>,
     ) -> Expr {
+        let lhs_op = PtrOperand::with_val(self, lhs, lhs_val);
+        let rhs_op = PtrOperand::with_val(self, rhs, rhs_val);
+        self.ptr_offset_from_operands(pointee, lhs_op, rhs_op)
+    }
+
+    pub(in super::super) fn ptr_offset_from_operands(
+        &self,
+        pointee: TypeId,
+        lhs: PtrOperand,
+        rhs: PtrOperand,
+    ) -> Expr {
         let Some(size) = size_of(self.table, pointee) else {
-            return RawPtrExpr::from_expr(lhs).offset_from(RawPtrExpr::from_expr(rhs));
+            return lhs.into_raw().offset_from(rhs.into_raw());
         };
         if size == 0 {
-            return jsast::binary(BinOp::Sub, lhs, rhs);
+            return jsast::binary(BinOp::Sub, lhs.into_expr(), rhs.into_expr());
         }
-        let lhs_w = self.ptr_summary_of_val_or_expr(lhs_val, &lhs).world;
-        let rhs_w = self.ptr_summary_of_val_or_expr(rhs_val, &rhs).world;
+        let lhs_w = lhs.world();
+        let rhs_w = rhs.world();
         if lhs_w.is_world2_linear() && rhs_w.is_world2_linear() {
             let diff = jsast::binary(
                 BinOp::BitOr,
-                jsast::binary(BinOp::Sub, lhs, rhs),
+                jsast::binary(BinOp::Sub, lhs.into_expr(), rhs.into_expr()),
                 jsast::num(0),
             );
             return if size == 1 {
@@ -410,94 +423,85 @@ impl<'a> JsCx<'a> {
         {
             return shim_call(
                 ShimHelper::OffsetFrom,
-                vec![lhs, rhs, jsast::num(size as f64)],
+                vec![lhs.into_expr(), rhs.into_expr(), jsast::num(size as f64)],
             );
         }
-        RawPtrExpr::from_expr(lhs).offset_from(RawPtrExpr::from_expr(rhs))
+        lhs.into_raw().offset_from(rhs.into_raw())
     }
 
     /// `lhs == rhs` on two pointers (`ptr.rs::eq`).
     pub fn ptr_eq(&self, pointer_ty: TypeId, lhs: Expr, rhs: Expr) -> Expr {
-        match value::pointee_of(self.table, pointer_ty) {
-            Some(pointee)
-                if matches!(value::kind(self.table, pointee), Some(TypeKind::Slice(_)))
-                    || self.is_fat_str_ptr(pointer_ty) =>
-            {
-                FatSliceExpr::from_expr(lhs).eq(FatSliceExpr::from_expr(rhs))
-            }
-            Some(pointee)
-                if matches!(
-                    value::kind(self.table, pointee),
-                    Some(TypeKind::Dynamic { .. })
-                ) || self.table.unsized_tail(pointee).is_some() =>
-            {
-                RawPtrExpr::from_expr(lhs).fat_eq(RawPtrExpr::from_expr(rhs))
-            }
-            _ => {
-                if self.ptr_world_of_expr(&lhs).is_world2_linear()
-                    && self.ptr_world_of_expr(&rhs).is_world2_linear()
-                {
+        let lhs_op = PtrOperand::from_expr(self, lhs);
+        let rhs_op = PtrOperand::from_expr(self, rhs);
+        self.ptr_eq_operands(pointer_ty, lhs_op, rhs_op)
+    }
+
+    /// `lhs == rhs` on two typed [`PtrOperand`]s, dispatching on [`PtrForm::of`] and querying
+    /// `fn_ptr_world` by `ValueId` without `ident_ptr_world` string fallback when `ValueId`s are
+    /// present.
+    pub(in super::super) fn ptr_eq_operands(
+        &self,
+        pointer_ty: TypeId,
+        lhs: PtrOperand,
+        rhs: PtrOperand,
+    ) -> Expr {
+        match PtrForm::of(self, pointer_ty) {
+            PtrForm::FatSlice { .. } => lhs.into_fat_slice().eq(rhs.into_fat_slice()),
+            PtrForm::FatMeta { .. } => lhs.into_raw().fat_eq(rhs.into_raw()),
+            PtrForm::ThinStr
+            | PtrForm::Zst { .. }
+            | PtrForm::SoaElem { .. }
+            | PtrForm::Window { .. }
+            | PtrForm::Slot { .. }
+            | PtrForm::ThinRef { .. }
+            | PtrForm::Opaque => {
+                if lhs.is_world2_linear() && rhs.is_world2_linear() {
                     jsast::binary(
                         BinOp::StrictEq,
-                        jsast::binary(BinOp::UShr, lhs, jsast::num(0)),
-                        jsast::binary(BinOp::UShr, rhs, jsast::num(0)),
+                        jsast::binary(BinOp::UShr, lhs.into_expr(), jsast::num(0)),
+                        jsast::binary(BinOp::UShr, rhs.into_expr(), jsast::num(0)),
                     )
                 } else {
-                    RawPtrExpr::from_expr(lhs).eq(RawPtrExpr::from_expr(rhs))
+                    lhs.into_raw().eq(rhs.into_raw())
                 }
             }
         }
     }
 
-    /// `lhs < rhs` and its siblings on two pointers (`ptr.rs::cmp`).
-    pub fn ptr_cmp(&self, pointer_ty: TypeId, op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
-        match value::pointee_of(self.table, pointer_ty) {
-            Some(pointee)
-                if matches!(value::kind(self.table, pointee), Some(TypeKind::Slice(_)))
-                    || self.is_fat_str_ptr(pointer_ty) =>
-            {
-                let elem_size = match value::kind(self.table, pointee) {
-                    Some(TypeKind::Slice(elem)) => size_of(self.table, *elem).unwrap_or(1),
-                    _ => 1,
-                };
-                FatSliceExpr::from_expr(lhs).cmp(op, FatSliceExpr::from_expr(rhs), elem_size)
+    /// `lhs < rhs` and its siblings on two typed [`PtrOperand`]s, dispatching on [`PtrForm::of`].
+    pub(in super::super) fn ptr_cmp_operands(
+        &self,
+        pointer_ty: TypeId,
+        op: BinOp,
+        lhs: PtrOperand,
+        rhs: PtrOperand,
+    ) -> Expr {
+        match PtrForm::of(self, pointer_ty) {
+            PtrForm::FatSlice { elem_ty } => {
+                let elem_size = elem_ty.and_then(|e| size_of(self.table, e)).unwrap_or(1);
+                lhs.into_fat_slice()
+                    .cmp(op, rhs.into_fat_slice(), elem_size)
             }
-            Some(pointee)
-                if matches!(
-                    value::kind(self.table, pointee),
-                    Some(TypeKind::Dynamic { .. })
-                ) || self.table.unsized_tail(pointee).is_some() =>
-            {
-                RawPtrExpr::from_expr(lhs).fat_cmp(op, RawPtrExpr::from_expr(rhs))
-            }
-            Some(pointee) => {
-                if self.ptr_world_of_expr(&lhs).is_world2_linear()
-                    && self.ptr_world_of_expr(&rhs).is_world2_linear()
-                {
+            PtrForm::FatMeta { .. } => lhs.into_raw().fat_cmp(op, rhs.into_raw()),
+            form @ (PtrForm::ThinStr
+            | PtrForm::Zst { .. }
+            | PtrForm::SoaElem { .. }
+            | PtrForm::Window { .. }
+            | PtrForm::Slot { .. }
+            | PtrForm::ThinRef { .. }
+            | PtrForm::Opaque) => {
+                if lhs.is_world2_linear() && rhs.is_world2_linear() {
                     jsast::binary(
                         op,
-                        jsast::binary(BinOp::UShr, lhs, jsast::num(0)),
-                        jsast::binary(BinOp::UShr, rhs, jsast::num(0)),
+                        jsast::binary(BinOp::UShr, lhs.into_expr(), jsast::num(0)),
+                        jsast::binary(BinOp::UShr, rhs.into_expr(), jsast::num(0)),
                     )
                 } else {
-                    RawPtrExpr::from_expr(lhs).cmp(
-                        op,
-                        RawPtrExpr::from_expr(rhs),
-                        size_of(self.table, pointee).unwrap_or(1),
-                    )
-                }
-            }
-            None => {
-                if self.ptr_world_of_expr(&lhs).is_world2_linear()
-                    && self.ptr_world_of_expr(&rhs).is_world2_linear()
-                {
-                    jsast::binary(
-                        op,
-                        jsast::binary(BinOp::UShr, lhs, jsast::num(0)),
-                        jsast::binary(BinOp::UShr, rhs, jsast::num(0)),
-                    )
-                } else {
-                    RawPtrExpr::from_expr(lhs).cmp(op, RawPtrExpr::from_expr(rhs), 1)
+                    let elem_size = form
+                        .pointee()
+                        .and_then(|pt| size_of(self.table, pt))
+                        .unwrap_or(1);
+                    lhs.into_raw().cmp(op, rhs.into_raw(), elem_size)
                 }
             }
         }
@@ -505,21 +509,37 @@ impl<'a> JsCx<'a> {
 
     /// The address of `pointer` (`ptr.rs::addr`), exposing provenance for `with_exposed_provenance`.
     pub fn ptr_addr(&self, pointee: TypeId, pointer: Expr) -> Expr {
-        if self.ptr_world_of_expr(&pointer).is_world2_linear() {
-            return jsast::binary(BinOp::UShr, pointer, jsast::num(0));
+        let ptr_op = PtrOperand::from_expr(self, pointer);
+        self.ptr_addr_operand(pointee, ptr_op)
+    }
+
+    /// Typed [`PtrOperand`] counterpart to [`Self::ptr_addr`].
+    pub(in super::super) fn ptr_addr_operand(&self, pointee: TypeId, pointer: PtrOperand) -> Expr {
+        if pointer.is_world2_linear() {
+            return jsast::binary(BinOp::UShr, pointer.into_expr(), jsast::num(0));
         }
         let stride = ptr_addr_stride(self.table, pointee);
-        RawPtrExpr::from_expr(pointer).addr(stride)
+        pointer.into_raw().addr(stride)
     }
 
     /// Strict-provenance address of `pointer` (`ptr.addr()` / `mem::transmute::<*const T, usize>`):
     /// returns the exact same synthetic address without registering a `WeakRef` in `_live_addrs`.
     pub fn ptr_addr_noexpose(&self, pointee: TypeId, pointer: Expr) -> Expr {
-        if self.ptr_world_of_expr(&pointer).is_world2_linear() {
-            return jsast::binary(BinOp::UShr, pointer, jsast::num(0));
+        let ptr_op = PtrOperand::from_expr(self, pointer);
+        self.ptr_addr_noexpose_operand(pointee, ptr_op)
+    }
+
+    /// Typed [`PtrOperand`] counterpart to [`Self::ptr_addr_noexpose`].
+    pub(in super::super) fn ptr_addr_noexpose_operand(
+        &self,
+        pointee: TypeId,
+        pointer: PtrOperand,
+    ) -> Expr {
+        if pointer.is_world2_linear() {
+            return jsast::binary(BinOp::UShr, pointer.into_expr(), jsast::num(0));
         }
         let stride = ptr_addr_stride(self.table, pointee);
-        RawPtrExpr::from_expr(pointer).addr_noexpose(stride)
+        pointer.into_raw().addr_noexpose(stride)
     }
 
     /// Whether a single-element `copy`/`copy_nonoverlapping` for `pointee` can lower directly to
@@ -527,9 +547,9 @@ impl<'a> JsCx<'a> {
     pub(in super::super) fn can_inline_copy_one(&self, pointee: TypeId) -> bool {
         let heap = self.heap();
         heap.is_unregistered_typed_heap()
-            && !heap.non_rc_raw_alloc_reachable
-            && !self.byte_views.raw_byte_derefs()
-            && self.byte_views.elide_scale_scalar()
+            && !heap.non_rc_raw_alloc_reachable()
+            && !self.plans.byte_views.raw_byte_derefs()
+            && self.plans.byte_views.elide_scale_scalar()
             && !heap.needs_box_tracking(self.table, pointee)
             && !self.interns.contains_str("__proto__")
             && self.soa_layout(pointee).is_none()
@@ -735,7 +755,7 @@ impl<'a> JsCx<'a> {
         if self.table.unsized_tail(pointee).is_some() {
             let heap = self.heap();
             if heap.is_unregistered_typed_heap()
-                && !heap.raw_alloc_reachable
+                && !heap.raw_alloc_reachable()
                 && !heap.needs_box_tracking(self.table, pointee)
                 && !heap.is_rc_retyped(self.table.peeled(pointee))
                 && !crate::analysis::heap::leaf_unsized_tail_ty(self.table, pointee)
@@ -821,7 +841,7 @@ impl<'a> JsCx<'a> {
     /// preserves polluted-prototype safety for string-keyed field slots).
     pub(in super::super) fn emit_pod_init_ref_guarded(&mut self, raw: Expr, dag: Expr) -> Expr {
         if self.opts.is_optimized()
-            && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+            && self.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
         {
             let (mut prefix, target) = super::slot_element_target_parts(self, raw);
             if let jsast::AssignTarget::Index(buf_box, off_box) = target {
@@ -882,7 +902,7 @@ impl<'a> JsCx<'a> {
     /// skip the runtime helper call while preserving polluted-prototype safety on string keys.
     pub(super) fn emit_pod_init_slot_value_guarded(&mut self, value: Expr, dag: Expr) -> Expr {
         if self.opts.is_optimized()
-            && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+            && self.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
         {
             let (setup, slot) = self.reread(value, &[]);
             let is_slot_obj = jsast::binary(
@@ -966,7 +986,7 @@ impl<'a> JsCx<'a> {
         };
         let mut entries = Vec::new();
         for (index, field) in fields.iter().enumerate() {
-            if index as u32 == tail.field || table.is_zst(field.ty) {
+            if index as u32 == tail.field.as_u32() || table.is_zst(field.ty) {
                 continue;
             }
             let (Some(zero), Some(key)) = (
@@ -1018,7 +1038,7 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         if !(self.opts.is_optimized()
             && length > 0
-            && !self.byte_views.raw_byte_derefs()
+            && !self.plans.byte_views.raw_byte_derefs()
             && !table.is_indirect(arr_elem)
             && !table.is_zst(arr_elem)
             && self.flat_array_shape(arr_elem).is_none())
@@ -1165,7 +1185,7 @@ impl<'a> JsCx<'a> {
                         None => data,
                     };
                     let (data_prefix, data) = if self.opts.is_optimized()
-                        && (byte_tag.is_none() || self.byte_views.proxy_free())
+                        && (byte_tag.is_none() || self.plans.byte_views.proxy_free())
                     {
                         match self.try_inline_non_byte_slice_from_parts(&data, &meta) {
                             NonByteSliceInline::Direct(inlined) => return Ok(inlined),
@@ -1175,7 +1195,8 @@ impl<'a> JsCx<'a> {
                     } else {
                         (Vec::new(), data)
                     };
-                    let use_sfp = self.heap().has_typed_heap() && self.byte_views.proxy_free();
+                    let use_sfp =
+                        self.heap().has_typed_heap() && self.plans.byte_views.proxy_free();
                     if use_sfp {
                         Ok(sequenced_vec(
                             data_prefix,
@@ -1184,7 +1205,7 @@ impl<'a> JsCx<'a> {
                         ))
                     } else {
                         let (setup, meta_ref) = if byte_tag.is_some()
-                            && self.byte_views.raw_byte_derefs()
+                            && self.plans.byte_views.raw_byte_derefs()
                             && from_pointee.is_none_or(|fp| size_of(table, fp) == Some(1))
                         {
                             self.reread(meta, &[])
@@ -1192,7 +1213,7 @@ impl<'a> JsCx<'a> {
                             (None, meta)
                         };
                         let data = if byte_tag.is_some()
-                            && self.byte_views.raw_byte_derefs()
+                            && self.plans.byte_views.raw_byte_derefs()
                             && from_pointee.is_none_or(|fp| size_of(table, fp) == Some(1))
                         {
                             shim_call(ShimHelper::PodFieldByte, vec![data, meta_ref.clone()])
@@ -1219,7 +1240,8 @@ impl<'a> JsCx<'a> {
                     None => data,
                 };
                 if mutable {
-                    let use_sfp = self.heap().has_typed_heap() && self.byte_views.proxy_free();
+                    let use_sfp =
+                        self.heap().has_typed_heap() && self.plans.byte_views.proxy_free();
                     Ok(FatSliceExpr::from_parts(
                         RawPtrExpr::from_expr(data),
                         meta,
@@ -1316,7 +1338,7 @@ impl<'a> JsCx<'a> {
         if size_of(table, from) == Some(1) && !table.is_indirect(from) {
             if let Some(size) = size_of(table, to) {
                 if size > 1 {
-                    let data = if !self.byte_views.elide_scale_scalar() {
+                    let data = if !self.plans.byte_views.elide_scale_scalar() {
                         shim_call(
                             ShimHelper::PodFieldUnwrap,
                             vec![
@@ -1434,7 +1456,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn is_standalone_flat_buf_ident(&self, name: &str) -> bool {
-        !self.heap().any_boxed
+        !self.heap().any_boxed()
             && self
                 .unique_ident_raw_ty(name)
                 .is_some_and(|raw_ty| self.is_flat_buf_or_safe_ref_ty(raw_ty))
@@ -1460,7 +1482,7 @@ impl<'a> JsCx<'a> {
                         if self.byte_view(*rv).is_some() {
                             return None;
                         }
-                        if self.soa.is_some_and(|s| !s.is_empty())
+                        if self.plans.soa.is_some_and(|s| !s.is_empty())
                             && (self.state.has_soa_elem_or_sub(*rv) || self.is_inline(*rv))
                         {
                             return None;
@@ -1519,7 +1541,8 @@ impl<'a> JsCx<'a> {
                         {
                             return None;
                         }
-                        let field_desc = table.field(cur_ty, None, field)?;
+                        let field_desc =
+                            table.field(cur_ty, None, mires_object::jir::types::FieldIdx(field))?;
                         if matches!(field_desc.key, FieldKey::Transparent)
                             || table.is_zst(field_ty)
                             || table.crosses_transparent_union(field_ty)
@@ -1637,7 +1660,7 @@ impl<'a> JsCx<'a> {
             match expr {
                 Expr::Array(_) | Expr::New(..) => true,
                 Expr::Ident(name) => self.is_standalone_flat_buf_ident(name),
-                Expr::Member(obj, prop) if !self.heap().any_boxed => {
+                Expr::Member(obj, prop) if !self.heap().any_boxed() => {
                     self.is_proven_array_struct_field_expr(obj, prop, 0)
                 }
                 _ => false,
@@ -1749,7 +1772,9 @@ impl<'a> JsCx<'a> {
                 return false;
             };
             match &op.kind {
-                OpKind::Const(ConstTree::Scalar { bits, bytes }) if *bytes <= 4 && *bits < 4096 => {
+                OpKind::Const(ConstTree::Scalar { bits, width })
+                    if width.bytes() <= 4 && *bits < 4096 =>
+                {
                     return true;
                 }
                 OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
@@ -1782,7 +1807,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn is_safe_slice_ref_param_buf(&self, v: ValueId) -> bool {
-        self.byte_views.proxy_free()
+        self.plans.byte_views.proxy_free()
             && self.func.params().contains(&v)
             && self.byte_view(v).is_none()
             && self.is_non_zst_slice_ref_ty(self.func.values[v].ty)
@@ -2171,7 +2196,7 @@ impl<'a> JsCx<'a> {
                     if self.byte_view(*src).is_some() {
                         return false;
                     }
-                    if !self.byte_views.raw_byte_derefs()
+                    if !self.plans.byte_views.raw_byte_derefs()
                         || (!table.crosses_transparent_union(*from)
                             && value::pointee_of(table, *from).is_some_and(|pt| {
                                 !table.crosses_transparent_union(pt)
@@ -2658,20 +2683,16 @@ mod offset_tests {
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: IntWidth::W8,
-                }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: u8_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: true,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
             },
         });
         let mut b = FuncBuilder::new(
@@ -2691,7 +2712,7 @@ mod offset_tests {
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let func = b.finish();
         let opts = Opts::default();
-        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("offset_test"), None);
         let mut cx = JsCx::new(
             &func,
@@ -2775,17 +2796,19 @@ mod offset_tests {
         let mk_js =
             |peeled: TypeId, int: Option<IntFacts>, pf: Option<PointerForm>, byte_el: bool| {
                 JsFacts {
-                    int,
                     is_indirect: false,
                     needs_clone: false,
                     crosses_transparent_union: false,
                     transparent: None,
                     peeled,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: pf,
                     byte_element: byte_el,
-                    fields: Vec::new(),
+                    shape: if let Some(__v) = int {
+                        mires_object::jir::types::JsShape::Int(__v)
+                    } else if let Some(__v) = pf {
+                        mires_object::jir::types::JsShape::Pointer(__v)
+                    } else {
+                        mires_object::jir::types::JsShape::Plain
+                    },
                 }
             };
         interns.intern_type(TypeDescriptor {
@@ -2915,8 +2938,8 @@ mod offset_tests {
             b.terminate(e, RTerm::Return(Some(sub)));
             let func = b.finish();
             let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
-            let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-            let structured = crate::lower::structure::structure(&func, &plan, &interns.types)
+            let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+            let structured = crate::lower::structure::structure_raw(&func, &plan, &interns.types)
                 .expect("structure subslice_test");
             let js_name = JsName::new("subslice_test".to_owned());
             let summary = ItemSummary::synthetic_available(js_name.clone(), None);
@@ -2927,6 +2950,14 @@ mod offset_tests {
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
             });
+            let _plans_1 = crate::lower::WholeProgramPlans {
+                items: crate::lower::js::host::EMPTY_ITEMS,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = crate::lower::LowerInput {
                 name: &js_name,
                 summary: &summary,
@@ -2935,20 +2966,20 @@ mod offset_tests {
                 interns: &interns,
                 table: &interns.types,
                 opts: &opts,
-                items: crate::lower::js::host::EMPTY_ITEMS,
-                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
-                heap: None,
-                nested_clone: crate::lower::NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                track_panic_unwind: false,
+                origin_object: None,
+                plans: &_plans_1,
+                ascii: None,
             };
-            let lowered =
-                crate::lower::js::function::lower(&input, &func, &plan, structured.region)
-                    .expect("lower subslice_test");
+            let lowered = crate::lower::js::function::lower_raw(
+                &input,
+                &func,
+                &plan,
+                structured.region,
+                crate::lower::LoweringPhase::SizeProbe,
+            )
+            .expect("lower subslice_test");
             jsast::stmt_to_string(&lowered.decl)
         };
 
@@ -2988,20 +3019,16 @@ mod offset_tests {
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: IntWidth::W8,
-                }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: u8_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: true,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
             },
         });
         interns.intern_type(TypeDescriptor {
@@ -3013,17 +3040,13 @@ mod offset_tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::MIN),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: arr4_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
 
@@ -3045,21 +3068,25 @@ mod offset_tests {
         let func = b.finish();
         let plan = crate::lower::plan::Plan::default();
         let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(crate::opts::Profile::ReleaseSpeed),
-            ..Opts::default()
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+        let proxy_free_plans = crate::lower::WholeProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            ..crate::lower::WholeProgramPlans::default()
         };
-        let mut cx = JsCx::new(
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            None,
+            crate::lower::js::TestLowerConfig {
+                plans: &proxy_free_plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
         );
-        cx.env.byte_views = crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar;
         cx.state
             .ptr_use_index(cx.env.func, cx.env.table, cx.env.interns)
             .array_refs_identity_free

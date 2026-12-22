@@ -151,7 +151,7 @@ console.log(checks);
 "#;
     for mode in [OptimizerMode::Off, OptimizerMode::On] {
         for rename in [false, true] {
-            for style in [Style::Readable, Style::Compact] {
+            for style in [Style::Readable, Style::compact()] {
                 for target in [EcmaTarget::Es2018, EcmaTarget::Es2020, EcmaTarget::Latest] {
                     let original = fixture();
                     let declarations: Vec<_> = original
@@ -221,7 +221,7 @@ fn catch_visitors_and_maps_include_both_scopes_and_the_binding() {
     let mut bindings = Vec::new();
     js::visit_bindings(&stmt, &mut |name| bindings.push(name.to_owned()));
     assert_eq!(bindings, ["caught"]);
-    for style in [Style::Readable, Style::Compact] {
+    for style in [Style::Readable, Style::compact()] {
         let (text, mappings) = js::program_to_string_mapped_styled(
             std::slice::from_ref(&stmt),
             BTreeMap::from([("caught".to_owned(), "exception".to_owned())]),

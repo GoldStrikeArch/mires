@@ -44,19 +44,19 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
-        if self.has_i128_limbs {
+        if self.has_i128_limbs() {
             if let Some(stmts) = self.try_i128_op_stmts(op)? {
                 out.extend(stmts);
                 return Ok(());
             }
         }
-        if self.has_i64_ops {
+        if self.has_i64_ops() {
             if let Some(stmts) = self.try_i64_op_stmts(op)? {
                 out.extend(stmts);
                 return Ok(());
             }
         }
-        if self.has_scalar_compare_eq_skipped {
+        if self.has_scalar_compare_eq_skipped() {
             if let Some(result) = op.result {
                 if self.scalar_compare_eq().skipped_ops.contains(&result) {
                     return Ok(());
@@ -82,7 +82,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if !self.heap().split_i64_fields.is_empty() {
+        if !self.heap().split_i64_fields().is_empty() {
             if let Some(stmts) = self.try_scalarize_split_i64_view(op)? {
                 out.extend(stmts);
                 return Ok(());
@@ -94,7 +94,7 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
-        if self.has_ptr_to_int_ops {
+        if self.has_ptr_to_int_ops() {
             if let Some(stmts) = self.try_ptr_to_int_op_stmts(op)? {
                 out.extend(stmts);
                 return Ok(());
@@ -200,11 +200,11 @@ impl<'a> JsCx<'a> {
         out: &mut Vec<Stmt>,
     ) -> Res<()> {
         let result_ty = self.ty_of(result)?;
-        if self.has_i64_values && self.is_i64_pair_value(result) {
+        if self.has_i64_values() && self.is_i64_pair_value(result) {
             out.extend(self.emit_i64_value_op_stmts(op, result, result_ty)?);
             return Ok(());
         }
-        if self.has_i128_limbs && self.is_i128_limbs_value(result) {
+        if self.has_i128_limbs() && self.is_i128_limbs_value(result) {
             out.extend(self.emit_i128_value_op_stmts(op, result, result_ty)?);
             return Ok(());
         }
@@ -212,7 +212,7 @@ impl<'a> JsCx<'a> {
         if self.is_inline(result) {
             return Ok(());
         }
-        if self.soa.is_some() {
+        if self.plans.soa.is_some() {
             if let Some(stmts) = self.try_scalarize_soa_view(op, result)? {
                 out.extend(stmts);
                 return Ok(());
@@ -511,7 +511,7 @@ impl<'a> JsCx<'a> {
                     } else {
                         let operand = self.expr_of(*v)?;
                         let norm = self.u32_norm(result);
-                        self.cast_with_norm(*kind, *from, *to, operand, norm)
+                        self.cast_with_norm_val(*kind, *from, *to, operand, Some(*v), norm)
                     }
                 } else if *kind == mires_object::jir::semantic::CastKind::IntToInt
                     && table.int_repr(*from) == IntRepr::Number
@@ -528,18 +528,18 @@ impl<'a> JsCx<'a> {
                         Some((_, bits)) if bits < 32 => {
                             let operand = self.bit32_of(*v)?;
                             let norm = self.u32_norm(result);
-                            self.cast_with_norm(*kind, *from, *to, operand, norm)
+                            self.cast_with_norm_val(*kind, *from, *to, operand, Some(*v), norm)
                         }
                         _ => {
                             let operand = self.expr_of(*v)?;
                             let norm = self.u32_norm(result);
-                            self.cast_with_norm(*kind, *from, *to, operand, norm)
+                            self.cast_with_norm_val(*kind, *from, *to, operand, Some(*v), norm)
                         }
                     }
                 } else {
                     let operand = self.expr_of(*v)?;
                     let norm = self.u32_norm(result);
-                    self.cast_with_norm(*kind, *from, *to, operand, norm)
+                    self.cast_with_norm_val(*kind, *from, *to, operand, Some(*v), norm)
                 }
             }
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
@@ -586,12 +586,12 @@ impl<'a> JsCx<'a> {
                 Ok(value)
             }
             _ => Ok(if self.table.needs_clone(ty) {
-                let policy = if self.opts.profile == Some(mires_object::opts::Profile::ReleaseSize)
-                {
-                    value::ClonePolicy::Size
-                } else {
-                    value::ClonePolicy::Speed
-                };
+                let policy =
+                    if self.opts.profile() == Some(mires_object::opts::Profile::ReleaseSize) {
+                        value::ClonePolicy::Size
+                    } else {
+                        value::ClonePolicy::Speed
+                    };
                 self.clone_value_with_policy(ty, value, policy)
             } else {
                 value
@@ -674,7 +674,9 @@ impl<'a> JsCx<'a> {
         };
         if !matches!(
             self.table.enum_repr(peeled),
-            Some(EnumRepr::IntTag { fieldless: false })
+            Some(EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false }
+            ))
         ) || desc.tag_key().is_some()
         {
             return expr;
@@ -711,7 +713,7 @@ impl<'a> JsCx<'a> {
 
         // Shared fieldless singleton hoisting when `plan::enum_repr` proved deep immutability
         // (`!needs_clone`) and we are lowering inside a linked module (`!self.items.is_empty()`).
-        if !self.table.needs_clone(peeled) && !self.items.is_empty() {
+        if !self.table.needs_clone(peeled) && !self.plans.items.is_empty() {
             let is_fieldless_const = matches!(
                 &normalized,
                 Expr::Object(final_entries)
@@ -880,8 +882,13 @@ impl<'a> JsCx<'a> {
                     if matches!(
                         table.enum_repr(peeled),
                         Some(
-                            mires_object::jir::types::EnumRepr::Tag { fieldless: false }
-                                | mires_object::jir::types::EnumRepr::IntTag { fieldless: false }
+                            mires_object::jir::types::EnumRepr::Wire(
+                                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }
+                            ) | mires_object::jir::types::EnumRepr::Specialized(
+                                mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                                    fieldless: false,
+                                }
+                            )
                         )
                     ) {
                         if let Expr::Object(entries) = virt_expr {
@@ -1080,6 +1087,8 @@ impl<'a> JsCx<'a> {
             result_ty,
             lhs,
             rhs,
+            lhs_val: Some(l),
+            rhs_val: Some(r),
             norm: self.u32_norm(result),
         })
     }
@@ -1098,17 +1107,7 @@ impl<'a> JsCx<'a> {
         r: ValueId,
         ty: TypeId,
     ) -> Res<Option<Expr>> {
-        let is_fat_ptr = match value::pointee_of(self.table, ty) {
-            Some(pointee) => {
-                matches!(
-                    value::kind(self.table, pointee),
-                    Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })
-                ) || self.is_fat_str_ptr(ty)
-                    || self.table.unsized_tail(pointee).is_some()
-            }
-            None => false,
-        };
-        if is_fat_ptr {
+        if super::super::ptr::PtrForm::of(self, ty).is_fat() {
             return Ok(None);
         }
 
@@ -1285,6 +1284,7 @@ impl<'a> JsCx<'a> {
                 AdtKind::Struct {
                     name: struct_name,
                     fields,
+                    ..
                 },
             ..
         } = &desc.kind
@@ -1298,18 +1298,21 @@ impl<'a> JsCx<'a> {
             FieldKey::Name(k) => self.interns.str(k),
             FieldKey::Index(_) | FieldKey::Transparent => None,
         };
-        if field_name(fields[0].key) != Some("data") || field_name(fields[1].key) != Some("vtable")
+        let f0 = mires_object::jir::types::FieldIdx(0);
+        let f1 = mires_object::jir::types::FieldIdx(1);
+        if field_name(fields[f0].key) != Some("data")
+            || field_name(fields[f1].key) != Some("vtable")
         {
             return false;
         }
         let data_is_zst_raw_ptr = matches!(
-            value::kind(self.table, self.table.peeled(fields[0].ty)),
+            value::kind(self.table, self.table.peeled(fields[f0].ty)),
             Some(TypeKind::RawPointer { pointee, .. }) if self.table.is_zst(*pointee)
         );
         if !data_is_zst_raw_ptr {
             return false;
         }
-        let vtable_pointee = match value::kind(self.table, self.table.peeled(fields[1].ty)) {
+        let vtable_pointee = match value::kind(self.table, self.table.peeled(fields[f1].ty)) {
             Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
                 *pointee
             }
@@ -1319,11 +1322,7 @@ impl<'a> JsCx<'a> {
             Some(vdesc) => match &vdesc.kind {
                 TypeKind::Adt {
                     def: vdef,
-                    kind:
-                        AdtKind::Struct {
-                            name: vname,
-                            fields: _,
-                        },
+                    kind: AdtKind::Struct { name: vname, .. },
                     ..
                 } => {
                     vdef.crate_id == def.crate_id
@@ -1344,8 +1343,9 @@ impl<'a> JsCx<'a> {
                 return false;
             }
         }
-        self.items.is_empty()
+        self.plans.items.is_empty()
             || self
+                .plans
                 .items
                 .iter()
                 .any(|(id, entry)| entry.is_core && id.definition.crate_id == def.crate_id)
@@ -1504,7 +1504,7 @@ impl<'a> JsCx<'a> {
             OpKind::SetDiscriminant { base, variant } => {
                 let base_ty = self.ty_of(*base)?;
                 let target = self.expr_of(*base)?;
-                out.extend(self.set_discriminant(JsPlace::Var(target), base_ty, *variant)?);
+                out.extend(self.set_discriminant(JsPlace::from_expr(target), base_ty, *variant)?);
             }
             // The prelude declares the cell (`let x = []` when boxed); bringing it into existence
             // emits nothing at the alloc site. The allocs that make an aggregate's container are
@@ -1760,6 +1760,7 @@ impl<'a> JsCx<'a> {
                 // `panic_const_*` omit `#[track_caller]`, and dead `$loc` stripping clears
                 // `entry.caller_location` on unused panic callees).
                 let takes_location = self
+                    .plans
                     .items
                     .values()
                     .find(|entry| entry.name == name.as_str())
@@ -1943,14 +1944,14 @@ mod tests {
         Signature,
     };
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        PointerForm, TypeDescriptor, TypeId, TypeKind,
+        FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+        TypeDescriptor, TypeId, TypeKind,
     };
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{LowerInput, NestedClone};
+    use crate::lower::LowerInput;
     use crate::opts::{OptimizerConfig, Opts, Profile};
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
@@ -1965,17 +1966,16 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: false,
                 peeled: tid,
                 transparent: None,
                 crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
                 byte_element: false,
-                pointer_form: None,
-                fields: Vec::new(),
+                shape: match int {
+                    Some(i) => mires_object::jir::types::JsShape::Int(i),
+                    None => mires_object::jir::types::JsShape::Plain,
+                },
             },
         }
     }
@@ -2018,7 +2018,7 @@ mod tests {
             8,
             false,
         );
-        ref_str_desc.js.pointer_form = Some(PointerForm::Str);
+        ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
         interns.types.insert(ref_str_desc);
         let loc_name = interns.intern_str("core::panic::location::Location");
         let loc_short = interns.intern_str("Location");
@@ -2033,9 +2033,11 @@ mod tests {
                     local_hash: 50,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: loc_short,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: k_file,
                             ty: ref_str_ty,
@@ -2051,9 +2053,9 @@ mod tests {
                             ty: usize_ty,
                             offset: 12,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
             true,
@@ -2125,11 +2127,9 @@ mod tests {
             blocks: IndexVec::new(),
             semantic: BodySemantic::Ordinary,
         });
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSize),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSize));
         let vtables = unsize::VtableIndex::new();
         let heap = HeapPlan::default();
         let js_name = JsName::new("check_bounds".to_owned());
@@ -2156,6 +2156,15 @@ mod tests {
                     standard: None,
                 },
             );
+            let _plans_1 = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = LowerInput {
                 name: &js_name,
                 body: crate::item::BodyRef::Decoded(&dummy_body),
@@ -2164,23 +2173,18 @@ mod tests {
                 table: &interns.types,
                 summary: &summary,
                 opts: &opts,
-                items: &items,
-                drop_glue: host::EMPTY_DROP_GLUE,
-                vtables: &vtables,
-                byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                heap: Some(&heap),
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                track_panic_unwind: false,
-                nested_clone: NestedClone::default(),
+                origin_object: None,
+                plans: &_plans_1,
+                ascii: None,
             };
             let verified = func
                 .clone()
                 .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
                 .expect("func verifies")
                 .into_abi_rewritten_unchanged();
-            let lowered = crate::lower::lower_func(&input, &verified).expect("lowers");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
             jsast::stmt_to_string(&lowered.decl)
         };
 
@@ -2232,7 +2236,7 @@ mod tests {
             4,
             false,
         );
-        ptr_u.js.pointer_form = Some(PointerForm::Slot);
+        ptr_u.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(ptr_u);
         interns.types.insert(mk_desc(
             8,
@@ -2254,15 +2258,17 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: vt_short,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: k_clone,
                         ty: usize_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             4,
             true,
@@ -2278,7 +2284,7 @@ mod tests {
             4,
             false,
         );
-        ref_vt.js.pointer_form = Some(PointerForm::Thin);
+        ref_vt.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.types.insert(ref_vt);
 
         let mut ptr_vt = mk_desc(
@@ -2290,7 +2296,7 @@ mod tests {
             4,
             false,
         );
-        ptr_vt.js.pointer_form = Some(PointerForm::Slot);
+        ptr_vt.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(ptr_vt);
 
         let k_data = FieldKey::Name(interns.intern_str("data"));
@@ -2304,9 +2310,11 @@ mod tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: rw_short,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: k_data,
                             ty: ptr_const_unit,
@@ -2317,9 +2325,9 @@ mod tests {
                             ty: ref_vtable,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -2364,11 +2372,9 @@ mod tests {
                 standard: None,
             },
         );
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSize),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSize));
 
         let lower_fn = |name: &str,
                         func: &mires_jir_ssa::repr::Func,
@@ -2383,36 +2389,34 @@ mod tests {
                 blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
             });
-            let input = LowerInput {
-                name: &js_name,
-                body: crate::item::BodyRef::Decoded(&dummy_body),
-                origins: Some(&origins),
-                interns: &interns,
-                table: &interns.types,
-                summary: &summary,
-                opts: &opts,
+            let plans = crate::lower::WholeProgramPlans {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
                 byte_views,
-                heap: Some(&heap),
+                heap: &heap,
+                has_int_to_ptr,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                plans: &plans,
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                track_panic_unwind: false,
-                nested_clone: NestedClone::default(),
+                ascii: None,
             };
             let verified = func
                 .clone()
                 .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
-                .expect("func verifies")
-                .into_abi_rewritten_unchanged();
-            let plans = crate::lower::LowerPassPlans {
-                has_int_to_ptr,
-                ..crate::lower::LowerPassPlans::default()
-            };
-            let lowered =
-                crate::lower::lower_func_with_pass_plans(&input, &verified, plans).expect("lowers");
+                .expect("func verifies");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
             jsast::stmt_to_string(&lowered.decl)
         };
 

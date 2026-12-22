@@ -1,10 +1,41 @@
 //! IR body splicing: replaces a call site with a remapped callee [`Func`] body.
 
-use crate::jir::repr::{
-    BlockTarget, Carrier, CellId, Func, InvokeOp, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
-};
-use crate::jir::semantic::{CastKind, TypeId};
+use mires_object::index_vec::Idx;
+
+use crate::jir::repr::{BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueId};
+use crate::jir::semantic::{CastKind, DropGlue, TypeId};
 use crate::jir::types::{TypeKind, TypeTable};
+use crate::opt::graft::{
+    graft_callee_blocks, redirect_grafted_throws_to_unwind, CalleeInvokePolicy, GraftConfig,
+    InnerInvokeUnwind, UnmappedCalleeId,
+};
+
+/// Reason [`splice`] or [`splice_owned`] failed closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SpliceError {
+    InvalidSite,
+    UnmappedCallee(UnmappedCalleeId),
+}
+
+impl From<UnmappedCalleeId> for SpliceError {
+    #[inline]
+    fn from(err: UnmappedCalleeId) -> Self {
+        Self::UnmappedCallee(err)
+    }
+}
+
+fn is_splice_throwing_op(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call { .. }
+            | OpKind::Drop {
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            }
+            | OpKind::Host { .. }
+            | OpKind::Intrinsic { .. }
+    )
+}
 
 /// Whether a baseline `TypeKind::Dynamic` data pointer extracted by CHA/PIC (`OpKind::Deref(fat)`)
 /// can be bridged directly via zero-cost `CastKind::Subtype` into a concrete callee's sized
@@ -92,267 +123,134 @@ pub(super) fn splice_boundary_compatible(
 
 /// Splices a borrowed `callee` body over the call at logical op index `at` of
 /// `func.blocks[block_id]`.
-pub(super) fn splice(func: &mut Func, block_id: RBlockId, at: usize, callee: &Func) {
-    splice_owned(func, block_id, at, callee.clone());
+pub(super) fn splice(
+    func: &mut Func,
+    block_id: RBlockId,
+    at: usize,
+    callee: &Func,
+) -> Result<(), SpliceError> {
+    splice_owned(func, block_id, at, callee.clone())
 }
 
 /// Splices an owned `callee` body over the call at logical op index `at` of
-/// `func.blocks[block_id]`, remapping callee blocks, ops, and operands in place without cloning.
+/// `func.blocks[block_id]`, remapping callee blocks, ops, and operands through checked
+/// [`CalleeMap`](crate::opt::graft::CalleeMap)s without cloning.
 ///
 /// The call's block keeps the ops before the call and jumps into the mapped callee entry with
 /// the call's arguments; the ops after the call and the old terminator move to a fresh
 /// continuation block, whose parameter is the call's result value; every callee `Return`
-/// becomes an edge into it. Callee values, cells and blocks are appended with their ids offset;
+/// becomes an edge into it. Callee values, cells and blocks are appended with checked remapping;
 /// spliced definitions retain the provider origins imported into the caller's metadata.
-pub(super) fn splice_owned(func: &mut Func, block_id: RBlockId, at: usize, callee: Func) {
-    let value_offset = func.values.len() as u32;
-    let cell_offset = func.cells.len() as u32;
-    let block_offset = func.blocks.len() as u32;
-    let continuation = RBlockId(block_offset + callee.blocks.len() as u32);
-
-    let is_invoke_site = func.blocks[block_id].is_invoke_op(at);
-    let call_op_ref = func.blocks[block_id]
-        .op(at)
-        .expect("splice is only called on a valid collected call site");
+pub(super) fn splice_owned(
+    func: &mut Func,
+    block_id: RBlockId,
+    at: usize,
+    callee: Func,
+) -> Result<(), SpliceError> {
+    let block = func.blocks.get(block_id).ok_or(SpliceError::InvalidSite)?;
+    let is_invoke_site = block.is_invoke_op(at);
+    let call_op_ref = block.op(at).ok_or(SpliceError::InvalidSite)?;
+    if !matches!(call_op_ref.kind, OpKind::Call { .. }) {
+        return Err(SpliceError::InvalidSite);
+    }
+    if is_invoke_site && !matches!(block.term, RTerm::Invoke { .. }) {
+        return Err(SpliceError::InvalidSite);
+    }
     let call_result = call_op_ref.result;
     let call_origin = call_op_ref.origin;
-    let returns_value = call_result.is_some();
     let callee_param0_ty = callee
         .params()
         .first()
         .and_then(|p| callee.values.get(*p))
         .map(|d| d.ty);
 
-    func.values.reserve(callee.values.len());
-    for def in &callee.values {
-        func.values.push(*def);
-    }
-    func.cells.reserve(callee.cells.len());
-    for cell in &callee.cells {
-        func.cells.push(*cell);
-    }
+    let continuation = RBlockId::new(func.blocks.len() + callee.blocks.len());
+    let invoke_policy = if is_invoke_site {
+        CalleeInvokePolicy::KeepUnwind
+    } else {
+        CalleeInvokePolicy::FlattenToPlainGoto
+    };
+    let grafted = graft_callee_blocks(
+        func,
+        callee,
+        GraftConfig {
+            continuation,
+            pass_return_value: call_result.is_some(),
+            invoke_policy,
+        },
+        is_splice_throwing_op,
+    )?;
 
-    let map_value = |v: ValueId| ValueId(v.0 + value_offset);
-    let map_cell = |c: CellId| CellId(c.0 + cell_offset);
-    let map_block = |b: RBlockId| RBlockId(b.0 + block_offset);
-    let remap_cells = cell_offset != 0 && !callee.cells.is_empty();
-    let mut needs_invoke_redirect = false;
-
-    // The callee's blocks, remapped in place, with every `Return` turned into the continuation edge.
-    func.blocks.reserve(callee.blocks.len() + 1);
-    for mut source in callee.blocks.into_iter() {
-        for p in &mut source.params {
-            *p = map_value(*p);
-        }
-        for op in &mut source.plain_ops {
-            if let Some(res) = &mut op.result {
-                *res = map_value(*res);
-            }
-            op.kind.visit_values_mut(|v| *v = map_value(*v));
-            if remap_cells {
-                op.kind.visit_cells_mut(|c| *c = map_cell(*c));
-            }
-            if is_invoke_site
-                && !needs_invoke_redirect
-                && matches!(
-                    op.kind,
-                    OpKind::Call { .. }
-                        | OpKind::Drop {
-                            glue: crate::jir::semantic::DropGlue::Direct(_)
-                                | crate::jir::semantic::DropGlue::Dynamic,
-                            ..
-                        }
-                        | OpKind::Host { .. }
-                        | OpKind::Intrinsic { .. }
-                )
-            {
-                needs_invoke_redirect = true;
+    let bridge_dyn_receiver = |func: &mut Func, args: &mut [ValueId]| {
+        if let (Some(&arg0), Some(param0_ty)) = (args.first(), callee_param0_ty) {
+            let arg0_ty = func.values[arg0].ty;
+            if arg0_ty != param0_ty {
+                let bridged = func.push_value(param0_ty, Carrier::Baseline, call_origin);
+                func.blocks[block_id].plain_ops.push(Op {
+                    result: Some(bridged),
+                    origin: call_origin,
+                    kind: OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: arg0,
+                        from: arg0_ty,
+                        to: param0_ty,
+                    },
+                });
+                args[0] = bridged;
             }
         }
-        source.term = match source.term {
-            RTerm::Return(v) => {
-                let args = match (returns_value, v) {
-                    (true, Some(v)) => vec![map_value(v)],
-                    // An unused result: the callee's value is dropped on the edge.
-                    _ => Vec::new(),
-                };
-                RTerm::Goto(BlockTarget::new(continuation, args))
-            }
-            RTerm::Invoke {
-                mut op,
-                mut normal,
-                mut unwind,
-            } => {
-                if let Some(res) = op.result_mut() {
-                    *res = map_value(*res);
-                }
-                op.visit_values_mut(|v| *v = map_value(*v));
-                if remap_cells {
-                    op.visit_cells_mut(|c| *c = map_cell(*c));
-                }
-                normal.block = map_block(normal.block);
-                for a in &mut normal.args {
-                    *a = map_value(*a);
-                }
-                if is_invoke_site {
-                    needs_invoke_redirect = true;
-                    unwind.block = map_block(unwind.block);
-                    for a in &mut unwind.args {
-                        *a = map_value(*a);
-                    }
-                    RTerm::Invoke { op, normal, unwind }
-                } else {
-                    // Non-Invoke call site: any no-op `Invoke` admitted under speed mode unwinds
-                    // straight out of the caller, so move its protected op into `plain_ops` and
-                    // lower to `Goto(normal)`.
-                    source.plain_ops.push(op.into_op());
-                    RTerm::Goto(normal)
-                }
-            }
-            mut other => {
-                if is_invoke_site && matches!(other, RTerm::Throw(None)) {
-                    needs_invoke_redirect = true;
-                }
-                other.visit_values_mut(|v| *v = map_value(*v));
-                other.targets_mut(|b| *b = map_block(*b));
-                other
-            }
-        };
-        func.blocks.push(source);
-    }
+    };
 
     // The continuation: the rest of the split block, parameterized on the call's result.
     let (rest, cont_term, invoke_unwind) = if is_invoke_site {
         let old_term = std::mem::replace(&mut func.blocks[block_id].term, RTerm::Unreachable);
         let RTerm::Invoke { op, normal, unwind } = old_term else {
-            unreachable!("is_invoke_site requires RTerm::Invoke");
+            func.blocks[block_id].term = old_term;
+            return Err(SpliceError::InvalidSite);
         };
         let OpKind::Call { mut args, .. } = op.into_op().kind else {
-            unreachable!("splice is only called on a collected call site");
+            return Err(SpliceError::InvalidSite);
         };
-        if let (Some(&arg0), Some(param0_ty)) = (args.first(), callee_param0_ty) {
-            let arg0_ty = func.values[arg0].ty;
-            if arg0_ty != param0_ty {
-                let bridged = func.push_value(param0_ty, Carrier::Baseline, call_origin);
-                func.blocks[block_id].plain_ops.push(Op {
-                    result: Some(bridged),
-                    origin: call_origin,
-                    kind: OpKind::Cast {
-                        kind: CastKind::Subtype,
-                        v: arg0,
-                        from: arg0_ty,
-                        to: param0_ty,
-                    },
-                });
-                args[0] = bridged;
-            }
-        }
-        func.blocks[block_id].term = RTerm::Goto(BlockTarget::new(map_block(RBlockId(0)), args));
+        bridge_dyn_receiver(func, &mut args);
+        func.blocks[block_id].term = RTerm::Goto(BlockTarget::new(grafted.entry, args));
         (Vec::new(), RTerm::Goto(normal), Some(unwind))
     } else {
         let rest = func.blocks[block_id].plain_ops.split_off(at + 1);
-        let call_op = func.blocks[block_id]
-            .plain_ops
-            .pop()
-            .expect("splice is only called on a valid collected call site");
-        let OpKind::Call { mut args, .. } = call_op.kind else {
-            unreachable!("splice is only called on a collected call site");
+        let Some(call_op) = func.blocks[block_id].plain_ops.pop() else {
+            return Err(SpliceError::InvalidSite);
         };
-        if let (Some(&arg0), Some(param0_ty)) = (args.first(), callee_param0_ty) {
-            let arg0_ty = func.values[arg0].ty;
-            if arg0_ty != param0_ty {
-                let bridged = func.push_value(param0_ty, Carrier::Baseline, call_origin);
-                func.blocks[block_id].plain_ops.push(Op {
-                    result: Some(bridged),
-                    origin: call_origin,
-                    kind: OpKind::Cast {
-                        kind: CastKind::Subtype,
-                        v: arg0,
-                        from: arg0_ty,
-                        to: param0_ty,
-                    },
-                });
-                args[0] = bridged;
-            }
-        }
+        let OpKind::Call { mut args, .. } = call_op.kind else {
+            return Err(SpliceError::InvalidSite);
+        };
+        bridge_dyn_receiver(func, &mut args);
         let old_term = std::mem::replace(
             &mut func.blocks[block_id].term,
-            RTerm::Goto(BlockTarget::new(map_block(RBlockId(0)), args)),
+            RTerm::Goto(BlockTarget::new(grafted.entry, args)),
         );
         (rest, old_term, None)
     };
-    func.blocks.push(RBlock {
+    let pushed_cont = func.blocks.push(RBlock {
         params: call_result.into_iter().collect(),
         plain_ops: rest,
         term: cont_term,
     });
+    debug_assert_eq!(pushed_cont, continuation);
+
     // When splicing a callee at an `RTerm::Invoke` site, redirect any potentially-throwing op
     // inside the spliced callee blocks to the caller's original `unwind` cleanup edge.
     if let Some(unwind) = invoke_unwind {
-        if !needs_invoke_redirect {
-            return;
-        }
-        let mut idx = block_offset as usize;
-        while idx < func.blocks.len() {
-            let cur_id = RBlockId(idx as u32);
-            if cur_id == continuation {
-                idx += 1;
-                continue;
-            }
-            let throwing_pos = func.blocks[cur_id].plain_ops.iter().position(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::Call { .. }
-                        | OpKind::Drop {
-                            glue: crate::jir::semantic::DropGlue::Direct(_)
-                                | crate::jir::semantic::DropGlue::Dynamic,
-                            ..
-                        }
-                        | OpKind::Host { .. }
-                        | OpKind::Intrinsic { .. }
-                )
-            });
-            if let Some(pos) = throwing_pos {
-                let fresh_next = func.blocks.next_idx();
-                let cur_block = &mut func.blocks[cur_id];
-                let tail_ops = cur_block.plain_ops.split_off(pos + 1);
-                let throwing_op = cur_block
-                    .plain_ops
-                    .pop()
-                    .expect("throwing_pos is inside plain_ops");
-                let invoke_op =
-                    InvokeOp::try_from_op(throwing_op).expect("throwing_pos matched a throwing op");
-                let tail_term = std::mem::replace(
-                    &mut cur_block.term,
-                    RTerm::Invoke {
-                        op: Box::new(invoke_op),
-                        normal: BlockTarget::bare(fresh_next),
-                        unwind: unwind.clone(),
-                    },
-                );
-                func.blocks.push(RBlock {
-                    params: Vec::new(),
-                    plain_ops: tail_ops,
-                    term: tail_term,
-                });
-                idx += 1;
-                continue;
-            }
-            match &mut func.blocks[cur_id].term {
-                RTerm::Invoke {
-                    unwind: inner_unwind,
-                    ..
-                } => {
-                    *inner_unwind = unwind.clone();
-                }
-                RTerm::Throw(None) => {
-                    func.blocks[cur_id].term = RTerm::Goto(unwind.clone());
-                }
-                _ => {}
-            }
-            idx += 1;
+        if grafted.has_throwing_ops {
+            redirect_grafted_throws_to_unwind(
+                func,
+                grafted.entry,
+                continuation,
+                &unwind,
+                InnerInvokeUnwind::ReplaceAll,
+                is_splice_throwing_op,
+            );
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

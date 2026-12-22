@@ -1,22 +1,28 @@
 //! Enum layout classification, newtype erasure selection, niche/discriminant/flat-tag/null-niche
 //! eligibility solvers, and deep-immutability analysis.
+//!
+//! All core selection rules are generic over [`TypeUniverse`] so whole-program (`specialize_table`)
+//! and ThinLTO partition (`solve_repr_plans_from_partition_facts`) pipelines execute one shared
+//! implementation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::TypeId;
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, IteratorIdentity, NominalAbi, PinnedBoundary,
-    SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, WireEnumRepr,
+    AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldIdx, IteratorIdentity, NominalAbi,
+    PinnedBoundary, SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, VariantIdx,
+    WireEnumRepr,
 };
 
-use crate::analysis::type_escape::{
-    peel_global, transparent_step, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
-};
+use crate::analysis::type_escape::{transparent_step, TypeCycleGuard, TypeEscapeAudit};
+use crate::fast_hash::{LookupMap, LookupSet};
 use crate::item::{JsName, LinkItem};
 use crate::opts::Opts;
 use crate::plan::names::NamePool;
 
 use super::scan::{ENUM_SHAPE_V0_SINGLE_IS_0, ENUM_SHAPE_V1_SINGLE_IS_0};
+use super::universe::{GlobalTypeUniverse, TypeLookup, TypeUniverse};
 use super::EnumReprPlan;
 
 /// Selects eligible internal single-non-ZST-field newtype structs (such as `Rc<T>`, `Arc<T>`,
@@ -27,12 +33,36 @@ pub(super) fn select_newtype_erasures(
     audit: &TypeEscapeAudit,
     cast_pairs: &[(TypeId, TypeId)],
 ) -> BTreeMap<TypeId, TransparentField> {
-    let mut cands: BTreeMap<TypeId, TransparentField> = BTreeMap::new();
-    for (&id, desc) in global_types {
-        if audit.intersects(
-            id,
-            TypeEscapeFlags::ENUM_PINNED | TypeEscapeFlags::NEWTYPE_PINNED,
-        ) || desc.abi() != NominalAbi::Rust
+    let universe = GlobalTypeUniverse {
+        types: global_types,
+        audit,
+    };
+    select_newtype_erasures_in(&universe, cast_pairs.iter().copied())
+}
+
+/// Shared newtype-erasure solver executed by both whole-program and ThinLTO partition planners.
+pub(super) fn select_newtype_erasures_in<U: TypeUniverse>(
+    u: &U,
+    cast_pairs: impl IntoIterator<Item = (TypeId, TypeId)>,
+) -> BTreeMap<TypeId, TransparentField> {
+    let mut cands = collect_newtype_candidates(u);
+    if cands.is_empty() {
+        return BTreeMap::new();
+    }
+    prune_cyclic_newtypes(u, &mut cands);
+    if !cands.is_empty() {
+        enforce_cast_pair_lockstep(u, cast_pairs, &mut cands);
+    }
+    cands.into_btree_map()
+}
+
+fn collect_newtype_candidates<U: TypeUniverse>(u: &U) -> LookupMap<TypeId, TransparentField> {
+    let mut cands: LookupMap<TypeId, TransparentField> = LookupMap::new();
+    u.for_each_key(|key| {
+        let id = u.type_id(key);
+        let desc = u.desc_by_key(key);
+        if u.is_newtype_or_enum_pinned(key)
+            || desc.abi() != NominalAbi::Rust
             || desc.boundary() != PinnedBoundary::None
             || desc.boundary_kind() != BoundaryKind::None
             || desc.candidate().is_special_repr()
@@ -42,28 +72,28 @@ pub(super) fn select_newtype_erasures(
             || desc.layout.is_zst()
             || desc.js.transparent.is_some()
             || desc.js.crosses_transparent_union
-            || desc.js.unsized_tail.is_some()
+            || desc.js.unsized_tail().is_some()
         {
-            continue;
+            return;
         }
         let TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
         } = &desc.kind
         else {
-            continue;
+            return;
         };
-        let Some((field_idx, inner_ty)) = single_non_zst_field(fields, global_types) else {
-            continue;
+        let Some((field_idx, inner_ty)) = u.single_non_zst_field(fields) else {
+            return;
         };
-        let Some(field_desc) = fields.get(field_idx as usize) else {
-            continue;
+        let Some(field_desc) = fields.get(field_idx) else {
+            return;
         };
         if field_desc.offset != 0 {
-            continue;
+            return;
         }
-        let Some(inner_desc) = global_types.get(&inner_ty) else {
-            continue;
+        let Some(inner_desc) = u.get(inner_ty) else {
+            return;
         };
         if !inner_desc.layout.is_sized()
             || inner_desc.layout.is_zst()
@@ -73,11 +103,11 @@ pub(super) fn select_newtype_erasures(
                 inner_desc.kind,
                 TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never
             )
-            || is_uninhabited_global(inner_ty, global_types)
-            || inner_desc.js.unsized_tail.is_some()
+            || u.is_uninhabited(inner_ty)
+            || inner_desc.js.unsized_tail().is_some()
             || inner_desc.js.crosses_transparent_union
         {
-            continue;
+            return;
         }
         cands.insert(
             id,
@@ -86,12 +116,15 @@ pub(super) fn select_newtype_erasures(
                 ty: inner_ty,
             },
         );
-    }
+    });
+    cands
+}
 
-    // Drop any wrapper cycle so topological erasure order is guaranteed acyclic.
+/// Drops any wrapper cycle so topological erasure order is guaranteed acyclic.
+fn prune_cyclic_newtypes<U: TypeUniverse>(u: &U, cands: &mut LookupMap<TypeId, TransparentField>) {
     let cyclic: Vec<TypeId> = cands
-        .keys()
-        .copied()
+        .sorted_keys()
+        .into_iter()
         .filter(|&start| {
             let mut cur = start;
             let mut seen = TypeCycleGuard::default();
@@ -99,7 +132,7 @@ pub(super) fn select_newtype_erasures(
                 let next = if let Some(tf) = cands.get(&cur) {
                     Some(tf.ty)
                 } else {
-                    global_types.get(&cur).and_then(transparent_step)
+                    u.get(cur).and_then(transparent_step)
                 };
                 match next {
                     Some(n) => cur = n,
@@ -112,22 +145,30 @@ pub(super) fn select_newtype_erasures(
     for id in cyclic {
         cands.remove(&id);
     }
+}
 
-    // Enforce lockstep erasure across `PointerCoercion` / `DynUpcast` / `Transmute` pairs
-    // between two non-transparent structs (e.g. `CoerceUnsized` `Rc<T> -> Rc<dyn Trait>`),
-    // transitively walking pointer pointees, single-non-ZST-field smart-pointer wrappers
-    // (`Box`/`Rc`/`Unique`/`NonNull`), and unsized-tail struct fields (e.g.
-    // `&HasDrop<Baz<[i32; 4]>> -> &HasDrop<Baz<[i32]>>`, where `Baz<[i32; 4]>` must not be erased
-    // when `Baz<[i32]>` stays a non-transparent record).
-    let mut expanded_pairs: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
-    let mut pair_worklist: Vec<(TypeId, TypeId)> = Vec::with_capacity(cast_pairs.len());
-    for &(a, b) in cast_pairs {
+/// Enforces lockstep erasure across `PointerCoercion` / `DynUpcast` / `Transmute` pairs between
+/// two non-transparent structs (e.g. `CoerceUnsized` `Rc<T> -> Rc<dyn Trait>`), transitively
+/// walking pointer pointees, single-non-ZST-field smart-pointer wrappers
+/// (`Box`/`Rc`/`Unique`/`NonNull`), and unsized-tail struct fields.
+fn enforce_cast_pair_lockstep<U: TypeUniverse>(
+    u: &U,
+    cast_pairs: impl IntoIterator<Item = (TypeId, TypeId)>,
+    cands: &mut LookupMap<TypeId, TransparentField>,
+) {
+    let mut expanded_pairs: LookupSet<(TypeId, TypeId)> = LookupSet::new();
+    let mut pair_worklist: Vec<(TypeId, TypeId)> = Vec::new();
+    for (a, b) in cast_pairs {
         if expanded_pairs.insert((a, b)) {
             pair_worklist.push((a, b));
         }
     }
+    if pair_worklist.is_empty() {
+        return;
+    }
+
     let single_non_zst_field_ty = |ty: TypeId| -> Option<TypeId> {
-        let desc = global_types.get(&ty)?;
+        let desc = u.get(ty)?;
         let TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
@@ -135,28 +176,16 @@ pub(super) fn select_newtype_erasures(
         else {
             return None;
         };
-        let mut found = None;
-        for field in fields {
-            if global_types
-                .get(&field.ty)
-                .is_some_and(|d| d.layout.is_zst())
-            {
-                continue;
-            }
-            if found.is_some() {
-                return None;
-            }
-            found = Some(field.ty);
-        }
-        found
+        u.single_non_zst_field(fields).map(|(_, inner)| inner)
     };
+
     while let Some((a, b)) = pair_worklist.pop() {
-        let a_p = peel_global(a, global_types);
-        let b_p = peel_global(b, global_types);
+        let a_p = u.peel(a);
+        let b_p = u.peel(b);
         if (a_p, b_p) != (a, b) && expanded_pairs.insert((a_p, b_p)) {
             pair_worklist.push((a_p, b_p));
         }
-        let (Some(da), Some(db)) = (global_types.get(&a_p), global_types.get(&b_p)) else {
+        let (Some(da), Some(db)) = (u.get(a_p), u.get(b_p)) else {
             continue;
         };
         match (&da.kind, &db.kind) {
@@ -178,16 +207,8 @@ pub(super) fn select_newtype_erasures(
                     ..
                 },
             ) => {
-                if let Some(tail_tf) = db.js.unsized_tail {
-                    let tail_idx = tail_tf.field as usize;
-                    if let (Some(ta), Some(tb)) = (fa.get(tail_idx), fb.get(tail_idx)) {
-                        if expanded_pairs.insert((ta.ty, tb.ty)) {
-                            pair_worklist.push((ta.ty, tb.ty));
-                        }
-                    }
-                } else if let Some(tail_tf) = da.js.unsized_tail {
-                    let tail_idx = tail_tf.field as usize;
-                    if let (Some(ta), Some(tb)) = (fa.get(tail_idx), fb.get(tail_idx)) {
+                if let Some(tail_tf) = db.js.unsized_tail().or_else(|| da.js.unsized_tail()) {
+                    if let (Some(ta), Some(tb)) = (fa.get(tail_tf.field), fb.get(tail_tf.field)) {
                         if expanded_pairs.insert((ta.ty, tb.ty)) {
                             pair_worklist.push((ta.ty, tb.ty));
                         }
@@ -204,8 +225,9 @@ pub(super) fn select_newtype_erasures(
             _ => {}
         }
     }
+
     let is_non_transparent_struct = |ty: TypeId| {
-        global_types.get(&ty).is_some_and(|d| {
+        u.get(ty).is_some_and(|d| {
             d.js.transparent.is_none()
                 && matches!(
                     d.kind,
@@ -216,10 +238,15 @@ pub(super) fn select_newtype_erasures(
                 )
         })
     };
+    let active_pairs: Vec<(TypeId, TypeId)> = expanded_pairs
+        .into_sorted_vec()
+        .into_iter()
+        .filter(|&(a, b)| cands.contains_key(&a) || cands.contains_key(&b))
+        .collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for &(a, b) in &expanded_pairs {
+        for &(a, b) in &active_pairs {
             let a_erased = cands.contains_key(&a);
             let b_erased = cands.contains_key(&b);
             if a_erased && !b_erased && is_non_transparent_struct(b) {
@@ -231,41 +258,39 @@ pub(super) fn select_newtype_erasures(
             }
         }
     }
-
-    cands
 }
 
 /// Candidate 2-variant enum eligible for bottom-up `NullNiche`, `SentinelNiche`, or `ErrBox`
 /// selection.
-enum PassBCandidate {
+enum PassBCandidate<K> {
     Niche {
         depth: u32,
-        id: TypeId,
-        none_variant: u32,
-        some_variant: u32,
-        some_field: u32,
+        key: K,
+        none_variant: VariantIdx,
+        some_variant: VariantIdx,
+        some_field: FieldIdx,
         payload_ty: TypeId,
         /// True when the `none_variant` is uninhabited (e.g. `ControlFlow<Ordering, Infallible>`,
         /// `Result<T, Infallible>`). If niche selection fails (e.g. chunked build with
         /// null-inhabiting payload), such untagged `Variants::Single` enums must stay
-        /// `EnumRepr::Tag` rather than falling back to `IntTag`.
+        /// `WireEnumRepr::Tag` rather than falling back to `IntTag`.
         single_inhabited_untagged: bool,
     },
     ErrBox {
         depth: u32,
-        id: TypeId,
-        ok_variant: u32,
-        ok_field: u32,
+        key: K,
+        ok_variant: VariantIdx,
+        ok_field: FieldIdx,
         ok_ty: TypeId,
-        err_variant: u32,
-        err_field: u32,
+        err_variant: VariantIdx,
+        err_field: FieldIdx,
     },
 }
 
-impl PassBCandidate {
-    const fn sort_key(&self) -> (u32, TypeId) {
+impl<K: Copy> PassBCandidate<K> {
+    fn sort_key(&self) -> (u32, K) {
         match *self {
-            Self::Niche { depth, id, .. } | Self::ErrBox { depth, id, .. } => (depth, id),
+            Self::Niche { depth, key, .. } | Self::ErrBox { depth, key, .. } => (depth, key),
         }
     }
 }
@@ -297,10 +322,6 @@ pub(super) fn select_enum_reprs(
 /// Computes canonical bottom-up enum representation decisions over `global_types` using
 /// caller-supplied synthesized name candidates (`None` when chunk splitting is active or no name is
 /// free).
-#[expect(
-    clippy::too_many_lines,
-    reason = "bottom-up Pass A/B enum representation selection keeps all niche, ErrBox, and tag rules in one deterministic flow"
-)]
 pub(super) fn select_enum_reprs_with_synthesized(
     sentinel_candidate: Option<JsName>,
     err_box_candidate: Option<JsName>,
@@ -308,21 +329,80 @@ pub(super) fn select_enum_reprs_with_synthesized(
     audit: &TypeEscapeAudit,
     enum_key_shapes: &BTreeMap<TypeId, u8>,
 ) -> EnumReprPlan {
-    let mut plan = EnumReprPlan::default();
+    let universe = GlobalTypeUniverse {
+        types: global_types,
+        audit,
+    };
+    select_enum_reprs_in(&universe, sentinel_candidate, err_box_candidate, |id| {
+        enum_key_shapes.get(&id).copied().unwrap_or(0)
+    })
+}
 
-    // Collect eligible internal `EnumRepr::Tag` enums.
-    let mut candidates: Vec<TypeId> = Vec::new();
-    let mut pass_b_candidates: Vec<PassBCandidate> = Vec::new();
-    for (&id, desc) in global_types {
-        if audit.is_enum_pinned(id)
+/// Shared bottom-up Pass A/B/C/D enum representation solver executed by both whole-program and
+/// ThinLTO partition planners.
+pub(super) fn select_enum_reprs_in<U: TypeUniverse>(
+    u: &U,
+    sentinel_candidate: Option<JsName>,
+    err_box_candidate: Option<JsName>,
+    enum_key_shape: impl Fn(TypeId) -> u8,
+) -> EnumReprPlan {
+    let mut decisions = u.new_decisions();
+    let (candidates, mut pass_b_candidates) = collect_enum_candidates(u);
+    let mut remaining_tag_enums = classify_pass_a_enums(
+        u,
+        &candidates,
+        &enum_key_shape,
+        &mut decisions,
+        &mut pass_b_candidates,
+    );
+    resolve_pass_b_candidates(
+        u,
+        pass_b_candidates,
+        sentinel_candidate.is_some(),
+        err_box_candidate.is_some(),
+        &mut decisions,
+        &mut remaining_tag_enums,
+    );
+
+    // Pass C: All remaining internal `WireEnumRepr::Tag` enums -> `SpecializedEnumRepr::IntTag`.
+    for (key, fieldless) in remaining_tag_enums {
+        U::set_decision(
+            &mut decisions,
+            key,
+            SpecializedEnumRepr::IntTag { fieldless },
+        );
+    }
+
+    // Pass D: Materialize `EnumReprPlan` and identify deeply immutable `>=2`-variant
+    // `IntTag { fieldless: false }` and `ErrBox` enums (`needs_clone = false`).
+    let mut plan = EnumReprPlan::default();
+    materialize_plan_and_immutability(u, &decisions, &mut plan);
+    if plan.sentinel_niche_count() > 0 {
+        plan.sentinel_none = sentinel_candidate;
+    }
+    if plan.err_box_count() > 0 {
+        plan.err_box_ctor = err_box_candidate;
+    }
+    plan
+}
+
+/// Scans `u` for eligible internal `WireEnumRepr::Tag` enums, separating single-inhabited
+/// 2-variant enums directly into Pass B niche candidates.
+fn collect_enum_candidates<U: TypeUniverse>(u: &U) -> (Vec<U::Key>, Vec<PassBCandidate<U::Key>>) {
+    let mut candidates: Vec<U::Key> = Vec::new();
+    let mut pass_b_candidates: Vec<PassBCandidate<U::Key>> = Vec::new();
+
+    u.for_each_key(|key| {
+        let desc = u.desc_by_key(key);
+        if u.is_enum_pinned(key)
             || desc.abi() == NominalAbi::C
             || desc.boundary() != PinnedBoundary::None
             || desc.js.transparent.is_some()
         {
-            continue;
+            return;
         }
-        let Some(WireEnumRepr::Tag { fieldless }) = desc.js.enum_repr else {
-            continue;
+        let Some(WireEnumRepr::Tag { fieldless }) = desc.js.enum_repr() else {
+            return;
         };
         let TypeKind::Adt {
             kind:
@@ -334,40 +414,38 @@ pub(super) fn select_enum_reprs_with_synthesized(
             ..
         } = &desc.kind
         else {
-            continue;
+            return;
         };
         if variants.len() < 2 {
-            continue;
+            return;
         }
         let untagged = tag_layout.is_untagged();
-        let inhabited_indices: Vec<usize> = variants
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, v)| {
-                (!v.fields
-                    .iter()
-                    .any(|f| is_uninhabited_global(f.ty, global_types)))
-                .then_some(idx)
-            })
-            .collect();
-        if inhabited_indices.len() == 1 {
+        let mut inhabited_count = 0usize;
+        let mut first_inhabited = VariantIdx(0);
+        for (v_idx, v) in variants.iter_enumerated() {
+            if !v.fields.iter().any(|f| u.is_uninhabited(f.ty)) {
+                if inhabited_count == 0 {
+                    first_inhabited = v_idx;
+                }
+                inhabited_count += 1;
+            }
+        }
+        if inhabited_count == 1 {
             // Single-inhabited-variant 2-variant enum (e.g. `ControlFlow<Ordering, Infallible>`,
             // `Result<T, Infallible>`): unbox the sole inhabited single-non-ZST payload via
             // `NullNiche` / `SentinelNiche` so values never allocate `{ TAG, _0 }` wrappers.
             if !fieldless && variants.len() == 2 {
-                let some_idx = inhabited_indices[0];
-                let none_idx = 1 - some_idx;
+                let some_idx = first_inhabited;
+                let none_idx = VariantIdx(1 - some_idx.as_u32());
                 if let Some((some_field, payload_ty)) =
-                    single_non_zst_field(&variants[some_idx].fields, global_types)
+                    u.single_non_zst_field(&variants[some_idx].fields)
                 {
-                    if !is_zst_global(payload_ty, global_types)
-                        && !is_uninhabited_global(payload_ty, global_types)
-                    {
+                    if !u.is_zst(payload_ty) && !u.is_uninhabited(payload_ty) {
                         pass_b_candidates.push(PassBCandidate::Niche {
-                            depth: transparent_enum_depth(payload_ty, global_types),
-                            id,
-                            none_variant: none_idx as u32,
-                            some_variant: some_idx as u32,
+                            depth: u.transparent_enum_depth(payload_ty),
+                            key,
+                            none_variant: none_idx,
+                            some_variant: some_idx,
                             some_field,
                             payload_ty,
                             single_inhabited_untagged: untagged,
@@ -375,20 +453,31 @@ pub(super) fn select_enum_reprs_with_synthesized(
                     }
                 }
             }
-            continue;
+            return;
         }
-        if untagged || inhabited_indices.len() < 2 {
-            continue;
+        if untagged || inhabited_count < 2 {
+            return;
         }
-        candidates.push(id);
-    }
+        candidates.push(key);
+    });
 
-    // Pass A: All-ZST-field enums -> `IntTag { fieldless: true }`; 2-variant option-like or
-    // `Result`-like enums -> Pass B; everything else -> Pass C.
-    let mut remaining_tag_enums: Vec<(TypeId, bool)> = Vec::new();
-    for id in candidates {
-        let desc = &global_types[&id];
-        let Some(WireEnumRepr::Tag { fieldless }) = desc.js.enum_repr else {
+    (candidates, pass_b_candidates)
+}
+
+/// Pass A: All-ZST-field enums -> `IntTag { fieldless: true }`; 2-variant option-like or
+/// `Result`-like enums -> Pass B; everything else -> Pass C.
+fn classify_pass_a_enums<U: TypeUniverse>(
+    u: &U,
+    candidates: &[U::Key],
+    enum_key_shape: &impl Fn(TypeId) -> u8,
+    decisions: &mut U::DecisionMap,
+    pass_b_candidates: &mut Vec<PassBCandidate<U::Key>>,
+) -> Vec<(U::Key, bool)> {
+    let mut remaining_tag_enums: Vec<(U::Key, bool)> = Vec::new();
+
+    for &key in candidates {
+        let desc = u.desc_by_key(key);
+        let Some(WireEnumRepr::Tag { fieldless }) = desc.js.enum_repr() else {
             continue;
         };
         let TypeKind::Adt {
@@ -406,40 +495,43 @@ pub(super) fn select_enum_reprs_with_synthesized(
         if !fieldless
             && variants
                 .iter()
-                .all(|v| v.fields.iter().all(|f| is_zst_global(f.ty, global_types)))
+                .all(|v| v.fields.iter().all(|f| u.is_zst(f.ty)))
         {
-            plan.decisions
-                .insert(id, SpecializedEnumRepr::IntTag { fieldless: true });
+            U::set_decision(
+                decisions,
+                key,
+                SpecializedEnumRepr::IntTag { fieldless: true },
+            );
             continue;
         }
         if !fieldless && variants.len() == 2 {
-            let v0_zst = variants[0]
+            let v0_zst = variants[VariantIdx(0)]
                 .fields
                 .iter()
-                .all(|f| is_zst_global(f.ty, global_types));
-            let v1_zst = variants[1]
+                .all(|f| u.is_zst(f.ty));
+            let v1_zst = variants[VariantIdx(1)]
                 .fields
                 .iter()
-                .all(|f| is_zst_global(f.ty, global_types));
+                .all(|f| u.is_zst(f.ty));
             let niche = if v0_zst {
-                single_non_zst_field(&variants[1].fields, global_types).map(
+                u.single_non_zst_field(&variants[VariantIdx(1)].fields).map(
                     |(some_field, payload_ty)| PassBCandidate::Niche {
-                        depth: transparent_enum_depth(payload_ty, global_types),
-                        id,
-                        none_variant: 0,
-                        some_variant: 1,
+                        depth: u.transparent_enum_depth(payload_ty),
+                        key,
+                        none_variant: VariantIdx(0),
+                        some_variant: VariantIdx(1),
                         some_field,
                         payload_ty,
                         single_inhabited_untagged: false,
                     },
                 )
             } else if v1_zst {
-                single_non_zst_field(&variants[0].fields, global_types).map(
+                u.single_non_zst_field(&variants[VariantIdx(0)].fields).map(
                     |(some_field, payload_ty)| PassBCandidate::Niche {
-                        depth: transparent_enum_depth(payload_ty, global_types),
-                        id,
-                        none_variant: 1,
-                        some_variant: 0,
+                        depth: u.transparent_enum_depth(payload_ty),
+                        key,
+                        none_variant: VariantIdx(1),
+                        some_variant: VariantIdx(0),
                         some_field,
                         payload_ty,
                         single_inhabited_untagged: false,
@@ -449,40 +541,37 @@ pub(super) fn select_enum_reprs_with_synthesized(
                 None
             };
             if let Some(cand @ PassBCandidate::Niche { payload_ty, .. }) = niche {
-                if !is_zst_global(payload_ty, global_types)
-                    && !is_uninhabited_global(payload_ty, global_types)
-                {
+                if !u.is_zst(payload_ty) && !u.is_uninhabited(payload_ty) {
                     pass_b_candidates.push(cand);
                     continue;
                 }
             }
             if !v0_zst && !v1_zst && desc.tag_key().is_none() {
-                if let Some(ok_idx) = result_ok_variant.filter(|&v| v < 2) {
-                    let ok_i = ok_idx as usize;
-                    let err_i = 1 - ok_i;
-                    let err_key_bit = if err_i == 0 {
+                if let Some(ok_idx) = result_ok_variant.filter(|&v| v.as_u32() < 2) {
+                    let err_idx = VariantIdx(1 - ok_idx.as_u32());
+                    let err_key_bit = if err_idx == VariantIdx(0) {
                         ENUM_SHAPE_V0_SINGLE_IS_0
                     } else {
                         ENUM_SHAPE_V1_SINGLE_IS_0
                     };
-                    let shape = enum_key_shapes.get(&id).copied().unwrap_or(0);
+                    let shape = enum_key_shape(u.type_id(key));
                     if (shape & err_key_bit) != 0 {
                         if let (Some((ok_field, ok_ty)), Some((err_field, err_ty))) = (
-                            single_non_zst_field(&variants[ok_i].fields, global_types),
-                            single_non_zst_field(&variants[err_i].fields, global_types),
+                            u.single_non_zst_field(&variants[ok_idx].fields),
+                            u.single_non_zst_field(&variants[err_idx].fields),
                         ) {
-                            if !is_zst_global(ok_ty, global_types)
-                                && !is_uninhabited_global(ok_ty, global_types)
-                                && !is_zst_global(err_ty, global_types)
-                                && !is_uninhabited_global(err_ty, global_types)
+                            if !u.is_zst(ok_ty)
+                                && !u.is_uninhabited(ok_ty)
+                                && !u.is_zst(err_ty)
+                                && !u.is_uninhabited(err_ty)
                             {
                                 pass_b_candidates.push(PassBCandidate::ErrBox {
-                                    depth: transparent_enum_depth(ok_ty, global_types),
-                                    id,
+                                    depth: u.transparent_enum_depth(ok_ty),
+                                    key,
                                     ok_variant: ok_idx,
                                     ok_field,
                                     ok_ty,
-                                    err_variant: err_i as u32,
+                                    err_variant: err_idx,
                                     err_field,
                                 });
                                 continue;
@@ -492,17 +581,29 @@ pub(super) fn select_enum_reprs_with_synthesized(
                 }
             }
         }
-        remaining_tag_enums.push((id, fieldless));
+        remaining_tag_enums.push((key, fieldless));
     }
 
-    // Pass B: `NullNiche`, `SentinelNiche`, and `ErrBox` in ascending nesting depth so inner
-    // `Option<T>` / `Result<T, E>` is decided before `Option<Result<T, E>>` /
-    // `Result<Option<T>, E>` / `Result<Result<T, E1>, E2>`.
+    remaining_tag_enums
+}
+
+/// Pass B: Resolves `NullNiche`, `SentinelNiche`, and `ErrBox` in ascending nesting depth so inner
+/// `Option<T>` / `Result<T, E>` is decided before `Option<Result<T, E>>` /
+/// `Result<Option<T>, E>` / `Result<Result<T, E1>, E2>`.
+fn resolve_pass_b_candidates<U: TypeUniverse>(
+    u: &U,
+    mut pass_b_candidates: Vec<PassBCandidate<U::Key>>,
+    has_sentinel: bool,
+    has_err_box: bool,
+    decisions: &mut U::DecisionMap,
+    remaining_tag_enums: &mut Vec<(U::Key, bool)>,
+) {
     pass_b_candidates.sort_by_key(PassBCandidate::sort_key);
+
     for cand in pass_b_candidates {
         match cand {
             PassBCandidate::Niche {
-                id,
+                key,
                 none_variant,
                 some_variant,
                 some_field,
@@ -510,29 +611,27 @@ pub(super) fn select_enum_reprs_with_synthesized(
                 single_inhabited_untagged,
                 ..
             } => {
-                let is_vtable_concrete = audit.has(id, TypeEscapeFlags::VTABLE_CONCRETE);
-                if some_field == 0
-                    && !may_inhabit_null(payload_ty, global_types, audit, &plan.decisions)
+                let is_vtable_concrete = u.is_vtable_concrete(key);
+                if some_field == FieldIdx(0)
+                    && !may_inhabit_null(u, payload_ty, decisions)
                     && (!is_vtable_concrete
-                        || payload_is_non_object_primitive(
-                            payload_ty,
-                            global_types,
-                            &plan.decisions,
-                        ))
+                        || payload_is_non_object_primitive(u, payload_ty, decisions))
                 {
-                    plan.decisions.insert(
-                        id,
+                    U::set_decision(
+                        decisions,
+                        key,
                         SpecializedEnumRepr::NullNiche {
                             none_variant,
                             some_variant,
                         },
                     );
                 } else if !is_vtable_concrete
-                    && sentinel_candidate.is_some()
-                    && !may_inhabit_sentinel_none(payload_ty, global_types, &plan.decisions)
+                    && has_sentinel
+                    && !may_inhabit_sentinel_none(u, payload_ty, decisions)
                 {
-                    plan.decisions.insert(
-                        id,
+                    U::set_decision(
+                        decisions,
+                        key,
                         SpecializedEnumRepr::SentinelNiche {
                             none_variant,
                             some_variant,
@@ -540,11 +639,11 @@ pub(super) fn select_enum_reprs_with_synthesized(
                         },
                     );
                 } else if !single_inhabited_untagged {
-                    remaining_tag_enums.push((id, false));
+                    remaining_tag_enums.push((key, false));
                 }
             }
             PassBCandidate::ErrBox {
-                id,
+                key,
                 ok_variant,
                 ok_field,
                 ok_ty,
@@ -552,14 +651,15 @@ pub(super) fn select_enum_reprs_with_synthesized(
                 err_field,
                 ..
             } => {
-                let is_vtable_concrete = audit.has(id, TypeEscapeFlags::VTABLE_CONCRETE);
+                let is_vtable_concrete = u.is_vtable_concrete(key);
                 if !is_vtable_concrete
-                    && err_box_candidate.is_some()
-                    && !may_inhabit_err_box(ok_ty, global_types, audit, &plan.decisions)
-                    && ok_payload_is_monomorphic_for_err_box(ok_ty, global_types, &plan.decisions)
+                    && has_err_box
+                    && !may_inhabit_err_box(u, ok_ty, decisions)
+                    && ok_payload_is_monomorphic_for_err_box(u, ok_ty, decisions)
                 {
-                    plan.decisions.insert(
-                        id,
+                    U::set_decision(
+                        decisions,
+                        key,
                         SpecializedEnumRepr::ErrBox {
                             ok_variant,
                             ok_field,
@@ -568,226 +668,161 @@ pub(super) fn select_enum_reprs_with_synthesized(
                         },
                     );
                 } else {
-                    remaining_tag_enums.push((id, false));
+                    remaining_tag_enums.push((key, false));
                 }
             }
         }
     }
-    if plan.sentinel_niche_count() > 0 {
-        plan.sentinel_none = sentinel_candidate;
-    }
-    if plan.err_box_count() > 0 {
-        plan.err_box_ctor = err_box_candidate;
-    }
-
-    // Pass C: All remaining internal `WireEnumRepr::Tag` enums -> `SpecializedEnumRepr::IntTag`.
-    for (id, fieldless) in remaining_tag_enums {
-        plan.decisions
-            .insert(id, SpecializedEnumRepr::IntTag { fieldless });
-    }
-
-    // Pass D: Identify deeply immutable `>=2`-variant `IntTag { fieldless: false }` and `ErrBox`
-    // enums so lowering can set `needs_clone = false` (and hoist fieldless `IntTag` singletons).
-    collect_immutable_int_tag_enums(&mut plan, global_types, audit);
-
-    plan
 }
 
-/// Identifies deeply immutable `>=2`-variant `IntTag { fieldless: false }` enums so lowering can
-/// set `needs_clone = false` and hoist fieldless variants to shared singletons.
-///
-/// JS primitive values (`u32`, `f64`, `bool`, `char`, `IntTag { fieldless: true }`,
-/// `NullNiche`/`SentinelNiche` over those, non-fat `&T`) are immutable by value even if the
-/// same primitive type appears as a field of some other `&mut`-borrowed struct/enum, whereas
-/// `UnsafeCell` wrappers along any transparent chain are always rejected.
-fn collect_immutable_int_tag_enums(
+/// Populates `plan.decisions` and identifies deeply immutable `>=2`-variant
+/// `IntTag { fieldless: false }` / `ErrBox` enums so lowering can set `needs_clone = false`
+/// and hoist fieldless variants to shared singletons.
+fn materialize_plan_and_immutability<U: TypeUniverse>(
+    u: &U,
+    decisions: &U::DecisionMap,
     plan: &mut EnumReprPlan,
-    global_types: &BTreeMap<TypeId, TypeDescriptor>,
-    audit: &TypeEscapeAudit,
 ) {
-    let effective_direct_immutable = |ty: TypeId| -> bool {
-        let mut cur = ty;
-        let mut seen = TypeCycleGuard::default();
-        while seen.insert(cur) {
-            if audit.has(cur, TypeEscapeFlags::UNSAFE_CELL) {
-                return false;
-            }
-            let Some(d) = global_types.get(&cur) else {
-                return false;
-            };
-            if d.layout.is_zst() {
-                return true;
-            }
-            if let Some(next) = transparent_step(d) {
-                cur = next;
-                continue;
-            }
-            match effective_repr(cur, d, &plan.decisions) {
-                Some(EnumRepr::IntTag { fieldless: true }) => return true,
-                Some(EnumRepr::NullNiche { some_variant, .. }) => {
-                    let TypeKind::Adt {
-                        kind: AdtKind::Enum { variants, .. },
-                        ..
-                    } = &d.kind
-                    else {
-                        return false;
-                    };
-                    let Some(f) = variants
-                        .get(some_variant as usize)
-                        .and_then(|v| v.fields.first())
-                    else {
-                        return false;
-                    };
-                    cur = f.ty;
-                    continue;
-                }
-                Some(EnumRepr::SentinelNiche {
-                    some_variant,
-                    some_field,
-                    ..
-                }) => {
-                    let TypeKind::Adt {
-                        kind: AdtKind::Enum { variants, .. },
-                        ..
-                    } = &d.kind
-                    else {
-                        return false;
-                    };
-                    let Some(f) = variants
-                        .get(some_variant as usize)
-                        .and_then(|v| v.fields.get(some_field as usize))
-                    else {
-                        return false;
-                    };
-                    cur = f.ty;
-                    continue;
-                }
-                _ => {
-                    return !d.js.is_indirect
-                        && !d.js.needs_clone
-                        && matches!(
-                            d.kind,
-                            TypeKind::Bool
-                                | TypeKind::Char
-                                | TypeKind::Integer { .. }
-                                | TypeKind::Float(_)
-                                | TypeKind::Never
-                                | TypeKind::Str
-                                | TypeKind::FnDef { .. }
-                                | TypeKind::FnPtr { .. }
-                                | TypeKind::Reference { mutable: false, .. }
-                        );
-                }
-            }
-        }
-        false
-    };
-
-    for (&id, &repr) in &plan.decisions {
+    u.for_each_decision(decisions, |key, id, repr| {
+        plan.decisions.insert(id, repr);
         if !matches!(
             repr,
             SpecializedEnumRepr::IntTag { fieldless: false } | SpecializedEnumRepr::ErrBox { .. }
-        ) || audit.has(id, TypeEscapeFlags::MUTATED)
+        ) || u.is_mutated(key)
         {
-            continue;
+            return;
         }
-        let Some(desc) = global_types.get(&id) else {
-            continue;
-        };
+        let desc = u.desc_by_key(key);
         if desc.layout.needs_drop() || desc.tag_key().is_some() {
-            continue;
+            return;
         }
         let TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
         } = &desc.kind
         else {
-            continue;
+            return;
         };
         if variants.len() < 2 {
-            continue;
+            return;
         }
         let all_payloads_immutable = variants.iter().all(|v| {
             v.fields
                 .iter()
-                .all(|f| is_zst_global(f.ty, global_types) || effective_direct_immutable(f.ty))
+                .all(|f| u.is_zst(f.ty) || effective_direct_immutable(u, f.ty, decisions))
         });
         if all_payloads_immutable {
             plan.immutable_int_tag_enums.insert(id);
         }
+    });
+}
+
+/// JS primitive values (`u32`, `f64`, `bool`, `char`, `IntTag { fieldless: true }`,
+/// `NullNiche`/`SentinelNiche` over those, non-fat `&T`) are immutable by value even if the
+/// same primitive type appears as a field of some other `&mut`-borrowed struct/enum, whereas
+/// `UnsafeCell` wrappers along any transparent chain are always rejected.
+fn effective_direct_immutable<U: TypeUniverse>(
+    u: &U,
+    mut cur: TypeId,
+    decisions: &U::DecisionMap,
+) -> bool {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(cur) {
+        let Some(key) = u.key_of(cur) else {
+            return false;
+        };
+        if u.is_unsafe_cell(key) {
+            return false;
+        }
+        let d = u.desc_by_key(key);
+        if d.layout.is_zst() {
+            return true;
+        }
+        if let Some(next) = transparent_step(d) {
+            cur = next;
+            continue;
+        }
+        match u.effective_repr(key, d, decisions) {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })) => {
+                return true
+            }
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                some_variant, ..
+            })) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &d.kind
+                else {
+                    return false;
+                };
+                let Some(f) = variants.get(some_variant).and_then(|v| v.fields.first()) else {
+                    return false;
+                };
+                cur = f.ty;
+                continue;
+            }
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
+                some_variant,
+                some_field,
+                ..
+            })) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &d.kind
+                else {
+                    return false;
+                };
+                let Some(f) = variants
+                    .get(some_variant)
+                    .and_then(|v| v.fields.get(some_field))
+                else {
+                    return false;
+                };
+                cur = f.ty;
+                continue;
+            }
+            _ => {
+                return !d.js.is_indirect
+                    && !d.js.needs_clone
+                    && matches!(
+                        d.kind,
+                        TypeKind::Bool
+                            | TypeKind::Char
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Float(_)
+                            | TypeKind::Never
+                            | TypeKind::Str
+                            | TypeKind::FnDef { .. }
+                            | TypeKind::FnPtr { .. }
+                            | TypeKind::Reference { mutable: false, .. }
+                    );
+            }
+        }
     }
+    false
 }
 
 pub(super) fn is_zst_global(ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> bool {
-    global.get(&ty).is_some_and(|d| d.layout.is_zst())
-}
-
-fn is_uninhabited_global(ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> bool {
-    is_uninhabited_global_at(ty, global, 0)
-}
-
-fn is_uninhabited_global_at(
-    ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    depth: usize,
-) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    let peeled = peel_global(ty, global);
-    match global.get(&peeled).map(|d| &d.kind) {
-        Some(TypeKind::Never) => true,
-        Some(TypeKind::Pattern(base)) => is_uninhabited_global_at(*base, global, depth + 1),
-        Some(TypeKind::Tuple(elements)) => elements
-            .iter()
-            .any(|e| is_uninhabited_global_at(*e, global, depth + 1)),
-        Some(TypeKind::Array { element, length }) => {
-            *length > 0 && is_uninhabited_global_at(*element, global, depth + 1)
-        }
-        Some(TypeKind::Adt {
-            kind: AdtKind::Struct { fields, .. },
-            ..
-        }) => fields
-            .iter()
-            .any(|f| is_uninhabited_global_at(f.ty, global, depth + 1)),
-        Some(TypeKind::Adt {
-            kind: AdtKind::Enum { variants, .. },
-            ..
-        }) => variants.iter().all(|variant| {
-            variant
-                .fields
-                .iter()
-                .any(|f| is_uninhabited_global_at(f.ty, global, depth + 1))
-        }),
-        _ => false,
-    }
+    global.is_zst(ty)
 }
 
 pub(super) fn single_non_zst_field(
-    fields: &[FieldDescriptor],
+    fields: &IndexVec<FieldIdx, FieldDescriptor>,
     global: &BTreeMap<TypeId, TypeDescriptor>,
-) -> Option<(u32, TypeId)> {
-    let mut found = None;
-    for (idx, field) in fields.iter().enumerate() {
-        if is_zst_global(field.ty, global) {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some((idx as u32, field.ty));
-    }
-    found
+) -> Option<(FieldIdx, TypeId)> {
+    global.single_non_zst_field(fields)
 }
 
 /// Local-table counterpart of [`single_non_zst_field`]: returns `None` if any field descriptor is
 /// absent from `local`, or `Some(result)` when all field descriptors were resolved locally.
 pub(super) fn single_non_zst_field_local(
-    fields: &[FieldDescriptor],
+    fields: &IndexVec<FieldIdx, FieldDescriptor>,
     local: &mires_object::jir::types::TypeTable,
-) -> Option<Option<(u32, TypeId)>> {
+) -> Option<Option<(FieldIdx, TypeId)>> {
     let mut found = None;
-    for (idx, field) in fields.iter().enumerate() {
+    for (idx, field) in fields.iter_enumerated() {
         let desc = local.get(field.ty)?;
         if desc.layout.is_zst() {
             continue;
@@ -795,74 +830,23 @@ pub(super) fn single_non_zst_field_local(
         if found.is_some() {
             return Some(None);
         }
-        found = Some((idx as u32, field.ty));
+        found = Some((idx, field.ty));
     }
     Some(found)
 }
 
-/// Counts transparent + single-field-enum nesting depth so `Option<T>` is decided before
-/// `Option<Option<T>>` / `Option<ManuallyDrop<Option<T>>>`.
-fn transparent_enum_depth(mut ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> u32 {
-    let mut depth = 0u32;
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(ty) {
-        let Some(desc) = global.get(&ty) else {
-            break;
-        };
-        if let Some(next) = transparent_step(desc) {
-            depth += 1;
-            ty = next;
-            continue;
-        }
-        if let TypeKind::Adt {
-            kind: AdtKind::Enum { variants, .. },
-            ..
-        } = &desc.kind
-        {
-            if variants.len() == 2 {
-                let next = single_non_zst_field(&variants[0].fields, global)
-                    .or_else(|| single_non_zst_field(&variants[1].fields, global))
-                    .map(|(_, inner)| inner);
-                if let Some(inner) = next {
-                    depth += 1;
-                    ty = inner;
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-    depth
-}
-
-fn effective_repr(
-    ty: TypeId,
-    desc: &TypeDescriptor,
-    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
-) -> Option<EnumRepr> {
-    decisions
-        .get(&ty)
-        .copied()
-        .map(EnumRepr::from)
-        .or_else(|| desc.js.enum_repr.map(EnumRepr::from))
-}
-
 /// Whether JS `null` could ever be a valid runtime value of `ty`.
-fn may_inhabit_null(
-    mut ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    audit: &TypeEscapeAudit,
-    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
-) -> bool {
+fn may_inhabit_null<U: TypeUniverse>(u: &U, mut ty: TypeId, decisions: &U::DecisionMap) -> bool {
     let mut seen = TypeCycleGuard::default();
     while seen.insert(ty) {
-        let Some(desc) = global.get(&ty) else {
+        let Some(key) = u.key_of(ty) else {
             return true;
         };
+        let desc = u.desc_by_key(key);
         if desc.boundary() != PinnedBoundary::None {
             return true;
         }
-        if desc.js.transparent.is_some() && audit.has(ty, TypeEscapeFlags::HOST_BOUNDARY) {
+        if desc.js.transparent.is_some() && u.is_host_boundary(key) {
             return true;
         }
         if matches!(
@@ -871,7 +855,7 @@ fn may_inhabit_null(
         ) {
             return true;
         }
-        match decisions.get(&ty) {
+        match U::decision_by_key(decisions, key) {
             Some(
                 SpecializedEnumRepr::NullNiche { .. } | SpecializedEnumRepr::SentinelNiche { .. },
             ) => {
@@ -890,8 +874,8 @@ fn may_inhabit_null(
                     return true;
                 };
                 let Some(ok_ty) = variants
-                    .get(*ok_variant as usize)
-                    .and_then(|v| v.fields.get(*ok_field as usize))
+                    .get(ok_variant)
+                    .and_then(|v| v.fields.get(ok_field))
                     .map(|f| f.ty)
                 else {
                     return true;
@@ -913,26 +897,26 @@ fn may_inhabit_null(
 /// Whether every runtime value of `ty` is a JS non-object primitive (`typeof v !== "object"`),
 /// so `place.rs::tail_place_dynamic` always classifies a `NullNiche` enum over `ty` as direct
 /// (`v === null || typeof v !== "object"`).
-fn payload_is_non_object_primitive(
+fn payload_is_non_object_primitive<U: TypeUniverse>(
+    u: &U,
     mut ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
+    decisions: &U::DecisionMap,
 ) -> bool {
     let mut seen = TypeCycleGuard::default();
     while seen.insert(ty) {
-        let Some(desc) = global.get(&ty) else {
+        let Some(key) = u.key_of(ty) else {
             return false;
         };
+        let desc = u.desc_by_key(key);
         if let Some(next) = transparent_step(desc) {
             ty = next;
             continue;
         }
         if matches!(
-            effective_repr(ty, desc, decisions),
+            u.effective_repr(key, desc, decisions),
             Some(
-                EnumRepr::Number { .. }
-                    | EnumRepr::Tag { fieldless: true }
-                    | EnumRepr::IntTag { fieldless: true }
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                    | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })
             )
         ) {
             return true;
@@ -954,25 +938,28 @@ fn payload_is_non_object_primitive(
 
 /// Whether our private module-scope sentinel (`const $sn = {};`) could ever be a valid runtime
 /// value of `ty`.
-fn may_inhabit_sentinel_none(
+fn may_inhabit_sentinel_none<U: TypeUniverse>(
+    u: &U,
     mut ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
+    decisions: &U::DecisionMap,
 ) -> bool {
     let mut seen = TypeCycleGuard::default();
     while seen.insert(ty) {
-        let Some(desc) = global.get(&ty) else {
+        let Some(key) = u.key_of(ty) else {
             return true;
         };
+        let desc = u.desc_by_key(key);
         if matches!(
             desc.kind,
             TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never
         ) {
             return true;
         }
-        match effective_repr(ty, desc, decisions) {
-            Some(EnumRepr::SentinelNiche { .. }) => return true,
-            Some(EnumRepr::NullNiche { some_variant, .. }) => {
+        match u.effective_repr(key, desc, decisions) {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche { .. })) => return true,
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                some_variant, ..
+            })) => {
                 let TypeKind::Adt {
                     kind: AdtKind::Enum { variants, .. },
                     ..
@@ -981,7 +968,7 @@ fn may_inhabit_sentinel_none(
                     return true;
                 };
                 let Some(payload_ty) = variants
-                    .get(some_variant as usize)
+                    .get(some_variant)
                     .and_then(|v| v.fields.first())
                     .map(|f| f.ty)
                 else {
@@ -990,11 +977,11 @@ fn may_inhabit_sentinel_none(
                 ty = payload_ty;
                 continue;
             }
-            Some(EnumRepr::ErrBox {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
                 ok_variant,
                 ok_field,
                 ..
-            }) => {
+            })) => {
                 let TypeKind::Adt {
                     kind: AdtKind::Enum { variants, .. },
                     ..
@@ -1003,8 +990,8 @@ fn may_inhabit_sentinel_none(
                     return true;
                 };
                 let Some(ok_ty) = variants
-                    .get(ok_variant as usize)
-                    .and_then(|v| v.fields.get(ok_field as usize))
+                    .get(ok_variant)
+                    .and_then(|v| v.fields.get(ok_field))
                     .map(|f| f.ty)
                 else {
                     return true;
@@ -1025,21 +1012,17 @@ fn may_inhabit_sentinel_none(
 
 /// Whether our private module-scope `ErrBox` constructor (`new $er(...)`) could ever be a valid
 /// runtime value of `ty`.
-fn may_inhabit_err_box(
-    mut ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    audit: &TypeEscapeAudit,
-    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
-) -> bool {
+fn may_inhabit_err_box<U: TypeUniverse>(u: &U, mut ty: TypeId, decisions: &U::DecisionMap) -> bool {
     let mut seen = TypeCycleGuard::default();
     while seen.insert(ty) {
-        let Some(desc) = global.get(&ty) else {
+        let Some(key) = u.key_of(ty) else {
             return true;
         };
+        let desc = u.desc_by_key(key);
         if desc.boundary() != PinnedBoundary::None {
             return true;
         }
-        if desc.js.transparent.is_some() && audit.has(ty, TypeEscapeFlags::HOST_BOUNDARY) {
+        if desc.js.transparent.is_some() && u.is_host_boundary(key) {
             return true;
         }
         if desc.js.crosses_transparent_union
@@ -1056,9 +1039,11 @@ fn may_inhabit_err_box(
         {
             return true;
         }
-        match effective_repr(ty, desc, decisions) {
-            Some(EnumRepr::ErrBox { .. }) => return true,
-            Some(EnumRepr::NullNiche { some_variant, .. }) => {
+        match u.effective_repr(key, desc, decisions) {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. })) => return true,
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                some_variant, ..
+            })) => {
                 let TypeKind::Adt {
                     kind: AdtKind::Enum { variants, .. },
                     ..
@@ -1067,7 +1052,7 @@ fn may_inhabit_err_box(
                     return true;
                 };
                 let Some(payload_ty) = variants
-                    .get(some_variant as usize)
+                    .get(some_variant)
                     .and_then(|v| v.fields.first())
                     .map(|f| f.ty)
                 else {
@@ -1076,11 +1061,11 @@ fn may_inhabit_err_box(
                 ty = payload_ty;
                 continue;
             }
-            Some(EnumRepr::SentinelNiche {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
                 some_variant,
                 some_field,
                 ..
-            }) => {
+            })) => {
                 let TypeKind::Adt {
                     kind: AdtKind::Enum { variants, .. },
                     ..
@@ -1089,8 +1074,8 @@ fn may_inhabit_err_box(
                     return true;
                 };
                 let Some(payload_ty) = variants
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.get(some_field as usize))
+                    .get(some_variant)
+                    .and_then(|v| v.fields.get(some_field))
                     .map(|f| f.ty)
                 else {
                     return true;
@@ -1111,19 +1096,20 @@ fn may_inhabit_err_box(
 
 /// Whether `ty` lowers to a monomorphic or primitive JS representation so `r instanceof $er` stays
 /// monomorphic/bimorphic rather than going megamorphic across many distinct enum variant shapes.
-fn ok_payload_is_monomorphic_for_err_box(
+fn ok_payload_is_monomorphic_for_err_box<U: TypeUniverse>(
+    u: &U,
     mut ty: TypeId,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
+    decisions: &U::DecisionMap,
 ) -> bool {
     const MAX_DEPTH: usize = 32;
     let mut seen = TypeCycleGuard::default();
     let mut depth = 0usize;
     while depth < MAX_DEPTH && seen.insert(ty) {
         depth += 1;
-        let Some(desc) = global.get(&ty) else {
+        let Some(key) = u.key_of(ty) else {
             return false;
         };
+        let desc = u.desc_by_key(key);
         if let Some(next) = transparent_step(desc) {
             ty = next;
             continue;
@@ -1171,15 +1157,19 @@ fn ok_payload_is_monomorphic_for_err_box(
                 if desc.layout.is_zst() {
                     return true;
                 }
-                match effective_repr(ty, desc, decisions) {
+                match u.effective_repr(key, desc, decisions) {
                     Some(
-                        EnumRepr::Number { .. }
-                        | EnumRepr::Tag { fieldless: true }
-                        | EnumRepr::IntTag { fieldless: true },
+                        EnumRepr::Wire(
+                            WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true },
+                        )
+                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
                     ) => return true,
-                    Some(EnumRepr::NullNiche { some_variant, .. }) => {
+                    Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                        some_variant,
+                        ..
+                    })) => {
                         let Some(payload_ty) = variants
-                            .get(some_variant as usize)
+                            .get(some_variant)
                             .and_then(|v| v.fields.first())
                             .map(|f| f.ty)
                         else {
@@ -1188,14 +1178,14 @@ fn ok_payload_is_monomorphic_for_err_box(
                         ty = payload_ty;
                         continue;
                     }
-                    Some(EnumRepr::SentinelNiche {
+                    Some(EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
                         some_variant,
                         some_field,
                         ..
-                    }) => {
+                    })) => {
                         let Some(payload_ty) = variants
-                            .get(some_variant as usize)
-                            .and_then(|v| v.fields.get(some_field as usize))
+                            .get(some_variant)
+                            .and_then(|v| v.fields.get(some_field))
                             .map(|f| f.ty)
                         else {
                             return false;
@@ -1203,14 +1193,14 @@ fn ok_payload_is_monomorphic_for_err_box(
                         ty = payload_ty;
                         continue;
                     }
-                    Some(EnumRepr::ErrBox {
+                    Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
                         ok_variant,
                         ok_field,
                         ..
-                    }) => {
+                    })) => {
                         let Some(ok_ty) = variants
-                            .get(ok_variant as usize)
-                            .and_then(|v| v.fields.get(ok_field as usize))
+                            .get(ok_variant)
+                            .and_then(|v| v.fields.get(ok_field))
                             .map(|f| f.ty)
                         else {
                             return false;
@@ -1218,16 +1208,15 @@ fn ok_payload_is_monomorphic_for_err_box(
                         ty = ok_ty;
                         continue;
                     }
-                    Some(EnumRepr::State) => return false,
+                    Some(EnumRepr::Wire(WireEnumRepr::State)) => return false,
                     Some(
-                        EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false },
+                        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
                     )
                     | None => {
                         let inhabited_count = variants
                             .iter()
-                            .filter(|v| {
-                                !v.fields.iter().any(|f| is_uninhabited_global(f.ty, global))
-                            })
+                            .filter(|v| !v.fields.iter().any(|f| u.is_uninhabited(f.ty)))
                             .count();
                         return inhabited_count <= 1;
                     }

@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{Carrier, Func, OpKind, RCallee, Root, ThrowingOpKind, ValueId};
+use crate::jir::repr::{CallLikeThrowingOpKind, Carrier, Func, OpKind, RCallee, Root, ValueId};
 use crate::jir::semantic::{CastKind, ConstTree, HostPayload};
 use crate::jir::types::{PinnedBoundary, TypeKind};
 use crate::jir::TypeTable;
@@ -226,7 +226,7 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                         func.values[array].ty = ty;
                     }
                     if let Some(mut op) = block.op_mut(index) {
-                        op.set_throwing_kind(ThrowingOpKind::Host { payload, args });
+                        op.set_call_like_kind(CallLikeThrowingOpKind::Host { payload, args });
                     }
                     stats.would_lower += 1;
                 }

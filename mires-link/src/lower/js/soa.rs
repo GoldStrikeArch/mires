@@ -10,7 +10,6 @@
 //! - By-value `T` keeps its canonical JS object/tuple representation.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::Write as _;
 
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
@@ -33,7 +32,7 @@ use super::place::{self, JsPlace};
 use super::ptr::{
     parse_slice_literal, parse_slot_literal, peel_seq, sequenced, sequenced_vec, unwrap_offset_cond,
 };
-use super::{decline, value, JsCx, Res, SoaBinding, SoaBoolRef, SoaElemRef, SoaSubFieldRef};
+use super::{decline, value, Atom, JsCx, Res, SoaBinding, SoaBoolRef, SoaElemRef, SoaSubFieldRef};
 
 /// Encodes a JS `boolean` expression into a `Uint8Array` element (`0` or `1`).
 pub fn encode_bool(val: Expr) -> Expr {
@@ -51,7 +50,7 @@ pub fn decode_bool(raw: Expr) -> Expr {
 
 /// Recursively materializes a canonical JS object or tuple literal for `agg` from bound
 /// SoA column buffer `b` and index `o`.
-fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Expr, o: &Expr) -> Expr {
+fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom) -> Expr {
     match agg.kind {
         SoaAggregateKind::Tuple { total_fields } => {
             let mut items = vec![jsast::undefined(); total_fields];
@@ -59,8 +58,10 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Expr, o: &Expr
                 let val = match &child.kind {
                     &SoaChildKind::Leaf { col_idx } => {
                         let f = &layout.fields[col_idx];
-                        let raw =
-                            jsast::index(jsast::member(b.clone(), f.col_name.clone()), o.clone());
+                        let raw = jsast::index(
+                            jsast::member(b.to_expr(), f.col_name.clone()),
+                            o.to_expr(),
+                        );
                         if f.scalar.is_bool() {
                             decode_bool(raw)
                         } else {
@@ -84,8 +85,8 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Expr, o: &Expr
                         &SoaChildKind::Leaf { col_idx } => {
                             let f = &layout.fields[col_idx];
                             let raw = jsast::index(
-                                jsast::member(b.clone(), f.col_name.clone()),
-                                o.clone(),
+                                jsast::member(b.to_expr(), f.col_name.clone()),
+                                o.to_expr(),
                             );
                             if f.scalar.is_bool() {
                                 decode_bool(raw)
@@ -227,7 +228,7 @@ fn inline_alloc_cols_with_prelude(
 impl<'a> JsCx<'a> {
     /// Returns the SoA layout if `ty` (after peeling) is an SoA element type.
     pub fn soa_layout(&self, ty: TypeId) -> Option<&'a SoaLayout> {
-        self.soa?.get(self.table, ty)
+        self.plans.soa?.get(self.table, ty)
     }
 
     /// Returns the SoA layout if `vec_ty` is a `Vec<T, Global>` whose element `T` uses SoA.
@@ -636,7 +637,7 @@ impl<'a> JsCx<'a> {
 
     /// Handles top-level `OpKind::Const` of an empty SoA `Vec<T, Global>` or empty `&[T]` slice.
     pub(super) fn soa_const_expr(&self, tree: &ConstTree, ty: TypeId) -> Res<Option<Expr>> {
-        if self.soa.is_none_or(SoaPlan::is_empty) {
+        if self.plans.soa.is_none_or(SoaPlan::is_empty) {
             return Ok(None);
         }
         let peeled = self.table.peeled(ty);
@@ -706,13 +707,7 @@ impl<'a> JsCx<'a> {
                 (ptr::slot_buf(s.clone()), ptr::slot_off(s))
             };
         let b = self.bind_temp_if_needed(b_raw, stmts);
-        let o = if matches!(o_raw, Expr::Ident(_) | Expr::Num(_)) {
-            o_raw
-        } else {
-            let (bind, id) = self.temp(o_raw);
-            stmts.push(bind);
-            id
-        };
+        let o = self.bind_atom(stmts, o_raw).into_expr();
         super::ptr::SlotParts::new(b, o)
     }
 
@@ -733,20 +728,8 @@ impl<'a> JsCx<'a> {
         off: Expr,
     ) -> Expr {
         let mut seq = Vec::new();
-        let b = if matches!(buf, Expr::Ident(_)) {
-            buf
-        } else {
-            let name = self.alloc_temp();
-            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
-            jsast::id(name)
-        };
-        let o = if matches!(off, Expr::Ident(_) | Expr::Num(_)) {
-            off
-        } else {
-            let name = self.alloc_temp();
-            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), off));
-            jsast::id(name)
-        };
+        let b = self.bind_atom_seq(&mut seq, buf);
+        let o = self.bind_atom_seq(&mut seq, off);
         let elem = build_soa_agg_expr(layout, agg, &b, &o);
         sequenced_vec(seq, elem)
     }
@@ -814,7 +797,7 @@ impl<'a> JsCx<'a> {
                                         stmts.push(bind);
                                         id
                                     } else {
-                                        self.bind_atom(v, stmts)
+                                        self.bind_atom(stmts, v).into_expr()
                                     };
                                     let rhs = if layout.fields[col_idx].scalar.is_bool() {
                                         encode_bool(atom)
@@ -869,7 +852,7 @@ impl<'a> JsCx<'a> {
                                                 stmts.push(bind);
                                                 id
                                             } else {
-                                                self.bind_atom(item, stmts)
+                                                self.bind_atom(stmts, item).into_expr()
                                             };
                                         let rhs = if layout.fields[col_idx].scalar.is_bool() {
                                             encode_bool(atom)
@@ -900,17 +883,11 @@ impl<'a> JsCx<'a> {
         }
 
         // General case: evaluate `value` once and scatter its fields recursively.
-        let v = if matches!(value, Expr::Ident(_)) {
-            value
-        } else {
-            let (bind, id) = self.temp(value);
-            stmts.push(bind);
-            id
-        };
+        let v = self.bind_atom(stmts, value);
         for child in &agg.children {
             let raw = match &child.key {
-                SoaFieldKey::TuplePos(pos) => jsast::index(v.clone(), jsast::num(*pos as f64)),
-                SoaFieldKey::StructProp(prop) => jsast::member(v.clone(), prop.clone()),
+                SoaFieldKey::TuplePos(pos) => jsast::index(v.to_expr(), jsast::num(*pos as f64)),
+                SoaFieldKey::StructProp(prop) => jsast::member(v.to_expr(), prop.clone()),
             };
             match &child.kind {
                 &SoaChildKind::Leaf { col_idx } => {
@@ -999,34 +976,22 @@ impl<'a> JsCx<'a> {
         }
         let mut stmts = Vec::new();
         let b = self.bind_temp_if_needed(buf, &mut stmts);
-        let o = if matches!(off, Expr::Ident(_) | Expr::Num(_)) {
-            off
-        } else {
-            let (bind, id) = self.temp(off);
-            stmts.push(bind);
-            id
-        };
+        let o = self.bind_atom(&mut stmts, off);
         if maybe_uninit && !matches!(&value, Expr::Object(_) | Expr::Array(_)) {
-            let v = if matches!(value, Expr::Ident(_)) {
-                value
-            } else {
-                let (bind, id) = self.temp(value);
-                stmts.push(bind);
-                id
-            };
+            let v = self.bind_atom(&mut stmts, value);
             let mut inner = Vec::new();
             let mut leaves = Vec::with_capacity(layout.fields.len());
-            self.collect_agg_leaf_exprs(layout, agg, v.clone(), false, &mut inner, &mut leaves);
+            self.collect_agg_leaf_exprs(layout, agg, v.to_expr(), false, &mut inner, &mut leaves);
             leaves.sort_by_key(|(col_idx, _)| *col_idx);
             for (col_idx, rhs) in leaves {
                 let col_name = layout.fields[col_idx].col_name.clone();
                 inner.push(jsast::assign_stmt(
-                    jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.clone()),
+                    jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.to_expr()),
                     rhs,
                 ));
             }
             stmts.push(jsast::if_(
-                jsast::binary(BinOp::StrictNe, v, jsast::undefined()),
+                jsast::binary(BinOp::StrictNe, v.into_expr(), jsast::undefined()),
                 inner,
             ));
             return Ok(stmts);
@@ -1037,7 +1002,7 @@ impl<'a> JsCx<'a> {
         for (col_idx, rhs) in leaves {
             let col_name = layout.fields[col_idx].col_name.clone();
             stmts.push(jsast::assign_stmt(
-                jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.clone()),
+                jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.to_expr()),
                 rhs,
             ));
         }
@@ -1117,7 +1082,7 @@ impl<'a> JsCx<'a> {
         _types: &[TypeId],
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if self.soa.is_none_or(SoaPlan::is_empty) {
+        if self.plans.soa.is_none_or(SoaPlan::is_empty) {
             return Ok(None);
         }
         let Some(name) = self.interns.str(name_id) else {
@@ -1232,7 +1197,7 @@ impl<'a> JsCx<'a> {
         is_reverse: bool,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if self.soa.is_none_or(SoaPlan::is_empty) {
+        if self.plans.soa.is_none_or(SoaPlan::is_empty) {
             return Ok(None);
         }
         let table = self.table;
@@ -1428,7 +1393,7 @@ impl<'a> JsCx<'a> {
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
         let new_len_expr = self.expr_of(*new_len_v)?;
-        let nl = self.bind_atom(new_len_expr, &mut setup);
+        let nl = self.bind_atom(&mut setup, new_len_expr).into_expr();
         let val_expr = self.expr_of(*val_v)?;
 
         // Extract field fill values before mutating `v` (peeking through nested literals).
@@ -1493,7 +1458,7 @@ impl<'a> JsCx<'a> {
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if self.soa.is_none_or(SoaPlan::is_empty) {
+        if self.plans.soa.is_none_or(SoaPlan::is_empty) {
             return Ok(None);
         }
         let Some(vec_ty) = super::call::resolve_vec_call_target(self, op, operation, args)? else {
@@ -1998,13 +1963,13 @@ impl<'a> JsCx<'a> {
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
                 let used_expr = self.expr_of(*used_v)?;
-                let used = self.bind_atom(used_expr, &mut setup);
+                let used = self.bind_atom(&mut setup, used_expr);
                 let add_expr = self.expr_of(*add_v)?;
-                let add = self.bind_atom(add_expr, &mut setup);
+                let add = self.bind_atom(&mut setup, add_expr);
                 setup.push(jsast::if_(
                     jsast::binary(
                         BinOp::Gt,
-                        jsast::binary(BinOp::Add, used.clone(), add.clone()),
+                        jsast::binary(BinOp::Add, used.to_expr(), add.to_expr()),
                         jsast::member(
                             jsast::member(jsast::member(v.clone(), "buf"), "f0"),
                             "length",
@@ -2012,7 +1977,7 @@ impl<'a> JsCx<'a> {
                     ),
                     vec![jsast::expr_stmt(jsast::call(
                         jsast::id(layout.reserve_name.as_str()),
-                        vec![v, used, add, Expr::Bool(exact)],
+                        vec![v, used.into_expr(), add.into_expr(), Expr::Bool(exact)],
                     ))],
                 ));
                 Ok(Some(Lowered::Done(setup)))
@@ -2138,7 +2103,10 @@ impl<'a> JsCx<'a> {
             if var.fields.is_empty() {
                 none_idx = Some(i as u32);
             } else if var.fields.len() == 1 {
-                some_info = Some((i as u32, var.fields[0].key));
+                some_info = Some((
+                    i as u32,
+                    var.fields[mires_object::jir::types::FieldIdx(0)].key,
+                ));
             }
         }
         let (Some(none_idx), Some((some_idx, some_key))) = (none_idx, some_info) else {
@@ -2202,7 +2170,7 @@ impl<'a> JsCx<'a> {
         op: &Op,
         result: ValueId,
     ) -> Res<Option<Vec<Stmt>>> {
-        if self.soa.is_none_or(SoaPlan::is_empty) {
+        if self.plans.soa.is_none_or(SoaPlan::is_empty) {
             return Ok(None);
         }
         let (OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }) = &op.kind
@@ -2220,6 +2188,7 @@ impl<'a> JsCx<'a> {
         };
         let is_soa_elem_view = self.soa_layout(pointee).is_some();
         let is_soa_sub_agg_view = self
+            .plans
             .soa
             .is_some_and(|plan| plan.contains_sub_agg(self.table, pointee));
         let is_bool_view = value::is_bool(self.table, pointee);
@@ -2404,60 +2373,105 @@ pub fn needed_helper_items(
     }
     let mut out = Vec::new();
     for layout in plan.layouts().values() {
-        let needed = SoaNeededHelpers::for_layout(layout, referenced);
-        emit_soa_alloc_helpers(layout, &needed, existing, &mut out);
-        emit_soa_capacity_helpers(layout, &needed, existing, &mut out);
-        emit_soa_copy_helper(layout, &needed, existing, &mut out);
+        let needed = SoaHelperSet::for_layout(layout, referenced);
+        emit_soa_helpers(layout, needed, existing, &mut out);
     }
     out
 }
 
-struct SoaNeededHelpers {
-    empty: bool,
-    alloc: bool,
-    zeroed: bool,
-    grow: bool,
-    reserve: bool,
-    try_reserve: bool,
-    shrink: bool,
-    copy: bool,
+/// Linker-synthesized SoA helper kind for a single [`SoaLayout`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SoaHelperKind {
+    Empty,
+    Alloc,
+    Zeroed,
+    Grow,
+    Reserve,
+    TryReserve,
+    Shrink,
+    Copy,
 }
 
-impl SoaNeededHelpers {
-    fn for_layout(layout: &SoaLayout, referenced: &BTreeSet<JsName>) -> Self {
-        let mut empty = referenced.contains(&layout.empty_name);
-        let mut alloc = referenced.contains(&layout.alloc_name);
-        let zeroed = referenced.contains(&layout.zeroed_name);
-        let grow = referenced.contains(&layout.grow_name);
-        let reserve = referenced.contains(&layout.reserve_name);
-        let try_reserve = referenced.contains(&layout.try_reserve_name);
-        let shrink = referenced.contains(&layout.shrink_name);
-        let copy = referenced.contains(&layout.copy_name);
-        if zeroed
-            || grow
-            || reserve
-            || try_reserve
-            || (shrink && soa_packed_layout(layout).is_some())
-        {
-            alloc = true;
-        }
-        if alloc || zeroed || shrink {
-            empty = true;
-        }
-        Self {
-            empty,
-            alloc,
-            zeroed,
-            grow,
-            reserve,
-            try_reserve,
-            shrink,
-            copy,
+impl SoaHelperKind {
+    /// Deterministic emission order matching dependency order (`Empty` -> `Alloc` -> callers).
+    const ALL: [Self; 8] = [
+        Self::Empty,
+        Self::Alloc,
+        Self::Zeroed,
+        Self::Grow,
+        Self::Reserve,
+        Self::TryReserve,
+        Self::Shrink,
+        Self::Copy,
+    ];
+
+    const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    fn name(self, layout: &SoaLayout) -> &JsName {
+        match self {
+            Self::Empty => &layout.empty_name,
+            Self::Alloc => &layout.alloc_name,
+            Self::Zeroed => &layout.zeroed_name,
+            Self::Grow => &layout.grow_name,
+            Self::Reserve => &layout.reserve_name,
+            Self::TryReserve => &layout.try_reserve_name,
+            Self::Shrink => &layout.shrink_name,
+            Self::Copy => &layout.copy_name,
         }
     }
 }
 
-fn synth_soa_helper(name: &JsName, kind: ItemKind, refs: Vec<JsName>, js: String) -> LinkItem {
+/// Compact bitset of [`SoaHelperKind`] values needed for one [`SoaLayout`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SoaHelperSet(u8);
+
+impl SoaHelperSet {
+    const EMPTY: Self = Self(0);
+
+    const fn insert(&mut self, kind: SoaHelperKind) {
+        self.0 |= kind.bit();
+    }
+
+    const fn contains(self, kind: SoaHelperKind) -> bool {
+        (self.0 & kind.bit()) != 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = SoaHelperKind> {
+        SoaHelperKind::ALL
+            .into_iter()
+            .filter(move |&kind| self.contains(kind))
+    }
+
+    fn for_layout(layout: &SoaLayout, referenced: &BTreeSet<JsName>) -> Self {
+        let mut set = Self::EMPTY;
+        for kind in SoaHelperKind::ALL {
+            if referenced.contains(kind.name(layout)) {
+                set.insert(kind);
+            }
+        }
+        if set.contains(SoaHelperKind::Zeroed)
+            || set.contains(SoaHelperKind::Grow)
+            || set.contains(SoaHelperKind::Reserve)
+            || set.contains(SoaHelperKind::TryReserve)
+            || (set.contains(SoaHelperKind::Shrink) && soa_packed_layout(layout).is_some())
+        {
+            set.insert(SoaHelperKind::Alloc);
+        }
+        if set.contains(SoaHelperKind::Alloc)
+            || set.contains(SoaHelperKind::Zeroed)
+            || set.contains(SoaHelperKind::Shrink)
+        {
+            set.insert(SoaHelperKind::Empty);
+        }
+        set
+    }
+}
+
+fn synth_soa_helper(name: &JsName, kind: ItemKind, refs: Vec<JsName>, decl: &Stmt) -> LinkItem {
+    let mut js = String::from("\n");
+    js.push_str(&jsast::stmt_to_string(decl));
     LinkItem {
         js,
         name: name.clone(),
@@ -2476,341 +2490,506 @@ fn synth_soa_helper(name: &JsName, kind: ItemKind, refs: Vec<JsName>, js: String
     }
 }
 
-fn format_col_allocs(layout: &SoaLayout, size_arg: &str) -> String {
-    let mut cols = String::new();
-    for (idx, f) in layout.fields.iter().enumerate() {
-        if idx > 0 {
-            cols.push_str(", ");
-        }
-        let _ = write!(
-            cols,
-            "{}: new {}({size_arg})",
-            f.col_name,
-            f.scalar.ta_ctor()
-        );
-    }
-    cols
+fn soa_capacity_overflow_stmt() -> Stmt {
+    jsast::expr_stmt(super::shim_call(
+        mires_runtime::rt_helper::ShimHelper::JsAbort,
+        vec![jsast::string("capacity overflow")],
+    ))
 }
 
-fn format_reserve_sets(layout: &SoaLayout) -> String {
-    let mut sets = String::new();
-    for f in &layout.fields {
-        let _ = writeln!(
-            sets,
-            "    nb.{c}.set(used === cap ? old.{c} : old.{c}.subarray(0, used));",
-            c = f.col_name
-        );
-    }
-    sets
+fn col_alloc_object(layout: &SoaLayout, size_arg: &Expr) -> Expr {
+    let entries = layout
+        .fields
+        .iter()
+        .map(|f| {
+            (
+                f.col_name.clone(),
+                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![size_arg.clone()]),
+            )
+        })
+        .collect();
+    jsast::object(entries)
 }
 
-fn emit_soa_alloc_helpers(
+fn reserve_copy_stmts(layout: &SoaLayout) -> Vec<Stmt> {
+    layout
+        .fields
+        .iter()
+        .map(|f| {
+            let old_col = jsast::member(jsast::id("old"), f.col_name.clone());
+            let src = jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("used"), jsast::id("cap")),
+                old_col.clone(),
+                jsast::method_call(old_col, "subarray", vec![jsast::num(0), jsast::id("used")]),
+            );
+            jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("nb"), f.col_name.clone()),
+                "set",
+                vec![src],
+            ))
+        })
+        .collect()
+}
+
+fn emit_soa_helpers(
     layout: &SoaLayout,
-    needed: &SoaNeededHelpers,
+    needed: SoaHelperSet,
     existing: &BTreeSet<JsName>,
     out: &mut Vec<LinkItem>,
 ) {
-    if needed.empty && !existing.contains(&layout.empty_name) {
-        let cols = format_col_allocs(layout, "0");
-        out.push(synth_soa_helper(
-            &layout.empty_name,
-            ItemKind::Const,
-            Vec::new(),
-            format!("\nconst {} = {{ {cols} }};\n", layout.empty_name.as_str()),
-        ));
-    }
-
-    if needed.alloc && !existing.contains(&layout.alloc_name) {
-        let body = if let Some((total_stride, offsets)) = soa_packed_layout(layout) {
-            let mut cols = String::new();
-            for (idx, f) in layout.fields.iter().enumerate() {
-                if idx > 0 {
-                    cols.push_str(", ");
-                }
-                let off_expr = if offsets[idx] == 0 {
-                    "0".to_owned()
-                } else {
-                    format!("n * {}", offsets[idx])
-                };
-                let _ = write!(
-                    cols,
-                    "{}: new {}(ab, {off_expr}, n)",
-                    f.col_name,
-                    f.scalar.ta_ctor()
-                );
-            }
-            format!(
-                "const ab = new ArrayBuffer(n * {total_stride});\n  \
-                 return {{ {cols} }};"
-            )
-        } else {
-            let cols = format_col_allocs(layout, "n");
-            format!("return {{ {cols} }};")
-        };
-        out.push(synth_soa_helper(
-            &layout.alloc_name,
-            ItemKind::Fn,
-            vec![layout.empty_name.clone()],
-            format!(
-                "\nfunction {}(n) {{\n  \
-                 if (n === 0) return {};\n  \
-                 if (n > {}) __rt.js_abort(\"capacity overflow\");\n  \
-                 {body}\n\
-                 }}\n",
-                layout.alloc_name.as_str(),
-                layout.empty_name.as_str(),
-                layout.max_elems,
-            ),
-        ));
-    }
-
-    if needed.zeroed && !existing.contains(&layout.zeroed_name) {
-        let mut fills = String::new();
-        for f in &layout.fields {
-            if let Some(z) = f.non_zero_zeroed {
-                let _ = writeln!(fills, "  b.{}.fill({z});", f.col_name);
-            }
+    for kind in needed.iter() {
+        if existing.contains(kind.name(layout)) {
+            continue;
         }
-        let body = if fills.is_empty() {
-            format!(
-                "  return n === 0 ? {{ buf: {}, len: 0 }} : {{ buf: {}(n), len: n }};",
-                layout.empty_name.as_str(),
-                layout.alloc_name.as_str(),
-            )
-        } else {
-            format!(
-                "  if (n === 0) return {{ buf: {}, len: 0 }};\n  \
-                 const b = {}(n);\n\
-                 {fills}\
-                   return {{ buf: b, len: n }};",
-                layout.empty_name.as_str(),
-                layout.alloc_name.as_str(),
-            )
-        };
-        out.push(synth_soa_helper(
-            &layout.zeroed_name,
-            ItemKind::Fn,
-            vec![layout.empty_name.clone(), layout.alloc_name.clone()],
-            format!(
-                "\nfunction {}(n) {{\n{body}\n}}\n",
-                layout.zeroed_name.as_str(),
-            ),
-        ));
+        out.push(build_soa_helper(layout, kind));
     }
 }
 
-fn emit_soa_capacity_helpers(
-    layout: &SoaLayout,
-    needed: &SoaNeededHelpers,
-    existing: &BTreeSet<JsName>,
-    out: &mut Vec<LinkItem>,
-) {
-    if needed.grow && !existing.contains(&layout.grow_name) {
-        let mut sets = String::new();
-        for f in &layout.fields {
-            let _ = writeln!(sets, "    nb.{c}.set(old.{c});", c = f.col_name);
+fn build_soa_helper(layout: &SoaLayout, kind: SoaHelperKind) -> LinkItem {
+    match kind {
+        SoaHelperKind::Empty => {
+            let decl = jsast::const_(
+                layout.empty_name.as_str(),
+                col_alloc_object(layout, &jsast::num(0)),
+            );
+            synth_soa_helper(&layout.empty_name, ItemKind::Const, Vec::new(), &decl)
         }
-        out.push(synth_soa_helper(
-            &layout.grow_name,
-            ItemKind::Fn,
-            vec![layout.alloc_name.clone()],
-            format!(
-                "\nfunction {}(v) {{\n  \
-                 const old = v.buf;\n  \
-                 const cap = old.f0.length;\n  \
-                 let next = Math.max(cap * 2, {});\n  \
-                 if (next > {}) {{\n    \
-                   if (cap >= {}) __rt.js_abort(\"capacity overflow\");\n    \
-                   next = {};\n  \
-                 }}\n  \
-                 const nb = {}(next);\n  \
-                 if (cap > 0) {{\n\
-                 {sets}  \
-                 }}\n  \
-                 v.buf = nb;\n  \
-                 return nb;\n\
-                 }}\n",
-                layout.grow_name.as_str(),
-                layout.min_cap,
-                layout.max_elems,
-                layout.max_elems,
-                layout.max_elems,
-                layout.alloc_name.as_str(),
-            ),
-        ));
-    }
-
-    if needed.reserve && !existing.contains(&layout.reserve_name) {
-        let sets = format_reserve_sets(layout);
-        out.push(synth_soa_helper(
-            &layout.reserve_name,
-            ItemKind::Fn,
-            vec![layout.alloc_name.clone()],
-            format!(
-                "\nfunction {}(v, used, add, exact) {{\n  \
-                 const req = used + add;\n  \
-                 if (req > {}) __rt.js_abort(\"capacity overflow\");\n  \
-                 const old = v.buf;\n  \
-                 const cap = old.f0.length;\n  \
-                 if (req <= cap) return;\n  \
-                 let next = exact ? req : Math.max(cap * 2, req, {});\n  \
-                 if (next > {}) next = {};\n  \
-                 const nb = {}(next);\n  \
-                 if (used > 0) {{\n\
-                 {sets}  \
-                 }}\n  \
-                 v.buf = nb;\n\
-                 }}\n",
-                layout.reserve_name.as_str(),
-                layout.max_elems,
-                layout.min_cap,
-                layout.max_elems,
-                layout.max_elems,
-                layout.alloc_name.as_str(),
-            ),
-        ));
-    }
-
-    if needed.try_reserve && !existing.contains(&layout.try_reserve_name) {
-        let sets = format_reserve_sets(layout);
-        out.push(synth_soa_helper(
-            &layout.try_reserve_name,
-            ItemKind::Fn,
-            vec![layout.alloc_name.clone()],
-            format!(
-                "\nfunction {}(v, used, add, exact) {{\n  \
-                 const req = used + add;\n  \
-                 if (req > {}) return false;\n  \
-                 const old = v.buf;\n  \
-                 const cap = old.f0.length;\n  \
-                 if (req <= cap) return true;\n  \
-                 let next = exact ? req : Math.max(cap * 2, req, {});\n  \
-                 if (next > {}) next = {};\n  \
-                 const nb = {}(next);\n  \
-                 if (used > 0) {{\n\
-                 {sets}  \
-                 }}\n  \
-                 v.buf = nb;\n  \
-                 return true;\n\
-                 }}\n",
-                layout.try_reserve_name.as_str(),
-                layout.max_elems,
-                layout.min_cap,
-                layout.max_elems,
-                layout.max_elems,
-                layout.alloc_name.as_str(),
-            ),
-        ));
-    }
-
-    if needed.shrink && !existing.contains(&layout.shrink_name) {
-        if soa_packed_layout(layout).is_some() {
-            let mut copies = String::new();
-            for f in &layout.fields {
-                let _ = writeln!(
-                    copies,
-                    "  nb.{c}.set(old.{c}.subarray(0, target));",
-                    c = f.col_name
-                );
-            }
-            out.push(synth_soa_helper(
-                &layout.shrink_name,
-                ItemKind::Fn,
-                vec![layout.empty_name.clone(), layout.alloc_name.clone()],
-                format!(
-                    "\nfunction {}(v, target) {{\n  \
-                     const old = v.buf;\n  \
-                     if (target >= old.f0.length) return;\n  \
-                     if (target === 0) {{ v.buf = {}; return; }}\n  \
-                     const nb = {}(target);\n\
-                     {copies}  \
-                     v.buf = nb;\n\
-                     }}\n",
-                    layout.shrink_name.as_str(),
-                    layout.empty_name.as_str(),
-                    layout.alloc_name.as_str(),
-                ),
-            ));
-        } else {
-            let mut slices = String::new();
-            for (idx, f) in layout.fields.iter().enumerate() {
-                if idx > 0 {
-                    slices.push_str(", ");
-                }
-                let _ = write!(slices, "{c}: old.{c}.slice(0, target)", c = f.col_name);
-            }
-            out.push(synth_soa_helper(
-                &layout.shrink_name,
-                ItemKind::Fn,
-                vec![layout.empty_name.clone()],
-                format!(
-                    "\nfunction {}(v, target) {{\n  \
-                     const old = v.buf;\n  \
-                     if (target >= old.f0.length) return;\n  \
-                     if (target === 0) {{ v.buf = {}; return; }}\n  \
-                     v.buf = {{ {slices} }};\n\
-                     }}\n",
-                    layout.shrink_name.as_str(),
-                    layout.empty_name.as_str(),
-                ),
-            ));
-        }
+        SoaHelperKind::Alloc => build_soa_alloc_helper(layout),
+        SoaHelperKind::Zeroed => build_soa_zeroed_helper(layout),
+        SoaHelperKind::Grow => build_soa_grow_helper(layout),
+        SoaHelperKind::Reserve => build_soa_reserve_helper(layout, false),
+        SoaHelperKind::TryReserve => build_soa_reserve_helper(layout, true),
+        SoaHelperKind::Shrink => build_soa_shrink_helper(layout),
+        SoaHelperKind::Copy => build_soa_copy_helper(layout),
     }
 }
 
-fn emit_soa_copy_helper(
-    layout: &SoaLayout,
-    needed: &SoaNeededHelpers,
-    existing: &BTreeSet<JsName>,
-    out: &mut Vec<LinkItem>,
-) {
-    if !needed.copy || existing.contains(&layout.copy_name) {
-        return;
-    }
-    let mut same_buf = String::new();
-    let mut diff_ta = String::new();
-    let mut diff_arr = String::new();
-    for f in &layout.fields {
-        let _ = writeln!(
-            same_buf,
-            "    db.{c}.copyWithin(doff, soff, end);",
-            c = f.col_name
-        );
-        let _ = writeln!(
-            diff_ta,
-            "      db.{c}.set(sb.{c}.subarray(soff, end), doff);",
-            c = f.col_name
-        );
-        let _ = writeln!(
-            diff_arr,
-            "      db.{c}[doff + i] = sb.{c}[soff + i];",
-            c = f.col_name
-        );
-    }
-    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
-    out.push(synth_soa_helper(
-        &layout.copy_name,
-        ItemKind::Fn,
-        Vec::new(),
-        format!(
-            "\nfunction {}(dst, src, count) {{\n  \
-             if (count <= 0) return;\n  \
-             const db = dst.{BUF}, doff = dst.{OFF}, sb = src.{BUF}, soff = src.{OFF};\n  \
-             const end = soff + count;\n  \
-             if (db === sb) {{\n    \
-               if (doff === soff) return;\n\
-             {same_buf}  \
-             }} else if (Array.isArray(db.{first_col}) || Array.isArray(sb.{first_col})) {{\n    \
-               for (let i = 0; i < count; i++) {{\n\
-             {diff_arr}    \
-               }}\n  \
-             }} else {{\n\
-             {diff_ta}  \
-             }}\n\
-             }}\n",
-            layout.copy_name.as_str(),
+fn build_soa_alloc_helper(layout: &SoaLayout) -> LinkItem {
+    let mut body = vec![
+        jsast::if_(
+            jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::num(0)),
+            vec![jsast::ret(jsast::id(layout.empty_name.as_str()))],
         ),
+        jsast::if_(
+            jsast::binary(
+                BinOp::Gt,
+                jsast::id("n"),
+                jsast::num(layout.max_elems as f64),
+            ),
+            vec![soa_capacity_overflow_stmt()],
+        ),
+    ];
+    if let Some((total_stride, offsets)) = soa_packed_layout(layout) {
+        body.push(jsast::const_(
+            "ab",
+            jsast::new(
+                jsast::id("ArrayBuffer"),
+                vec![jsast::binary(
+                    BinOp::Mul,
+                    jsast::id("n"),
+                    jsast::num(total_stride as f64),
+                )],
+            ),
+        ));
+        let entries = layout
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let off_expr = if offsets[idx] == 0 {
+                    jsast::num(0)
+                } else {
+                    jsast::binary(BinOp::Mul, jsast::id("n"), jsast::num(offsets[idx] as f64))
+                };
+                (
+                    f.col_name.clone(),
+                    jsast::new(
+                        jsast::id(f.scalar.ta_ctor()),
+                        vec![jsast::id("ab"), off_expr, jsast::id("n")],
+                    ),
+                )
+            })
+            .collect();
+        body.push(jsast::ret(jsast::object(entries)));
+    } else {
+        body.push(jsast::ret(col_alloc_object(layout, &jsast::id("n"))));
+    }
+    let decl = jsast::function(layout.alloc_name.as_str(), vec!["n".to_owned()], body);
+    synth_soa_helper(
+        &layout.alloc_name,
+        ItemKind::Fn,
+        vec![layout.empty_name.clone()],
+        &decl,
+    )
+}
+
+fn build_soa_zeroed_helper(layout: &SoaLayout) -> LinkItem {
+    let fills: Vec<Stmt> = layout
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let z = f.non_zero_zeroed?;
+            Some(jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("b"), f.col_name.clone()),
+                "fill",
+                vec![jsast::num(z as f64)],
+            )))
+        })
+        .collect();
+    let empty_vec = jsast::object_of(vec![
+        ("buf", jsast::id(layout.empty_name.as_str())),
+        ("len", jsast::num(0)),
+    ]);
+    let alloc_call = jsast::call(jsast::id(layout.alloc_name.as_str()), vec![jsast::id("n")]);
+    let body = if fills.is_empty() {
+        vec![jsast::ret(jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::num(0)),
+            empty_vec,
+            jsast::object_of(vec![("buf", alloc_call), ("len", jsast::id("n"))]),
+        ))]
+    } else {
+        let mut stmts = Vec::with_capacity(fills.len() + 3);
+        stmts.push(jsast::if_(
+            jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::num(0)),
+            vec![jsast::ret(empty_vec)],
+        ));
+        stmts.push(jsast::const_("b", alloc_call));
+        stmts.extend(fills);
+        stmts.push(jsast::ret(jsast::object_of(vec![
+            ("buf", jsast::id("b")),
+            ("len", jsast::id("n")),
+        ])));
+        stmts
+    };
+    let decl = jsast::function(layout.zeroed_name.as_str(), vec!["n".to_owned()], body);
+    synth_soa_helper(
+        &layout.zeroed_name,
+        ItemKind::Fn,
+        vec![layout.empty_name.clone(), layout.alloc_name.clone()],
+        &decl,
+    )
+}
+
+fn build_soa_grow_helper(layout: &SoaLayout) -> LinkItem {
+    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let max_elems = jsast::num(layout.max_elems as f64);
+    let copy_stmts: Vec<Stmt> = layout
+        .fields
+        .iter()
+        .map(|f| {
+            jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("nb"), f.col_name.clone()),
+                "set",
+                vec![jsast::member(jsast::id("old"), f.col_name.clone())],
+            ))
+        })
+        .collect();
+    let body = vec![
+        jsast::const_("old", jsast::member(jsast::id("v"), "buf")),
+        jsast::const_(
+            "cap",
+            jsast::member(jsast::member(jsast::id("old"), first_col), "length"),
+        ),
+        jsast::let_(
+            "next",
+            jsast::method_call(
+                jsast::id("Math"),
+                "max",
+                vec![
+                    jsast::binary(BinOp::Mul, jsast::id("cap"), jsast::num(2)),
+                    jsast::num(layout.min_cap as f64),
+                ],
+            ),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, jsast::id("next"), max_elems.clone()),
+            vec![
+                jsast::if_(
+                    jsast::binary(BinOp::Ge, jsast::id("cap"), max_elems.clone()),
+                    vec![soa_capacity_overflow_stmt()],
+                ),
+                jsast::assign_stmt(jsast::AssignTarget::ident("next"), max_elems),
+            ],
+        ),
+        jsast::const_(
+            "nb",
+            jsast::call(
+                jsast::id(layout.alloc_name.as_str()),
+                vec![jsast::id("next")],
+            ),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, jsast::id("cap"), jsast::num(0)),
+            copy_stmts,
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::member(jsast::id("v"), "buf"),
+            jsast::id("nb"),
+        ),
+        jsast::ret(jsast::id("nb")),
+    ];
+    let decl = jsast::function(layout.grow_name.as_str(), vec!["v".to_owned()], body);
+    synth_soa_helper(
+        &layout.grow_name,
+        ItemKind::Fn,
+        vec![layout.alloc_name.clone()],
+        &decl,
+    )
+}
+
+fn build_soa_reserve_helper(layout: &SoaLayout, fallible: bool) -> LinkItem {
+    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let max_elems = jsast::num(layout.max_elems as f64);
+    let mut body = vec![
+        jsast::const_(
+            "req",
+            jsast::binary(BinOp::Add, jsast::id("used"), jsast::id("add")),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, jsast::id("req"), max_elems.clone()),
+            vec![if fallible {
+                jsast::ret(Expr::Bool(false))
+            } else {
+                soa_capacity_overflow_stmt()
+            }],
+        ),
+        jsast::const_("old", jsast::member(jsast::id("v"), "buf")),
+        jsast::const_(
+            "cap",
+            jsast::member(jsast::member(jsast::id("old"), first_col), "length"),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Le, jsast::id("req"), jsast::id("cap")),
+            vec![if fallible {
+                jsast::ret(Expr::Bool(true))
+            } else {
+                jsast::ret_void()
+            }],
+        ),
+        jsast::let_(
+            "next",
+            jsast::cond(
+                jsast::id("exact"),
+                jsast::id("req"),
+                jsast::method_call(
+                    jsast::id("Math"),
+                    "max",
+                    vec![
+                        jsast::binary(BinOp::Mul, jsast::id("cap"), jsast::num(2)),
+                        jsast::id("req"),
+                        jsast::num(layout.min_cap as f64),
+                    ],
+                ),
+            ),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, jsast::id("next"), max_elems.clone()),
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident("next"),
+                max_elems,
+            )],
+        ),
+        jsast::const_(
+            "nb",
+            jsast::call(
+                jsast::id(layout.alloc_name.as_str()),
+                vec![jsast::id("next")],
+            ),
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::Gt, jsast::id("used"), jsast::num(0)),
+            reserve_copy_stmts(layout),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::member(jsast::id("v"), "buf"),
+            jsast::id("nb"),
+        ),
+    ];
+    if fallible {
+        body.push(jsast::ret(Expr::Bool(true)));
+    }
+    let name = if fallible {
+        &layout.try_reserve_name
+    } else {
+        &layout.reserve_name
+    };
+    let decl = jsast::function(
+        name.as_str(),
+        vec![
+            "v".to_owned(),
+            "used".to_owned(),
+            "add".to_owned(),
+            "exact".to_owned(),
+        ],
+        body,
+    );
+    synth_soa_helper(name, ItemKind::Fn, vec![layout.alloc_name.clone()], &decl)
+}
+
+fn build_soa_shrink_helper(layout: &SoaLayout) -> LinkItem {
+    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let mut body = vec![
+        jsast::const_("old", jsast::member(jsast::id("v"), "buf")),
+        jsast::if_(
+            jsast::binary(
+                BinOp::Ge,
+                jsast::id("target"),
+                jsast::member(jsast::member(jsast::id("old"), first_col), "length"),
+            ),
+            vec![jsast::ret_void()],
+        ),
+        jsast::if_(
+            jsast::binary(BinOp::StrictEq, jsast::id("target"), jsast::num(0)),
+            vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(jsast::id("v"), "buf"),
+                    jsast::id(layout.empty_name.as_str()),
+                ),
+                jsast::ret_void(),
+            ],
+        ),
+    ];
+    let refs = if soa_packed_layout(layout).is_some() {
+        body.push(jsast::const_(
+            "nb",
+            jsast::call(
+                jsast::id(layout.alloc_name.as_str()),
+                vec![jsast::id("target")],
+            ),
+        ));
+        for f in &layout.fields {
+            body.push(jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("nb"), f.col_name.clone()),
+                "set",
+                vec![jsast::method_call(
+                    jsast::member(jsast::id("old"), f.col_name.clone()),
+                    "subarray",
+                    vec![jsast::num(0), jsast::id("target")],
+                )],
+            )));
+        }
+        body.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(jsast::id("v"), "buf"),
+            jsast::id("nb"),
+        ));
+        vec![layout.empty_name.clone(), layout.alloc_name.clone()]
+    } else {
+        let entries = layout
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    f.col_name.clone(),
+                    jsast::method_call(
+                        jsast::member(jsast::id("old"), f.col_name.clone()),
+                        "slice",
+                        vec![jsast::num(0), jsast::id("target")],
+                    ),
+                )
+            })
+            .collect();
+        body.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(jsast::id("v"), "buf"),
+            jsast::object(entries),
+        ));
+        vec![layout.empty_name.clone()]
+    };
+    let decl = jsast::function(
+        layout.shrink_name.as_str(),
+        vec!["v".to_owned(), "target".to_owned()],
+        body,
+    );
+    synth_soa_helper(&layout.shrink_name, ItemKind::Fn, refs, &decl)
+}
+
+fn build_soa_copy_helper(layout: &SoaLayout) -> LinkItem {
+    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let mut same_buf = Vec::with_capacity(layout.fields.len() + 1);
+    same_buf.push(jsast::if_(
+        jsast::binary(BinOp::StrictEq, jsast::id("doff"), jsast::id("soff")),
+        vec![jsast::ret_void()],
     ));
+    let mut diff_ta = Vec::with_capacity(layout.fields.len());
+    let mut arr_loop_body = Vec::with_capacity(layout.fields.len() + 1);
+    for f in &layout.fields {
+        same_buf.push(jsast::expr_stmt(jsast::method_call(
+            jsast::member(jsast::id("db"), f.col_name.clone()),
+            "copyWithin",
+            vec![jsast::id("doff"), jsast::id("soff"), jsast::id("end")],
+        )));
+        diff_ta.push(jsast::expr_stmt(jsast::method_call(
+            jsast::member(jsast::id("db"), f.col_name.clone()),
+            "set",
+            vec![
+                jsast::method_call(
+                    jsast::member(jsast::id("sb"), f.col_name.clone()),
+                    "subarray",
+                    vec![jsast::id("soff"), jsast::id("end")],
+                ),
+                jsast::id("doff"),
+            ],
+        )));
+        arr_loop_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(
+                jsast::member(jsast::id("db"), f.col_name.clone()),
+                jsast::binary(BinOp::Add, jsast::id("doff"), jsast::id("i")),
+            ),
+            jsast::index(
+                jsast::member(jsast::id("sb"), f.col_name.clone()),
+                jsast::binary(BinOp::Add, jsast::id("soff"), jsast::id("i")),
+            ),
+        ));
+    }
+    arr_loop_body.push(jsast::expr_stmt(jsast::compound_assign(
+        CompoundOp::Add,
+        jsast::AssignTarget::ident("i"),
+        jsast::num(1),
+    )));
+    let diff_arr = vec![
+        jsast::let_("i", jsast::num(0)),
+        jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("count")),
+            arr_loop_body,
+        ),
+    ];
+    let is_arr_check = jsast::binary(
+        BinOp::Or,
+        jsast::method_call(
+            jsast::id("Array"),
+            "isArray",
+            vec![jsast::member(jsast::id("db"), first_col)],
+        ),
+        jsast::method_call(
+            jsast::id("Array"),
+            "isArray",
+            vec![jsast::member(jsast::id("sb"), first_col)],
+        ),
+    );
+    let body = vec![
+        jsast::if_(
+            jsast::binary(BinOp::Le, jsast::id("count"), jsast::num(0)),
+            vec![jsast::ret_void()],
+        ),
+        jsast::const_("db", ptr::slot_buf(jsast::id("dst"))),
+        jsast::const_("doff", ptr::slot_off(jsast::id("dst"))),
+        jsast::const_("sb", ptr::slot_buf(jsast::id("src"))),
+        jsast::const_("soff", ptr::slot_off(jsast::id("src"))),
+        jsast::const_(
+            "end",
+            jsast::binary(BinOp::Add, jsast::id("soff"), jsast::id("count")),
+        ),
+        jsast::if_else(
+            jsast::binary(BinOp::StrictEq, jsast::id("db"), jsast::id("sb")),
+            same_buf,
+            vec![jsast::if_else(is_arr_check, diff_arr, diff_ta)],
+        ),
+    ];
+    let decl = jsast::function(
+        layout.copy_name.as_str(),
+        vec!["dst".to_owned(), "src".to_owned(), "count".to_owned()],
+        body,
+    );
+    synth_soa_helper(&layout.copy_name, ItemKind::Fn, Vec::new(), &decl)
 }
 
 #[cfg(test)]
@@ -2824,8 +3003,7 @@ mod tests {
     use mires_object::jir::types::TypeId;
 
     use super::{
-        emit_soa_alloc_helpers, emit_soa_capacity_helpers, emit_soa_copy_helper, soa_packed_layout,
-        soa_scalar_bytes, SoaNeededHelpers,
+        emit_soa_helpers, soa_packed_layout, soa_scalar_bytes, SoaHelperKind, SoaHelperSet,
     };
     use mires_object::index_vec::Idx;
 
@@ -2890,23 +3068,23 @@ mod tests {
             shrink_name: JsName::new("$__mires_soa_shr_0".to_owned()),
             copy_name: JsName::new("$__mires_soa_copy_0".to_owned()),
         };
-        let needed = SoaNeededHelpers {
-            empty: false,
-            alloc: false,
-            zeroed: false,
-            grow: false,
-            reserve: false,
-            try_reserve: false,
-            shrink: false,
-            copy: true,
-        };
+        let mut needed = SoaHelperSet::EMPTY;
+        needed.insert(SoaHelperKind::Copy);
         let mut out = Vec::new();
-        emit_soa_copy_helper(&layout, &needed, &BTreeSet::new(), &mut out);
+        emit_soa_helpers(&layout, needed, &BTreeSet::new(), &mut out);
         assert_eq!(out.len(), 1);
         let js = &out[0].js;
-        let expected_line =
-            format!("const db = dst.{BUF}, doff = dst.{OFF}, sb = src.{BUF}, soff = src.{OFF};");
-        assert!(js.contains(&expected_line), "missing slot unpack in:\n{js}");
+        for expected_line in [
+            format!("const db = dst.{BUF};"),
+            format!("const doff = dst.{OFF};"),
+            format!("const sb = src.{BUF};"),
+            format!("const soff = src.{OFF};"),
+        ] {
+            assert!(
+                js.contains(&expected_line),
+                "missing slot unpack `{expected_line}` in:\n{js}"
+            );
+        }
         assert!(
             !js.contains("dst.buf") && !js.contains("dst.off"),
             "must not use unminified .buf/.off on slot pointers:\n{js}"
@@ -2915,6 +3093,33 @@ mod tests {
         assert!(
             js.contains("db.f1.set(sb.f1.subarray(soff, end), doff);"),
             "{js}"
+        );
+
+        // Execute all 3 copy paths (same buffer, plain array, TypedArray) in Node.
+        let program = format!(
+            "{js}\n\
+             const ta1 = {{ f0: new Uint16Array([10, 20, 30, 40]), f1: new Uint32Array([100, 200, 300, 400]) }};\n\
+             $__mires_soa_copy_0({{ {BUF}: ta1, {OFF}: 1 }}, {{ {BUF}: ta1, {OFF}: 0 }}, 2);\n\
+             if (ta1.f0[1] !== 10 || ta1.f0[2] !== 20 || ta1.f1[1] !== 100 || ta1.f1[2] !== 200) throw new Error('same-buf');\n\
+             const ta2 = {{ f0: new Uint16Array(4), f1: new Uint32Array(4) }};\n\
+             $__mires_soa_copy_0({{ {BUF}: ta2, {OFF}: 1 }}, {{ {BUF}: ta1, {OFF}: 1 }}, 2);\n\
+             if (ta2.f0[1] !== 10 || ta2.f0[2] !== 20 || ta2.f1[1] !== 100 || ta2.f1[2] !== 200) throw new Error('diff-ta');\n\
+             const arr = {{ f0: [0, 0, 0], f1: [0, 0, 0] }};\n\
+             $__mires_soa_copy_0({{ {BUF}: arr, {OFF}: 0 }}, {{ {BUF}: ta2, {OFF}: 1 }}, 2);\n\
+             if (arr.f0[0] !== 10 || arr.f0[1] !== 20 || arr.f1[0] !== 100 || arr.f1[1] !== 200) throw new Error('diff-arr');\n\
+             console.log('COPY_OK');\n"
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&program)
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("COPY_OK"),
+            "node copy test failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            program
         );
     }
 
@@ -2990,12 +3195,15 @@ mod tests {
         }
 
         let referenced = BTreeSet::from([layout.shrink_name.clone()]);
-        let needed = SoaNeededHelpers::for_layout(&layout, &referenced);
-        assert!(needed.empty && needed.alloc && needed.shrink);
+        let needed = SoaHelperSet::for_layout(&layout, &referenced);
+        assert!(
+            needed.contains(SoaHelperKind::Empty)
+                && needed.contains(SoaHelperKind::Alloc)
+                && needed.contains(SoaHelperKind::Shrink)
+        );
 
         let mut out = Vec::new();
-        emit_soa_alloc_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
-        emit_soa_capacity_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
+        emit_soa_helpers(&layout, needed, &BTreeSet::new(), &mut out);
         let alloc_js = &out
             .iter()
             .find(|i| i.name == layout.alloc_name)
@@ -3069,10 +3277,9 @@ mod tests {
         };
 
         let referenced = BTreeSet::from([layout.grow_name.clone()]);
-        let needed = SoaNeededHelpers::for_layout(&layout, &referenced);
+        let needed = SoaHelperSet::for_layout(&layout, &referenced);
         let mut out = Vec::new();
-        emit_soa_alloc_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
-        emit_soa_capacity_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
+        emit_soa_helpers(&layout, needed, &BTreeSet::new(), &mut out);
 
         let grow_js = &out
             .iter()
@@ -3142,20 +3349,16 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: IntWidth::W32,
-                }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
             },
         });
         let func = Func {
@@ -3256,8 +3459,8 @@ mod tests {
         };
         use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
         use crate::jir::types::{
-            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-            TransparentField, TypeDescriptor, TypeKind,
+            FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, TransparentField,
+            TypeDescriptor, TypeKind,
         };
         use crate::jir::OriginId;
         use crate::lower::fuse;
@@ -3287,17 +3490,16 @@ mod tests {
                 kind,
                 layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
                 js: JsFacts {
-                    int,
                     is_indirect,
                     needs_clone: is_indirect,
                     peeled: TypeId(id),
                     transparent: None,
                     crosses_transparent_union: false,
-                    pointer_form: None,
                     byte_element: false,
-                    enum_repr: None,
-                    unsized_tail: None,
-                    fields: Vec::new(),
+                    shape: match int {
+                        Some(i) => mires_object::jir::types::JsShape::Int(i),
+                        None => mires_object::jir::types::JsShape::Plain,
+                    },
                 },
             }
         };
@@ -3319,9 +3521,11 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_key_data,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_idx),
                             ty: t_u32,
@@ -3332,9 +3536,9 @@ mod tests {
                             ty: t_u32,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -3347,22 +3551,24 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_default_key,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: t_key_data,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
         );
         wrap_desc.js.peeled = t_key_data;
         wrap_desc.js.transparent = Some(TransparentField {
-            field: 0,
+            field: mires_object::jir::types::FieldIdx(0),
             ty: t_key_data,
         });
         interns.types.insert(wrap_desc);
@@ -3506,17 +3712,21 @@ mod tests {
             JsName::new("read_key".to_owned()),
             None,
         );
-        let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
-        let mut cx = super::JsCx::with_plans(
+        let plan = fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            soa: Some(&soa_plan),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = super::JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            crate::lower::js::ProgramPlans {
-                soa: Some(&soa_plan),
-                ..crate::lower::js::ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         cx.state.bind_soa(

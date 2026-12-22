@@ -302,56 +302,103 @@ impl ComponentByteView {
 /// Monotonic OR/max-joinable raw evidence collected per component before classification.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ComponentFlags {
-    pub may_be_raw_alloc: bool,
-    pub has_int_to_ptr: bool,
-    pub has_w2_demand: bool,
-    pub has_w1_source: bool,
-    pub has_non_linear_pointee: bool,
-    pub has_unsupported_w2_op: bool,
-    pub has_blk_raw_alloc: bool,
+    bits: u16,
     pub byte_view: ComponentByteView,
-    pub touches_raw_bytes: bool,
-    pub touches_u16_ptr: bool,
-    pub has_byte_deref: bool,
-    pub has_non_numeric_raw_u8_pointee: bool,
 }
 
 impl ComponentFlags {
+    pub const MAY_BE_RAW_ALLOC: u16 = 1 << 0;
+    pub const HAS_INT_TO_PTR: u16 = 1 << 1;
+    pub const HAS_W2_DEMAND: u16 = 1 << 2;
+    pub const HAS_W1_SOURCE: u16 = 1 << 3;
+    pub const HAS_NON_LINEAR_POINTEE: u16 = 1 << 4;
+    pub const HAS_UNSUPPORTED_W2_OP: u16 = 1 << 5;
+    pub const HAS_BLK_RAW_ALLOC: u16 = 1 << 6;
+    pub const TOUCHES_RAW_BYTES: u16 = 1 << 7;
+    pub const TOUCHES_U16_PTR: u16 = 1 << 8;
+    // Wire bits 9..=10 carry `ComponentByteView` (`0..=2`).
+    pub const HAS_BYTE_DEREF: u16 = 1 << 11;
+    pub const HAS_NON_NUMERIC_RAW_U8_POINTEE: u16 = 1 << 12;
+
+    const VALID_FLAG_BITS: u16 = Self::MAY_BE_RAW_ALLOC
+        | Self::HAS_INT_TO_PTR
+        | Self::HAS_W2_DEMAND
+        | Self::HAS_W1_SOURCE
+        | Self::HAS_NON_LINEAR_POINTEE
+        | Self::HAS_UNSUPPORTED_W2_OP
+        | Self::HAS_BLK_RAW_ALLOC
+        | Self::TOUCHES_RAW_BYTES
+        | Self::TOUCHES_U16_PTR
+        | Self::HAS_BYTE_DEREF
+        | Self::HAS_NON_NUMERIC_RAW_U8_POINTEE;
+
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self {
+            bits: bits & Self::VALID_FLAG_BITS,
+            byte_view: ComponentByteView::ProxyFreeElideScalar,
+        }
+    }
+
+    #[inline]
+    pub const fn has(self, mask: u16) -> bool {
+        (self.bits & mask) != 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, mask: u16) {
+        self.bits |= mask;
+    }
+
+    #[inline]
+    pub fn set_if(&mut self, mask: u16, cond: bool) {
+        if cond {
+            self.bits |= mask;
+        }
+    }
+
+    #[inline]
+    pub fn join_byte_view(&mut self, bv: ComponentByteView) {
+        self.byte_view = self.byte_view.join(bv);
+    }
+
+    #[inline]
+    pub const fn encode_wire(self) -> u16 {
+        self.bits | ((self.byte_view as u8 as u16) << 9)
+    }
+
+    #[inline]
+    pub const fn decode_wire(wire: u16) -> Option<Self> {
+        let byte_view = match (wire >> 9) & 0x3 {
+            0 => ComponentByteView::ProxyFreeElideScalar,
+            1 => ComponentByteView::DirectInline,
+            2 => ComponentByteView::RawByteDerefs,
+            _ => return None,
+        };
+        Some(Self {
+            bits: wire & Self::VALID_FLAG_BITS,
+            byte_view,
+        })
+    }
+
     #[inline]
     pub fn join_in_place(&mut self, other: Self) {
-        self.may_be_raw_alloc |= other.may_be_raw_alloc;
-        self.has_int_to_ptr |= other.has_int_to_ptr;
-        self.has_w2_demand |= other.has_w2_demand;
-        self.has_w1_source |= other.has_w1_source;
-        self.has_non_linear_pointee |= other.has_non_linear_pointee;
-        self.has_unsupported_w2_op |= other.has_unsupported_w2_op;
-        self.has_blk_raw_alloc |= other.has_blk_raw_alloc;
+        self.bits |= other.bits;
         self.byte_view = self.byte_view.join(other.byte_view);
-        self.touches_raw_bytes |= other.touches_raw_bytes;
-        self.touches_u16_ptr |= other.touches_u16_ptr;
-        self.has_byte_deref |= other.has_byte_deref;
-        self.has_non_numeric_raw_u8_pointee |= other.has_non_numeric_raw_u8_pointee;
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        !self.may_be_raw_alloc
-            && !self.has_int_to_ptr
-            && !self.has_w2_demand
-            && !self.has_w1_source
-            && !self.has_non_linear_pointee
-            && !self.has_unsupported_w2_op
-            && !self.has_blk_raw_alloc
-            && matches!(self.byte_view, ComponentByteView::ProxyFreeElideScalar)
-            && !self.touches_raw_bytes
-            && !self.touches_u16_ptr
-            && !self.has_byte_deref
-            && !self.has_non_numeric_raw_u8_pointee
+        self.bits == 0 && matches!(self.byte_view, ComponentByteView::ProxyFreeElideScalar)
     }
 }
 
 /// Solved per-component summary queried by lowering and planners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public per-component pointer summary constructed and queried directly by lower/"
+)]
 pub struct ComponentSummary {
     pub world: PtrWorldKind,
     pub byte_view: ComponentByteView,
@@ -429,15 +476,17 @@ impl ComponentSummary {
 /// Whole-program solver knobs passed into [`solve_ptr_world`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PtrWorldSolveConfig {
-    pub default_allocator: bool,
-    pub optimized: bool,
+    flags: u8,
     pub world2_mode: World2Mode,
     pub global_byte_view: ComponentByteView,
-    pub global_raw_alloc_reachable: bool,
-    pub global_has_int_to_ptr: bool,
 }
 
 impl PtrWorldSolveConfig {
+    const DEFAULT_ALLOCATOR: u8 = 1 << 0;
+    const OPTIMIZED: u8 = 1 << 1;
+    const GLOBAL_RAW_ALLOC_REACHABLE: u8 = 1 << 2;
+    const GLOBAL_HAS_INT_TO_PTR: u8 = 1 << 3;
+
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "const config constructor mirroring independent whole-program mode flags"
@@ -450,14 +499,44 @@ impl PtrWorldSolveConfig {
         global_raw_alloc_reachable: bool,
         global_has_int_to_ptr: bool,
     ) -> Self {
+        let mut flags = 0u8;
+        if default_allocator {
+            flags |= Self::DEFAULT_ALLOCATOR;
+        }
+        if optimized {
+            flags |= Self::OPTIMIZED;
+        }
+        if global_raw_alloc_reachable {
+            flags |= Self::GLOBAL_RAW_ALLOC_REACHABLE;
+        }
+        if global_has_int_to_ptr {
+            flags |= Self::GLOBAL_HAS_INT_TO_PTR;
+        }
         Self {
-            default_allocator,
-            optimized,
+            flags,
             world2_mode,
             global_byte_view: ComponentByteView::from_mode(global_byte_view),
-            global_raw_alloc_reachable,
-            global_has_int_to_ptr,
         }
+    }
+
+    #[inline]
+    pub const fn default_allocator(self) -> bool {
+        (self.flags & Self::DEFAULT_ALLOCATOR) != 0
+    }
+
+    #[inline]
+    pub const fn optimized(self) -> bool {
+        (self.flags & Self::OPTIMIZED) != 0
+    }
+
+    #[inline]
+    pub const fn global_raw_alloc_reachable(self) -> bool {
+        (self.flags & Self::GLOBAL_RAW_ALLOC_REACHABLE) != 0
+    }
+
+    #[inline]
+    pub const fn global_has_int_to_ptr(self) -> bool {
+        (self.flags & Self::GLOBAL_HAS_INT_TO_PTR) != 0
     }
 }
 
@@ -676,44 +755,6 @@ impl PtrWorldPartitionSummary {
                 PtrNode::OpaqueExternal => (13, 0, 0, 0, 0, 0),
             }
         };
-        let enc_flags = |f: ComponentFlags| -> u16 {
-            let mut bits = 0u16;
-            if f.may_be_raw_alloc {
-                bits |= 1 << 0;
-            }
-            if f.has_int_to_ptr {
-                bits |= 1 << 1;
-            }
-            if f.has_w2_demand {
-                bits |= 1 << 2;
-            }
-            if f.has_w1_source {
-                bits |= 1 << 3;
-            }
-            if f.has_non_linear_pointee {
-                bits |= 1 << 4;
-            }
-            if f.has_unsupported_w2_op {
-                bits |= 1 << 5;
-            }
-            if f.has_blk_raw_alloc {
-                bits |= 1 << 6;
-            }
-            if f.touches_raw_bytes {
-                bits |= 1 << 7;
-            }
-            if f.touches_u16_ptr {
-                bits |= 1 << 8;
-            }
-            bits |= u16::from(f.byte_view as u8) << 9;
-            if f.has_byte_deref {
-                bits |= 1 << 11;
-            }
-            if f.has_non_numeric_raw_u8_pointee {
-                bits |= 1 << 12;
-            }
-            bits
-        };
         let mut node_pool: Vec<PtrNode> = Vec::new();
         let mut node_idx: BTreeMap<PtrNode, u32> = BTreeMap::new();
         let mut intern = |n: PtrNode| -> u32 {
@@ -733,7 +774,7 @@ impl PtrWorldPartitionSummary {
         let flags: Vec<(u32, u16)> = self
             .node_flags
             .iter()
-            .map(|(&n, &f)| (intern(n), enc_flags(f)))
+            .map(|(&n, &f)| (intern(n), f.encode_wire()))
             .collect();
         let structs: Vec<(u64, u64, Vec<u32>)> = self
             .struct_ptr_nodes
@@ -906,29 +947,7 @@ impl PtrWorldPartitionSummary {
             out.add_edge(get(ia)?, get(ib)?);
         }
         for (ni, bits) in flags_raw {
-            let bv = match (bits >> 9) & 0x3 {
-                0 => ComponentByteView::ProxyFreeElideScalar,
-                1 => ComponentByteView::DirectInline,
-                2 => ComponentByteView::RawByteDerefs,
-                _ => return None,
-            };
-            out.add_flags(
-                get(ni)?,
-                ComponentFlags {
-                    may_be_raw_alloc: (bits & (1 << 0)) != 0,
-                    has_int_to_ptr: (bits & (1 << 1)) != 0,
-                    has_w2_demand: (bits & (1 << 2)) != 0,
-                    has_w1_source: (bits & (1 << 3)) != 0,
-                    has_non_linear_pointee: (bits & (1 << 4)) != 0,
-                    has_unsupported_w2_op: (bits & (1 << 5)) != 0,
-                    has_blk_raw_alloc: (bits & (1 << 6)) != 0,
-                    touches_raw_bytes: (bits & (1 << 7)) != 0,
-                    touches_u16_ptr: (bits & (1 << 8)) != 0,
-                    has_byte_deref: (bits & (1 << 11)) != 0,
-                    has_non_numeric_raw_u8_pointee: (bits & (1 << 12)) != 0,
-                    byte_view: bv,
-                },
-            );
+            out.add_flags(get(ni)?, ComponentFlags::decode_wire(bits)?);
         }
         for (io, ii) in stored_deps_raw {
             out.add_stored_ptr_dep(get(io)?, get(ii)?);

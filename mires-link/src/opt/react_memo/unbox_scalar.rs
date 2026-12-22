@@ -26,7 +26,7 @@ use crate::jir::semantic::{CallSemantic, ItemId, TypeId};
 use crate::jir::types::{AdtKind, FieldKey, FloatWidth, IntWidth, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
-use crate::opt::tx::{try_rewrite_func, Evidence, TxOutcome};
+use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
 use super::common::{host_marker_op, is_host_handle_like, is_plain_primitive_scalar};
 use super::eq_synth::{ensure_synth_interns, SynthIds};
@@ -288,21 +288,28 @@ fn resolve_borrow_inner(
     resolve_closure_param_inner(types, interns, table, funcs, items, func.values[*clos].ty)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "validates BoxRef direct-call signature, callee liveness, and cross-CGU type compatibility"
-)]
+#[derive(Clone, Copy)]
+struct UnboxProgramCtx<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &'a BTreeSet<JsName>,
+    items: &'a ItemIndex,
+}
+
 fn plan_box_ref_site(
     op: &Op,
     args: &[ValueId],
     scalar: UnboxableScalar,
     func: &Func,
     interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
-    items: &ItemIndex,
+    prog: UnboxProgramCtx<'_>,
 ) -> Option<BoxRefPlan> {
+    let UnboxProgramCtx {
+        table,
+        funcs,
+        live,
+        items,
+    } = prog;
     let [cell, clos] = args else {
         return None;
     };
@@ -545,7 +552,7 @@ fn can_ensure_tuple1_ty(
         |t: TypeId| t == tuple_ty || t == expected_elem || caller_types.get(t).is_some();
     ty_available(desc.js.peeled)
         && desc.js.transparent.is_none_or(|tf| ty_available(tf.ty))
-        && desc.js.fields.iter().all(|f| ty_available(f.ty))
+        && desc.aggregate_fields().iter().all(|f| ty_available(f.ty))
 }
 
 fn ensure_scalar_ty_in_interns(
@@ -639,8 +646,7 @@ fn ensure_tuple1_ty_in_interns(
         return false;
     }
     if !desc
-        .js
-        .fields
+        .aggregate_fields()
         .iter()
         .all(|f| f.ty == expected_elem || next_interns.types.get(f.ty).is_some())
     {
@@ -651,12 +657,14 @@ fn ensure_tuple1_ty_in_interns(
         .name
         .and_then(|s| callee_interns.str(s))
         .map(|s| next_interns.intern_str(s));
-    for f in &mut cloned.js.fields {
-        if let FieldKey::Name(s) = f.key {
-            let Some(name) = callee_interns.str(s) else {
-                return false;
-            };
-            f.key = FieldKey::Name(next_interns.intern_str(name));
+    if let Some(fields) = cloned.js.positional_fields_mut() {
+        for f in fields.iter_mut() {
+            if let FieldKey::Name(s) = f.key {
+                let Some(name) = callee_interns.str(s) else {
+                    return false;
+                };
+                f.key = FieldKey::Name(next_interns.intern_str(name));
+            }
         }
     }
     next_interns.intern_type(cloned);
@@ -855,7 +863,17 @@ fn collect_fn_sites_for_scalar(
                         == ResolvedInner::Scalar(scalar) =>
                 {
                     let plan = plan_box_ref_site(
-                        op, args, scalar, func, interns, table, funcs, live, items,
+                        op,
+                        args,
+                        scalar,
+                        func,
+                        interns,
+                        UnboxProgramCtx {
+                            table,
+                            funcs,
+                            live,
+                            items,
+                        },
                     )?;
                     sites.insert((bi, oi), SitePlan::Ref(plan));
                 }
@@ -1027,7 +1045,17 @@ pub(super) fn run_with_count(
                                 seen_scalars.insert(k);
                                 scalar_fns.entry(k).or_default().insert(fname.clone());
                                 if plan_box_ref_site(
-                                    op, args, k, func, interns, table, funcs, live, items,
+                                    op,
+                                    args,
+                                    k,
+                                    func,
+                                    interns,
+                                    UnboxProgramCtx {
+                                        table,
+                                        funcs,
+                                        live,
+                                        items,
+                                    },
                                 )
                                 .is_none()
                                 {
@@ -1234,7 +1262,7 @@ pub(super) fn run_with_count(
                 break;
             }
 
-            let outcome = try_rewrite_func(func, &next_interns.types, |candidate| {
+            let outcome = try_rewrite_func_with_interns(func, &next_interns, |candidate| {
                 let n_blocks = candidate.blocks.len();
                 for bi_raw in 0..n_blocks {
                     let bi = RBlockId(bi_raw as u32);

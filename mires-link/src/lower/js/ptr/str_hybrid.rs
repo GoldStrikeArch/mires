@@ -58,7 +58,7 @@ impl<'a> JsCx<'a> {
             }
             _ => {
                 if let Some((field_ty, key)) = self.sole_field(from) {
-                    let projected = self.project_field(value, key);
+                    let projected = self.project_field(value, key)?;
                     return self.cast_to_byte_ptr(field_ty, projected, depth + 1);
                 }
                 if let Some(size) = size_of(table, from) {
@@ -154,7 +154,7 @@ impl<'a> JsCx<'a> {
     /// `self.as_bytes().len()`, and a length needs no bytes.
     pub fn slice_len(&self, slice: Expr) -> Expr {
         let (pre, tail) = peel_seq(slice);
-        if !self.byte_views.raw_byte_derefs() {
+        if !self.plans.byte_views.raw_byte_derefs() {
             if let Expr::Call(ref callee, ref args) = tail {
                 if matches!(
                     match_shim_member(callee),
@@ -451,17 +451,13 @@ mod tests {
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: unit,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
         let item = ItemId {

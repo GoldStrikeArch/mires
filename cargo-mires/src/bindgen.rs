@@ -125,7 +125,7 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
     )
     .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
 
-    if let Some(reason) = output.ts_fallback {
+    if let Some(ref reason) = output.ts_fallback {
         if opts.ts_resolve == Some(true) {
             return Err(MiresError::Cli(format!(
                 "bindgen --ts-resolve failed for `{}`: {reason}",
@@ -141,59 +141,76 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
         eprintln!("warning: {warning}");
     }
 
-    let total_emitted = output.stats.components
-        + output.stats.classes
-        + output.stats.interfaces
-        + output.stats.functions
-        + output.stats.constants
-        + output.stats.type_aliases
-        + output.stats.enums;
-
     if opts.strict {
-        let mut reasons = Vec::new();
-        if total_emitted == 0 {
-            reasons.push("generated 0 declarations".to_owned());
-        }
-        if !output.warnings.is_empty() {
-            reasons.push(format!("{} warning(s) emitted", output.warnings.len()));
-        }
-        if output.stats.degraded_types > 0 {
-            reasons.push(format!(
-                "{} type(s) degraded to `JsValue`",
-                output.stats.degraded_types
-            ));
-        }
-        if !reasons.is_empty() {
-            return Err(MiresError::Cli(format!(
-                "bindgen --strict failed for `{}`: {}",
-                opts.input,
-                reasons.join(", ")
-            )));
-        }
+        validate_strict_bindgen(&opts.input, &output)?;
     }
 
     if opts.check {
-        let Some(out_path) = &opts.output else {
-            return Err(MiresError::Cli(
-                "`cargo mires bindgen --check` requires `-o <PATH>` to compare against".to_owned(),
-            ));
-        };
-        let existing = fs::read_to_string(out_path).map_err(|e| {
-            MiresError::Cli(format!(
-                "bindgen --check failed: `{}` is missing or unreadable ({e}); re-run without `--check` to generate it",
-                out_path.display()
-            ))
-        })?;
-        if normalize_lf(&existing) != normalize_lf(&output.code) {
-            return Err(MiresError::Cli(format!(
-                "bindgen --check failed: `{}` is out of date; re-run `cargo mires bindgen` without `--check` to update it",
-                out_path.display()
-            )));
-        }
-        eprintln!("bindgen --check: `{}` is up to date", out_path.display());
-        return Ok(());
+        return check_bindgen_output(opts.output.as_deref(), &output.code);
     }
 
+    emit_bindgen_output(opts, module.as_deref(), &output)
+}
+
+fn validate_strict_bindgen(input: &str, output: &mires_bindgen::BindgenOutput) -> Result<()> {
+    let s = &output.stats;
+    let total_emitted = s.components
+        + s.classes
+        + s.interfaces
+        + s.functions
+        + s.constants
+        + s.type_aliases
+        + s.enums;
+
+    let mut reasons = Vec::new();
+    if total_emitted == 0 {
+        reasons.push("generated 0 declarations".to_owned());
+    }
+    if !output.warnings.is_empty() {
+        reasons.push(format!("{} warning(s) emitted", output.warnings.len()));
+    }
+    if output.stats.degraded_types > 0 {
+        reasons.push(format!(
+            "{} type(s) degraded to `JsValue`",
+            output.stats.degraded_types
+        ));
+    }
+    if !reasons.is_empty() {
+        return Err(MiresError::Cli(format!(
+            "bindgen --strict failed for `{input}`: {}",
+            reasons.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn check_bindgen_output(out_path: Option<&Path>, generated_code: &str) -> Result<()> {
+    let Some(out_path) = out_path else {
+        return Err(MiresError::Cli(
+            "`cargo mires bindgen --check` requires `-o <PATH>` to compare against".to_owned(),
+        ));
+    };
+    let existing = fs::read_to_string(out_path).map_err(|e| {
+        MiresError::Cli(format!(
+            "bindgen --check failed: `{}` is missing or unreadable ({e}); re-run without `--check` to generate it",
+            out_path.display()
+        ))
+    })?;
+    if normalize_lf(&existing) != normalize_lf(generated_code) {
+        return Err(MiresError::Cli(format!(
+            "bindgen --check failed: `{}` is out of date; re-run `cargo mires bindgen` without `--check` to update it",
+            out_path.display()
+        )));
+    }
+    eprintln!("bindgen --check: `{}` is up to date", out_path.display());
+    Ok(())
+}
+
+fn emit_bindgen_output(
+    opts: &BindgenCliOptions,
+    module: Option<&str>,
+    output: &mires_bindgen::BindgenOutput,
+) -> Result<()> {
     if let Some(out_path) = &opts.output {
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -207,7 +224,7 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
         }
         fs::write(out_path, &output.code)
             .map_err(|e| io_err(format!("failed to write `{}`", out_path.display()), e))?;
-        let target_desc = module.as_deref().unwrap_or("global");
+        let target_desc = module.unwrap_or("global");
         let s = &output.stats;
         if opts.use_mires_react || s.components > 0 {
             eprintln!(

@@ -6,10 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::item::{JsName, LinkItem};
 use crate::jir::interns::Interns;
-use crate::jir::repr::{AnyStage, Func, PassResult, VerifiedFunc};
+use crate::jir::repr::{AnyStage, Decision, Func, FuncStage, VerifiedFunc};
 use crate::jir::{ItemId, NonEmpty, TypeTable, VerifyError};
 
-use super::observed_carriers;
 use super::witness::{
     self, AnchoredWitness, ClosedWitness, InvokePruneVerifier, InvokePrunedSite, VtablePicGuard,
     WitnessedPass,
@@ -37,7 +36,8 @@ std::thread_local! {
 }
 
 /// Scoped RAII test guard opting into expected [`TxOutcome::InvalidIr`] rollbacks on the current
-/// thread without tripping the debug assertion in [`try_rewrite_func`].
+/// thread without tripping the debug assertion in [`try_rewrite_func_with_interns`] /
+/// [`try_run_plan_with_interns`].
 #[cfg(test)]
 pub(crate) struct AllowInvalidIrGuard {
     _not_send: std::marker::PhantomData<*const ()>,
@@ -84,7 +84,8 @@ fn record_invalid_ir(item: ItemId, tag: &'static str, err: &VerifyError) {
     }
 }
 
-/// Non-empty proof payload verified independently by [`try_rewrite_func`] before committing.
+/// Non-empty proof payload verified independently by [`try_rewrite_func_with_interns`] /
+/// [`try_run_plan_with_interns`] before committing.
 pub(crate) enum WitnessProof<'a> {
     /// One or more renumber-safe [`ClosedWitness`] entries verified against `table`.
     Closed(NonEmpty<ClosedWitness>),
@@ -127,7 +128,8 @@ impl WitnessProof<'_> {
     }
 }
 
-/// Proof evidence required for every transactional per-function rewrite in [`try_rewrite_func`].
+/// Proof evidence required for every transactional per-function rewrite in
+/// [`try_rewrite_func_with_interns`] / [`try_run_plan_with_interns`].
 ///
 /// Replaces dummy `|_, _| true` and `witness::check_all(&[], ...)` closures with an explicit
 /// choice between a non-empty [`WitnessProof`] and a documented structural-only justification.
@@ -187,7 +189,17 @@ pub(crate) enum TxOutcome<T, S = AnyStage> {
     /// The mutation closure made no changes; the original function is untouched.
     Unchanged,
     /// The rewritten candidate passed carrier verification and evidence validation.
-    Committed { func: VerifiedFunc<S>, payload: T },
+    Committed {
+        func: VerifiedFunc<S>,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "transaction payload returned alongside committed VerifiedFunc for callers and tests"
+            )
+        )]
+        payload: T,
+    },
     /// Carrier/structural IR verification rejected the rewritten candidate. Recorded in
     /// [`invalid_ir_rollback_count`] and asserted loudly in debug/test builds unless opted out via
     /// `AllowInvalidIrGuard`.
@@ -203,149 +215,194 @@ pub(crate) enum TxOutcome<T, S = AnyStage> {
     WitnessRejected,
 }
 
-/// Clones `func`, applies `mutate`, validates the candidate through [`VerifiedFunc::try_pass`]
-/// (under [`observed_carriers`]), and checks the returned [`Evidence`] inside a [`WitnessedPass`]
-/// epoch (when [`witness::enabled`] is true), preserving stage `S` without allowing unverified
-/// [`Func`]s to forge a stage token.
+/// Clones `func`, applies fallible `mutate`, unconditionally re-verifies the candidate via
+/// [`VerifiedFunc::try_apply_checked_with_interns`] (checking `interns.sigs`, `S::ALLOWS_SPILLS`,
+/// and strictly preserving `func.carrier_policy()` without widening), and checks the returned
+/// [`Evidence`] inside a [`WitnessedPass`] epoch.
 ///
 /// `mutate` returns `Some((payload, evidence))` when it made changes worth committing, or `None`
-/// when the function was unchanged.
-pub(crate) fn try_rewrite_func<'e, T, S>(
+/// when the function was unchanged (discarding the clone without running the verifier).
+pub(crate) fn try_rewrite_func_with_interns<'e, T, S: FuncStage>(
     func: &VerifiedFunc<S>,
-    table: &TypeTable,
+    interns: &Interns,
     mutate: impl FnOnce(&mut Func) -> Option<(T, Evidence<'e>)>,
 ) -> TxOutcome<T, S> {
     let mut rewrite_tag: Option<&'static str> = None;
-    match func.clone().try_pass(
-        table,
-        observed_carriers,
-        |candidate| match mutate(candidate) {
+    match func.clone().try_apply_checked_with_interns(
+        interns,
+        (),
+        |candidate, ()| match mutate(candidate) {
             Some((payload, evidence)) => {
                 rewrite_tag = Some(evidence.label());
-                PassResult::Changed((payload, evidence))
+                Ok((payload, evidence))
             }
-            None => PassResult::Abort(None),
+            None => Err(None),
         },
         Some,
     ) {
         Ok((verified, (payload, evidence))) => {
-            let mut epoch = WitnessedPass::begin(verified);
-            match evidence {
-                Evidence::StructuralOnly(reason) => {
-                    debug_assert!(
-                        !reason.trim().is_empty(),
-                        "Evidence::StructuralOnly requires a non-empty justification"
-                    );
-                    let verified = epoch.finish_unchanged();
-                    TxOutcome::Committed {
-                        func: verified,
-                        payload,
-                    }
-                }
-                Evidence::Witnessed(proof) => {
-                    if !witness::enabled() {
-                        let verified = epoch.finish_unchanged();
-                        return TxOutcome::Committed {
-                            func: verified,
-                            payload,
-                        };
-                    }
-                    match proof {
-                        WitnessProof::Closed(witnesses) => {
-                            for w in witnesses {
-                                epoch.record_closed(w);
-                            }
-                            match epoch.finish_and_check(|batch, _| {
-                                witness::check_closed(&batch.closed, table)
-                            }) {
-                                Ok(verified) => TxOutcome::Committed {
-                                    func: verified,
-                                    payload,
-                                },
-                                Err(err) => {
-                                    if witness::strict_zero_failures() {
-                                        eprintln!("[witness] tx closed failure: {err}");
-                                    }
-                                    TxOutcome::WitnessRejected
-                                }
-                            }
-                        }
-                        WitnessProof::Anchored(witnesses) => {
-                            for w in witnesses {
-                                epoch.record_anchored(w);
-                            }
-                            match epoch.finish_and_check(|batch, verified| {
-                                witness::check_anchored(&batch.anchored, verified, table)
-                            }) {
-                                Ok(verified) => TxOutcome::Committed {
-                                    func: verified,
-                                    payload,
-                                },
-                                Err(err) => {
-                                    if witness::strict_zero_failures() {
-                                        eprintln!("[witness] tx anchored failure: {err}");
-                                    }
-                                    TxOutcome::WitnessRejected
-                                }
-                            }
-                        }
-                        WitnessProof::VtablePic {
-                            witnesses,
-                            items,
-                            caller,
-                        } => {
-                            let guards: Vec<VtablePicGuard> = witnesses.into_iter().collect();
-                            match epoch.finish_and_check(|_, _| {
-                                witness::check_vtable_pic_witnesses(&guards, items)
-                            }) {
-                                Ok(verified) => TxOutcome::Committed {
-                                    func: verified,
-                                    payload,
-                                },
-                                Err(err) => {
-                                    if witness::strict_zero_failures() {
-                                        eprintln!("[witness] devirt failure ({caller}): {err}");
-                                    }
-                                    TxOutcome::WitnessRejected
-                                }
-                            }
-                        }
-                        WitnessProof::InvokePrune {
-                            program,
-                            pre_func,
-                            interns,
-                            pruned_sites,
-                            dce_witnesses,
-                        } => {
-                            for w in dce_witnesses {
-                                epoch.record_closed(w);
-                            }
-                            let sites: Vec<InvokePrunedSite> = pruned_sites.into_iter().collect();
-                            match epoch.finish_and_check(|batch, _| {
-                                witness::check_closed(&batch.closed, table)
-                                    .map_err(|err| err.cause)?;
-                                program.verify_pruned(pre_func, interns, &sites)
-                            }) {
-                                Ok(verified) => TxOutcome::Committed {
-                                    func: verified,
-                                    payload,
-                                },
-                                Err(err) => {
-                                    if witness::strict_zero_failures() {
-                                        eprintln!("[witness] invoke-prune failure: {err}");
-                                    }
-                                    TxOutcome::WitnessRejected
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            commit_with_evidence(verified, payload, evidence, &interns.types)
         }
         Err(None) => TxOutcome::Unchanged,
         Err(Some(err)) => {
             record_invalid_ir(func.item, rewrite_tag.unwrap_or("unknown"), &err);
             TxOutcome::InvalidIr(err)
+        }
+    }
+}
+
+/// Runs a two-phase zero-trust transactional rewrite over `func`:
+///
+/// 1. Read-only `analyze(&Func) -> Decision<(), P>`: on [`Decision::Skip`], returns
+///    [`TxOutcome::Unchanged`] without cloning or re-verifying `func`.
+/// 2. On [`Decision::Rewrite(plan)`], clones `func`, applies `plan` via
+///    [`VerifiedFunc::apply_checked_with_interns`] (unconditionally checking `interns.sigs`,
+///    `S::ALLOWS_SPILLS`, and strictly preserving `func.carrier_policy()`), and checks the
+///    returned [`Evidence`] inside a [`WitnessedPass`] epoch.
+pub(crate) fn try_run_plan_with_interns<'e, P, T, S: FuncStage>(
+    func: &VerifiedFunc<S>,
+    interns: &Interns,
+    analyze: impl FnOnce(&Func) -> Decision<(), P>,
+    apply: impl FnOnce(&mut Func, P) -> (T, Evidence<'e>),
+) -> TxOutcome<T, S> {
+    let plan = match analyze(func) {
+        Decision::Skip(()) => return TxOutcome::Unchanged,
+        Decision::Rewrite(plan) => plan,
+    };
+    let mut rewrite_tag: Option<&'static str> = None;
+    match func
+        .clone()
+        .apply_checked_with_interns(interns, plan, |candidate, plan| {
+            let (payload, evidence) = apply(candidate, plan);
+            rewrite_tag = Some(evidence.label());
+            (payload, evidence)
+        }) {
+        Ok((verified, (payload, evidence))) => {
+            commit_with_evidence(verified, payload, evidence, &interns.types)
+        }
+        Err(boxed) => {
+            let (_, err) = *boxed;
+            record_invalid_ir(func.item, rewrite_tag.unwrap_or("unknown"), &err);
+            TxOutcome::InvalidIr(err)
+        }
+    }
+}
+
+fn commit_with_evidence<T, S>(
+    verified: VerifiedFunc<S>,
+    payload: T,
+    evidence: Evidence<'_>,
+    table: &TypeTable,
+) -> TxOutcome<T, S> {
+    let mut epoch = WitnessedPass::begin(verified);
+    match evidence {
+        Evidence::StructuralOnly(reason) => {
+            debug_assert!(
+                !reason.trim().is_empty(),
+                "Evidence::StructuralOnly requires a non-empty justification"
+            );
+            let verified = epoch.finish_unchanged();
+            TxOutcome::Committed {
+                func: verified,
+                payload,
+            }
+        }
+        Evidence::Witnessed(proof) => {
+            if !witness::enabled() {
+                let verified = epoch.finish_unchanged();
+                return TxOutcome::Committed {
+                    func: verified,
+                    payload,
+                };
+            }
+            match proof {
+                WitnessProof::Closed(witnesses) => {
+                    for w in witnesses {
+                        epoch.record_closed(w);
+                    }
+                    match epoch
+                        .finish_and_check(|batch, _| witness::check_closed(&batch.closed, table))
+                    {
+                        Ok(verified) => TxOutcome::Committed {
+                            func: verified,
+                            payload,
+                        },
+                        Err(err) => {
+                            if witness::strict_zero_failures() {
+                                eprintln!("[witness] tx closed failure: {err}");
+                            }
+                            TxOutcome::WitnessRejected
+                        }
+                    }
+                }
+                WitnessProof::Anchored(witnesses) => {
+                    for w in witnesses {
+                        epoch.record_anchored(w);
+                    }
+                    match epoch.finish_and_check(|batch, verified| {
+                        witness::check_anchored(&batch.anchored, verified, table)
+                    }) {
+                        Ok(verified) => TxOutcome::Committed {
+                            func: verified,
+                            payload,
+                        },
+                        Err(err) => {
+                            if witness::strict_zero_failures() {
+                                eprintln!("[witness] tx anchored failure: {err}");
+                            }
+                            TxOutcome::WitnessRejected
+                        }
+                    }
+                }
+                WitnessProof::VtablePic {
+                    witnesses,
+                    items,
+                    caller,
+                } => {
+                    let guards: Vec<VtablePicGuard> = witnesses.into_iter().collect();
+                    match epoch.finish_and_check(|_, _| {
+                        witness::check_vtable_pic_witnesses(&guards, items)
+                    }) {
+                        Ok(verified) => TxOutcome::Committed {
+                            func: verified,
+                            payload,
+                        },
+                        Err(err) => {
+                            if witness::strict_zero_failures() {
+                                eprintln!("[witness] devirt failure ({caller}): {err}");
+                            }
+                            TxOutcome::WitnessRejected
+                        }
+                    }
+                }
+                WitnessProof::InvokePrune {
+                    program,
+                    pre_func,
+                    interns,
+                    pruned_sites,
+                    dce_witnesses,
+                } => {
+                    for w in dce_witnesses {
+                        epoch.record_closed(w);
+                    }
+                    let sites: Vec<InvokePrunedSite> = pruned_sites.into_iter().collect();
+                    match epoch.finish_and_check(|batch, _| {
+                        witness::check_closed(&batch.closed, table).map_err(|err| err.cause)?;
+                        program.verify_pruned(pre_func, interns, &sites)
+                    }) {
+                        Ok(verified) => TxOutcome::Committed {
+                            func: verified,
+                            payload,
+                        },
+                        Err(err) => {
+                            if witness::strict_zero_failures() {
+                                eprintln!("[witness] invoke-prune failure: {err}");
+                            }
+                            TxOutcome::WitnessRejected
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -375,20 +432,11 @@ mod tests {
             },
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: true,
                     width: mires_object::jir::types::IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(I32)
             },
         });
         table
@@ -417,7 +465,10 @@ mod tests {
         let entry = FuncBuilder::ENTRY;
         let c = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         );
@@ -425,27 +476,42 @@ mod tests {
         b.finish()
     }
 
+    fn i32_interns() -> Interns {
+        Interns {
+            types: i32_table(),
+            ..Interns::default()
+        }
+    }
+
     #[test]
     fn unchanged_when_mutate_returns_none() {
-        let table = i32_table();
-        let func: VerifiedFunc<AnyStage> = const_func(1).into_verified(&table).expect("valid func");
-        let outcome: TxOutcome<u32> = try_rewrite_func(&func, &table, |_| None);
+        let interns = i32_interns();
+        let func: VerifiedFunc<AnyStage> = const_func(1)
+            .into_verified_with_interns(&interns)
+            .expect("valid func");
+        let outcome: TxOutcome<u32> = try_rewrite_func_with_interns(&func, &interns, |_| None);
         assert!(matches!(outcome, TxOutcome::Unchanged));
     }
 
     #[test]
     fn commits_valid_rewrite_and_rolls_back_invalid_or_rejected() {
-        let table = i32_table();
-        let func: VerifiedFunc<AnyStage> = const_func(1).into_verified(&table).expect("valid func");
+        let interns = i32_interns();
+        let func: VerifiedFunc<AnyStage> = const_func(1)
+            .into_verified_with_interns(&interns)
+            .expect("valid func");
 
-        let committed: TxOutcome<u128> = try_rewrite_func(&func, &table, |candidate| {
-            candidate.blocks[RBlockId(0)].plain_ops[0].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 });
-            Some((
-                42u128,
-                Evidence::StructuralOnly("unit test constant replacement"),
-            ))
-        });
+        let committed: TxOutcome<u128> =
+            try_rewrite_func_with_interns(&func, &interns, |candidate| {
+                candidate.blocks[RBlockId(0)].plain_ops[0].kind =
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 42,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    });
+                Some((
+                    42u128,
+                    Evidence::StructuralOnly("unit test constant replacement"),
+                ))
+            });
         match committed {
             TxOutcome::Committed { func: out, payload } => {
                 assert_eq!(payload, 42);
@@ -455,31 +521,38 @@ mod tests {
                 );
                 assert_eq!(
                     out.blocks[RBlockId(0)].plain_ops[0].kind,
-                    OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 42,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    })
                 );
             }
             other => panic!("expected Committed, got {other:?}"),
         }
 
         // Valid ClosedWitness proof commits cleanly.
-        let closed_ok: TxOutcome<()> = try_rewrite_func(&func, &table, |candidate| {
-            candidate.blocks[RBlockId(0)].plain_ops[0].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 });
-            let proof = NonEmpty::single(ClosedWitness::ConstFold {
-                op: CmpOp::Lt,
-                ty: I32,
-                l: ScalarBits {
-                    bits: 1,
-                    bytes: IntBytes::B4,
-                },
-                r: ScalarBits {
-                    bits: 7,
-                    bytes: IntBytes::B4,
-                },
-                result: true,
+        let closed_ok: TxOutcome<()> =
+            try_rewrite_func_with_interns(&func, &interns, |candidate| {
+                candidate.blocks[RBlockId(0)].plain_ops[0].kind =
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 7,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    });
+                let proof = NonEmpty::single(ClosedWitness::ConstFold {
+                    op: CmpOp::Lt,
+                    ty: I32,
+                    l: ScalarBits {
+                        bits: 1,
+                        bytes: IntBytes::B4,
+                    },
+                    r: ScalarBits {
+                        bits: 7,
+                        bytes: IntBytes::B4,
+                    },
+                    result: true,
+                });
+                Some(((), Evidence::Witnessed(WitnessProof::Closed(proof))))
             });
-            Some(((), Evidence::Witnessed(WitnessProof::Closed(proof))))
-        });
         assert!(matches!(closed_ok, TxOutcome::Committed { .. }));
 
         // Deliberate invalid IR: opt in with `AllowInvalidIrGuard`, verify counter increments and
@@ -487,7 +560,7 @@ mod tests {
         let before_invalid = invalid_ir_rollback_count();
         let rolled_back: TxOutcome<()> = {
             let _allow = AllowInvalidIrGuard::new();
-            try_rewrite_func(&func, &table, |candidate| {
+            try_rewrite_func_with_interns(&func, &interns, |candidate| {
                 candidate.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
                 Some((
                     (),
@@ -502,40 +575,48 @@ mod tests {
         );
 
         // Corrupted ClosedWitness rejects with `WitnessRejected`.
-        let witness_rejected: TxOutcome<()> = try_rewrite_func(&func, &table, |candidate| {
-            candidate.blocks[RBlockId(0)].plain_ops[0].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 });
-            let bad = NonEmpty::single(ClosedWitness::ConstFold {
-                op: CmpOp::Lt,
-                ty: I32,
-                l: ScalarBits {
-                    bits: 1,
-                    bytes: IntBytes::B4,
-                },
-                r: ScalarBits {
-                    bits: 7,
-                    bytes: IntBytes::B4,
-                },
-                result: false,
+        let witness_rejected: TxOutcome<()> =
+            try_rewrite_func_with_interns(&func, &interns, |candidate| {
+                candidate.blocks[RBlockId(0)].plain_ops[0].kind =
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 99,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    });
+                let bad = NonEmpty::single(ClosedWitness::ConstFold {
+                    op: CmpOp::Lt,
+                    ty: I32,
+                    l: ScalarBits {
+                        bits: 1,
+                        bytes: IntBytes::B4,
+                    },
+                    r: ScalarBits {
+                        bits: 7,
+                        bytes: IntBytes::B4,
+                    },
+                    result: false,
+                });
+                Some(((), Evidence::Witnessed(WitnessProof::Closed(bad))))
             });
-            Some(((), Evidence::Witnessed(WitnessProof::Closed(bad))))
-        });
         if witness::enabled() {
             assert!(matches!(witness_rejected, TxOutcome::WitnessRejected));
         }
 
         // Corrupted AnchoredWitness rejects with `WitnessRejected`.
-        let anchored_rejected: TxOutcome<()> = try_rewrite_func(&func, &table, |candidate| {
-            candidate.blocks[RBlockId(0)].plain_ops[0].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 11, bytes: 4 });
-            let bad = NonEmpty::single(AnchoredWitness::BoundsRemoved {
-                block: RBlockId(99),
-                index: ValueId(0),
-                length: ValueId(0),
-                fact: BoundsFact::Numeric(NumericBound::try_new(0, 1).expect("0 < 1")),
+        let anchored_rejected: TxOutcome<()> =
+            try_rewrite_func_with_interns(&func, &interns, |candidate| {
+                candidate.blocks[RBlockId(0)].plain_ops[0].kind =
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 11,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    });
+                let bad = NonEmpty::single(AnchoredWitness::BoundsRemoved {
+                    block: RBlockId(99),
+                    index: ValueId(0),
+                    length: ValueId(0),
+                    fact: BoundsFact::Numeric(NumericBound::try_new(0, 1).expect("0 < 1")),
+                });
+                Some(((), Evidence::Witnessed(WitnessProof::Anchored(bad))))
             });
-            Some(((), Evidence::Witnessed(WitnessProof::Anchored(bad))))
-        });
         if witness::enabled() {
             assert!(matches!(anchored_rejected, TxOutcome::WitnessRejected));
         }
@@ -545,11 +626,155 @@ mod tests {
     #[test]
     #[should_panic(expected = "produced invalid IR")]
     fn invalid_ir_panics_loudly_without_allow_guard() {
-        let table = i32_table();
-        let func: VerifiedFunc<AnyStage> = const_func(1).into_verified(&table).expect("valid func");
-        let _ = try_rewrite_func(&func, &table, |candidate| {
+        let interns = i32_interns();
+        let func: VerifiedFunc<AnyStage> = const_func(1)
+            .into_verified_with_interns(&interns)
+            .expect("valid func");
+        let _ = try_rewrite_func_with_interns(&func, &interns, |candidate| {
             candidate.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
             Some(((), Evidence::StructuralOnly("unguarded invalid IR test")))
         });
+    }
+
+    #[test]
+    fn tx_with_interns_and_run_plan_preserve_carriers_stage_and_check_indirect_sigs() {
+        use crate::jir::repr::{Carrier, CarrierPolicy, Op, PreAbi, RCallee, SpillSlot};
+        use crate::jir::types::{SigAbi, SigDescriptor};
+
+        let mut interns = Interns::new();
+        interns.types = i32_table();
+        let zero_sig = interns.intern_sig(SigDescriptor {
+            inputs: Vec::new(),
+            output: I32,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let fn_ty = TypeId(2);
+        interns.intern_type(TypeDescriptor {
+            id: fn_ty,
+            name: None,
+            kind: TypeKind::FnPtr { sig: zero_sig },
+            layout: LayoutFacts::unknown(true),
+            js: JsFacts::plain(fn_ty),
+        });
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![fn_ty],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let fp = b.param(fn_ty, NO_ORIGIN);
+        let c = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 5,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(c)));
+        let vf: VerifiedFunc<PreAbi> = b
+            .finish()
+            .into_verified_with_interns(&interns)
+            .expect("valid PreAbi func");
+
+        // `try_run_plan_with_interns` returns `Unchanged` on `Decision::Skip` and commits on `Rewrite`.
+        let skipped: TxOutcome<(), PreAbi> = try_run_plan_with_interns(
+            &vf,
+            &interns,
+            |_| Decision::<(), u128>::Skip(()),
+            |_, _| unreachable!("apply must not run on Decision::Skip"),
+        );
+        assert!(matches!(skipped, TxOutcome::Unchanged));
+
+        let rewritten = try_run_plan_with_interns(
+            &vf,
+            &interns,
+            |_| Decision::Rewrite(42u128),
+            |candidate, bits| {
+                candidate.blocks[RBlockId(0)].plain_ops[0].kind =
+                    OpKind::Const(ConstTree::Scalar {
+                        bits,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    });
+                (bits, Evidence::StructuralOnly("plan const rewrite"))
+            },
+        );
+        match rewritten {
+            TxOutcome::Committed { func: out, payload } => {
+                assert_eq!(payload, 42);
+                assert_eq!(out.carrier_policy(), CarrierPolicy::BASELINE);
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+
+        // Both `try_run_plan_with_interns` and `try_rewrite_func_with_interns` reject unauthorized
+        // carrier widening.
+        let _allow = AllowInvalidIrGuard::new();
+        let widened_plan: TxOutcome<(), PreAbi> = try_run_plan_with_interns(
+            &vf,
+            &interns,
+            |_| Decision::Rewrite(()),
+            |candidate, ()| {
+                candidate.values[c].carrier = Carrier::NativeBox;
+                ((), Evidence::StructuralOnly("unauthorized carrier widen"))
+            },
+        );
+        assert!(matches!(widened_plan, TxOutcome::InvalidIr(_)));
+
+        let widened_interns = try_rewrite_func_with_interns(&vf, &interns, |candidate| {
+            candidate.values[c].carrier = Carrier::NativeBox;
+            Some(((), Evidence::StructuralOnly("unauthorized carrier widen")))
+        });
+        assert!(matches!(widened_interns, TxOutcome::InvalidIr(_)));
+
+        // `try_rewrite_func_with_interns` rejects `SpillWrite` in `PreAbi`.
+        let bad_spill = try_rewrite_func_with_interns(&vf, &interns, |candidate| {
+            candidate.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::SpillWrite {
+                    index: SpillSlot::new(1).expect("non-zero"),
+                    v: c,
+                },
+            });
+            Some(((), Evidence::StructuralOnly("PreAbi spill rejection")))
+        });
+        assert!(matches!(bad_spill, TxOutcome::InvalidIr(_)));
+
+        // `try_rewrite_func_with_interns` checks indirect call signatures against `interns.sigs`.
+        let bad_sig = try_rewrite_func_with_interns(&vf, &interns, |candidate| {
+            candidate.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: None,
+                origin: NO_ORIGIN,
+                kind: OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fp,
+                        signature: fn_ty,
+                    },
+                    args: vec![c],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: crate::jir::semantic::CallSemantic::Ordinary,
+                },
+            });
+            Some(((), Evidence::StructuralOnly("indirect sig arity mismatch")))
+        });
+        assert!(matches!(bad_sig, TxOutcome::InvalidIr(_)));
     }
 }

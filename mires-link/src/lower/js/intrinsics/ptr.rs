@@ -307,29 +307,21 @@ impl Intrinsic<'_, '_> {
                 vec![ptr, mask, jsast::num(stride as f64)],
             );
         }
-        let p = if matches!(ptr, Expr::Ident(_)) {
-            ptr
-        } else {
-            self.temp(ptr)
-        };
-        let m = if matches!(mask, Expr::Ident(_) | Expr::Num(_)) {
-            mask
-        } else {
-            self.temp(mask)
-        };
+        let p = self.bind_atom(ptr);
+        let m = self.bind_atom(mask);
         let is_num = jsast::binary(
             BinOp::StrictEq,
-            jsast::unary(UnOp::TypeOf, p.clone()),
+            jsast::unary(UnOp::TypeOf, p.to_expr()),
             jsast::string("number"),
         );
         let fast_num = jsast::binary(
             BinOp::UShr,
-            jsast::binary(BinOp::BitAnd, p.clone(), m.clone()),
+            jsast::binary(BinOp::BitAnd, p.to_expr(), m.to_expr()),
             jsast::num(0),
         );
         let fallback = shim_call(
             ShimHelper::PtrMask,
-            vec![p.clone(), m, jsast::num(stride as f64)],
+            vec![p.to_expr(), m.into_expr(), jsast::num(stride as f64)],
         );
         let non_num = if let Some(low) = mask_const
             .map(|mc| !mc)
@@ -340,14 +332,14 @@ impl Intrinsic<'_, '_> {
                 shim_call(
                     ShimHelper::PtrAlignMask,
                     vec![
-                        p.clone(),
+                        p.to_expr(),
                         jsast::num(stride as f64),
                         jsast::num(f64::from(low)),
                     ],
                 ),
                 jsast::num(0),
             );
-            jsast::cond(aligned, p, fallback)
+            jsast::cond(aligned, p.into_expr(), fallback)
         } else {
             fallback
         };
@@ -705,19 +697,14 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
     };
     let peeled_to = cx.table.peeled(to_pointee);
     let byte_ptr_expr = cx.expr_of(byte_ptr_val)?;
-    let p = if matches!(byte_ptr_expr, Expr::Ident(_)) {
-        byte_ptr_expr
-    } else {
-        let (bp, id_p) = cx.temp(byte_ptr_expr);
-        stmts.push(bp);
-        id_p
-    };
-    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, 8, p.clone());
+    let p = cx.bind_atom(stmts, byte_ptr_expr);
+    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, 8, p.to_expr());
     let buf_var = cx.alloc_temp();
     let off_var = cx.alloc_temp();
     let buf_id = jsast::id(buf_var.clone());
     let off_id = jsast::id(off_var.clone());
-    let guard = super::super::ptr::flat_byte_buf_guard(cx, &p, &buf_var, &off_var, 8, from_signed);
+    let guard =
+        super::super::ptr::flat_byte_buf_guard(cx, p.as_expr(), &buf_var, &off_var, 8, from_signed);
     let res_lo = cx.alloc_temp();
     let res_hi = cx.alloc_temp();
     let (fast_lo, fast_hi) =
@@ -795,22 +782,22 @@ pub(super) fn try_lower_unscale_scalar_access(
 
     let mut stmts = Vec::new();
     let byte_ptr_expr = cx.expr_of(byte_ptr_val)?;
-    let p = if matches!(byte_ptr_expr, Expr::Ident(_)) {
-        byte_ptr_expr
-    } else {
-        let (bp, id_p) = cx.temp(byte_ptr_expr);
-        stmts.push(bp);
-        id_p
-    };
-    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.clone());
+    let p = cx.bind_atom(&mut stmts, byte_ptr_expr);
+    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.to_expr());
 
     if is_read {
         let buf_var = cx.alloc_temp();
         let off_var = cx.alloc_temp();
         let buf_id = jsast::id(buf_var.clone());
         let off_id = jsast::id(off_var.clone());
-        let guard =
-            super::super::ptr::flat_byte_buf_guard(cx, &p, &buf_var, &off_var, width, from_signed);
+        let guard = super::super::ptr::flat_byte_buf_guard(
+            cx,
+            p.as_expr(),
+            &buf_var,
+            &off_var,
+            width,
+            from_signed,
+        );
         let res = cx.alloc_temp();
         let fast_val = match bits {
             16 | 32 => super::super::ptr::le_byte_load_32(
@@ -845,8 +832,14 @@ pub(super) fn try_lower_unscale_scalar_access(
     let off_var = cx.alloc_temp();
     let buf_id = jsast::id(buf_var.clone());
     let off_id = jsast::id(off_var.clone());
-    let guard =
-        super::super::ptr::flat_byte_buf_guard(cx, &p, &buf_var, &off_var, width, from_signed);
+    let guard = super::super::ptr::flat_byte_buf_guard(
+        cx,
+        p.as_expr(),
+        &buf_var,
+        &off_var,
+        width,
+        from_signed,
+    );
     if bits == 64 && cx.is_i64_value(val_arg) {
         let pair = cx.pair_of(val_arg)?.materialize(cx, &mut stmts);
         let fast = super::super::ptr::le_byte_store_stmts(
@@ -869,13 +862,7 @@ pub(super) fn try_lower_unscale_scalar_access(
         return Ok(Some(Lowered::Done(stmts)));
     }
     let val_expr = cx.expr_of(val_arg)?;
-    let v = if matches!(val_expr, Expr::Ident(_) | Expr::Num(_)) {
-        val_expr
-    } else {
-        let (bv, id_v) = cx.temp(val_expr);
-        stmts.push(bv);
-        id_v
-    };
+    let v = cx.bind_atom(&mut stmts, val_expr).into_expr();
     let fast = if bits == 64 {
         let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v.clone())
             .unpack_to_pair()
@@ -953,7 +940,7 @@ fn is_zero_invalid_at(cx: &JsCx<'_>, ty: TypeId, depth: usize) -> bool {
                 if variants.is_empty() {
                     true
                 } else if variants.len() == 1 {
-                    variants[0]
+                    variants[mires_object::jir::types::VariantIdx(0)]
                         .fields
                         .iter()
                         .any(|f| is_zero_invalid_at(cx, f.ty, depth + 1))
@@ -1025,7 +1012,7 @@ fn is_uninit_invalid_at(cx: &JsCx<'_>, ty: TypeId, depth: usize) -> bool {
                 if variants.is_empty() {
                     true
                 } else if variants.len() == 1 {
-                    variants[0]
+                    variants[mires_object::jir::types::VariantIdx(0)]
                         .fields
                         .iter()
                         .any(|f| is_uninit_invalid_at(cx, f.ty, depth + 1))
@@ -1071,15 +1058,13 @@ mod tests {
         Signature,
     };
     use mires_object::jir::types::{
-        AdtMeta, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm,
-        TypeDescriptor, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        VariantDescriptor,
     };
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{
-        lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS,
-    };
+    use crate::lower::{lower_func_probe, LowerInput, StrWireRepr, EMPTY_CALL_RETARGETS};
     use crate::opts::{OptimizerConfig, Opts, Profile};
 
     const O: OriginId = OriginId(0);
@@ -1138,17 +1123,13 @@ mod tests {
 
     fn base_js(id: TypeId) -> JsFacts {
         JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         }
     }
 
@@ -1159,26 +1140,10 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "shared test TypeTable fixture covering pointer, enum, union, and Location layouts"
-    )]
-    fn ptr_interns() -> Interns {
-        let mut interns = Interns::new();
+    fn intern_base_and_ptr_types(interns: &mut Interns) {
         let align4 = NonZeroU64::new(4).unwrap();
         let align8 = NonZeroU64::new(8).unwrap();
-        let s_f = interns.intern_str("f");
         let s_rt_fn = interns.intern_str("runtime_arm_fn");
-        let s_nz = interns.intern_str("core::num::nonzero::NonZero<u32>");
-        let s_nn = interns.intern_str("core::ptr::non_null::NonNull<u32>");
-        let s_v0 = interns.intern_str("V0");
-        let s_v1 = interns.intern_str("V1");
-        let s_st = interns.intern_str("S");
-        let s_loc_path = interns.intern_str("core::panic::location::Location");
-        let s_loc_name = interns.intern_str("Location");
-        let s_file = interns.intern_str("file");
-        let s_line = interns.intern_str("line");
-        let s_col = interns.intern_str("col");
 
         interns.intern_type(TypeDescriptor {
             id: UNIT,
@@ -1195,7 +1160,7 @@ mod tests {
             (I64, true, IntWidth::W64, 8),
         ] {
             let mut js = base_js(id);
-            js.int = Some(IntFacts { signed, width });
+            js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
             js.byte_element = width == IntWidth::W8;
             interns.intern_type(TypeDescriptor {
                 id,
@@ -1268,7 +1233,7 @@ mod tests {
             (PTR_PTR_U8, PTR_CONST_U8, PointerForm::Slot, true, true),
         ] {
             let mut js = base_js(id);
-            js.pointer_form = Some(form);
+            js.shape = mires_object::jir::types::JsShape::Pointer(form);
             interns.intern_type(TypeDescriptor {
                 id,
                 name: None,
@@ -1319,6 +1284,16 @@ mod tests {
             layout: LayoutFacts::zst(),
             js: base_js(FN_DEF),
         });
+    }
+
+    fn intern_aggregate_and_union_types(interns: &mut Interns) {
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+        let s_f = interns.intern_str("f");
+        let s_nz = interns.intern_str("core::num::nonzero::NonZero<u32>");
+        let s_nn = interns.intern_str("core::ptr::non_null::NonNull<u32>");
+        let s_st = interns.intern_str("S");
+
         let cs_fields = vec![FieldDescriptor {
             key: FieldKey::Name(s_f),
             ty: U32,
@@ -1327,18 +1302,19 @@ mod tests {
         let mut cs_js = base_js(CLONE_STRUCT);
         cs_js.is_indirect = true;
         cs_js.needs_clone = true;
-        cs_js.fields = cs_fields.clone();
         interns.intern_type(TypeDescriptor {
             id: CLONE_STRUCT,
             name: None,
             kind: TypeKind::Adt {
                 def: def(28),
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_st,
-                    fields: cs_fields,
+                    fields: mires_object::index_vec::IndexVec::from(cs_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, align4),
             js: cs_js,
@@ -1368,15 +1344,17 @@ mod tests {
                 kind: TypeKind::Adt {
                     def: def(h),
                     args: Vec::new(),
-                    kind: AdtKind::Struct {
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
                         name: name_sym,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: U32,
                             offset: 0,
-                        }],
+                        }]),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(4, align4),
                 js: base_js(id),
@@ -1408,15 +1386,17 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def(37),
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_st,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_f),
                         ty: REF_U32,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align8),
             js: base_js(STRUCT_WITH_REF),
@@ -1431,24 +1411,39 @@ mod tests {
                 kind: TypeKind::Adt {
                     def: def(h),
                     args: Vec::new(),
-                    kind: AdtKind::Union {
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Union {
                         name: s_st,
-                        fields: tys
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, ty)| FieldDescriptor {
-                                key: FieldKey::Index(i as u32),
-                                ty,
-                                offset: 0,
-                            })
-                            .collect(),
+                        fields: mires_object::index_vec::IndexVec::from(
+                            tys.into_iter()
+                                .enumerate()
+                                .map(|(i, ty)| FieldDescriptor {
+                                    key: FieldKey::Index(i as u32),
+                                    ty,
+                                    offset: 0,
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        opaque: false,
                     },
-                    meta: AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(8, align8),
                 js: base_js(id),
             });
         }
+    }
+
+    fn intern_enum_and_location_types(interns: &mut Interns) {
+        let align8 = NonZeroU64::new(8).unwrap();
+        let s_v0 = interns.intern_str("V0");
+        let s_v1 = interns.intern_str("V1");
+        let s_loc_path = interns.intern_str("core::panic::location::Location");
+        let s_loc_name = interns.intern_str("Location");
+        let s_file = interns.intern_str("file");
+        let s_line = interns.intern_str("line");
+        let s_col = interns.intern_str("col");
+
         let mk_enum = |id: TypeId,
                        h: u64,
                        variants: Vec<VariantDescriptor>,
@@ -1458,13 +1453,15 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def(h),
                 args: Vec::new(),
-                kind: AdtKind::Enum {
-                    variants,
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(variants),
                     tag_layout,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align8),
             js: base_js(id),
@@ -1475,11 +1472,11 @@ mod tests {
             41,
             vec![VariantDescriptor {
                 name: s_v0,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: REF_U32,
                     offset: 0,
-                }],
+                }]),
                 logical_discr: 0,
             }],
             EnumTagLayout::None,
@@ -1490,22 +1487,22 @@ mod tests {
             vec![
                 VariantDescriptor {
                     name: s_v0,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 0,
                 },
                 VariantDescriptor {
                     name: s_v1,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: REF_U32,
                         offset: 0,
-                    }],
+                    }]),
                     logical_discr: 1,
                 },
             ],
             EnumTagLayout::Niche(mires_object::jir::types::Niche {
-                untagged_variant: 1,
-                niche_field: vec![0],
+                untagged_variant: mires_object::jir::types::VariantIdx(1),
+                niche_field: vec![mires_object::jir::types::FieldIdx(0)],
                 niche_start: 0,
                 valid_range: (1, u32::MAX as u128),
             }),
@@ -1516,20 +1513,20 @@ mod tests {
             vec![
                 VariantDescriptor {
                     name: s_v0,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: REF_U32,
                         offset: 0,
-                    }],
+                    }]),
                     logical_discr: 0,
                 },
                 VariantDescriptor {
                     name: s_v1,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: FN_PTR,
                         offset: 0,
-                    }],
+                    }]),
                     logical_discr: 1,
                 },
             ],
@@ -1541,12 +1538,12 @@ mod tests {
             vec![
                 VariantDescriptor {
                     name: s_v0,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 2,
                 },
                 VariantDescriptor {
                     name: s_v1,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 3,
                 },
             ],
@@ -1558,12 +1555,12 @@ mod tests {
             vec![
                 VariantDescriptor {
                     name: s_v0,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 0,
                 },
                 VariantDescriptor {
                     name: s_v1,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 1,
                 },
             ],
@@ -1577,7 +1574,7 @@ mod tests {
             js: base_js(STR_TY),
         });
         let mut ref_str_js = base_js(REF_STR);
-        ref_str_js.pointer_form = Some(PointerForm::Str);
+        ref_str_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
         interns.intern_type(TypeDescriptor {
             id: REF_STR,
             name: None,
@@ -1605,23 +1602,31 @@ mod tests {
                 offset: 20,
             },
         ];
-        let mut loc_js = base_js(LOCATION);
-        loc_js.fields = loc_fields.clone();
+        let loc_js = base_js(LOCATION);
         interns.intern_type(TypeDescriptor {
             id: LOCATION,
             name: Some(s_loc_path),
             kind: TypeKind::Adt {
                 def: def(52),
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_loc_name,
-                    fields: loc_fields,
+                    fields: mires_object::index_vec::IndexVec::from(loc_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(24, align8),
             js: loc_js,
         });
+    }
+
+    fn ptr_interns() -> Interns {
+        let mut interns = Interns::new();
+        intern_base_and_ptr_types(&mut interns);
+        intern_aggregate_and_union_types(&mut interns);
+        intern_enum_and_location_types(&mut interns);
         interns
     }
 
@@ -1632,7 +1637,7 @@ mod tests {
     ) -> Result<(String, usize), crate::jir::decline::Decline> {
         let verified = func
             .clone()
-            .into_verified_carriers::<AnyStage>(&interns.types, crate::opt::observed_carriers(func))
+            .into_verified::<AnyStage>(&interns.types)
             .expect("valid test func");
         let body = Body::Function(FnBody {
             item: func.item,
@@ -1644,16 +1649,22 @@ mod tests {
         let js_name = JsName::new("ptr_intr_test".to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
         let opts = if optimized {
-            Opts {
-                optimizer: OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            }
+            Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed))
         } else {
             Opts::default()
         };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -1662,36 +1673,65 @@ mod tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
             call_retargets: EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::default(),
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
-        let lowered = lower_func(&input, &verified)?;
+        let lowered = lower_func_probe(&input, &verified)?;
         Ok((jsast::stmt_to_string(&lowered.decl), lowered.zombies.len()))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test helper builds one single-intrinsic JIR function with configurable ABI and generics"
-    )]
-    fn run_intr(
-        interns: &mut Interns,
-        name: &str,
+    struct IntrSpec<'a> {
+        name: &'a str,
         types: Vec<TypeId>,
         arg_tys: Vec<TypeId>,
         ret_ty: Option<TypeId>,
         track_caller: CallerLocation,
         fn_track_caller: bool,
         optimized: bool,
+    }
+
+    impl<'a> IntrSpec<'a> {
+        fn new(name: &'a str, arg_tys: Vec<TypeId>, ret_ty: Option<TypeId>) -> Self {
+            Self {
+                name,
+                types: Vec::new(),
+                arg_tys,
+                ret_ty,
+                track_caller: CallerLocation::None,
+                fn_track_caller: false,
+                optimized: false,
+            }
+        }
+
+        fn types(mut self, types: Vec<TypeId>) -> Self {
+            self.types = types;
+            self
+        }
+
+        fn track_caller(mut self, loc: CallerLocation) -> Self {
+            self.track_caller = loc;
+            self
+        }
+
+        fn fn_track_caller(mut self) -> Self {
+            self.fn_track_caller = true;
+            self
+        }
+
+        fn optimized(mut self) -> Self {
+            self.optimized = true;
+            self
+        }
+    }
+
+    fn run_intr(
+        interns: &mut Interns,
+        spec: IntrSpec<'_>,
     ) -> Result<(String, usize), crate::jir::decline::Decline> {
-        let sym = interns.intern_str(name);
+        let sym = interns.intern_str(spec.name);
         let mut b = FuncBuilder::new(
             ItemId {
                 definition: def(500),
@@ -1699,24 +1739,24 @@ mod tests {
             },
             Signature {
                 abi: AbiSignature {
-                    parameters: arg_tys.len() as u16,
-                    caller_location: fn_track_caller,
+                    parameters: spec.arg_tys.len() as u16,
+                    caller_location: spec.fn_track_caller,
                     ..AbiSignature::default()
                 },
-                arguments: arg_tys.clone(),
-                result: ret_ty.unwrap_or(UNIT),
+                arguments: spec.arg_tys.clone(),
+                result: spec.ret_ty.unwrap_or(UNIT),
             },
         );
         let entry = FuncBuilder::ENTRY;
-        let args: Vec<_> = arg_tys.iter().map(|&ty| b.param(ty, O)).collect();
+        let args: Vec<_> = spec.arg_tys.iter().map(|&ty| b.param(ty, O)).collect();
         let kind = OpKind::Intrinsic {
             name: sym,
-            types,
+            types: spec.types,
             fallback: None,
             args,
-            track_caller,
+            track_caller: spec.track_caller,
         };
-        if let Some(rt) = ret_ty {
+        if let Some(rt) = spec.ret_ty {
             let r = b.op(entry, kind, rt, O);
             b.terminate(entry, RTerm::Return(Some(r)));
         } else {
@@ -1724,14 +1764,10 @@ mod tests {
             b.terminate(entry, RTerm::Return(None));
         }
         let func = b.finish();
-        lower_func_with(interns, &func, optimized)
+        lower_func_with(interns, &func, spec.optimized)
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercises control, validity-assertion, caller_location, and const_eval_select intrinsics inline"
-    )]
     fn control_validity_caller_location_and_const_eval_intrinsics_lower_and_guard() {
         let mut interns = ptr_interns();
 
@@ -1755,67 +1791,30 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let (js, z) = run_intr(
-                &mut interns,
-                name,
-                vec![],
-                args,
-                None,
-                CallerLocation::None,
-                false,
-                false,
-            )
-            .expect(name);
+            let (js, z) = run_intr(&mut interns, IntrSpec::new(name, args, None)).expect(name);
             assert_eq!(z, 0, "{name}");
             assert!(js.contains(needle), "{name}:\n{js}");
         }
 
         // `likely`/`unlikely`/`black_box`/`rustc_peek`/`select_unpredictable` on scalar & i64_pair.
         for name in ["likely", "unlikely", "black_box", "rustc_peek"] {
-            let (_, z1) = run_intr(
-                &mut interns,
-                name,
-                vec![],
-                vec![U32],
-                Some(U32),
-                CallerLocation::None,
-                false,
-                false,
-            )
-            .expect(name);
+            let (_, z1) =
+                run_intr(&mut interns, IntrSpec::new(name, vec![U32], Some(U32))).expect(name);
             let (_, z2) = run_intr(
                 &mut interns,
-                name,
-                vec![],
-                vec![U64],
-                Some(U64),
-                CallerLocation::None,
-                false,
-                true,
+                IntrSpec::new(name, vec![U64], Some(U64)).optimized(),
             )
             .expect(name);
             assert_eq!((z1, z2), (0, 0));
         }
         let (_, z_sel_u32) = run_intr(
             &mut interns,
-            "select_unpredictable",
-            vec![],
-            vec![BOOL, U32, U32],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("select_unpredictable", vec![BOOL, U32, U32], Some(U32)),
         )
         .expect("select u32");
         let (_, z_sel_u64) = run_intr(
             &mut interns,
-            "select_unpredictable",
-            vec![],
-            vec![BOOL, U64, U64],
-            Some(U64),
-            CallerLocation::None,
-            false,
-            true,
+            IntrSpec::new("select_unpredictable", vec![BOOL, U64, U64], Some(U64)).optimized(),
         )
         .expect("select u64");
         assert_eq!((z_sel_u32, z_sel_u64), (0, 0));
@@ -1834,29 +1833,13 @@ mod tests {
                 "catch_unwind" => vec![FN_PTR, PTR_MUT_U8, FN_PTR],
                 _ => Vec::new(),
             };
-            let (js, z) = run_intr(
-                &mut interns,
-                name,
-                vec![],
-                args,
-                Some(ret),
-                CallerLocation::None,
-                false,
-                false,
-            )
-            .expect(name);
+            let (js, z) = run_intr(&mut interns, IntrSpec::new(name, args, Some(ret))).expect(name);
             assert_eq!(z, 0);
             assert!(js.contains(expected), "{name}:\n{js}");
         }
         let (js_ret_addr, z_ret_addr) = run_intr(
             &mut interns,
-            "return_address",
-            vec![],
-            vec![],
-            Some(PTR_CONST_U8),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("return_address", vec![], Some(PTR_CONST_U8)),
         )
         .expect("return_address");
         assert!(
@@ -1868,13 +1851,7 @@ mod tests {
         for (ty, expect_abort) in [(U32, false), (NEVER, true), (ENUM_EMPTY, true)] {
             let (js, _) = run_intr(
                 &mut interns,
-                "assert_inhabited",
-                vec![ty],
-                vec![],
-                None,
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new("assert_inhabited", vec![], None).types(vec![ty]),
             )
             .expect("assert_inhabited");
             assert_eq!(js.contains("__rt.js_abort"), expect_abort, "{ty:?}:\n{js}");
@@ -1901,13 +1878,7 @@ mod tests {
         ] {
             let (js, _) = run_intr(
                 &mut interns,
-                "assert_zero_valid",
-                vec![ty],
-                vec![],
-                None,
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new("assert_zero_valid", vec![], None).types(vec![ty]),
             )
             .expect("assert_zero_valid");
             assert_eq!(
@@ -1937,13 +1908,7 @@ mod tests {
         ] {
             let (js, _) = run_intr(
                 &mut interns,
-                "assert_mem_uninitialized_valid",
-                vec![ty],
-                vec![],
-                None,
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new("assert_mem_uninitialized_valid", vec![], None).types(vec![ty]),
             )
             .expect("assert_mem_uninitialized_valid");
             assert_eq!(
@@ -1960,99 +1925,52 @@ mod tests {
             line: 42,
             col: 7,
         });
+        let caller_loc = |loc, fn_tc| {
+            let spec = IntrSpec::new("caller_location", vec![], Some(REF_U32)).track_caller(loc);
+            if fn_tc {
+                spec.fn_track_caller()
+            } else {
+                spec
+            }
+        };
         let (js_site, _) = run_intr(
             &mut interns,
-            "caller_location",
-            vec![],
-            vec![],
-            Some(REF_U32),
-            CallerLocation::Site(fact_id),
-            false,
-            false,
+            caller_loc(CallerLocation::Site(fact_id), false),
         )
         .expect("site");
         assert!(js_site.contains("42"), "{js_site}");
         assert!(run_intr(
             &mut interns,
-            "caller_location",
-            vec![],
-            vec![],
-            Some(REF_U32),
-            CallerLocation::Site(mires_object::jir::origin::SourceFactId(999)),
-            false,
-            false,
+            caller_loc(
+                CallerLocation::Site(mires_object::jir::origin::SourceFactId(999)),
+                false,
+            ),
         )
         .is_err());
-        let (js_fwd, _) = run_intr(
-            &mut interns,
-            "caller_location",
-            vec![],
-            vec![],
-            Some(REF_U32),
-            CallerLocation::Forward,
-            true,
-            false,
-        )
-        .expect("forward in track_caller");
+        let (js_fwd, _) = run_intr(&mut interns, caller_loc(CallerLocation::Forward, true))
+            .expect("forward in track_caller");
         assert!(js_fwd.contains("$loc"), "{js_fwd}");
-        assert!(run_intr(
-            &mut interns,
-            "caller_location",
-            vec![],
-            vec![],
-            Some(REF_U32),
-            CallerLocation::Forward,
-            false,
-            false,
-        )
-        .is_err());
-        let (js_none_tc, _) = run_intr(
-            &mut interns,
-            "caller_location",
-            vec![],
-            vec![],
-            Some(REF_U32),
-            CallerLocation::None,
-            true,
-            false,
-        )
-        .expect("none in track_caller");
+        assert!(run_intr(&mut interns, caller_loc(CallerLocation::Forward, false)).is_err());
+        let (js_none_tc, _) = run_intr(&mut interns, caller_loc(CallerLocation::None, true))
+            .expect("none in track_caller");
         assert!(js_none_tc.contains("$loc"), "{js_none_tc}");
-        assert!(run_intr(
-            &mut interns,
-            "caller_location",
-            vec![],
-            vec![],
-            Some(REF_U32),
-            CallerLocation::None,
-            false,
-            false,
-        )
-        .is_err());
+        assert!(run_intr(&mut interns, caller_loc(CallerLocation::None, false)).is_err());
 
         // 4. `const_eval_select`: valid resolved FnDef + tuple pack, plus bad FnDef / bad pack zombies.
         let (js_ces, z_ces) = run_intr(
             &mut interns,
-            "const_eval_select",
-            vec![],
-            vec![PACK_TUP, FN_DEF, FN_DEF],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new(
+                "const_eval_select",
+                vec![PACK_TUP, FN_DEF, FN_DEF],
+                Some(U32),
+            ),
         )
         .expect("const_eval_select");
         assert_eq!(z_ces, 0);
         assert!(js_ces.contains("runtime_arm_fn("), "{js_ces}");
         let (js_bad_fn, z_bad_fn) = run_intr(
             &mut interns,
-            "const_eval_select",
-            vec![],
-            vec![PACK_TUP, U32, U32],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("const_eval_select", vec![PACK_TUP, U32, U32], Some(U32)),
         )
         .expect("bad runtime fn");
         assert!(
@@ -2061,13 +1979,7 @@ mod tests {
         );
         let (js_bad_pack, z_bad_pack) = run_intr(
             &mut interns,
-            "const_eval_select",
-            vec![],
-            vec![U32, FN_DEF, FN_DEF],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("const_eval_select", vec![U32, FN_DEF, FN_DEF], Some(U32)),
         )
         .expect("bad pack");
         assert!(
@@ -2077,10 +1989,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercises pointer and atomic intrinsic families and unsupported-type zombies inline"
-    )]
     fn pointer_and_atomic_intrinsics_lower_all_arms_and_zombies() {
         let mut interns = ptr_interns();
 
@@ -2088,48 +1996,32 @@ mod tests {
         // (slot/thin/non-ptr/non-slice), offset/arith_offset, ptr_offset_from(_unsigned), ptr_mask.
         let (_, z_meta) = run_intr(
             &mut interns,
-            "ptr_metadata",
-            vec![],
-            vec![REF_SLICE_U8],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("ptr_metadata", vec![REF_SLICE_U8], Some(U32)),
         )
         .expect("ptr_metadata");
         assert_eq!(z_meta, 0);
 
         let (_, z_agg_slice) = run_intr(
             &mut interns,
-            "aggregate_raw_ptr",
-            vec![],
-            vec![PTR_CONST_U8, U32],
-            Some(PTR_SLICE_U8),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new(
+                "aggregate_raw_ptr",
+                vec![PTR_CONST_U8, U32],
+                Some(PTR_SLICE_U8),
+            ),
         )
         .expect("agg slice");
         let (js_agg_dyn, z_agg_dyn) = run_intr(
             &mut interns,
-            "aggregate_raw_ptr",
-            vec![],
-            vec![PTR_CONST_U8, PTR_CONST_U8],
-            Some(PTR_DYN),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new(
+                "aggregate_raw_ptr",
+                vec![PTR_CONST_U8, PTR_CONST_U8],
+                Some(PTR_DYN),
+            ),
         )
         .expect("agg dyn");
         let (js_agg_bad, z_agg_bad) = run_intr(
             &mut interns,
-            "aggregate_raw_ptr",
-            vec![],
-            vec![PTR_CONST_U8, U32],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("aggregate_raw_ptr", vec![PTR_CONST_U8, U32], Some(U32)),
         )
         .expect("agg bad");
         assert_eq!((z_agg_slice, z_agg_dyn), (0, 0));
@@ -2147,13 +2039,7 @@ mod tests {
         ] {
             let (js, z) = run_intr(
                 &mut interns,
-                "slice_get_unchecked",
-                vec![],
-                vec![arg0, U32],
-                Some(ret),
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new("slice_get_unchecked", vec![arg0, U32], Some(ret)),
             )
             .expect("slice_get_unchecked");
             assert_eq!(
@@ -2166,64 +2052,28 @@ mod tests {
         for name in ["offset", "arith_offset"] {
             let (_, z_ok) = run_intr(
                 &mut interns,
-                name,
-                vec![],
-                vec![PTR_CONST_U8, U32],
-                Some(PTR_CONST_U8),
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new(name, vec![PTR_CONST_U8, U32], Some(PTR_CONST_U8)),
             )
             .expect(name);
-            let (_, z_bad) = run_intr(
-                &mut interns,
-                name,
-                vec![],
-                vec![U32, U32],
-                Some(U32),
-                CallerLocation::None,
-                false,
-                false,
-            )
-            .expect(name);
+            let (_, z_bad) =
+                run_intr(&mut interns, IntrSpec::new(name, vec![U32, U32], Some(U32))).expect(name);
             assert_eq!(z_ok, 0);
             assert!(z_bad >= 1);
         }
         for name in ["ptr_offset_from", "ptr_offset_from_unsigned"] {
             let (_, z_ok) = run_intr(
                 &mut interns,
-                name,
-                vec![],
-                vec![PTR_CONST_U8, PTR_CONST_U8],
-                Some(U32),
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new(name, vec![PTR_CONST_U8, PTR_CONST_U8], Some(U32)),
             )
             .expect(name);
-            let (_, z_bad) = run_intr(
-                &mut interns,
-                name,
-                vec![],
-                vec![U32, U32],
-                Some(U32),
-                CallerLocation::None,
-                false,
-                false,
-            )
-            .expect(name);
+            let (_, z_bad) =
+                run_intr(&mut interns, IntrSpec::new(name, vec![U32, U32], Some(U32))).expect(name);
             assert_eq!(z_ok, 0);
             assert!(z_bad >= 1);
         }
         let (js_mask, z_mask) = run_intr(
             &mut interns,
-            "ptr_mask",
-            vec![],
-            vec![PTR_CONST_U8, U32],
-            Some(PTR_CONST_U8),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("ptr_mask", vec![PTR_CONST_U8, U32], Some(PTR_CONST_U8)),
         )
         .expect("ptr_mask");
         assert_eq!(z_mask, 0, "ptr_mask must lower cleanly:\n{js_mask}");
@@ -2231,50 +2081,22 @@ mod tests {
 
         // Atomic intrinsics: fences, load/store/xchg, cxchg(weak) on int/ptr/struct, and all RMWs.
         for fence in ["atomic_fence_seqcst", "atomic_singlethreadfence_acquire"] {
-            let (_, z) = run_intr(
-                &mut interns,
-                fence,
-                vec![],
-                vec![],
-                None,
-                CallerLocation::None,
-                false,
-                false,
-            )
-            .expect(fence);
+            let (_, z) = run_intr(&mut interns, IntrSpec::new(fence, vec![], None)).expect(fence);
             assert_eq!(z, 0);
         }
         let (_, z_load) = run_intr(
             &mut interns,
-            "atomic_load_relaxed",
-            vec![U32],
-            vec![PTR_CONST_U32],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("atomic_load_relaxed", vec![PTR_CONST_U32], Some(U32)).types(vec![U32]),
         )
         .expect("atomic_load");
         let (_, z_store) = run_intr(
             &mut interns,
-            "atomic_store_release",
-            vec![U32],
-            vec![PTR_MUT_U32, U32],
-            None,
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("atomic_store_release", vec![PTR_MUT_U32, U32], None).types(vec![U32]),
         )
         .expect("atomic_store");
         let (_, z_xchg) = run_intr(
             &mut interns,
-            "atomic_xchg_acqrel",
-            vec![U32],
-            vec![PTR_MUT_U32, U32],
-            Some(U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new("atomic_xchg_acqrel", vec![PTR_MUT_U32, U32], Some(U32)).types(vec![U32]),
         )
         .expect("atomic_xchg");
         assert_eq!((z_load, z_store, z_xchg), (0, 0, 0));
@@ -2282,35 +2104,32 @@ mod tests {
         // cxchg on u32, raw pointer, and unsupported struct.
         let (_, z_cx_int) = run_intr(
             &mut interns,
-            "atomic_cxchg_seqcst_acquire",
-            vec![U32],
-            vec![PTR_MUT_U32, U32, U32],
-            Some(OVF_U32),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new(
+                "atomic_cxchg_seqcst_acquire",
+                vec![PTR_MUT_U32, U32, U32],
+                Some(OVF_U32),
+            )
+            .types(vec![U32]),
         )
         .expect("cxchg int");
         let (_, z_cx_ptr) = run_intr(
             &mut interns,
-            "atomic_cxchgweak_acqrel_relaxed",
-            vec![PTR_CONST_U8],
-            vec![PTR_PTR_U8, PTR_CONST_U8, PTR_CONST_U8],
-            Some(OVF_PTR_U8),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new(
+                "atomic_cxchgweak_acqrel_relaxed",
+                vec![PTR_PTR_U8, PTR_CONST_U8, PTR_CONST_U8],
+                Some(OVF_PTR_U8),
+            )
+            .types(vec![PTR_CONST_U8]),
         )
         .expect("cxchg ptr");
         let (js_cx_bad, z_cx_bad) = run_intr(
             &mut interns,
-            "atomic_cxchg_seqcst",
-            vec![CLONE_STRUCT],
-            vec![PTR_CLONE_STRUCT, CLONE_STRUCT, CLONE_STRUCT],
-            Some(OVF_STRUCT),
-            CallerLocation::None,
-            false,
-            false,
+            IntrSpec::new(
+                "atomic_cxchg_seqcst",
+                vec![PTR_CLONE_STRUCT, CLONE_STRUCT, CLONE_STRUCT],
+                Some(OVF_STRUCT),
+            )
+            .types(vec![CLONE_STRUCT]),
         )
         .expect("cxchg bad");
         assert_eq!((z_cx_int, z_cx_ptr), (0, 0));
@@ -2333,13 +2152,7 @@ mod tests {
         ] {
             let (_, z) = run_intr(
                 &mut interns,
-                rmw,
-                vec![U32],
-                vec![PTR_MUT_U32, U32],
-                Some(U32),
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new(rmw, vec![PTR_MUT_U32, U32], Some(U32)).types(vec![U32]),
             )
             .expect(rmw);
             assert_eq!(z, 0, "{rmw}");
@@ -2357,13 +2170,8 @@ mod tests {
         ] {
             let (js, z) = run_intr(
                 &mut interns,
-                ptr_rmw,
-                vec![PTR_CONST_U8],
-                vec![PTR_PTR_U8, U32],
-                Some(PTR_CONST_U8),
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new(ptr_rmw, vec![PTR_PTR_U8, U32], Some(PTR_CONST_U8))
+                    .types(vec![PTR_CONST_U8]),
             )
             .expect(ptr_rmw);
             assert_eq!(z, 0, "{ptr_rmw} on ptr:\n{js}");
@@ -2372,13 +2180,12 @@ mod tests {
         for bad_rmw in ["atomic_max_seqcst", "atomic_xadd_seqcst"] {
             let (js, z) = run_intr(
                 &mut interns,
-                bad_rmw,
-                vec![CLONE_STRUCT],
-                vec![PTR_CLONE_STRUCT, CLONE_STRUCT],
-                Some(CLONE_STRUCT),
-                CallerLocation::None,
-                false,
-                false,
+                IntrSpec::new(
+                    bad_rmw,
+                    vec![PTR_CLONE_STRUCT, CLONE_STRUCT],
+                    Some(CLONE_STRUCT),
+                )
+                .types(vec![CLONE_STRUCT]),
             )
             .expect(bad_rmw);
             assert!(
@@ -2584,7 +2391,7 @@ mod tests {
                 entry,
                 OpKind::Const(ConstTree::Scalar {
                     bits: u128::from(u32::MAX),
-                    bytes: 4,
+                    width: mires_object::jir::types::IntWidth::W32,
                 }),
                 U32,
                 O,
@@ -2634,7 +2441,7 @@ mod tests {
                 entry,
                 OpKind::Const(ConstTree::Scalar {
                     bits: u128::from(!1u32),
-                    bytes: 4,
+                    width: mires_object::jir::types::IntWidth::W32,
                 }),
                 U32,
                 O,
@@ -2686,14 +2493,17 @@ mod tests {
                 entry,
                 OpKind::Const(ConstTree::Scalar {
                     bits: u128::from(u32::MAX),
-                    bytes: 4,
+                    width: mires_object::jir::types::IntWidth::W32,
                 }),
                 U32,
                 O,
             );
             let zero = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 U32,
                 O,
             );

@@ -22,10 +22,10 @@ use mires_object::jir::semantic::{DefinitionId, ItemId};
 use mires_object::jir::types::{AdtKind, FieldDescriptor, TypeId, TypeKind, TypeTable};
 use mires_object::object::ItemKind;
 
-use crate::analysis::type_escape::InternsKey;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::plan::enum_repr::partition_facts::PartitionReprFacts;
+use crate::ptr_key::InternsKey;
 
 use super::super::value;
 use super::cast::{
@@ -454,7 +454,7 @@ pub(super) fn discover_structural_adt_candidates(
                     interns,
                     desc.id,
                     0,
-                    fields,
+                    fields.as_slice(),
                     by_adt,
                     missing_sig_fields,
                 );
@@ -470,7 +470,7 @@ pub(super) fn discover_structural_adt_candidates(
                             interns,
                             desc.id,
                             variant_u32,
-                            &variant.fields,
+                            variant.fields.as_slice(),
                             by_adt,
                             missing_sig_fields,
                         );
@@ -578,7 +578,7 @@ pub(crate) fn scan_partition_erased_cast_facts<F: Borrow<Func>>(
 
     let s1 = scan_stage1_chunk(&part_funcs);
 
-    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    let mut seen_interns: BTreeSet<InternsKey<'_>> = BTreeSet::new();
     let mut structural_by_adt: BTreeMap<TypeId, BTreeSet<CandidateSpec>> = BTreeMap::new();
     let mut opaque_adts: BTreeSet<TypeId> = BTreeSet::new();
     let mut missing_sig_fields: BTreeSet<AdtFieldKey> = BTreeSet::new();
@@ -1007,8 +1007,8 @@ mod tests {
     };
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, PointerForm,
-        SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind,
+        FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, PointerForm, SigAbi,
+        SigDescriptor, TypeDescriptor, TypeId, TypeKind,
     };
     use mires_object::object::ItemKind;
 
@@ -1039,23 +1039,28 @@ mod tests {
         } else {
             LayoutFacts::sized(size, NonZeroU64::new(size.min(4)).expect("non-zero align"))
         };
+        let shape = if let Some(pf) = pointer_form {
+            mires_object::jir::types::JsShape::Pointer(pf)
+        } else if !fields.is_empty() && !matches!(kind, TypeKind::Adt { .. }) {
+            mires_object::jir::types::JsShape::PositionalFields(
+                mires_object::index_vec::IndexVec::from(fields),
+            )
+        } else {
+            mires_object::jir::types::JsShape::Plain
+        };
         TypeDescriptor {
             id,
             name: None,
             kind,
             layout,
             js: JsFacts {
-                int: None,
                 is_indirect,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form,
                 byte_element: false,
-                fields,
+                shape,
             },
         }
     }
@@ -1396,11 +1401,13 @@ mod tests {
                     local_hash: 500,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_carrier,
-                    fields: carrier_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(carrier_fields.clone()),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
@@ -1800,7 +1807,7 @@ mod tests {
                     OriginId(0),
                     OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
                         bits: 1,
-                        bytes: 4,
+                        width: mires_object::jir::types::IntWidth::W32,
                     }),
                 ),
                 Op::value(

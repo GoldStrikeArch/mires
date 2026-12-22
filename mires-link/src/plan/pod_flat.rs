@@ -13,25 +13,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::jir::decline::Decline;
-use mires_jir_ssa::repr::{Func, OpKind, RCallee};
+use mires_jir_ssa::repr::{Func, OpKind};
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{Body, CastKind, ConstTree, StaticRef, StaticStep, TypeId};
+use mires_object::jir::semantic::{Body, CastKind, ConstTree, TypeId};
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, FieldDescriptor, FieldKey, IntWidth, IteratorIdentity, PinnedBoundary,
+    AdtKind, BoundaryKind, FieldDescriptor, IntWidth, IteratorIdentity, PinnedBoundary,
     RepresentationCandidate, TypeDescriptor, TypeKind, TypeTable,
 };
 use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::reachable_blocks;
-use crate::analysis::heap::{is_unsafe_cell_descriptor, peel_ptr_pointee};
+use crate::analysis::heap::peel_ptr_pointee;
 use crate::analysis::type_escape::{
-    audit_post_ssa_boundaries, lookup_desc, peel_global, transparent_step, InternsKey,
-    PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
+    audit_post_ssa_boundaries, lookup_desc, peel_global, transparent_step, PostSsaBoundaryAudit,
+    TypeCycleGuard, TypeEscapeFlags,
 };
 use crate::analysis::vocab::Signedness;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
+use crate::plan::flat_common::{
+    call_crosses_host_boundary, collect_local_unsafe_cells, collect_unique_universes,
+    descriptors_structurally_agree as descriptors_structurally_agree_with,
+    is_plain_indirect_candidate_desc, merge_universes, walk_static_path, MergedUniverse,
+    PointerFormAgreement, StaticPathEvent,
+};
+
+pub(crate) use crate::plan::flat_common::{is_raw_alloc_symbol, is_synthesized_opaque};
 
 const MAX_POD_FLAT_BYTES: u64 = 65_536;
 const MIN_POD_FLAT_ROOT_BYTES: u64 = 2;
@@ -343,7 +351,7 @@ impl PodFlatPlan {
             unsafe_cells,
             export_schema_roots,
             mut disqualified,
-        } = merge_universes(&universes);
+        } = merge_universes(&universes, PointerFormAgreement::Ignore);
 
         // 3. Structural classification over merged global descriptors (iterative post-order DFS).
         let mut candidates =
@@ -434,165 +442,17 @@ impl PodFlatPlan {
     }
 }
 
-pub(crate) fn is_synthesized_opaque(name: &str, item: &LinkItem) -> bool {
-    match item.kind {
-        ItemKind::Fn => crate::lower::js::i64_pair::HELPER_NAMES.contains(&name),
-        _ => {
-            crate::lower::js::i64_pair::HELPER_NAMES.contains(&name)
-                || (item.jir.summary().is_none() && item.jir.interns().is_none())
-        }
-    }
-}
-
-pub(crate) fn is_raw_alloc_symbol(name: &str) -> bool {
-    (name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler"))
-        || name.contains("__rust_dealloc")
-        || name.contains("__rust_realloc")
-}
-
-fn collect_unique_universes<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    live: &BTreeSet<JsName>,
-) -> Vec<&'a Interns> {
-    let mut universes = Vec::new();
-    let mut seen = BTreeSet::new();
-    for name in live {
-        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
-            continue;
-        };
-        if seen.insert(InternsKey::of(interns)) {
-            universes.push(interns);
-        }
-    }
-    universes
-}
-
-struct MergedUniverse<'a> {
-    global: BTreeMap<TypeId, TypeDescriptor>,
-    unsafe_cells: BTreeSet<TypeId>,
-    export_schema_roots: Vec<(TypeId, &'a Interns)>,
-    disqualified: BTreeSet<TypeId>,
-}
-
-fn merge_universes<'a>(universes: &[&'a Interns]) -> MergedUniverse<'a> {
-    let mut global: BTreeMap<TypeId, TypeDescriptor> = BTreeMap::new();
-    let mut unsafe_cells = BTreeSet::new();
-    let mut export_schema_roots = Vec::new();
-    let mut disqualified = BTreeSet::new();
-
-    for &interns in universes {
-        for desc in interns.types.iter() {
-            if is_unsafe_cell_descriptor(desc, interns) {
-                unsafe_cells.insert(desc.id);
-            }
-            if interns.export_schema(desc.id).is_some() {
-                export_schema_roots.push((desc.id, interns));
-            }
-            match global.get(&desc.id) {
-                Some(existing) => {
-                    if !descriptors_structurally_agree(existing, desc) {
-                        disqualified.insert(desc.id);
-                    }
-                }
-                None => {
-                    global.insert(desc.id, desc.clone());
-                }
-            }
-        }
-    }
-
-    MergedUniverse {
-        global,
-        unsafe_cells,
-        export_schema_roots,
-        disqualified,
-    }
-}
-
 /// Cross-crate structural agreement check comparing layout facts and field `(ty, offset)` pairs
 /// while ignoring crate-local `StrId` indices.
 pub(crate) fn descriptors_structurally_agree(a: &TypeDescriptor, b: &TypeDescriptor) -> bool {
-    if a.layout != b.layout
-        || a.js.is_indirect != b.js.is_indirect
-        || a.js.transparent != b.js.transparent
-        || a.js.peeled != b.js.peeled
-        || a.js.unsized_tail != b.js.unsized_tail
-        || a.js.crosses_transparent_union != b.js.crosses_transparent_union
-        || a.candidate() != b.candidate()
-        || a.boundary() != b.boundary()
-        || a.boundary_kind() != b.boundary_kind()
-        || a.iterator() != b.iterator()
-        || a.abi() != b.abi()
-    {
-        return false;
-    }
-    let fields_agree = |fa: &[FieldDescriptor], fb: &[FieldDescriptor]| {
-        fa.len() == fb.len()
-            && fa
-                .iter()
-                .zip(fb.iter())
-                .all(|(x, y)| x.ty == y.ty && x.offset == y.offset)
-    };
-    match (&a.kind, &b.kind) {
-        (
-            TypeKind::Adt {
-                def: da,
-                kind: AdtKind::Struct { fields: fa, .. },
-                ..
-            },
-            TypeKind::Adt {
-                def: db,
-                kind: AdtKind::Struct { fields: fb, .. },
-                ..
-            },
-        ) => da == db && fields_agree(fa, fb),
-        (TypeKind::Tuple(ea), TypeKind::Tuple(eb)) => {
-            ea == eb && fields_agree(&a.js.fields, &b.js.fields)
-        }
-        (
-            TypeKind::Array {
-                element: ea,
-                length: la,
-            },
-            TypeKind::Array {
-                element: eb,
-                length: lb,
-            },
-        ) => ea == eb && la == lb,
-        (
-            TypeKind::Integer {
-                signed: sa,
-                width: wa,
-            },
-            TypeKind::Integer {
-                signed: sb,
-                width: wb,
-            },
-        ) => sa == sb && wa == wb,
-        (TypeKind::Pattern(pa), TypeKind::Pattern(pb)) => pa == pb,
-        (ka, kb) => std::mem::discriminant(ka) == std::mem::discriminant(kb),
-    }
+    descriptors_structurally_agree_with(a, b, PointerFormAgreement::Ignore)
 }
 
 fn candidate_raw_fields<'a>(
     desc: &'a TypeDescriptor,
     unsafe_cells: &BTreeSet<TypeId>,
 ) -> Option<(u64, &'a [FieldDescriptor])> {
-    if desc.js.peeled != desc.id
-        || desc.js.transparent.is_some()
-        || desc.js.crosses_transparent_union
-        || desc.js.unsized_tail.is_some()
-        || !desc.js.is_indirect
-        || !desc.layout.is_sized()
-        || desc.layout.is_zst()
-        || desc.layout.needs_drop()
-        || desc.layout.has_own_drop()
-        || desc.candidate() != RepresentationCandidate::None
-        || desc.boundary() != PinnedBoundary::None
-        || desc.boundary_kind() != BoundaryKind::None
-        || desc.iterator() != IteratorIdentity::None
-        || unsafe_cells.contains(&desc.id)
-    {
+    if !is_plain_indirect_candidate_desc(desc, Some(unsafe_cells)) {
         return None;
     }
     let total_size = desc.layout.size()?;
@@ -605,10 +465,11 @@ fn candidate_raw_fields<'a>(
             ..
         } => Some((total_size, fields.as_slice())),
         TypeKind::Tuple(elems) => {
-            if elems.is_empty() || desc.js.fields.len() != elems.len() {
+            let fields = desc.js.positional_fields();
+            if elems.is_empty() || fields.len() != elems.len() {
                 return None;
             }
-            Some((total_size, desc.js.fields.as_slice()))
+            Some((total_size, fields))
         }
         _ => None,
     }
@@ -881,8 +742,10 @@ pub(crate) fn check_local_universe_completeness(
                 kind: AdtKind::Struct { fields, .. },
                 ..
             } => Some(fields.as_slice()),
-            TypeKind::Tuple(elems) if !elems.is_empty() && desc.js.fields.len() == elems.len() => {
-                Some(desc.js.fields.as_slice())
+            TypeKind::Tuple(elems)
+                if !elems.is_empty() && desc.js.positional_fields().len() == elems.len() =>
+            {
+                Some(desc.js.positional_fields())
             }
             _ => None,
         }
@@ -1001,12 +864,7 @@ fn check_universe_consistency(
         if local_roots.is_empty() {
             continue;
         }
-        let local_cells: BTreeSet<TypeId> = interns
-            .types
-            .iter()
-            .filter(|d| is_unsafe_cell_descriptor(d, interns))
-            .map(|d| d.id)
-            .collect();
+        let local_cells = collect_local_unsafe_cells(interns);
         let local_layouts = classify_all_structural(
             local_roots.iter().copied(),
             |ty| interns.types.get(ty),
@@ -1085,35 +943,24 @@ fn audit_live_calls_and_static_paths<F: Borrow<Func>, V>(
                                 args,
                                 semantic,
                                 ..
-                            } => {
-                                let crosses_host = semantic.is_host()
-                                    || matches!(callee, RCallee::Runtime { .. })
-                                    || matches!(
-                                        callee,
-                                        RCallee::Foreign { symbol, .. }
-                                            if !interns
-                                                .str(*symbol)
-                                                .is_some_and(is_raw_alloc_symbol)
-                                    );
-                                if crosses_host {
-                                    for &arg in args {
-                                        if let Some(ty) = func.ty(arg) {
-                                            boundary_audit.mark_closure(
-                                                ty,
-                                                TypeEscapeFlags::HOST_BOUNDARY,
-                                                interns,
-                                                global,
-                                            );
-                                        }
-                                    }
-                                    if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                            } if call_crosses_host_boundary(callee, semantic, interns) => {
+                                for &arg in args {
+                                    if let Some(ty) = func.ty(arg) {
                                         boundary_audit.mark_closure(
-                                            res_ty,
+                                            ty,
                                             TypeEscapeFlags::HOST_BOUNDARY,
                                             interns,
                                             global,
                                         );
                                     }
+                                }
+                                if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                                    boundary_audit.mark_closure(
+                                        res_ty,
+                                        TypeEscapeFlags::HOST_BOUNDARY,
+                                        interns,
+                                        global,
+                                    );
                                 }
                             }
                             _ => {}
@@ -1148,7 +995,7 @@ fn disqualify_custom_dst_unsizing(
             continue;
         };
         let to_is_unsized_aggregate = (!to_desc.layout.is_sized()
-            || to_desc.js.unsized_tail.is_some())
+            || to_desc.js.unsized_tail().is_some())
             && matches!(
                 to_desc.kind,
                 TypeKind::Adt {
@@ -1204,14 +1051,37 @@ fn audit_const_tree_static_paths(
     global: &BTreeMap<TypeId, TypeDescriptor>,
     disqualified: &mut BTreeSet<TypeId>,
 ) {
+    let on_event = |event: StaticPathEvent, disqualified: &mut BTreeSet<TypeId>| match event {
+        StaticPathEvent::Field { ty, peeled } | StaticPathEvent::TupleIndex { ty, peeled } => {
+            disqualified.insert(ty);
+            disqualified.insert(peeled);
+        }
+        StaticPathEvent::BeforeIndex { .. } | StaticPathEvent::Final { .. } => {}
+    };
     let mut stack = vec![root];
     while let Some(tree) = stack.pop() {
         match tree {
             ConstTree::StaticField { target, path } => {
-                disqualify_static_path(target, path.iter(), interns, table, global, disqualified);
+                walk_static_path(
+                    target,
+                    path.iter(),
+                    interns,
+                    table,
+                    global,
+                    disqualified,
+                    on_event,
+                );
             }
             ConstTree::StaticSlice { target, path, .. } => {
-                disqualify_static_path(target, path.iter(), interns, table, global, disqualified);
+                walk_static_path(
+                    target,
+                    path.iter(),
+                    interns,
+                    table,
+                    global,
+                    disqualified,
+                    on_event,
+                );
             }
             ConstTree::Aggregate(subs)
             | ConstTree::Variant { fields: subs, .. }
@@ -1230,109 +1100,6 @@ fn audit_const_tree_static_paths(
             | ConstTree::Global { .. } => {}
         }
     }
-}
-
-fn disqualify_static_path<'p>(
-    target: &StaticRef,
-    path: impl IntoIterator<Item = &'p StaticStep>,
-    interns: &Interns,
-    table: &BTreeMap<JsName, LinkItem>,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let Some(static_name) = interns.str(target.link_name) else {
-        return;
-    };
-    let Some(static_item) = table.get(static_name) else {
-        return;
-    };
-    let (Some(s_body), Some(s_interns)) = (
-        static_item.jir.body().and_then(Body::as_static),
-        static_item.jir.interns(),
-    ) else {
-        return;
-    };
-    let mut cur = s_body.ty;
-    for step in path {
-        let peeled = peel_global(cur, global);
-        match step {
-            StaticStep::Field(field_name) => {
-                disqualified.insert(cur);
-                disqualified.insert(peeled);
-                let wanted = interns.str(*field_name);
-                let next = lookup_desc(peeled, &s_interns.types, global).and_then(|desc| {
-                    let fields = match &desc.kind {
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
-                            ..
-                        } => fields.as_slice(),
-                        TypeKind::Adt {
-                            kind: AdtKind::Enum { variants, .. },
-                            ..
-                        } => variants.first()?.fields.as_slice(),
-                        _ => return None,
-                    };
-                    fields.iter().find_map(|f| {
-                        let fname = match f.key {
-                            FieldKey::Name(id) => s_interns.str(id).map(str::to_owned),
-                            FieldKey::Index(i) => Some(format!("_{i}")),
-                            FieldKey::Transparent => None,
-                        };
-                        (fname.as_deref() == wanted).then_some(f.ty)
-                    })
-                });
-                let Some(next_ty) = next else {
-                    disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                    return;
-                };
-                cur = next_ty;
-            }
-            StaticStep::Index(idx) => {
-                let Some(desc) = lookup_desc(peeled, &s_interns.types, global) else {
-                    disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                    return;
-                };
-                match &desc.kind {
-                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-                        cur = *element;
-                    }
-                    TypeKind::Tuple(elems) => {
-                        disqualified.insert(cur);
-                        disqualified.insert(peeled);
-                        let Some(&next_ty) = elems.get(*idx as usize) else {
-                            disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                            return;
-                        };
-                        cur = next_ty;
-                    }
-                    _ => {
-                        disqualify_type_closure(s_body.ty, s_interns, global, disqualified);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn disqualify_type_closure(
-    root: TypeId,
-    interns: &Interns,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    disqualified: &mut BTreeSet<TypeId>,
-) {
-    let mut visited = BTreeSet::new();
-    crate::analysis::type_escape::visit_reachable_types(
-        [root],
-        |ty| lookup_desc(ty, &interns.types, global),
-        Some(interns),
-        crate::analysis::type_escape::ChildTypeMode::Full,
-        &mut visited,
-        |ty, _| {
-            disqualified.insert(ty);
-            true
-        },
-    );
 }
 
 fn build_parent_map(candidates: &BTreeMap<TypeId, PodFlatLayout>) -> BTreeMap<TypeId, Vec<TypeId>> {
@@ -1386,9 +1153,10 @@ fn peel_ptr_pointee_global(
                     AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
                         fields.as_slice()
                     }
-                    AdtKind::Enum { variants, .. } if variants.len() == 1 => {
-                        variants[0].fields.as_slice()
-                    }
+                    AdtKind::Enum { variants, .. } if variants.len() == 1 => variants
+                        [mires_object::jir::types::VariantIdx(0)]
+                    .fields
+                    .as_slice(),
                     AdtKind::Enum { .. } | AdtKind::Opaque => return None,
                 };
                 let mut non_zst = fields
@@ -1722,30 +1490,22 @@ mod tests {
     };
     use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
-        AdtMeta, ExportSchema, IntFacts, JsFacts, LayoutFacts, NominalAbi, PointerForm,
+        ExportSchema, FieldKey, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructMeta, VariantIdx,
     };
     use mires_object::index_vec::IndexVec;
 
     fn base_js(id: TypeId, is_indirect: bool) -> JsFacts {
         JsFacts {
-            int: None,
             is_indirect,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(id)
         }
     }
 
     fn mk_u8(id: u128, signed: bool) -> TypeDescriptor {
         let tid = TypeId(id);
         let mut js = base_js(tid, false);
-        js.int = Some(IntFacts {
+        js.shape = JsShape::Int(IntFacts {
             width: IntWidth::W8,
             signed,
         });
@@ -1764,7 +1524,7 @@ mod tests {
     fn mk_u16(id: u128) -> TypeDescriptor {
         let tid = TypeId(id);
         let mut js = base_js(tid, false);
-        js.int = Some(IntFacts {
+        js.shape = JsShape::Int(IntFacts {
             width: IntWidth::W16,
             signed: false,
         });
@@ -1794,7 +1554,7 @@ mod tests {
     fn mk_ptr(id: u128, pointee: TypeId) -> TypeDescriptor {
         let tid = TypeId(id);
         let mut js = base_js(tid, false);
-        js.pointer_form = Some(PointerForm::Thin);
+        js.shape = JsShape::Pointer(PointerForm::Thin);
         TypeDescriptor {
             id: tid,
             name: None,
@@ -1816,8 +1576,7 @@ mod tests {
         abi: NominalAbi,
     ) -> TypeDescriptor {
         let tid = TypeId(id);
-        let mut js = base_js(tid, true);
-        js.fields = fields.clone();
+        let js = base_js(tid, true);
         TypeDescriptor {
             id: tid,
             name: Some(name),
@@ -1827,10 +1586,12 @@ mod tests {
                     local_hash,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct { name, fields },
-                meta: AdtMeta {
-                    abi,
-                    ..AdtMeta::default()
+                abi,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(1).unwrap()),
@@ -1841,16 +1602,18 @@ mod tests {
     fn mk_tuple(id: u128, elems: Vec<TypeId>, offsets: &[u64], size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
         let mut js = base_js(tid, true);
-        js.fields = elems
-            .iter()
-            .zip(offsets.iter())
-            .enumerate()
-            .map(|(i, (&ty, &offset))| FieldDescriptor {
-                key: FieldKey::Index(i as u32),
-                ty,
-                offset,
-            })
-            .collect();
+        js.shape = JsShape::PositionalFields(IndexVec::from(
+            elems
+                .iter()
+                .zip(offsets.iter())
+                .enumerate()
+                .map(|(i, (&ty, &offset))| FieldDescriptor {
+                    key: FieldKey::Index(i as u32),
+                    ty,
+                    offset,
+                })
+                .collect::<Vec<_>>(),
+        ));
         TypeDescriptor {
             id: tid,
             name: None,
@@ -2400,7 +2163,7 @@ mod tests {
         ));
         interns.intern_export_schema(
             t_child_exp,
-            ExportSchema::try_new(vec![(0, s_child_exp)], Vec::new()).unwrap(),
+            ExportSchema::try_new(vec![(VariantIdx(0), s_child_exp)], Vec::new()).unwrap(),
         );
 
         interns.types.insert(mk_struct(
@@ -2455,8 +2218,14 @@ mod tests {
             ty: t_child_stat,
             mutable: false,
             init: ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 1, bytes: 1 },
-                ConstTree::Scalar { bits: 2, bytes: 1 },
+                ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                },
+                ConstTree::Scalar {
+                    bits: 2,
+                    width: IntWidth::W8,
+                },
             ]),
         });
         let static_name = JsName::new("MY_STATIC".to_owned());

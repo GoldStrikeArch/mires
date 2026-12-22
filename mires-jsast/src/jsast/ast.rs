@@ -4,6 +4,7 @@ use std::fmt;
 
 use super::build::is_plain_ident;
 use super::print::{expr_to_string, stmt_to_string};
+use super::prop::{PropKey, PropName, PROTO_KEY};
 
 /// Precedence levels, from loosest to tightest binding.
 ///
@@ -246,8 +247,9 @@ pub enum ArrowBody {
 
 /// A valid JavaScript assignment target (left-hand side of `=` or `op=`).
 ///
-/// Restricting assignment targets to identifiers, member accesses, and computed index accesses
-/// makes invalid JavaScript such as `(a + b) = 1` unrepresentable at compile time:
+/// Restricting assignment targets to identifiers, checked non-`"__proto__"` member accesses, and
+/// computed index accesses makes invalid JavaScript such as `(a + b) = 1` and accidental
+/// `obj.__proto__ = v` prototype mutations unrepresentable at compile time:
 ///
 /// ```compile_fail
 /// use mires_jsast::jsast::{self, BinOp};
@@ -255,12 +257,23 @@ pub enum ArrowBody {
 /// let invalid_lhs = jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"));
 /// let _ = jsast::assign(invalid_lhs, jsast::num(1));
 /// ```
+///
+/// ```compile_fail
+/// use mires_jsast::jsast::{self, AssignTarget};
+///
+/// let dynamic_key = String::from("__proto__");
+/// let _ = AssignTarget::Member {
+///     object: Box::new(jsast::id("obj")),
+///     prop: dynamic_key,
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssignTarget {
     /// A variable identifier (`name`).
     Ident(String),
-    /// A property access (`obj.name` or `obj["name"]`).
-    Member(Box<Expr>, String),
+    /// A property access (`obj.prop` or `obj["prop"]`) whose key is guaranteed never to be
+    /// `"__proto__"`.
+    Member { object: Box<Expr>, prop: PropName },
     /// A computed element/property access (`obj[index]`).
     Index(Box<Expr>, Box<Expr>),
 }
@@ -271,28 +284,55 @@ impl AssignTarget {
         Self::Ident(name.into())
     }
 
-    /// A property assignment target (`obj.name` or `obj["name"]`).
-    pub fn member(obj: Expr, name: impl Into<String>) -> Self {
-        Self::Member(Box::new(obj), name.into())
+    /// A property assignment target (`obj.name` or `obj["name"]`) from a compile-time-known
+    /// non-`"__proto__"` property name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name == "__proto__"`. For runtime property names, construct a checked
+    /// [`PropName`] and pass it to [`Self::member_prop`] (or [`super::assign_member`]).
+    #[track_caller]
+    pub fn member(obj: Expr, name: &'static str) -> Self {
+        Self::Member {
+            object: Box::new(obj),
+            prop: PropName::from_static(name),
+        }
     }
 
-    /// A computed index assignment target (`obj[index]`), canonicalized to `obj.name` when
-    /// `index` is a plain identifier string literal (matching [`super::index`]).
+    /// A property assignment target (`obj.prop` or `obj["prop"]`) from a checked [`PropName`].
+    pub fn member_prop(obj: Expr, prop: PropName) -> Self {
+        Self::Member {
+            object: Box::new(obj),
+            prop,
+        }
+    }
+
+    /// A computed index assignment target (`obj[index]`), canonicalized to `obj.prop` when
+    /// `index` is a plain identifier string literal other than `"__proto__"` (matching
+    /// [`super::index`] while preserving [`AssignTarget::Member`]'s non-`"__proto__"` invariant).
     pub fn index(obj: Expr, index: Expr) -> Self {
         if let Expr::Str(name) = &index {
             if is_plain_ident(name) {
-                return Self::Member(Box::new(obj), name.clone());
+                if let Some(prop) = PropName::from_str_checked(name) {
+                    return Self::Member {
+                        object: Box::new(obj),
+                        prop,
+                    };
+                }
             }
         }
         Self::Index(Box::new(obj), Box::new(index))
     }
 
-    /// Converts an expression into an assignment target if it is a valid lvalue (`Ident`,
-    /// `Member`, or `Index`), returning the original expression in `Err` otherwise.
+    /// Converts an expression into an assignment target if it is a valid non-`"__proto__"` member,
+    /// identifier, or computed index lvalue, returning the original expression in `Err` otherwise.
     pub fn try_from_expr(expr: Expr) -> Result<Self, Expr> {
         match expr {
             Expr::Ident(name) => Ok(Self::Ident(name)),
-            Expr::Member(obj, name) => Ok(Self::Member(obj, name)),
+            Expr::Member(object, name) => match PropName::try_new(name) {
+                Some(prop) => Ok(Self::Member { object, prop }),
+                None => Err(Expr::Member(object, PROTO_KEY.to_owned())),
+            },
             Expr::Index(obj, idx) => Ok(Self::Index(obj, idx)),
             other => Err(other),
         }
@@ -302,7 +342,7 @@ impl AssignTarget {
     pub fn into_expr(self) -> Expr {
         match self {
             Self::Ident(name) => Expr::Ident(name),
-            Self::Member(obj, name) => Expr::Member(obj, name),
+            Self::Member { object, prop } => Expr::Member(object, prop.into_string()),
             Self::Index(obj, idx) => Expr::Index(obj, idx),
         }
     }
@@ -311,7 +351,7 @@ impl AssignTarget {
     pub fn to_expr(&self) -> Expr {
         match self {
             Self::Ident(name) => Expr::Ident(name.clone()),
-            Self::Member(obj, name) => Expr::Member(obj.clone(), name.clone()),
+            Self::Member { object, prop } => Expr::Member(object.clone(), prop.as_str().to_owned()),
             Self::Index(obj, idx) => Expr::Index(obj.clone(), idx.clone()),
         }
     }
@@ -459,8 +499,10 @@ pub enum Expr {
     CompoundAssign(CompoundOp, AssignTarget, Box<Expr>),
     /// `test ? consequent : alternate`.
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
-    /// An object literal. Keys are quoted only when they are not plain identifiers.
-    Object(Vec<(String, Expr)>),
+    /// An object literal. [`PropKey::Proto`] prints as computed `["__proto__"]` so object
+    /// literals always define own data properties; plain keys are quoted only when they are not
+    /// plain identifiers.
+    Object(Vec<(PropKey, Expr)>),
     /// An array literal.
     Array(Vec<ArgOrElem>),
     /// An arrow function.

@@ -1,0 +1,575 @@
+//! Per-type `_boxes` WeakMap tracking, `raw_field_projected_defs`, `plain_box_only`,
+//! direct ref-copy elision, and ZST/field-slot address-observation analysis.
+
+#![deny(clippy::wildcard_enum_match_arm)]
+
+mod direct_copy;
+mod field_refs;
+mod scanner;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_object::jir::semantic::DefinitionId;
+use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
+
+use crate::analysis::byte_views::ByteViewPlan;
+use crate::lower::js::value;
+use crate::plan::pod_flat::PodFlatPlan;
+
+use super::{
+    debug_enabled, debug_verbose, non_adt_box_key, non_adt_elem_key, NonAdtBoxKey, NonAdtElemKey,
+    RawAllocReach, TrackedSet, ZstKey,
+};
+
+pub use direct_copy::direct_ref_copy_one_casts_with_pod_flat;
+pub(crate) use field_refs::path_uses_value;
+pub(super) use field_refs::{
+    apply_pending_field_slot_borrows, canonicalize_field_ref_deps, compute_safe_field_ref_params,
+    extract_func_field_ref_param_summaries, solve_safe_field_ref_params_from_summaries,
+    FieldRefCallDep, FieldRefParamSummary, FieldRefUse, FieldSlotKey, FnRefUses,
+    PendingFieldSlotBorrow,
+};
+#[cfg(test)]
+pub(super) use scanner::scan_func_for_boxes;
+pub(super) use scanner::{
+    scan_func_for_boxes_partition, scan_func_for_boxes_with_tails, BoxScanEnv,
+};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct BoxedSet {
+    pub(super) boxed_defs: BTreeSet<DefinitionId>,
+    pub(super) boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    pub(super) boxed_array_elems: BTreeSet<NonAdtElemKey>,
+    pub(super) all_arrays_boxed: bool,
+    pub(super) all_non_adt_boxed: bool,
+    pub(super) all_adts_boxed: bool,
+}
+
+impl BoxedSet {
+    pub(super) fn any_boxed(&self) -> bool {
+        self.all_adts_boxed
+            || self.all_non_adt_boxed
+            || !self.boxed_defs.is_empty()
+            || !self.boxed_non_adt_keys.is_empty()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        !self.any_boxed() && !self.all_arrays_boxed && self.boxed_array_elems.is_empty()
+    }
+
+    pub(super) fn merge(&mut self, other: BoxedSet) {
+        self.boxed_defs.extend(other.boxed_defs);
+        self.boxed_non_adt_keys.extend(other.boxed_non_adt_keys);
+        self.boxed_array_elems.extend(other.boxed_array_elems);
+        self.all_arrays_boxed |= other.all_arrays_boxed;
+        self.all_non_adt_boxed |= other.all_non_adt_boxed;
+        self.all_adts_boxed |= other.all_adts_boxed;
+    }
+
+    pub(super) fn merge_ref(&mut self, other: &BoxedSet) {
+        self.boxed_defs.extend(other.boxed_defs.iter().copied());
+        self.boxed_non_adt_keys
+            .extend(other.boxed_non_adt_keys.iter().cloned());
+        self.boxed_array_elems
+            .extend(other.boxed_array_elems.iter().copied());
+        self.all_arrays_boxed |= other.all_arrays_boxed;
+        self.all_non_adt_boxed |= other.all_non_adt_boxed;
+        self.all_adts_boxed |= other.all_adts_boxed;
+    }
+
+    fn record(&mut self, table: &TypeTable, pod_flat: Option<&PodFlatPlan>, ty: TypeId) {
+        let peeled = table.peeled(ty);
+        if !table.is_indirect(peeled) || !value::is_slot_pointee(table, peeled) {
+            return;
+        }
+        if let Some(TypeKind::Array { element, .. }) = table.get(peeled).map(|d| &d.kind) {
+            self.boxed_array_elems
+                .insert(non_adt_elem_key(table, *element));
+            return;
+        }
+        if pod_flat.is_some_and(|pf| pf.contains(table, peeled)) {
+            self.boxed_array_elems
+                .insert(non_adt_elem_key(table, peeled));
+            return;
+        }
+        let Some(desc) = table.get(peeled) else {
+            self.all_adts_boxed = true;
+            self.all_non_adt_boxed = true;
+            self.all_arrays_boxed = true;
+            return;
+        };
+        match &desc.kind {
+            TypeKind::Adt { def, .. } => {
+                self.boxed_defs.insert(*def);
+            }
+            TypeKind::Dynamic { .. } => {
+                // Dynamic pointee itself doesn't name a concrete ADT; concrete sources are recorded
+                // at the `CastKind::PointerCoercion` (unsize) site.
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => match non_adt_box_key(table, peeled) {
+                Some(key) => {
+                    self.boxed_non_adt_keys.insert(key);
+                }
+                None => {
+                    self.all_non_adt_boxed = true;
+                }
+            },
+        }
+    }
+    fn into_tracked(
+        self,
+    ) -> (
+        TrackedSet<DefinitionId>,
+        TrackedSet<NonAdtBoxKey>,
+        TrackedSet<NonAdtElemKey>,
+    ) {
+        (
+            TrackedSet::from_parts(self.all_adts_boxed, self.boxed_defs),
+            TrackedSet::from_parts(self.all_non_adt_boxed, self.boxed_non_adt_keys),
+            TrackedSet::from_parts(self.all_arrays_boxed, self.boxed_array_elems),
+        )
+    }
+}
+
+/// Peels pointer/wrapper layers (`&T`, `&mut T`, `*const T`, `*mut T`, `Box<T>`, `Unique<T>`,
+/// `NonNull<T>`, `Pin<P>`) down to the underlying concrete pointee type `T`.
+fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    for _ in 0..8 {
+        let peeled = table.peeled(ty);
+        match table.get(peeled).map(|d| &d.kind)? {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                return Some(table.peeled(*pointee));
+            }
+            TypeKind::Adt { kind, .. } => {
+                let fields = match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        fields.as_slice()
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        if variants.len() == 1 {
+                            variants[mires_object::jir::types::VariantIdx(0)]
+                                .fields
+                                .as_slice()
+                        } else {
+                            return Some(peeled);
+                        }
+                    }
+                    AdtKind::Opaque => return Some(peeled),
+                };
+                let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
+                let first = non_zst.next()?;
+                if non_zst.next().is_some() {
+                    return Some(peeled);
+                }
+                ty = first.ty;
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => return Some(peeled),
+        }
+    }
+    None
+}
+
+pub(crate) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(pointee) = peel_unsize_pointee(table, ty) else {
+        return false;
+    };
+    if matches!(
+        table.get(pointee).map(|d| &d.kind),
+        Some(TypeKind::Dynamic { .. })
+    ) {
+        return true;
+    }
+    table.unsized_tail(pointee).is_some_and(|tail| {
+        matches!(
+            table.get(table.peeled(tail.ty)).map(|d| &d.kind),
+            Some(TypeKind::Dynamic { .. })
+        )
+    })
+}
+
+/// Lifetime-independent key for a ZST pointer pointee (e.g. `core::fmt::rt::Opaque` vs `()`),
+/// allowing type-erased reference casts (`&T as *const Opaque`) to remain isolated from unrelated
+/// ZST pointer operations (`*const () as usize` in `Arc::drop`).
+pub(super) fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return ZstKey::Other;
+    };
+    match &desc.kind {
+        TypeKind::Tuple(elems) => {
+            if elems.is_empty() {
+                ZstKey::Unit
+            } else {
+                ZstKey::Other
+            }
+        }
+        TypeKind::Adt { def, .. } => ZstKey::Adt(*def),
+        TypeKind::Array { length, .. } => {
+            if *length == 0 {
+                ZstKey::Array0
+            } else {
+                ZstKey::Other
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => ZstKey::Other,
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct BoxScanAcc {
+    pub(super) boxed: BoxedSet,
+    pub(super) copy_one_boxed: BoxedSet,
+    pub(super) tail_adts: BoxedSet,
+    pub(super) dyn_unsized: BoxedSet,
+    pub(super) dyn_unsized_zsts: TrackedSet<ZstKey>,
+    pub(super) any_dyn_unref: bool,
+    pub(super) zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
+    pub(super) zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
+    pub(super) observed_zst_ptrs: BTreeSet<ZstKey>,
+    pub(super) zst_field_containers: BTreeMap<ZstKey, BoxedSet>,
+    pub(super) ref_to_raw_zst_ptrs: BTreeSet<ZstKey>,
+    pub(super) field_slot_containers: BTreeMap<FieldSlotKey, BoxedSet>,
+    pub(super) slot_ptr_edges: BTreeSet<(FieldSlotKey, FieldSlotKey)>,
+    pub(super) slot_to_zst_edges: BTreeSet<(FieldSlotKey, ZstKey)>,
+    pub(super) observed_slot_ptrs: BTreeSet<FieldSlotKey>,
+    pub(super) ref_to_raw_slot_ptrs: BTreeSet<FieldSlotKey>,
+    pub(super) needs_weakmap_box: BTreeSet<DefinitionId>,
+    pub(super) raw_field_projected: BoxedSet,
+}
+
+pub(super) struct BoxFinalizeCtx {
+    pub(super) typed_heap_enabled: bool,
+    pub(super) raw_alloc_reach: RawAllocReach,
+    pub(super) byte_views: ByteViewPlan,
+    pub(super) has_fallback_fn: bool,
+}
+
+impl BoxScanAcc {
+    pub(super) fn is_empty(&self) -> bool {
+        self.boxed.is_empty()
+            && self.copy_one_boxed.is_empty()
+            && self.tail_adts.is_empty()
+            && self.dyn_unsized.is_empty()
+            && self.dyn_unsized_zsts.is_empty()
+            && !self.any_dyn_unref
+            && self.zst_erased_refs.is_empty()
+            && self.zst_ptr_edges.is_empty()
+            && self.observed_zst_ptrs.is_empty()
+            && self.zst_field_containers.is_empty()
+            && self.ref_to_raw_zst_ptrs.is_empty()
+            && self.field_slot_containers.is_empty()
+            && self.slot_ptr_edges.is_empty()
+            && self.slot_to_zst_edges.is_empty()
+            && self.observed_slot_ptrs.is_empty()
+            && self.ref_to_raw_slot_ptrs.is_empty()
+            && self.needs_weakmap_box.is_empty()
+            && self.raw_field_projected.is_empty()
+    }
+
+    pub(super) fn mark_all_boxed(&mut self) {
+        self.boxed.all_adts_boxed = true;
+        self.boxed.all_non_adt_boxed = true;
+        self.boxed.all_arrays_boxed = true;
+    }
+
+    pub(super) fn merge_ref(&mut self, other: &BoxScanAcc) {
+        self.boxed.merge_ref(&other.boxed);
+        self.copy_one_boxed.merge_ref(&other.copy_one_boxed);
+        self.tail_adts.merge_ref(&other.tail_adts);
+        self.dyn_unsized.merge_ref(&other.dyn_unsized);
+        self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts.clone());
+        self.any_dyn_unref |= other.any_dyn_unref;
+        for (key, set) in &other.zst_erased_refs {
+            self.zst_erased_refs.entry(*key).or_default().merge_ref(set);
+        }
+        self.zst_ptr_edges
+            .extend(other.zst_ptr_edges.iter().copied());
+        self.observed_zst_ptrs
+            .extend(other.observed_zst_ptrs.iter().copied());
+        for (key, set) in &other.zst_field_containers {
+            self.zst_field_containers
+                .entry(*key)
+                .or_default()
+                .merge_ref(set);
+        }
+        self.ref_to_raw_zst_ptrs
+            .extend(other.ref_to_raw_zst_ptrs.iter().copied());
+        for (key, set) in &other.field_slot_containers {
+            self.field_slot_containers
+                .entry(*key)
+                .or_default()
+                .merge_ref(set);
+        }
+        self.slot_ptr_edges
+            .extend(other.slot_ptr_edges.iter().copied());
+        self.slot_to_zst_edges
+            .extend(other.slot_to_zst_edges.iter().copied());
+        self.observed_slot_ptrs
+            .extend(other.observed_slot_ptrs.iter().copied());
+        self.ref_to_raw_slot_ptrs
+            .extend(other.ref_to_raw_slot_ptrs.iter().copied());
+        self.needs_weakmap_box
+            .extend(other.needs_weakmap_box.iter().copied());
+        self.raw_field_projected
+            .merge_ref(&other.raw_field_projected);
+    }
+
+    pub(super) fn merge(&mut self, other: BoxScanAcc) {
+        self.boxed.merge(other.boxed);
+        self.copy_one_boxed.merge(other.copy_one_boxed);
+        self.tail_adts.merge(other.tail_adts);
+        self.dyn_unsized.merge(other.dyn_unsized);
+        self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts);
+        self.any_dyn_unref |= other.any_dyn_unref;
+        for (key, set) in other.zst_erased_refs {
+            self.zst_erased_refs.entry(key).or_default().merge(set);
+        }
+        self.zst_ptr_edges.extend(other.zst_ptr_edges);
+        self.observed_zst_ptrs.extend(other.observed_zst_ptrs);
+        for (key, set) in other.zst_field_containers {
+            self.zst_field_containers.entry(key).or_default().merge(set);
+        }
+        self.ref_to_raw_zst_ptrs.extend(other.ref_to_raw_zst_ptrs);
+        for (key, set) in other.field_slot_containers {
+            self.field_slot_containers
+                .entry(key)
+                .or_default()
+                .merge(set);
+        }
+        self.slot_ptr_edges.extend(other.slot_ptr_edges);
+        self.slot_to_zst_edges.extend(other.slot_to_zst_edges);
+        self.observed_slot_ptrs.extend(other.observed_slot_ptrs);
+        self.ref_to_raw_slot_ptrs.extend(other.ref_to_raw_slot_ptrs);
+        self.needs_weakmap_box.extend(other.needs_weakmap_box);
+        self.raw_field_projected.merge(other.raw_field_projected);
+    }
+
+    /// Closes ZST / direct-field-slot observation edges backward, prunes WeakMap-unobserved
+    /// identity-free ADTs under Tier A, and yields the finalized `_boxes` / ZST tracking sets.
+    pub(super) fn finalize(mut self, ctx: BoxFinalizeCtx) -> FinalizedBoxes {
+        let BoxFinalizeCtx {
+            typed_heap_enabled,
+            raw_alloc_reach,
+            byte_views,
+            has_fallback_fn,
+        } = ctx;
+        let eff_non_rc_raw_alloc = raw_alloc_reach.non_rc();
+        let raw_alloc_reachable = raw_alloc_reach.any();
+        // Lockstep with `lower/js/mod.rs::is_direct_ref_copy_cast`: whenever direct ref-copy
+        // elision is inactive, merge `copy_one_boxed` back into `boxed` so `__rt.box(...)` stays
+        // tracked for those types.
+        if !typed_heap_enabled || eff_non_rc_raw_alloc || !byte_views.elide_scale_scalar() {
+            self.needs_weakmap_box
+                .extend(self.copy_one_boxed.boxed_defs.iter().copied());
+            self.boxed.merge(self.copy_one_boxed);
+        }
+        if raw_alloc_reachable {
+            self.boxed.merge(self.tail_adts);
+        }
+        if self.any_dyn_unref {
+            self.boxed.merge(self.dyn_unsized);
+        }
+        // Close observed ZST pointer types backward along `*const Z1 -> *const Z2` casts.
+        loop {
+            let mut changed = false;
+            for &(from_z, to_z) in &self.zst_ptr_edges {
+                if self.observed_zst_ptrs.contains(&to_z) && self.observed_zst_ptrs.insert(from_z) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if debug_verbose() {
+            eprintln!(
+                "[heap.zst.dump] erased_keys={:?} obs_keys={:?} edges={:?}",
+                self.zst_erased_refs
+                    .iter()
+                    .map(|(k, v)| (*k, v.boxed_defs.len()))
+                    .collect::<Vec<_>>(),
+                self.observed_zst_ptrs,
+                self.zst_ptr_edges,
+            );
+        }
+        let mut any_observed_zst_erasure = false;
+        for (zkey, set) in std::mem::take(&mut self.zst_erased_refs) {
+            if self.observed_zst_ptrs.contains(&zkey) {
+                any_observed_zst_erasure = true;
+                self.needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.boxed.merge(set);
+            }
+        }
+        let mut observed_zst_fields = if has_fallback_fn {
+            TrackedSet::All
+        } else {
+            TrackedSet::Exact(
+                self.observed_zst_ptrs
+                    .intersection(&self.ref_to_raw_zst_ptrs)
+                    .copied()
+                    .collect(),
+            )
+        };
+        if self.any_dyn_unref {
+            observed_zst_fields.merge(self.dyn_unsized_zsts);
+        }
+        for (zkey, set) in std::mem::take(&mut self.zst_field_containers) {
+            if observed_zst_fields.contains(&zkey) {
+                self.needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.boxed.merge(set);
+            }
+        }
+        // Close observed direct-field-slot pointer keys backward along ZST erasures and
+        // pointer-to-pointer casts, then mark indirect containers whose borrowed direct fields
+        // (`{ $b: container, $o: "field" }`) may have their address/ordering resolved via `_boxes`.
+        for &(fkey, zkey) in &self.slot_to_zst_edges {
+            if self.observed_zst_ptrs.contains(&zkey) {
+                self.observed_slot_ptrs.insert(fkey);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &(from_k, to_k) in &self.slot_ptr_edges {
+                if self.observed_slot_ptrs.contains(&to_k) && self.observed_slot_ptrs.insert(from_k)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if debug_verbose() {
+            eprintln!(
+                "[heap.slot.dump] obs={:?} ref2raw={:?} raw_field_proj={} field_slot_keys={:?}",
+                self.observed_slot_ptrs,
+                self.ref_to_raw_slot_ptrs,
+                self.raw_field_projected.boxed_defs.len(),
+                self.field_slot_containers
+                    .iter()
+                    .map(|(k, v)| (*k, v.boxed_defs.len()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for (fkey, set) in std::mem::take(&mut self.field_slot_containers) {
+            if self.observed_slot_ptrs.contains(&fkey) && self.ref_to_raw_slot_ptrs.contains(&fkey)
+            {
+                self.needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.boxed.merge(set);
+            }
+        }
+        self.needs_weakmap_box
+            .extend(self.raw_field_projected.boxed_defs.iter().copied());
+
+        let can_prune_identity_free_boxes = typed_heap_enabled
+            && !eff_non_rc_raw_alloc
+            && !raw_alloc_reachable
+            && byte_views.elide_scale_scalar()
+            && !has_fallback_fn
+            && !self.any_dyn_unref
+            && !any_observed_zst_erasure
+            && !self.boxed.all_adts_boxed
+            && !self.boxed.all_non_adt_boxed
+            && self.boxed.boxed_non_adt_keys.is_empty();
+        let mut plain_box_only = false;
+        if can_prune_identity_free_boxes {
+            self.boxed
+                .boxed_defs
+                .retain(|def| self.needs_weakmap_box.contains(def));
+            if self.boxed.boxed_defs.is_empty() {
+                plain_box_only = true;
+            }
+        }
+        let any_boxed = self.boxed.any_boxed();
+        if debug_enabled() {
+            eprintln!(
+                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} zst_obs={} weakmap_defs={}",
+                any_boxed,
+                plain_box_only,
+                self.boxed.all_adts_boxed,
+                self.boxed.all_non_adt_boxed,
+                self.boxed.boxed_defs.len(),
+                self.any_dyn_unref,
+                any_observed_zst_erasure,
+                self.needs_weakmap_box.len(),
+            );
+        }
+        let (boxed_defs, boxed_non_adt_keys, boxed_array_elems) = self.boxed.into_tracked();
+        FinalizedBoxes {
+            boxed_defs,
+            boxed_non_adt_keys,
+            boxed_array_elems,
+            raw_field_projected_defs: self.raw_field_projected.boxed_defs,
+            raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
+            observed_zst_fields,
+            plain_box_only,
+        }
+    }
+}
+
+pub(super) struct FinalizedBoxes {
+    pub(super) boxed_defs: TrackedSet<DefinitionId>,
+    pub(super) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
+    pub(super) boxed_array_elems: TrackedSet<NonAdtElemKey>,
+    pub(super) raw_field_projected_defs: BTreeSet<DefinitionId>,
+    pub(super) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    pub(super) observed_zst_fields: TrackedSet<ZstKey>,
+    pub(super) plain_box_only: bool,
+}

@@ -51,55 +51,115 @@ enum OpInterception {
 /// intercepted / host-delegated / skipped in reachability / dead?" query across `mires-link`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InterceptedOpPolicy {
-    pub(crate) typed_heap: bool,
-    pub(crate) rc_alloc_slice: bool,
-    pub(crate) native_string: bool,
-    pub(crate) native_vec: bool,
-    pub(crate) fat_str: bool,
-    pub(crate) skip_fast_str_hooks: bool,
+    bits: u8,
 }
 
 impl InterceptedOpPolicy {
+    pub(crate) const TYPED_HEAP: u8 = 1 << 0;
+    pub(crate) const RC_ALLOC_SLICE: u8 = 1 << 1;
+    pub(crate) const NATIVE_STRING: u8 = 1 << 2;
+    pub(crate) const NATIVE_VEC: u8 = 1 << 3;
+    pub(crate) const FAT_STR: u8 = 1 << 4;
+    pub(crate) const SKIP_FAST_STR_HOOKS: u8 = 1 << 5;
+
     /// Pre-heap baseline policy: all Tier-A native heap/string/vec hooks disabled, `fat_str = false`.
     pub(crate) const fn baseline() -> Self {
+        Self { bits: 0 }
+    }
+
+    /// Maximal interception policy: all Tier-A hooks enabled, `fat_str = false`.
+    pub(crate) const fn all_intercepted() -> Self {
         Self {
-            typed_heap: false,
-            rc_alloc_slice: false,
-            native_string: false,
-            native_vec: false,
-            fat_str: false,
-            skip_fast_str_hooks: false,
+            bits: Self::TYPED_HEAP
+                | Self::RC_ALLOC_SLICE
+                | Self::NATIVE_STRING
+                | Self::NATIVE_VEC
+                | Self::SKIP_FAST_STR_HOOKS,
         }
+    }
+
+    #[inline]
+    const fn has(self, mask: u8) -> bool {
+        (self.bits & mask) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn with_flag(mut self, mask: u8, enabled: bool) -> Self {
+        if enabled {
+            self.bits |= mask;
+        } else {
+            self.bits &= !mask;
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn typed_heap(self) -> bool {
+        self.has(Self::TYPED_HEAP)
+    }
+
+    #[inline]
+    pub(crate) const fn rc_alloc_slice(self) -> bool {
+        self.has(Self::RC_ALLOC_SLICE)
+    }
+
+    #[inline]
+    pub(crate) const fn native_string(self) -> bool {
+        self.has(Self::NATIVE_STRING)
+    }
+
+    #[inline]
+    pub(crate) const fn native_vec(self) -> bool {
+        self.has(Self::NATIVE_VEC)
+    }
+
+    #[inline]
+    pub(crate) const fn fat_str(self) -> bool {
+        self.has(Self::FAT_STR)
+    }
+
+    #[inline]
+    pub(crate) const fn skip_fast_str_hooks(self) -> bool {
+        self.has(Self::SKIP_FAST_STR_HOOKS)
     }
 
     /// Policy derived from a computed [`HeapPlan`] and active `fat_str` mode.
     pub(crate) const fn from_heap(heap: &HeapPlan, fat_str: bool) -> Self {
-        Self {
-            typed_heap: heap.typed_heap_enabled,
-            rc_alloc_slice: heap.rc_alloc_slice_enabled(),
-            native_string: heap.native_string_enabled,
-            native_vec: heap.native_vec_enabled,
-            fat_str,
-            skip_fast_str_hooks: heap.typed_heap_enabled && !fat_str,
-        }
+        let typed_heap = heap.typed_heap_enabled();
+        Self::baseline()
+            .with_flag(Self::TYPED_HEAP, typed_heap)
+            .with_flag(Self::RC_ALLOC_SLICE, heap.rc_alloc_slice_enabled())
+            .with_flag(Self::NATIVE_STRING, heap.native_string_enabled())
+            .with_flag(Self::NATIVE_VEC, heap.native_vec_enabled())
+            .with_flag(Self::FAT_STR, fat_str)
+            .with_flag(Self::SKIP_FAST_STR_HOOKS, typed_heap && !fat_str)
     }
 
     /// Returns a copy with `typed_heap` and `rc_alloc_slice` set to `enabled`, keeping
-    /// `skip_fast_str_hooks` consistent (`enabled && !self.fat_str`, matching [`Self::from_heap`]).
-    pub(crate) const fn with_typed_heap(mut self, enabled: bool) -> Self {
-        self.typed_heap = enabled;
-        self.rc_alloc_slice = enabled;
-        self.skip_fast_str_hooks = enabled && !self.fat_str;
-        self
+    /// `skip_fast_str_hooks` consistent (`enabled && !self.fat_str()`, matching [`Self::from_heap`]).
+    pub(crate) const fn with_typed_heap(self, enabled: bool) -> Self {
+        let skip_fast = enabled && !self.fat_str();
+        self.with_flag(Self::TYPED_HEAP, enabled)
+            .with_flag(Self::RC_ALLOC_SLICE, enabled)
+            .with_flag(Self::SKIP_FAST_STR_HOOKS, skip_fast)
     }
 
     /// Returns a copy with `skip_fast_str_hooks` set to `enabled`.
-    pub(crate) const fn with_skip_fast_str_hooks(mut self, enabled: bool) -> Self {
-        self.skip_fast_str_hooks = enabled;
-        self
+    pub(crate) const fn with_skip_fast_str_hooks(self, enabled: bool) -> Self {
+        self.with_flag(Self::SKIP_FAST_STR_HOOKS, enabled)
+    }
+
+    /// Returns a copy with `fat_str` set to `enabled`.
+    #[cfg(test)]
+    pub(crate) const fn with_fat_str(self, enabled: bool) -> Self {
+        self.with_flag(Self::FAT_STR, enabled)
     }
 
     /// Single exhaustive classification table for every [`StandardOperation`] variant.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive classification table over all StandardOperation variants"
+    )]
     const fn classify(op: StandardOperation) -> OpInterception {
         use StandardOperation as S;
         match op {
@@ -322,7 +382,15 @@ impl InterceptedOpPolicy {
             | S::SliceStartsWithU16
             | S::SliceEndsWithU16
             | S::SliceEqU16
-            | S::SliceCmpU16 => OpInterception::Ordinary,
+            | S::SliceCmpU16
+            | S::PanicHasCustomHook
+            | S::PanicHookInstall
+            | S::SliceRevSwap
+            | S::SliceAlignTo
+            | S::SliceCmp
+            | S::PtrSwapNonOverlapping
+            | S::PartialOrdLt
+            | S::ZipNew => OpInterception::Ordinary,
 
             S::RcNew
             | S::RcClone
@@ -383,13 +451,13 @@ impl InterceptedOpPolicy {
             | OpInterception::FormatMachinery
             | OpInterception::SliceSort
             | OpInterception::BoxDrop => true,
-            OpInterception::TypedHeapHook => self.typed_heap,
-            OpInterception::RcAllocSliceHook => self.rc_alloc_slice,
+            OpInterception::TypedHeapHook => self.typed_heap(),
+            OpInterception::RcAllocSliceHook => self.rc_alloc_slice(),
             OpInterception::NativeStringHook | OpInterception::NativeStringCallSite => {
-                self.native_string
+                self.native_string()
             }
-            OpInterception::NativeVecHook | OpInterception::NativeVecCallSite => self.native_vec,
-            OpInterception::FastStrHook => !self.fat_str,
+            OpInterception::NativeVecHook | OpInterception::NativeVecCallSite => self.native_vec(),
+            OpInterception::FastStrHook => !self.fat_str(),
             OpInterception::RcCellOp | OpInterception::Ordinary => false,
         }
     }
@@ -399,11 +467,11 @@ impl InterceptedOpPolicy {
     pub(crate) const fn skips_hook_in_reachability(&self, op: StandardOperation) -> bool {
         match Self::classify(op) {
             OpInterception::HostDelegatedFloatParse => true,
-            OpInterception::TypedHeapHook => self.typed_heap,
-            OpInterception::RcAllocSliceHook => self.rc_alloc_slice,
-            OpInterception::NativeStringHook => self.native_string,
-            OpInterception::NativeVecHook => self.native_vec,
-            OpInterception::FastStrHook => self.skip_fast_str_hooks,
+            OpInterception::TypedHeapHook => self.typed_heap(),
+            OpInterception::RcAllocSliceHook => self.rc_alloc_slice(),
+            OpInterception::NativeStringHook => self.native_string(),
+            OpInterception::NativeVecHook => self.native_vec(),
+            OpInterception::FastStrHook => self.skip_fast_str_hooks(),
             OpInterception::NativeStringCallSite
             | OpInterception::NativeVecCallSite
             | OpInterception::StrCallSite
@@ -420,10 +488,10 @@ impl InterceptedOpPolicy {
     /// (discarded by reachability filters and native-container audits).
     pub(crate) const fn is_dead_hook_item(&self, op: StandardOperation) -> bool {
         match Self::classify(op) {
-            OpInterception::TypedHeapHook => self.typed_heap,
-            OpInterception::RcAllocSliceHook => self.rc_alloc_slice,
-            OpInterception::NativeStringHook => self.native_string,
-            OpInterception::NativeVecHook => self.native_vec,
+            OpInterception::TypedHeapHook => self.typed_heap(),
+            OpInterception::RcAllocSliceHook => self.rc_alloc_slice(),
+            OpInterception::NativeStringHook => self.native_string(),
+            OpInterception::NativeVecHook => self.native_vec(),
             OpInterception::HostDelegatedFloatParse
             | OpInterception::NativeStringCallSite
             | OpInterception::NativeVecCallSite
@@ -440,7 +508,7 @@ impl InterceptedOpPolicy {
 
     /// Whether `op` is an intercepted universal `Vec<T, Global>` hook body under this policy.
     pub(crate) const fn is_intercepted_native_vec(&self, op: StandardOperation) -> bool {
-        self.native_vec && matches!(Self::classify(op), OpInterception::NativeVecHook)
+        self.native_vec() && matches!(Self::classify(op), OpInterception::NativeVecHook)
     }
 
     /// Whether `op` is structurally pinned to the canonical calling convention and must never
@@ -592,19 +660,21 @@ mod tests {
             for native_string in [false, true] {
                 for native_vec in [false, true] {
                     for fat_str in [false, true] {
-                        let heap = HeapPlan {
-                            typed_heap_enabled: typed_heap,
-                            native_string_enabled: native_string,
-                            native_vec_enabled: native_vec,
-                            fat_str,
-                            ..HeapPlan::default()
-                        };
+                        let heap = HeapPlan::default()
+                            .with_typed_heap_mode(if typed_heap {
+                                crate::analysis::heap::TypedHeapMode::Unregistered
+                            } else {
+                                crate::analysis::heap::TypedHeapMode::Off
+                            })
+                            .with_native_string(native_string)
+                            .with_native_vec(native_vec)
+                            .with_fat_str(fat_str);
                         let policy = InterceptedOpPolicy::from_heap(&heap, fat_str);
-                        assert_eq!(policy.typed_heap, typed_heap);
-                        assert_eq!(policy.native_string, native_string);
-                        assert_eq!(policy.native_vec, native_vec);
-                        assert_eq!(policy.fat_str, fat_str);
-                        assert_eq!(policy.skip_fast_str_hooks, typed_heap && !fat_str);
+                        assert_eq!(policy.typed_heap(), typed_heap);
+                        assert_eq!(policy.native_string(), native_string);
+                        assert_eq!(policy.native_vec(), native_vec);
+                        assert_eq!(policy.fat_str(), fat_str);
+                        assert_eq!(policy.skip_fast_str_hooks(), typed_heap && !fat_str);
 
                         for &op in FAMILY_SAMPLES {
                             let is_float = matches!(
@@ -692,11 +762,9 @@ mod tests {
         assert!(!base.is_dead_hook_item(StandardOperation::F64FromStr));
         assert!(!base.is_dead_hook_item(StandardOperation::TypedAlloc));
         assert!(base.is_intercepted_call_site(StandardOperation::BstrEq));
-        assert!(!InterceptedOpPolicy {
-            fat_str: true,
-            ..base
-        }
-        .is_intercepted_call_site(StandardOperation::BstrEq));
+        assert!(!base
+            .with_fat_str(true)
+            .is_intercepted_call_site(StandardOperation::BstrEq));
 
         // Enabling `typed_heap` on baseline keeps `skip_fast_str_hooks` consistent with
         // `from_heap` (`typed_heap && !fat_str`); explicit overrides use `with_skip_fast_str_hooks`.
@@ -711,13 +779,11 @@ mod tests {
 
         // Fat-slice replacements keep their symbols live even when reachability
         // skips expansion of the original bodies.
-        let fat_heap = HeapPlan {
-            typed_heap_enabled: true,
-            native_string_enabled: true,
-            native_vec_enabled: true,
-            fat_str: true,
-            ..HeapPlan::default()
-        };
+        let fat_heap = HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_native_string(true)
+            .with_native_vec(true)
+            .with_fat_str(true);
         let fat_bstr =
             InterceptedOpPolicy::from_heap(&fat_heap, true).with_skip_fast_str_hooks(true);
         assert!(fat_bstr.skips_hook_in_reachability(StandardOperation::BstrEq));
@@ -726,18 +792,14 @@ mod tests {
 
         // Under `BlkRegistered` (`typed_heap_enabled == false`, `typed_heap_mode == BlkRegistered`),
         // fallback typed-heap hooks and raw allocator shims must stay live in reachability.
-        let blk_heap = HeapPlan {
-            typed_heap_enabled: false,
-            typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
-            raw_alloc_reachable: true,
-            non_rc_raw_alloc_reachable: true,
-            ..HeapPlan::default()
-        };
+        let blk_heap = HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::BlkRegistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
         assert!(blk_heap.has_typed_heap());
         assert!(blk_heap.is_blk_registered_typed_heap());
         assert!(!blk_heap.is_unregistered_typed_heap());
         let blk_policy = InterceptedOpPolicy::from_heap(&blk_heap, false);
-        assert!(!blk_policy.typed_heap);
+        assert!(!blk_policy.typed_heap());
         assert!(!blk_policy.is_dead_hook_item(StandardOperation::TypedAlloc));
         assert!(!blk_policy.is_dead_hook_item(StandardOperation::TypedDealloc));
         assert!(!blk_policy.is_dead_hook_item(StandardOperation::RcAllocSlice));
@@ -745,16 +807,13 @@ mod tests {
 
         // When `rc_retype_reachable` is true under `Unregistered`, `RcAllocSlice`/`ArcAllocSlice`
         // must decline back to the Rust `retype_rc` fallback while other typed-heap hooks remain active.
-        let rc_retype_heap = HeapPlan {
-            typed_heap_enabled: true,
-            typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
-            rc_retype_reachable: true,
-            ..HeapPlan::default()
-        };
+        let rc_retype_heap = HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_rc_retype_reachable(true);
         assert!(!rc_retype_heap.rc_alloc_slice_enabled());
         let rc_retype_policy = InterceptedOpPolicy::from_heap(&rc_retype_heap, false);
-        assert!(rc_retype_policy.typed_heap);
-        assert!(!rc_retype_policy.rc_alloc_slice);
+        assert!(rc_retype_policy.typed_heap());
+        assert!(!rc_retype_policy.rc_alloc_slice());
         assert!(rc_retype_policy.is_dead_hook_item(StandardOperation::TypedAlloc));
         assert!(!rc_retype_policy.is_dead_hook_item(StandardOperation::RcAllocSlice));
         assert!(!rc_retype_policy.is_dead_hook_item(StandardOperation::ArcAllocSlice));
@@ -816,41 +875,35 @@ mod tests {
     fn with_typed_heap_keeps_skip_fast_str_hooks_consistent() {
         let base = InterceptedOpPolicy::baseline();
         let enabled_bstr = base.with_typed_heap(true);
-        assert!(enabled_bstr.typed_heap);
-        assert!(enabled_bstr.rc_alloc_slice);
-        assert!(enabled_bstr.skip_fast_str_hooks);
+        assert!(enabled_bstr.typed_heap());
+        assert!(enabled_bstr.rc_alloc_slice());
+        assert!(enabled_bstr.skip_fast_str_hooks());
         assert!(enabled_bstr.skips_hook_in_reachability(StandardOperation::BstrEq));
 
-        let enabled_fat = InterceptedOpPolicy {
-            fat_str: true,
-            ..base
-        }
-        .with_typed_heap(true);
-        assert!(enabled_fat.typed_heap);
-        assert!(enabled_fat.rc_alloc_slice);
-        assert!(!enabled_fat.skip_fast_str_hooks);
+        let enabled_fat = base.with_fat_str(true).with_typed_heap(true);
+        assert!(enabled_fat.typed_heap());
+        assert!(enabled_fat.rc_alloc_slice());
+        assert!(!enabled_fat.skip_fast_str_hooks());
         assert!(!enabled_fat.skips_hook_in_reachability(StandardOperation::BstrEq));
 
-        let heap = HeapPlan {
-            typed_heap_enabled: true,
-            native_string_enabled: true,
-            native_vec_enabled: true,
-            ..HeapPlan::default()
-        };
+        let heap = HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_native_string(true)
+            .with_native_vec(true);
         let disabled_from_bstr =
             InterceptedOpPolicy::from_heap(&heap, false).with_typed_heap(false);
-        assert!(!disabled_from_bstr.typed_heap);
-        assert!(!disabled_from_bstr.rc_alloc_slice);
-        assert!(!disabled_from_bstr.skip_fast_str_hooks);
+        assert!(!disabled_from_bstr.typed_heap());
+        assert!(!disabled_from_bstr.rc_alloc_slice());
+        assert!(!disabled_from_bstr.skip_fast_str_hooks());
         assert!(!disabled_from_bstr.skips_hook_in_reachability(StandardOperation::BstrEq));
         assert!(!disabled_from_bstr.skips_hook_in_reachability(StandardOperation::TypedAlloc));
 
         let disabled_from_override = InterceptedOpPolicy::from_heap(&heap, true)
             .with_skip_fast_str_hooks(true)
             .with_typed_heap(false);
-        assert!(!disabled_from_override.typed_heap);
-        assert!(!disabled_from_override.rc_alloc_slice);
-        assert!(!disabled_from_override.skip_fast_str_hooks);
+        assert!(!disabled_from_override.typed_heap());
+        assert!(!disabled_from_override.rc_alloc_slice());
+        assert!(!disabled_from_override.skip_fast_str_hooks());
         assert!(!disabled_from_override.skips_hook_in_reachability(StandardOperation::BstrEq));
     }
 }

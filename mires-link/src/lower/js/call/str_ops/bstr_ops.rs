@@ -511,7 +511,11 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let result_ty = self.ty_of(result)?;
-                let Some(ordering_field) = self.table.field(result_ty, Some(some.0), 0) else {
+                let Some(ordering_field) = self.table.field(
+                    result_ty,
+                    Some(mires_object::jir::types::VariantIdx(some.0)),
+                    mires_object::jir::types::FieldIdx(0),
+                ) else {
                     return Ok(None);
                 };
                 let a = self.hold_str_val(*a, prelude)?;
@@ -669,7 +673,11 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let ty = self.ty_of(result)?;
-        let Some(pair_field) = self.table.field(ty, Some(some.0), 0) else {
+        let Some(pair_field) = self.table.field(
+            ty,
+            Some(mires_object::jir::types::VariantIdx(some.0)),
+            mires_object::jir::types::FieldIdx(0),
+        ) else {
             return Ok(None);
         };
         if !matches!(
@@ -723,7 +731,11 @@ impl JsCx<'_> {
                 ConstTree::Slice(items) | ConstTree::Aggregate(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
-                        let ConstTree::Scalar { bits, bytes: 1 } = item else {
+                        let ConstTree::Scalar {
+                            bits,
+                            width: mires_object::jir::types::IntWidth::W8,
+                        } = item
+                        else {
                             return None;
                         };
                         out.push(u8::try_from(*bits).ok()?);
@@ -777,11 +789,18 @@ impl JsCx<'_> {
                     path,
                     mutable: false,
                 } if path.is_empty() => v = *src,
-                OpKind::Const(ConstTree::Scalar { bits, bytes: 1 }) => {
+                OpKind::Const(ConstTree::Scalar {
+                    bits,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }) => {
                     return u8::try_from(*bits).ok();
                 }
                 OpKind::Const(ConstTree::Reference(inner)) => {
-                    if let ConstTree::Scalar { bits, bytes: 1 } = inner.as_ref() {
+                    if let ConstTree::Scalar {
+                        bits,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    } = inner.as_ref()
+                    {
                         return u8::try_from(*bits).ok();
                     }
                     return None;
@@ -845,7 +864,7 @@ impl JsCx<'_> {
         let (buf, off, len) = if let Some((b, o, l)) = Self::match_fat_slice_literal(&expr) {
             (b.clone(), o.clone(), l.clone())
         } else {
-            let id = self.bind_atom(expr, prelude);
+            let id = self.bind_atom(prelude, expr).into_expr();
             (
                 mires_jsast::ptr::slot_buf(id.clone()),
                 mires_jsast::ptr::slot_off(id.clone()),
@@ -853,9 +872,9 @@ impl JsCx<'_> {
             )
         };
         if hold_parts {
-            let buf = self.bind_atom(buf, prelude);
-            let off = self.bind_atom(off, prelude);
-            let len = self.bind_atom(len, prelude);
+            let buf = self.bind_atom(prelude, buf).into_expr();
+            let off = self.bind_atom(prelude, off).into_expr();
+            let len = self.bind_atom(prelude, len).into_expr();
             (buf, off, len)
         } else {
             (buf, off, len)
@@ -989,11 +1008,11 @@ impl JsCx<'_> {
                     };
                     let hold = bytes.len() >= 2;
                     let h_off = if hold {
-                        self.bind_atom(h_off, prelude)
+                        self.bind_atom(prelude, h_off).into_expr()
                     } else {
                         h_off
                     };
-                    let h_len = self.bind_atom(h_len, prelude);
+                    let h_len = self.bind_atom(prelude, h_len).into_expr();
                     let cmp = if is_starts {
                         Self::emit_inline_byte_cmp(true, &h_s, &h_off, &bytes)
                     } else {
@@ -1005,11 +1024,11 @@ impl JsCx<'_> {
                         cmp,
                     );
                     return Ok(Some(Lowered::Value(std::mem::take(prelude), check)));
-                } else if self.byte_views.proxy_free() {
+                } else if self.plans.byte_views.proxy_free() {
                     let h_expr = self.expr_of(haystack)?;
                     let (h_buf, h_off, h_len) =
                         self.extract_flat_slice_parts(h_expr, bytes.len() >= 2, prelude);
-                    let h_len = self.bind_atom(h_len, prelude);
+                    let h_len = self.bind_atom(prelude, h_len).into_expr();
                     let cmp = if is_starts {
                         Self::emit_inline_byte_cmp(false, &h_buf, &h_off, &bytes)
                     } else {
@@ -1028,7 +1047,7 @@ impl JsCx<'_> {
                 };
                 let lit: String = bytes.iter().map(|&b| char::from(b)).collect();
                 let n_len = jsast::num(bytes.len() as u32);
-                let h_len = self.bind_atom(h_len, prelude);
+                let h_len = self.bind_atom(prelude, h_len).into_expr();
                 let check_pos = if is_starts {
                     h_off
                 } else {
@@ -1093,7 +1112,7 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let n_expr = self.expr_of(needle)?;
-                let n_id = self.bind_atom(n_expr, prelude);
+                let n_id = self.bind_atom(prelude, n_expr).into_expr();
                 let helper = if is_starts {
                     ShimHelper::BstrSliceStartsWith
                 } else {
@@ -1116,7 +1135,7 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let h_expr = self.expr_of(haystack)?;
-                let h_id = self.bind_atom(h_expr, prelude);
+                let h_id = self.bind_atom(prelude, h_expr).into_expr();
                 let h_buf = mires_jsast::ptr::slot_buf(h_id.clone());
                 let h_off = mires_jsast::ptr::slot_off(h_id.clone());
                 let h_len = mires_jsast::ptr::slot_len(h_id);
@@ -1182,7 +1201,7 @@ impl JsCx<'_> {
 
         let is_bstr = self.bstr_enabled();
         let h_bv = is_bstr.then(|| self.byte_view(haystack)).flatten();
-        if h_bv.is_none() && !self.byte_views.proxy_free() {
+        if h_bv.is_none() && !self.plans.byte_views.proxy_free() {
             return Ok(None);
         }
 
@@ -1197,7 +1216,7 @@ impl JsCx<'_> {
             jsast::method_call(base, "charCodeAt", vec![off])
         } else {
             let n_expr = self.expr_of(needle)?;
-            let n_id = self.bind_atom(n_expr, prelude);
+            let n_id = self.bind_atom(prelude, n_expr).into_expr();
             jsast::index(
                 mires_jsast::ptr::slot_buf(n_id.clone()),
                 mires_jsast::ptr::slot_off(n_id),
@@ -1280,7 +1299,7 @@ impl JsCx<'_> {
                         if property == "length" && object.as_ref() == &h_buf
                 );
             if full_buf {
-                let h_buf = self.bind_atom(h_buf, prelude);
+                let h_buf = self.bind_atom(prelude, h_buf).into_expr();
                 let len_pos = jsast::binary(
                     jsast::BinOp::Gt,
                     jsast::member(h_buf.clone(), "length"),
@@ -1443,7 +1462,7 @@ impl JsCx<'_> {
                                 let val = self.read_place(&walk.place);
                                 match mode {
                                     ByteViewMode::FullSlice => {
-                                        let s = self.bind_atom(val, prelude);
+                                        let s = self.bind_atom(prelude, val).into_expr();
                                         let len = jsast::member(s.clone(), "length");
                                         resolved_bv = Some((true, s, jsast::num(0), len));
                                     }
@@ -1466,7 +1485,7 @@ impl JsCx<'_> {
         let (is_bv_str, is_full_str, buf_or_s, off, len) =
             if let Some((full, s, o, l)) = resolved_bv {
                 (true, full, s, o, l)
-            } else if self.byte_views.proxy_free()
+            } else if self.plans.byte_views.proxy_free()
                 && const_arr
                     .as_ref()
                     .is_some_and(|b| b.len() <= INLINE_BYTE_CMP_MAX)
@@ -1492,7 +1511,7 @@ impl JsCx<'_> {
                 jsast::binary(jsast::BinOp::StrictEq, len, jsast::num(0))
             } else if bytes.len() <= INLINE_BYTE_CMP_MAX {
                 let off = if bytes.len() >= 2 {
-                    self.bind_atom(off, prelude)
+                    self.bind_atom(prelude, off).into_expr()
                 } else {
                     off
                 };
@@ -1801,11 +1820,15 @@ impl JsCx<'_> {
                     .map(|(k, _)| k.as_str())
                     .eq(key_strs.iter().copied()) =>
             {
-                let held: Vec<(String, Expr)> = entries
+                let held: Vec<(jsast::PropKey, Expr)> = entries
                     .into_iter()
                     .map(|(key, value)| (key, self.hold_str_atom(value, prelude)))
                     .collect();
-                (held.clone(), Expr::Object(held))
+                let fields: Vec<(String, Expr)> = held
+                    .iter()
+                    .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+                    .collect();
+                (fields, Expr::Object(held))
             }
             other => {
                 let held = self.hold_str_atom(other, prelude);
@@ -1895,9 +1918,8 @@ mod tests {
     };
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
-        LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
-        WireEnumRepr,
+        EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor, TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
     };
     use mires_object::opts::Opts;
 
@@ -1928,17 +1950,13 @@ mod tests {
             kind,
             layout,
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -1954,7 +1972,7 @@ mod tests {
             },
             1,
         );
-        u8_d.js.int = Some(IntFacts {
+        u8_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W8,
         });
@@ -1968,7 +1986,7 @@ mod tests {
             },
             4,
         );
-        usize_d.js.int = Some(IntFacts {
+        usize_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -1982,7 +2000,7 @@ mod tests {
             },
             8,
         );
-        str_ref.js.pointer_form = Some(PointerForm::Str);
+        str_ref.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Str);
         interns.intern_type(str_ref);
         interns.intern_type(mk_desc(SLICE_U8, TypeKind::Slice(U8), 0));
         let mut ref_slice = mk_desc(
@@ -1993,7 +2011,7 @@ mod tests {
             },
             8,
         );
-        ref_slice.js.pointer_form = Some(PointerForm::FatSlice);
+        ref_slice.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.intern_type(ref_slice);
         interns.intern_type(mk_desc(
             ARR4_U8,
@@ -2011,7 +2029,7 @@ mod tests {
             },
             4,
         );
-        ref_arr4.js.pointer_form = Some(PointerForm::Slot);
+        ref_arr4.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(ref_arr4);
         let none_sym = interns.intern_str("None");
         let some_sym = interns.intern_str("Some");
@@ -2024,40 +2042,45 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
-                meta: AdtMeta::default(),
-                kind: AdtKind::Enum {
-                    variants: vec![
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: none_sym,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: some_sym,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(f0_sym),
-                                ty: USIZE,
-                                offset: 4,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0_sym),
+                                    ty: USIZE,
+                                    offset: 4,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
             },
             8,
         );
-        opt_usize.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        opt_usize.js.shape =
+            mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(opt_usize);
         interns
     }
 
     fn lower_fn(interns: &Interns, name: &str, func: &mires_jir_ssa::repr::Func) -> String {
         let opts = Opts::default();
-        let plan = crate::lower::fuse::plan(func, None, &interns.types, interns, &opts);
-        let structured = crate::lower::structure::structure(func, &plan, &interns.types)
+        let plan = crate::lower::fuse::plan_raw(func, None, &interns.types, interns, &opts);
+        let structured = crate::lower::structure::structure_raw(func, &plan, &interns.types)
             .expect("structure test func");
         let js_name = JsName::new(name.to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
@@ -2068,6 +2091,14 @@ mod tests {
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
         });
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: crate::lower::js::host::EMPTY_ITEMS,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = crate::lower::LowerInput {
             name: &js_name,
             summary: &summary,
@@ -2076,19 +2107,20 @@ mod tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: crate::lower::js::host::EMPTY_ITEMS,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
-            heap: None,
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
-        let lowered = crate::lower::js::function::lower(&input, func, &plan, structured.region)
-            .expect("lower test func");
+        let lowered = crate::lower::js::function::lower_raw(
+            &input,
+            func,
+            &plan,
+            structured.region,
+            crate::lower::LoweringPhase::SizeProbe,
+        )
+        .expect("lower test func");
         mires_jsast::jsast::stmt_to_string(&lowered.decl)
     }
 
@@ -2098,7 +2130,7 @@ mod tests {
                 .iter()
                 .map(|&b| ConstTree::Scalar {
                     bits: u128::from(b),
-                    bytes: 1,
+                    width: mires_object::jir::types::IntWidth::W8,
                 })
                 .collect(),
         )))

@@ -338,35 +338,39 @@ fn find_ref_str_ty(table: &TypeTable) -> Option<TypeId> {
 }
 
 /// Finds a JS-number integer type (`<= 32` bits, preferring 32-bit) for numeric `js_abort` tags.
-fn find_tag_int_ty(table: &TypeTable) -> Option<(TypeId, u8)> {
-    let mut best: Option<(u8, TypeId)> = None;
+fn find_tag_int_ty(table: &TypeTable) -> Option<(TypeId, IntWidth)> {
+    let mut best: Option<(IntWidth, TypeId)> = None;
     for d in table.iter() {
         if d.js.transparent.is_none()
             && d.js.peeled == d.id
             && !table.crosses_transparent_union(d.id)
         {
             if let TypeKind::Integer { width, .. } = d.kind {
-                let bytes = match width {
-                    IntWidth::W32 => 4,
-                    IntWidth::W16 => 2,
-                    IntWidth::W8 => 1,
-                    IntWidth::W64 | IntWidth::W128 => continue,
-                };
-                if best.is_none_or(|(b, _)| bytes > b) {
-                    best = Some((bytes, d.id));
-                    if bytes == 4 {
+                if matches!(width, IntWidth::W64 | IntWidth::W128) {
+                    continue;
+                }
+                if best.is_none_or(|(w, _)| width.bytes() > w.bytes()) {
+                    best = Some((width, d.id));
+                    if width == IntWidth::W32 {
                         break;
                     }
                 }
             }
         }
     }
-    best.map(|(bytes, id)| (id, bytes))
+    best.map(|(width, id)| (id, width))
 }
 
 enum TrapArg {
-    Str { str_id: StrId, ty: TypeId },
-    Int { bits: u128, bytes: u8, ty: TypeId },
+    Str {
+        str_id: StrId,
+        ty: TypeId,
+    },
+    Int {
+        bits: u128,
+        width: IntWidth,
+        ty: TypeId,
+    },
 }
 
 fn resolve_trap_call(
@@ -390,12 +394,12 @@ fn resolve_trap_call(
             }
         }
     }
-    let (int_ty, bytes) = find_tag_int_ty(table)?;
+    let (int_ty, width) = find_tag_int_ty(table)?;
     Some((
         js_abort_id,
         TrapArg::Int {
-            bits: pass.numeric_code(site_id, bytes),
-            bytes,
+            bits: pass.numeric_code(site_id, width.bytes()),
+            width,
             ty: int_ty,
         },
     ))
@@ -422,7 +426,7 @@ pub fn build_trap_block(
     if let Some((js_abort_id, arg)) = resolve_trap_call(table, interns, pass, detail, site_id) {
         let (const_tree, arg_ty) = match arg {
             TrapArg::Str { str_id, ty } => (ConstTree::Str(str_id), ty),
-            TrapArg::Int { bits, bytes, ty } => (ConstTree::Scalar { bits, bytes }, ty),
+            TrapArg::Int { bits, width, ty } => (ConstTree::Scalar { bits, width }, ty),
         };
         let arg_val = alloc_value(func, arg_ty, origin);
         plain_ops.push(Op {
@@ -1114,7 +1118,10 @@ fn mask_discr_bits(discr: i128, bytes: u8) -> u128 {
     }
 }
 
-fn find_discr_int_ty(table: &TypeTable, variants: &[VariantDescriptor]) -> Option<(TypeId, u8)> {
+fn find_discr_int_ty(
+    table: &TypeTable,
+    variants: &[VariantDescriptor],
+) -> Option<(TypeId, IntWidth)> {
     let mut min_d = i128::MAX;
     let mut max_d = i128::MIN;
     for v in variants {
@@ -1124,7 +1131,7 @@ fn find_discr_int_ty(table: &TypeTable, variants: &[VariantDescriptor]) -> Optio
     if min_d > max_d {
         return None;
     }
-    let mut best: Option<(u8, bool, TypeId)> = None;
+    let mut best: Option<(IntWidth, bool, TypeId)> = None;
     for d in table.iter() {
         if d.js.transparent.is_some()
             || d.js.peeled != d.id
@@ -1135,23 +1142,20 @@ fn find_discr_int_ty(table: &TypeTable, variants: &[VariantDescriptor]) -> Optio
         let TypeKind::Integer { signed, width } = d.kind else {
             continue;
         };
-        let bytes = match width {
-            IntWidth::W32 => 4,
-            IntWidth::W16 => 2,
-            IntWidth::W8 => 1,
-            IntWidth::W64 | IntWidth::W128 => continue,
-        };
-        if !int_range_fits(signed, bytes, min_d, max_d) {
+        if matches!(width, IntWidth::W64 | IntWidth::W128) {
             continue;
         }
-        if best.is_none_or(|(b, _, _)| bytes > b) {
-            best = Some((bytes, signed, d.id));
-            if bytes == 4 {
+        if !int_range_fits(signed, width.bytes(), min_d, max_d) {
+            continue;
+        }
+        if best.is_none_or(|(w, _, _)| width.bytes() > w.bytes()) {
+            best = Some((width, signed, d.id));
+            if width == IntWidth::W32 {
                 break;
             }
         }
     }
-    best.map(|(bytes, _, id)| (id, bytes))
+    best.map(|(width, _, id)| (id, width))
 }
 
 fn specialized_enum_info(
@@ -1204,7 +1208,7 @@ enum EnumReprShadowSite {
         enum_val: ValueId,
         expected_discr: u128,
         discr_ty: TypeId,
-        bytes: u8,
+        width: IntWidth,
         origin: OriginId,
     },
     ValidDiscrSet {
@@ -1212,7 +1216,7 @@ enum EnumReprShadowSite {
         split_idx: usize,
         discr_val: ValueId,
         discr_ty: TypeId,
-        bytes: u8,
+        width: IntWidth,
         valid_discrs: Vec<u128>,
         origin: OriginId,
     },
@@ -1221,7 +1225,7 @@ enum EnumReprShadowSite {
         split_idx: usize,
         discr_val: ValueId,
         discr_ty: TypeId,
-        bytes: u8,
+        width: IntWidth,
         signed: bool,
         count: u128,
         origin: OriginId,
@@ -1292,10 +1296,10 @@ pub fn materialize_enum_repr_checks(
                         spec,
                         SpecializedEnumRepr::NullNiche { some_variant, .. }
                         | SpecializedEnumRepr::SentinelNiche { some_variant, .. }
-                            if *variant == some_variant
+                            if *variant == some_variant.0
                     ) || matches!(
                         spec,
-                        SpecializedEnumRepr::ErrBox { ok_variant, .. } if *variant == ok_variant
+                        SpecializedEnumRepr::ErrBox { ok_variant, .. } if *variant == ok_variant.0
                     );
                     if !is_niche_some {
                         continue;
@@ -1303,16 +1307,16 @@ pub fn materialize_enum_repr_checks(
                     let Some(vdesc) = variants.get(*variant as usize) else {
                         continue;
                     };
-                    let Some((discr_ty, bytes)) = find_discr_int_ty(table, variants) else {
+                    let Some((discr_ty, width)) = find_discr_int_ty(table, variants) else {
                         continue;
                     };
                     sites.push(EnumReprShadowSite::MatchVariant {
                         block: bb,
                         split_idx: oi + 1,
                         enum_val: res,
-                        expected_discr: mask_discr_bits(vdesc.logical_discr, bytes),
+                        expected_discr: mask_discr_bits(vdesc.logical_discr, width.bytes()),
                         discr_ty,
-                        bytes,
+                        width,
                         origin: op.origin,
                     });
                 }
@@ -1334,16 +1338,16 @@ pub fn materialize_enum_repr_checks(
                     if !checked_downcasts.insert((*base, *v)) {
                         continue;
                     }
-                    let Some((discr_ty, bytes)) = find_discr_int_ty(table, variants) else {
+                    let Some((discr_ty, width)) = find_discr_int_ty(table, variants) else {
                         continue;
                     };
                     sites.push(EnumReprShadowSite::MatchVariant {
                         block: bb,
                         split_idx: oi,
                         enum_val: *base,
-                        expected_discr: mask_discr_bits(vdesc.logical_discr, bytes),
+                        expected_discr: mask_discr_bits(vdesc.logical_discr, width.bytes()),
                         discr_ty,
-                        bytes,
+                        width,
                         origin: op.origin,
                     });
                 }
@@ -1365,10 +1369,10 @@ pub fn materialize_enum_repr_checks(
                     let Some((signed, bits)) = table.int_info(res_def.ty) else {
                         continue;
                     };
-                    let bytes = match bits {
-                        32 => 4,
-                        16 => 2,
-                        8 => 1,
+                    let width = match bits {
+                        32 => IntWidth::W32,
+                        16 => IntWidth::W16,
+                        8 => IntWidth::W8,
                         _ => continue,
                     };
                     let mut min_d = i128::MAX;
@@ -1377,20 +1381,20 @@ pub fn materialize_enum_repr_checks(
                         min_d = min_d.min(v.logical_discr);
                         max_d = max_d.max(v.logical_discr);
                     }
-                    if !int_range_fits(signed, bytes, min_d, max_d) {
+                    if !int_range_fits(signed, width.bytes(), min_d, max_d) {
                         continue;
                     }
                     if variants.len() <= 8 {
                         let valid_discrs = variants
                             .iter()
-                            .map(|v| mask_discr_bits(v.logical_discr, bytes))
+                            .map(|v| mask_discr_bits(v.logical_discr, width.bytes()))
                             .collect();
                         sites.push(EnumReprShadowSite::ValidDiscrSet {
                             block: bb,
                             split_idx: oi + 1,
                             discr_val: res,
                             discr_ty: res_def.ty,
-                            bytes,
+                            width,
                             valid_discrs,
                             origin: op.origin,
                         });
@@ -1404,7 +1408,7 @@ pub fn materialize_enum_repr_checks(
                             split_idx: oi + 1,
                             discr_val: res,
                             discr_ty: res_def.ty,
-                            bytes,
+                            width,
                             signed,
                             count: variants.len() as u128,
                             origin: op.origin,
@@ -1441,7 +1445,7 @@ pub fn materialize_enum_repr_checks(
                 enum_val,
                 expected_discr,
                 discr_ty,
-                bytes,
+                width,
                 origin,
             } => {
                 let mut setup_ops = Vec::with_capacity(3);
@@ -1456,7 +1460,7 @@ pub fn materialize_enum_repr_checks(
                     result: Some(expected),
                     kind: OpKind::Const(ConstTree::Scalar {
                         bits: expected_discr,
-                        bytes,
+                        width,
                     }),
                     origin,
                 });
@@ -1478,7 +1482,7 @@ pub fn materialize_enum_repr_checks(
                 split_idx,
                 discr_val,
                 discr_ty,
-                bytes,
+                width,
                 valid_discrs,
                 origin,
             } => {
@@ -1488,7 +1492,7 @@ pub fn materialize_enum_repr_checks(
                     let c = alloc_value(func, discr_ty, origin);
                     setup_ops.push(Op {
                         result: Some(c),
-                        kind: OpKind::Const(ConstTree::Scalar { bits, bytes }),
+                        kind: OpKind::Const(ConstTree::Scalar { bits, width }),
                         origin,
                     });
                     let eq = alloc_value(func, bool_ty, origin);
@@ -1530,7 +1534,7 @@ pub fn materialize_enum_repr_checks(
                 split_idx,
                 discr_val,
                 discr_ty,
-                bytes,
+                width,
                 signed,
                 count,
                 origin,
@@ -1539,7 +1543,7 @@ pub fn materialize_enum_repr_checks(
                 let lim = alloc_value(func, discr_ty, origin);
                 setup_ops.push(Op {
                     result: Some(lim),
-                    kind: OpKind::Const(ConstTree::Scalar { bits: count, bytes }),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: count, width }),
                     origin,
                 });
                 let lt = alloc_value(func, bool_ty, origin);
@@ -1557,7 +1561,7 @@ pub fn materialize_enum_repr_checks(
                     let zero = alloc_value(func, discr_ty, origin);
                     setup_ops.push(Op {
                         result: Some(zero),
-                        kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes }),
+                        kind: OpKind::Const(ConstTree::Scalar { bits: 0, width }),
                         origin,
                     });
                     let ge = alloc_value(func, bool_ty, origin);
@@ -1785,15 +1789,16 @@ mod tests {
     };
     use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
-        AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth,
-        IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, VariantDescriptor,
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, FloatWidth,
+        IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+        StructBoundaryKind, StructMeta, TypeDescriptor, VariantDescriptor, VariantIdx,
         WireEnumRepr,
     };
     use crate::jsast;
     use crate::lower::js::verify_ast::{verify_decl, VerifyConfig};
     use crate::lower::{
-        lower_func_with_pass_plans, ActiveAbi, LowerInput, LowerPassPlans, LoweringPhase,
-        NestedClone, StrWireRepr,
+        lower_func_final, lower_func_probe, ActiveAbi, FinalPhase, LowerInput, StrWireRepr,
+        WholeProgramPlans, DEFAULT_WHOLE_PROGRAM_PLANS, EMPTY_CALL_RETARGETS,
     };
     use crate::opt::pipeline::{optimize_verified_with_facts_and_effects, OptStats};
     use crate::opts::{OptimizerConfig, Opts, Profile};
@@ -1803,6 +1808,7 @@ mod tests {
         ScalarRefAccess, SentinelOkPayload, SentinelResultShape,
     };
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+    use mires_object::index_vec::IndexVec;
 
     const UNIT: TypeId = TypeId(1);
     const BOOL: TypeId = TypeId(2);
@@ -1857,32 +1863,20 @@ mod tests {
                 size,
                 std::num::NonZeroU64::new(size.clamp(1, 8)).expect("non-zero align"),
             ),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         }
     }
 
     fn int_desc(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
         let size = u64::from(width.bits() / 8);
         let mut d = desc(id, TypeKind::Integer { signed, width }, size);
-        d.js.int = Some(IntFacts { signed, width });
+        d.js.shape = JsShape::Int(IntFacts { signed, width });
         d
     }
 
     fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
         let mut d = desc(id, TypeKind::Reference { pointee, mutable }, 4);
-        d.js.pointer_form = Some(form);
+        d.js.shape = JsShape::Pointer(form);
         d
     }
 
@@ -1928,9 +1922,11 @@ mod tests {
             TypeKind::Adt {
                 def: def(100),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: point_name,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             ty: U32,
                             offset: 0,
@@ -1941,26 +1937,14 @@ mod tests {
                             offset: 4,
                             key: FieldKey::Name(fy),
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
         point.js.is_indirect = true;
         point.js.needs_clone = true;
-        point.js.fields = vec![
-            FieldDescriptor {
-                ty: U32,
-                offset: 0,
-                key: FieldKey::Name(fx),
-            },
-            FieldDescriptor {
-                ty: U32,
-                offset: 4,
-                key: FieldKey::Name(fy),
-            },
-        ];
         interns.intern_type(point);
         interns.intern_type(ref_desc(REF_POINT, POINT, false, PointerForm::Thin));
         interns.intern_type(ref_desc(MUT_REF_POINT, POINT, true, PointerForm::Thin));
@@ -1981,28 +1965,30 @@ mod tests {
             TypeKind::Adt {
                 def: def(101),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_neg,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_pos,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             4,
         );
-        sign.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+        sign.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
         interns.intern_type(sign);
 
         let mut u8_d = int_desc(U8, false, IntWidth::W8);
@@ -2017,7 +2003,7 @@ mod tests {
             },
             4,
         );
-        raw_u32.js.pointer_form = Some(PointerForm::Slot);
+        raw_u32.js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_u32);
 
         let mut raw_i32 = desc(
@@ -2028,7 +2014,7 @@ mod tests {
             },
             4,
         );
-        raw_i32.js.pointer_form = Some(PointerForm::Slot);
+        raw_i32.js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_i32);
 
         let mut arr_u8_4 = desc(
@@ -2051,9 +2037,11 @@ mod tests {
             TypeKind::Adt {
                 def: def(102),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: pod_name,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             ty: U8,
                             offset: 0,
@@ -2064,26 +2052,14 @@ mod tests {
                             offset: 1,
                             key: FieldKey::Name(fb),
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             5,
         );
         pod_pair.js.is_indirect = true;
         pod_pair.js.needs_clone = true;
-        pod_pair.js.fields = vec![
-            FieldDescriptor {
-                ty: U8,
-                offset: 0,
-                key: FieldKey::Name(fa),
-            },
-            FieldDescriptor {
-                ty: ARR_U8_4,
-                offset: 1,
-                key: FieldKey::Name(fb),
-            },
-        ];
         interns.intern_type(pod_pair);
 
         register_test_enum_and_js_string_types(&mut interns, v_neg, v_pos);
@@ -2101,38 +2077,40 @@ mod tests {
             TypeKind::Adt {
                 def: def(103),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 ty: U32,
                                 offset: 0,
                                 key: FieldKey::Index(0),
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
-        opt_u32.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        opt_u32.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(opt_u32);
         interns.types.set_specialized_enum_repr(
             OPT_U32,
             SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
             },
         );
 
@@ -2141,39 +2119,41 @@ mod tests {
             TypeKind::Adt {
                 def: def(104),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 ty: OPT_U32,
                                 offset: 0,
                                 key: FieldKey::Index(0),
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
-        opt_opt_u32.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        opt_opt_u32.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(opt_opt_u32);
         interns.types.set_specialized_enum_repr(
             OPT_OPT_U32,
             SpecializedEnumRepr::SentinelNiche {
-                none_variant: 0,
-                some_variant: 1,
-                some_field: 0,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
             },
         );
         interns.types.set_sentinel_none(Some("$sn".to_owned()));
@@ -2183,34 +2163,36 @@ mod tests {
             TypeKind::Adt {
                 def: def(105),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 ty: U32,
                                 offset: 0,
                                 key: FieldKey::Index(0),
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
         tag_enum.js.is_indirect = true;
         tag_enum.js.needs_clone = true;
-        tag_enum.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        tag_enum.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(tag_enum);
         interns
             .types
@@ -2227,28 +2209,30 @@ mod tests {
             TypeKind::Adt {
                 def: def(106),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_neg,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_pos,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             4,
         );
-        int_sign.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+        int_sign.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
         interns.intern_type(int_sign);
         interns
             .types
@@ -2259,55 +2243,59 @@ mod tests {
             TypeKind::Adt {
                 def: def(107),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_ok,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 ty: U32,
                                 offset: 0,
                                 key: FieldKey::Index(0),
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_err,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 ty: U32,
                                 offset: 0,
                                 key: FieldKey::Index(0),
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
-                    result_ok_variant: Some(0),
+                    result_ok_variant: Some(VariantIdx(0)),
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
         res_u32.js.is_indirect = true;
         res_u32.js.needs_clone = true;
-        res_u32.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        res_u32.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(res_u32);
 
         let js_str_name = interns.intern_str("JsString");
-        let js_str_meta = AdtMeta {
-            boundary_kind: BoundaryKind::JsString,
-            ..AdtMeta::default()
+        let js_str_meta = StructMeta {
+            boundary_kind: StructBoundaryKind::JsString,
+            ..StructMeta::default()
         };
         interns.intern_type(desc(
             JS_STRING,
             TypeKind::Adt {
                 def: def(108),
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: js_str_name,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: js_str_meta,
                 },
-                meta: js_str_meta,
             },
             4,
         ));
@@ -2326,55 +2314,21 @@ mod tests {
         }
     }
 
-    fn lower_and_verify_js<S>(
+    fn lower_and_verify_js<S: crate::jir::repr::FuncStage>(
         name: &str,
         func: &VerifiedFunc<S>,
         interns: &Interns,
         profile: Profile,
     ) -> String {
-        lower_and_verify_js_with_plans(
-            name,
-            func,
-            interns,
-            profile,
-            LoweringPhase::BuildOnly,
-            LowerPassPlans::default(),
-        )
+        lower_and_verify_js_with_plans(name, func, interns, profile, &DEFAULT_WHOLE_PROGRAM_PLANS)
     }
 
-    #[derive(Default)]
-    struct ExtraLowerPlans<'a> {
-        byte_views: crate::analysis::byte_views::ByteViewPlan,
-        heap: Option<&'a crate::analysis::heap::HeapPlan>,
-    }
-
-    fn lower_and_verify_js_with_plans<S>(
+    fn lower_and_verify_js_with_plans<S: crate::jir::repr::FuncStage>(
         name: &str,
         func: &VerifiedFunc<S>,
         interns: &Interns,
         profile: Profile,
-        phase: LoweringPhase<'_>,
-        pass_plans: LowerPassPlans<'_>,
-    ) -> String {
-        lower_and_verify_js_full(
-            name,
-            func,
-            interns,
-            profile,
-            phase,
-            pass_plans,
-            ExtraLowerPlans::default(),
-        )
-    }
-
-    fn lower_and_verify_js_full<S>(
-        name: &str,
-        func: &VerifiedFunc<S>,
-        interns: &Interns,
-        profile: Profile,
-        phase: LoweringPhase<'_>,
-        pass_plans: LowerPassPlans<'_>,
-        extra: ExtraLowerPlans<'_>,
+        plans: &WholeProgramPlans<'_>,
     ) -> String {
         let js_name = JsName::new(name.to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
@@ -2385,34 +2339,70 @@ mod tests {
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
         });
-        let items = crate::lower::js::host::ItemIndex::new();
-        let vtables = crate::lower::js::unsize::VtableIndex::new();
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(profile),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(profile));
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
             body: crate::item::BodyRef::Decoded(&body),
             origins: None,
+            origin_object: None,
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase,
-            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: extra.byte_views,
-            heap: extra.heap,
-            nested_clone: NestedClone::default(),
+            plans,
+            call_retargets: EMPTY_CALL_RETARGETS,
             str_repr: StrWireRepr::default(),
-            track_panic_unwind: false,
+            ascii: None,
         };
-        let lowered =
-            lower_func_with_pass_plans(&input, func, pass_plans).expect("lower_func must succeed");
+        let lowered = lower_func_probe(&input, func).expect("lower_func_probe must succeed");
+        let cfg = VerifyConfig::default();
+        if let Err(errs) = verify_decl(&lowered.decl, &cfg) {
+            panic!(
+                "verify_ast failed for `{name}`:\n{}\nJS:\n{}",
+                crate::lower::js::verify_ast::format_errors(&errs),
+                jsast::stmt_to_string(&lowered.decl),
+            );
+        }
+        jsast::stmt_to_string(&lowered.decl)
+    }
+
+    fn lower_and_verify_js_final(
+        name: &str,
+        func: &VerifiedFunc<crate::jir::repr::AbiRewritten>,
+        interns: &Interns,
+        profile: Profile,
+        phase: FinalPhase<'_>,
+        plans: &WholeProgramPlans<'_>,
+    ) -> String {
+        let js_name = JsName::new(name.to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(profile));
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            plans,
+            call_retargets: EMPTY_CALL_RETARGETS,
+            str_repr: StrWireRepr::default(),
+            ascii: None,
+        };
+        let lowered = lower_func_final(&input, func, phase).expect("lower_func_final must succeed");
         let cfg = VerifyConfig::default();
         if let Err(errs) = verify_decl(&lowered.decl, &cfg) {
             panic!(
@@ -2454,7 +2444,10 @@ mod tests {
         let x = b.param(U32, O);
         let seven = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2471,7 +2464,10 @@ mod tests {
         );
         let sixteen = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2509,11 +2505,9 @@ mod tests {
         assert!(!enabled());
 
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let verified = build_bce_func()
             .into_verified::<PreAbi>(&interns.types)
             .expect("verifies");
@@ -2539,11 +2533,9 @@ mod tests {
         assert!(enabled());
 
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let verified = build_bce_func()
             .into_verified::<PreAbi>(&interns.types)
             .expect("verifies");
@@ -2590,14 +2582,16 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds GVN shadow-witness fixture covering deref, cell, field, discriminant, and NaN"
+    )]
     fn gvn_shadow_witness_covers_deref_cell_field_discriminant_and_float_nan() {
         let _on = ScopedDynamicWitness::enable();
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
 
         // 1. StoreThrough -> Deref (with subsequent overwriting StoreThrough testing DSE safety),
         //    Deref -> Deref, Field -> Field, and Discriminant -> Discriminant in the full pipeline.
@@ -2612,13 +2606,19 @@ mod tests {
         let sign = b.param(SIGN, O);
         let c1 = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 42,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c2 = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2854,11 +2854,9 @@ mod tests {
     fn licm_shadow_witness_covers_deref_field_ptr_metadata_and_survives_gvn_and_range() {
         let _on = ScopedDynamicWitness::enable();
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
 
         // Loop over `i = 0..n` reading `(*pt_ref).x` via single-use BorrowView + Deref,
         // `pt_val.y` via Field, and `slice.len()` via PtrMetadata — all 3 hoist to preheader and
@@ -2877,13 +2875,19 @@ mod tests {
         let n = b.param(U32, O);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let one = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -3106,7 +3110,10 @@ mod tests {
         let prev = b.op(e, OpKind::Deref(ptr), U32, O);
         let ninety_nine = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -3174,13 +3181,19 @@ mod tests {
         let n = b.param(U32, O);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let one = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -3188,7 +3201,7 @@ mod tests {
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: 777,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             O,
@@ -3356,11 +3369,9 @@ mod tests {
     #[test]
     fn slice_forward_shadow_witness_survives_full_pipeline_and_verifies_in_node() {
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let build_fn = || {
             let mut b = FuncBuilder::new(item(20), sig(vec![RAW_U32, U32, U32], U32));
             let e = FuncBuilder::ENTRY;
@@ -3529,11 +3540,9 @@ mod tests {
     #[test]
     fn abi_flat_shadow_witness_positive_and_negative_in_node() {
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
 
         // 1. `&mut Point` with `written_mask = 0b01` (only `x` written, `y` claimed unwritten)
         //    + `&mut u32` (`ScalarRefAccess::MutReadOnly`).
@@ -3634,7 +3643,7 @@ mod tests {
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: 999,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 U32,
                 O,
@@ -3697,7 +3706,7 @@ mod tests {
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: 888,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 U32,
                 O,
@@ -3855,17 +3864,18 @@ mod tests {
             );
             let verified = func
                 .into_verified::<PreAbi>(&interns.types)
-                .expect("verifies");
-            let js = lower_and_verify_js_with_plans(
+                .expect("verifies")
+                .into_abi_rewritten_unchanged();
+            let js = lower_and_verify_js_final(
                 "abi_sentinel_ok",
                 &verified,
                 &interns,
                 Profile::ReleaseSpeed,
-                LoweringPhase::Final {
+                FinalPhase {
                     abi: Some(ActiveAbi::new(&abi_plan).with_target(Some(&target_sig))),
                     bigints: None,
                 },
-                LowerPassPlans::default(),
+                &DEFAULT_WHOLE_PROGRAM_PLANS,
             );
             assert!(js.contains("dynamic witness [abi_flat]"), "JS:\n{js}");
             run_in_node(
@@ -3892,11 +3902,9 @@ mod tests {
     #[test]
     fn enum_repr_shadow_witness_covers_null_niche_sentinel_niche_and_int_tag_in_node() {
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
 
         // 1. NullNiche Option<u32>: construction Some(x) + downcast extraction.
         let build_null_niche = || {
@@ -4105,11 +4113,9 @@ mod tests {
     #[test]
     fn enum_repr_int_tag_shadow_witness_in_node() {
         let interns = test_interns(true);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         // 3. IntTag (fieldless + payload): valid 0/1 tags pass, baseline string tag "Pos" / out-of-range 99 abort!
         {
             let _on = ScopedDynamicWitness::enable();
@@ -4285,6 +4291,11 @@ mod tests {
             .into_verified::<PreAbi>(&interns_u8.types)
             .expect("verifies");
 
+        let pod_plans = WholeProgramPlans {
+            pod_flat: Some(&pod_plan),
+            ..WholeProgramPlans::default()
+        };
+
         // Disabled mode emits zero pod_flat witness checks.
         {
             let _off = ScopedDynamicWitness::disable();
@@ -4293,11 +4304,7 @@ mod tests {
                 &verified,
                 &interns_u8,
                 Profile::ReleaseSpeed,
-                LoweringPhase::BuildOnly,
-                LowerPassPlans {
-                    pod_flat: Some(&pod_plan),
-                    ..LowerPassPlans::default()
-                },
+                &pod_plans,
             );
             assert!(
                 !js_off.contains("dynamic witness [pod_flat]"),
@@ -4313,22 +4320,14 @@ mod tests {
                 &verified,
                 &interns_u8,
                 Profile::ReleaseSpeed,
-                LoweringPhase::BuildOnly,
-                LowerPassPlans {
-                    pod_flat: Some(&pod_plan),
-                    ..LowerPassPlans::default()
-                },
+                &pod_plans,
             );
             let js2 = lower_and_verify_js_with_plans(
                 "pod_make",
                 &verified2,
                 &interns_u8,
                 Profile::ReleaseSpeed,
-                LoweringPhase::BuildOnly,
-                LowerPassPlans {
-                    pod_flat: Some(&pod_plan),
-                    ..LowerPassPlans::default()
-                },
+                &pod_plans,
             );
             assert!(js1.contains("dynamic witness [pod_flat]"), "JS1:\n{js1}");
             assert!(js2.contains("dynamic witness [pod_flat]"), "JS2:\n{js2}");
@@ -4385,7 +4384,10 @@ mod tests {
         let static_ptr = b.param(MUT_REF_U32, O);
         let folded = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 42,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -4460,11 +4462,9 @@ mod tests {
             semantic: CallSemantic::Host(HostPayload::Extern(len_bytes)),
         };
 
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
 
         // 1. GVN deduplication of two `JsString::len` calls emits `[js_string]` shadow check!
         {
@@ -4539,13 +4539,19 @@ mod tests {
             let n = b.param(U32, O);
             let zero = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
             let one = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -4719,7 +4725,7 @@ mod tests {
                 },
                 4,
             );
-            raw_u8.js.pointer_form = Some(PointerForm::Slot);
+            raw_u8.js.shape = JsShape::Pointer(PointerForm::Slot);
             interns.intern_type(raw_u8);
             let cmp_name = interns.intern_str("compare_bytes");
             let mut b = FuncBuilder::new(item(70), sig(vec![RAW_I32, RAW_I32, U32], BOOL));
@@ -4751,7 +4757,10 @@ mod tests {
             );
             let four = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 4,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -4780,7 +4789,10 @@ mod tests {
             );
             let zero = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 I32,
                 O,
             );
@@ -4801,26 +4813,22 @@ mod tests {
                 .into_verified::<PreAbi>(&interns.types)
                 .expect("verifies");
 
-            let heap_unreg = crate::analysis::heap::HeapPlan {
-                typed_heap_enabled: true,
-                typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
-                non_rc_raw_alloc_reachable: false,
-                ..crate::analysis::heap::HeapPlan::default()
-            };
-            let extra = || ExtraLowerPlans {
+            let heap_unreg = crate::analysis::heap::HeapPlan::default()
+                .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+                .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+            let plans = WholeProgramPlans {
                 byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
-                heap: Some(&heap_unreg),
+                heap: &heap_unreg,
+                ..WholeProgramPlans::default()
             };
             {
                 let _off = ScopedDynamicWitness::disable();
-                let js_off = lower_and_verify_js_full(
+                let js_off = lower_and_verify_js_with_plans(
                     "cmp_eq_off",
                     &verified,
                     &interns,
                     Profile::ReleaseSpeed,
-                    LoweringPhase::BuildOnly,
-                    LowerPassPlans::default(),
-                    extra(),
+                    &plans,
                 );
                 assert!(!js_off.contains("__rt.compare_bytes"), "JS:\n{js_off}");
                 assert!(
@@ -4830,14 +4838,12 @@ mod tests {
             }
             {
                 let _on = ScopedDynamicWitness::enable();
-                let js = lower_and_verify_js_full(
+                let js = lower_and_verify_js_with_plans(
                     "cmp_eq_on",
                     &verified,
                     &interns,
                     Profile::ReleaseSpeed,
-                    LoweringPhase::BuildOnly,
-                    LowerPassPlans::default(),
-                    extra(),
+                    &plans,
                 );
                 assert!(!js.contains("__rt.compare_bytes"), "JS:\n{js}");
                 assert!(

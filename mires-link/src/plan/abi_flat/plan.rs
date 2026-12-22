@@ -44,7 +44,7 @@ use super::shapes::{
     FlatReturnMode, FlatSig, LaneComponent, NicheProductResultShape, ParamAccess, ProductNode,
     SentinelResultShape,
 };
-use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
+use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext, ZeroOffsetLayoutMode};
 
 /// Canonical terminal reason why an item was left on the baseline calling convention.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,11 +166,21 @@ pub struct AbiDecisionRecord {
     pub cross_crate: CrossCrateEvidence,
 }
 
+/// Availability and validation state of a callee's physical summary, replacing the correlated
+/// `(summary_available, summary_validated)` booleans so an unavailable summary cannot be marked
+/// validated.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SummaryEvidence {
+    #[default]
+    Unavailable,
+    Unvalidated,
+    Validated,
+}
+
 /// Summary and caller evidence consumed by one physical ABI decision.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CrossCrateEvidence {
-    pub summary_available: bool,
-    summary_validated: bool,
+    summary: SummaryEvidence,
     pub body_decoded: bool,
     pub caller_count: u32,
     pub crosses_crate: bool,
@@ -179,15 +189,27 @@ pub struct CrossCrateEvidence {
 }
 
 impl CrossCrateEvidence {
+    /// Whether this item carried a physical summary.
+    #[cfg(test)]
+    pub const fn is_summary_available(&self) -> bool {
+        !matches!(self.summary, SummaryEvidence::Unavailable)
+    }
+
     /// Whether this item's physical summary passed [`summary::PhysicalSummary::validate`].
     pub const fn is_summary_validated(&self) -> bool {
-        self.summary_validated
+        matches!(self.summary, SummaryEvidence::Validated)
+    }
+
+    pub(crate) fn mark_summary_available(&mut self) {
+        if matches!(self.summary, SummaryEvidence::Unavailable) {
+            self.summary = SummaryEvidence::Unvalidated;
+        }
     }
 
     /// Marks this evidence as backed by a validated physical summary, requiring the unforgeable
     /// [`summary::ValidatedPhysicalSummary`] proof token.
     pub(crate) fn mark_validated(&mut self, _proof: summary::ValidatedPhysicalSummary<'_>) {
-        self.summary_validated = true;
+        self.summary = SummaryEvidence::Validated;
     }
 }
 
@@ -848,6 +870,44 @@ impl AbiPlan {
         }
     }
 
+    /// Mints an [`AbiNoopWitness`] iff this plan performs zero ABI rewrites (`flat`,
+    /// `site_retargets`, and `touched` are all empty).
+    #[inline]
+    #[must_use]
+    pub(crate) fn noop_witness(&self) -> Option<AbiNoopWitness> {
+        (self.flat.is_empty() && self.site_retargets.is_empty() && self.touched.is_empty())
+            .then_some(AbiNoopWitness(()))
+    }
+
+    /// Mints an [`AbiNoopWitness`] for a single function `(name, item)` iff this plan neither
+    /// rewrites its callee signature nor touches any call site in its body.
+    #[inline]
+    #[must_use]
+    pub(crate) fn noop_witness_for(&self, name: &JsName, item: ItemId) -> Option<AbiNoopWitness> {
+        let needs_rewrite = self.site_retargets.contains_key(name)
+            || (self.names.get(&item) == Some(name) && self.flat.contains_key(&item))
+            || self.touched.contains(name);
+        (!needs_rewrite).then_some(AbiNoopWitness(()))
+    }
+
+    /// Constructs an empty [`AbiPlan`] paired with its [`AbiNoopWitness`] proof token.
+    ///
+    /// Used by linker rollback paths (`driver.rs` / `stage2.rs`) to prove that an aborted ABI
+    /// group/partition has been reset to a no-op before advancing untouched `PreAbi` functions to
+    /// `AbiRewritten`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave B linker rollback constructor gating into_abi_rewritten_unchanged"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn empty_with_witness() -> (Self, AbiNoopWitness) {
+        (Self::default(), AbiNoopWitness(()))
+    }
+
     /// ABI-connected groups for exact economics, computed in O((V + E) α(V)) via union-find.
     ///
     /// Two signatures stay together when one calls the other or when they share a caller. The
@@ -1471,10 +1531,10 @@ impl AbiPlan {
         emit_dynamic_witness: bool,
         lookup_interns: impl Fn(&JsName) -> Option<&'a crate::jir::interns::Interns> + Sync,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
-        if self.flat.is_empty() {
+        if let Some(noop) = self.noop_witness() {
             return funcs
                 .into_iter()
-                .map(|(name, entry)| (name, entry.map(VerifiedFunc::into_abi_rewritten_unchanged)))
+                .map(|(name, entry)| (name, entry.map(|vf| noop.advance_unchanged(vf))))
                 .collect();
         }
         let mut out: BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> =
@@ -1488,13 +1548,10 @@ impl AbiPlan {
                     continue;
                 }
             };
-            let needs_rewrite = self.site_retargets.contains_key(&name)
-                || (self.names.get(&vf.item) == Some(&name) && self.flat.contains_key(&vf.item))
-                || self.touched.contains(&name);
-            if needs_rewrite {
-                to_rewrite.push((name, vf));
+            if let Some(noop) = self.noop_witness_for(&name, vf.item) {
+                out.insert(name, Ok(noop.advance_unchanged(vf)));
             } else {
-                out.insert(name, Ok(vf.into_abi_rewritten_unchanged()));
+                to_rewrite.push((name, vf));
             }
         }
         let rewrite_one = |(name, vf): (JsName, VerifiedFunc<PreAbi>)| {
@@ -1514,9 +1571,8 @@ impl AbiPlan {
                 );
             };
             let types = &interns.types;
-            let carriers = vf.carrier_policy();
             let verified = vf
-                .try_rewrite_to_abi(types, carriers, |func| {
+                .try_rewrite_to_abi_with_interns(interns, |func| {
                     // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE
                     // `rewrite_callee_with` prepends entry ops into block 0, so
                     // `(block_id, op_idx)` indices match `plan_excluding` 1-to-1.
@@ -1613,6 +1669,28 @@ impl AbiPlan {
     }
 }
 
+/// Proof token witnessing that physical ABI rewriting is a no-op (either for an empty [`AbiPlan`]
+/// via [`AbiPlan::noop_witness`] / [`AbiPlan::empty_with_witness`] or for an individual untouched
+/// function via [`AbiPlan::noop_witness_for`]), authorizing advancement from
+/// [`VerifiedFunc<PreAbi>`] to [`VerifiedFunc<AbiRewritten>`] without re-running the verifier.
+///
+/// Direct construction outside `plan::abi_flat::plan` is impossible because the inner field is
+/// private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AbiNoopWitness(());
+
+impl AbiNoopWitness {
+    /// Advances an unmodified [`PreAbi`] function to [`AbiRewritten`] under this proof token.
+    #[inline]
+    #[must_use]
+    pub(crate) fn advance_unchanged(
+        self,
+        func: VerifiedFunc<PreAbi>,
+    ) -> VerifiedFunc<AbiRewritten> {
+        func.into_abi_rewritten_unchanged()
+    }
+}
+
 /// Validates the eager physical summary against the decoded body before a planner may consume it.
 ///
 /// Under witness verification (`full_verify == true`), recomputes the normalized semantic hash and
@@ -1639,7 +1717,7 @@ fn physical_evidence_for_item<'a>(
     let Some(physical) = index.physical() else {
         return (evidence, Err(AbiReason::SummaryMissing));
     };
-    evidence.summary_available = true;
+    evidence.mark_summary_available();
     let Some(body_ref) = item.jir.body_ref() else {
         return (evidence, Err(AbiReason::SummaryBodyUnavailable));
     };
@@ -1821,10 +1899,7 @@ pub fn plan_excluding_with_fat_str<F: Borrow<Func> + Sync>(
 ) -> AbiPlan {
     let op_policy = match heap {
         Some(heap) => InterceptedOpPolicy::from_heap(heap, fat_str),
-        None => InterceptedOpPolicy {
-            fat_str,
-            ..InterceptedOpPolicy::baseline()
-        },
+        None => InterceptedOpPolicy::baseline().with_fat_str(fat_str),
     };
     AbiPlan::plan_with_effects(
         table,
@@ -2050,7 +2125,7 @@ impl AbiPlan {
                     excluded: &effective_excluded,
                     ineligible: &call_scan.ineligible,
                     pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                    fat_str: op_policy.fat_str,
+                    fat_str: op_policy.fat_str(),
                     host_str,
                 },
                 &mut pool,
@@ -2069,12 +2144,20 @@ impl AbiPlan {
                         non_call_named: &call_scan.non_call_named,
                         ineligible: &call_scan.ineligible,
                         pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                        chunked,
-                        native_vec_enabled: op_policy.native_vec,
-                        slice_pooling_possible: !chunked
-                            && crate::opt::pass_config::PassConfig::from_opts(opts).hoist_consts(),
-                        allow_mixed_clones: !chunked
-                            && matches!(opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
+                        native_vec_enabled: op_policy.native_vec(),
+                        layout: if chunked {
+                            ZeroOffsetLayoutMode::Chunked
+                        } else {
+                            ZeroOffsetLayoutMode::SingleChunk {
+                                slice_pooling_possible:
+                                    crate::opt::pass_config::PassConfig::from_opts(opts)
+                                        .hoist_consts(),
+                                allow_mixed_clones: matches!(
+                                    opts.profile(),
+                                    Some(crate::opts::Profile::ReleaseSpeed)
+                                ),
+                            }
+                        },
                     },
                     &mut pool,
                     &mut plan,
@@ -3932,9 +4015,11 @@ fn build_candidates(
                         uses,
                         shapes,
                         result: eval_res.result,
-                        result_forwards: eval_res.forwards,
-                        result_forward_sites: eval_res.forward_sites,
-                        result_hot_forward: eval_res.hot_forward,
+                        result_forward: ResultForwardInfo {
+                            forwards: eval_res.forwards,
+                            sites: eval_res.forward_sites,
+                            hot: eval_res.hot_forward,
+                        },
                         tagged_leaf_consumer,
                         canonical,
                     },
@@ -3948,7 +4033,7 @@ fn build_candidates(
 fn prune_isolated_tagged(candidates: &mut BTreeMap<ItemId, Candidate>, optimized: bool) {
     let tagged = tagged_chain_members(candidates);
     for (item, candidate) in candidates.iter_mut() {
-        let keep_isolated_result = optimized && candidate.result_forwards.is_empty();
+        let keep_isolated_result = optimized && candidate.result_forward.forwards.is_empty();
         if candidate
             .result
             .as_ref()
@@ -3957,7 +4042,7 @@ fn prune_isolated_tagged(candidates: &mut BTreeMap<ItemId, Candidate>, optimized
             && !keep_isolated_result
         {
             candidate.result = None;
-            candidate.result_forwards.clear();
+            candidate.result_forward.forwards.clear();
         }
         for (position, shape) in candidate.shapes.iter_mut().enumerate() {
             if shape.as_ref().is_some_and(|shape| shape.tagged().is_some())
@@ -3979,7 +4064,7 @@ fn materialize_flat_candidates(
     plan: &mut PlannedAbi,
 ) {
     for (item, mut candidate) in candidates {
-        if !result_forwards_survive_fast(&candidate.result_forwards, flat) {
+        if !result_forwards_survive_fast(&candidate.result_forward.forwards, flat) {
             candidate.result = None;
         }
         let params: Vec<Option<FlatParam>> = candidate
@@ -4076,18 +4161,24 @@ pub(super) fn allocate_spill_names(
     allocate_spill_names_from_pool(registers, &mut pool)
 }
 
+/// Direct-call result-forwarding targets and hotness stats for a [`Candidate`].
+#[derive(Default)]
+pub(super) struct ResultForwardInfo {
+    /// Direct-call parameter lanes that must survive for the result to remain field-only.
+    pub(super) forwards: BTreeSet<(ItemId, usize)>,
+    /// Number of static producer-call sites whose result crosses one of those edges.
+    pub(super) sites: u32,
+    /// Whether any such producer call is in a cyclic CFG region.
+    pub(super) hot: bool,
+}
+
 /// One callee the plan is still considering.
 pub(super) struct Candidate {
     pub(super) name: JsName,
     pub(super) returns_zst: bool,
     pub(super) shapes: Vec<Option<FlatParam>>,
     pub(super) result: Option<FlatResult>,
-    /// Direct-call parameter lanes that must survive for the result to remain field-only.
-    pub(super) result_forwards: BTreeSet<(ItemId, usize)>,
-    /// Number of static producer-call sites whose result crosses one of those edges.
-    pub(super) result_forward_sites: u32,
-    /// Whether any such producer call is in a cyclic CFG region.
-    pub(super) result_hot_forward: bool,
+    pub(super) result_forward: ResultForwardInfo,
     /// Whether this function consumes a tagged parameter without another call/product boundary.
     pub(super) tagged_leaf_consumer: bool,
     pub(super) uses: Vec<ParamUse>,
@@ -4171,15 +4262,16 @@ pub(super) fn tagged_chain_members(candidates: &BTreeMap<ItemId, Candidate>) -> 
             .result
             .as_ref()
             .is_some_and(|result| result.tagged().is_some())
-            && !candidate.result_forwards.is_empty()
-            && (candidate.result_forward_sites >= 2 || candidate.result_hot_forward)
+            && !candidate.result_forward.forwards.is_empty()
+            && (candidate.result_forward.sites >= 2 || candidate.result_forward.hot)
             && candidate
-                .result_forwards
+                .result_forward
+                .forwards
                 .iter()
                 .all(|target| reaches_leaf.contains(target))
         {
             chains.results.insert(*item);
-            pending.extend(candidate.result_forwards.iter().copied());
+            pending.extend(candidate.result_forward.forwards.iter().copied());
         }
     }
 
@@ -5961,7 +6053,7 @@ mod unit_tests {
             let (ev, res) = physical_evidence_for_item(Some(&valid), full_verify);
             assert!(res.is_ok(), "valid item must pass (full={full_verify})");
             assert!(ev.is_summary_validated());
-            assert!(ev.summary_available);
+            assert!(ev.is_summary_available());
             assert!(ev.body_decoded);
         }
 
@@ -6050,9 +6142,9 @@ mod partition_local_tests {
     };
     use mires_object::jir::summary::{ItemClass, ItemSummary};
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, DropKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
-        LayoutFacts, SpecializedEnumRepr, TypeDescriptor, TypeKind, VariantDescriptor,
-        WireEnumRepr,
+        AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, SpecializedEnumRepr, TypeDescriptor,
+        TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
     };
 
     use super::*;
@@ -6084,19 +6176,7 @@ mod partition_local_tests {
                 width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(U32),
         });
         interns.types.insert(TypeDescriptor {
             id: PAIR,
@@ -6104,17 +6184,9 @@ mod partition_local_tests {
             kind: TypeKind::Tuple(vec![U32, U32]),
             layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: PAIR,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: vec![
+                shape: JsShape::PositionalFields(IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: U32,
@@ -6125,7 +6197,8 @@ mod partition_local_tests {
                         ty: U32,
                         offset: 4,
                     },
-                ],
+                ])),
+                ..JsFacts::plain(PAIR)
             },
         });
         let ok_name = interns.intern_str("Ok");
@@ -6140,47 +6213,42 @@ mod partition_local_tests {
                     local_hash: 99,
                 },
                 args: vec![U32, U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: ok_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0_name),
                                 ty: U32,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: err_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0_name),
                                 ty: U32,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                    result_ok_variant: Some(0),
+                    result_ok_variant: Some(VariantIdx(0)),
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap())
                 .with_drop(DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: DROP_RESULT,
-                unsized_tail: None,
-                enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(DROP_RESULT)
             },
         });
         interns.types.set_specialized_enum_repr(
@@ -6674,11 +6742,9 @@ mod partition_local_tests {
         ]);
         let local_only_callees = BTreeSet::from([local_name.clone(), sentinel_name]);
         let fixed_sentinel = JsName::new("$se$1".to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            flat_abi: true,
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_flat_abi(true);
 
         let plan = AbiPlan::plan_partition_local(
             &table,
@@ -6738,5 +6804,23 @@ mod partition_local_tests {
             assert_eq!(a.name, b.name);
             assert_eq!(a.js, b.js);
         }
+
+        // 5. `AbiNoopWitness` is minted only for empty plans or untouched entries.
+        assert!(plan.noop_witness().is_none());
+        assert!(plan.noop_witness_for(&local_name, local_id).is_none());
+        assert!(plan.noop_witness_for(&caller_name, caller_id).is_none());
+        assert!(plan.noop_witness_for(&imported_name, imported_id).is_some());
+        let (empty_plan, noop) = AbiPlan::empty_with_witness();
+        assert!(empty_plan.noop_witness().is_some());
+        let emptied = plan.emptied();
+        assert!(emptied.noop_witness().is_some());
+        let untouched_pre = part_funcs[&local_name]
+            .as_ref()
+            .expect("local ok")
+            .clone()
+            .into_verified_with_interns::<PreAbi>(&interns)
+            .expect("local verifies");
+        let advanced: VerifiedFunc<AbiRewritten> = noop.advance_unchanged(untouched_pre);
+        assert_eq!(advanced.item, local_id);
     }
 }

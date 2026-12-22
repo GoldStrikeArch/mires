@@ -40,7 +40,7 @@ fn with_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
     let func = b.finish();
     let interns = Interns::new();
     let opts = Opts::default();
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(mires_object::item::JsName::from("test"), None);
     let mut cx = JsCx::new(
         &func,
@@ -564,12 +564,10 @@ fn with_speed_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
     b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
     let func = b.finish();
     let interns = Interns::new();
-    let opts = mires_object::opts::Opts {
-        optimizer: mires_object::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..mires_object::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = mires_object::opts::Opts::default()
+        .with_optimizer(mires_object::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(mires_object::item::JsName::from("test"), None);
     let mut cx = JsCx::new(
         &func,
@@ -861,7 +859,6 @@ mod workstream_b_tests {
 
     use mires_jir_ssa::repr::{RBlockId, RCallee};
     use mires_object::jir::semantic::CastKind;
-    use mires_object::jir::types::AdtKind;
 
     use super::super::*;
     use crate::lower::js::JsCx;
@@ -912,17 +909,13 @@ mod workstream_b_tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: size == 0,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -934,13 +927,13 @@ mod workstream_b_tests {
             TypeKind::Integer { signed, width },
             u64::from(width.bytes()),
         );
-        d.js.int = Some(IntFacts { signed, width });
+        d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
         d
     }
 
     fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
         let mut d = base_desc(id, TypeKind::Reference { pointee, mutable }, 4);
-        d.js.pointer_form = Some(form);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(form);
         d
     }
 
@@ -948,11 +941,13 @@ mod workstream_b_tests {
         let mut d = base_desc(id, TypeKind::Array { element, length }, length * 8);
         d.js.is_indirect = true;
         d.js.needs_clone = true;
-        d.js.fields = vec![FieldDescriptor {
-            key: FieldKey::Index(0),
-            ty: element,
-            offset: 0,
-        }];
+        d.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: element,
+                offset: 0,
+            }]),
+        );
         d
     }
 
@@ -991,17 +986,18 @@ mod workstream_b_tests {
                     local_hash: 999,
                 },
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_name,
-                    fields: fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             16,
         );
         st.js.is_indirect = true;
         st.js.needs_clone = true;
-        st.js.fields = fields;
         interns.intern_type(st);
         interns.intern_type(array_desc(ARR_U64_4, U64, 4));
         interns.intern_type(ref_desc(MUT_ARR4, ARR_U64_4, true, PointerForm::Thin));
@@ -1009,13 +1005,11 @@ mod workstream_b_tests {
     }
 
     fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> String {
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(profile),
-            ..Opts::default()
-        };
-        let plan = fuse::plan(func, None, &interns.types, interns, &opts);
-        let structured = structure::structure(func, &plan, &interns.types).expect("structure");
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(profile));
+        let plan = fuse::plan_raw(func, None, &interns.types, interns, &opts);
+        let structured = structure::structure_raw(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let body = Body::Function(FnBody {
             item: func.item,
@@ -1025,6 +1019,14 @@ mod workstream_b_tests {
             signature: func.sig.clone(),
         });
         let js_name = JsName::new(name.to_owned());
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: crate::lower::js::host::EMPTY_ITEMS,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -1033,19 +1035,20 @@ mod workstream_b_tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: crate::lower::js::host::EMPTY_ITEMS,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
-        let item = function::lower(&input, func, &plan, structured.region)
-            .unwrap_or_else(|d| panic!("lowering `{name}` declined: {d}"));
+        let item = function::lower_raw(
+            &input,
+            func,
+            &plan,
+            structured.region,
+            crate::lower::LoweringPhase::SizeProbe,
+        )
+        .unwrap_or_else(|d| panic!("lowering `{name}` declined: {d}"));
         jsast::stmt_to_string(&item.decl)
     }
 
@@ -1077,7 +1080,7 @@ mod workstream_b_tests {
             bb,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(v),
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             }),
             U64,
             NO_ORIGIN,
@@ -1089,7 +1092,7 @@ mod workstream_b_tests {
             bb,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(v),
-                bytes: 4,
+                width: mires_object::jir::types::IntWidth::W32,
             }),
             USIZE,
             NO_ORIGIN,
@@ -1243,7 +1246,7 @@ if (add_one(0xffffffffn) !== 0x100000000n) throw new Error("add_one");"#
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Scalar {
                     bits: u128::from(c),
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 }),
                 ty,
                 NO_ORIGIN,
@@ -1282,7 +1285,10 @@ if (add_one(0xffffffffn) !== 0x100000000n) throw new Error("add_one");"#
             // Intervening non-clobbering assert (models MIR's DivisionByZero/RemainderByZero check).
             let ok = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
                 BOOL,
                 NO_ORIGIN,
             );
@@ -1983,19 +1989,19 @@ if (dyn_pair_arr(64) !== blk[15]) throw new Error("dyn_pair_arr mismatch");"#
             OpKind::Const(ConstTree::Aggregate(vec![
                 ConstTree::Scalar {
                     bits: 0x0000_0001_0000_0002,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
                 ConstTree::Scalar {
                     bits: 0x0000_0003_0000_0004,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
                 ConstTree::Scalar {
                     bits: 0x0000_0005_0000_0006,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
                 ConstTree::Scalar {
                     bits: 0x0000_0007_0000_0008,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
             ])),
             ARR_U64_4,
@@ -2150,7 +2156,7 @@ if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Err
 
     fn null_niche_test_types() -> NullNicheTestTypes {
         use mires_object::jir::types::{
-            AdtMeta, EnumTagLayout, IntWidth, Niche, SpecializedEnumRepr, TransparentField,
+            EnumTagLayout, IntWidth, Niche, SpecializedEnumRepr, TransparentField,
             VariantDescriptor, WireEnumRepr,
         };
 
@@ -2189,7 +2195,7 @@ if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Err
                               specialize_null_niche: bool| {
             let mut pat = base_desc(pat_id, TypeKind::Pattern(base_int), 8);
             pat.js.peeled = base_int;
-            pat.js.int = Some(IntFacts {
+            pat.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
                 signed,
                 width: IntWidth::W64,
             });
@@ -2208,39 +2214,40 @@ if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Err
                         local_hash: def_seed,
                     },
                     args: vec![base_int],
-                    kind: AdtKind::Struct {
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
                         name: struct_name,
-                        fields: vec![nz_field.clone()],
+                        fields: mires_object::index_vec::IndexVec::from(vec![nz_field]),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 8,
             );
             nz.js.transparent = Some(TransparentField {
-                field: 0,
+                field: mires_object::jir::types::FieldIdx(0),
                 ty: pat_id,
             });
             nz.js.peeled = base_int;
-            nz.js.int = Some(IntFacts {
+            nz.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
                 signed,
                 width: IntWidth::W64,
             });
-            nz.js.fields = vec![nz_field];
             interns.intern_type(nz);
 
             let variants = vec![
                 VariantDescriptor {
                     name: none_name,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 0,
                 },
                 VariantDescriptor {
                     name: some_name,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(f0_name),
                         ty: nz_id,
                         offset: 0,
-                    }],
+                    }]),
                     logical_discr: 1,
                 },
             ];
@@ -2252,29 +2259,35 @@ if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Err
                         local_hash: def_seed + 1,
                     },
                     args: vec![nz_id],
-                    kind: AdtKind::Enum {
-                        variants,
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Enum {
+                        variants: mires_object::index_vec::IndexVec::from(variants),
                         tag_layout: EnumTagLayout::Niche(Niche {
-                            untagged_variant: 1,
-                            niche_field: vec![0, 0],
+                            untagged_variant: mires_object::jir::types::VariantIdx(1),
+                            niche_field: vec![
+                                mires_object::jir::types::FieldIdx(0),
+                                mires_object::jir::types::FieldIdx(0),
+                            ],
                             niche_start,
                             valid_range,
                         }),
                         result_ok_variant: None,
                         tag_key: None,
+                        meta: mires_object::jir::types::EnumMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
                 8,
             );
-            opt.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+            opt.js.shape =
+                mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
             interns.intern_type(opt);
             if specialize_null_niche {
                 interns.types.set_specialized_enum_repr(
                     opt_id,
                     SpecializedEnumRepr::NullNiche {
-                        none_variant: 0,
-                        some_variant: 1,
+                        none_variant: mires_object::jir::types::VariantIdx(0),
+                        some_variant: mires_object::jir::types::VariantIdx(1),
                     },
                 );
             }
@@ -2343,38 +2356,43 @@ if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Err
                     local_hash: 940,
                 },
                 args: vec![U64],
-                kind: AdtKind::Enum {
-                    variants: vec![
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: none_name,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: some_name,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(f0_name),
-                                ty: U64,
-                                offset: 8,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0_name),
+                                    ty: U64,
+                                    offset: 8,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
         );
-        opt_direct.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        opt_direct.js.shape =
+            mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(opt_direct);
         interns.types.set_specialized_enum_repr(
             opt_u64_direct,
             SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
             },
         );
 
@@ -2554,10 +2572,10 @@ if (cell_dyn_arr(21, 0xabcdef01ffffffffn) !== 0xabcdef0200000000n) throw new Err
         let opt_cmin = b2.op(
             bb_m2,
             OpKind::Const(ConstTree::Variant {
-                variant: 1,
+                variant: mires_object::jir::types::VariantIdx(1),
                 fields: vec![ConstTree::Scalar {
                     bits: i64::MIN as u64 as u128,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 }],
             }),
             t.opt_nz_i64,
@@ -3061,7 +3079,7 @@ eq("nonmax(1<<32)", nonmax_u64_opt(BIT32), BIT32);"#
 
         let raw_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
             let mut d = base_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-            d.js.pointer_form = Some(form);
+            d.js.shape = mires_object::jir::types::JsShape::Pointer(form);
             d
         };
         interns.intern_type(raw_desc(raw_mut_arr16, ARR_U64_16, true, PointerForm::Thin));
@@ -3221,7 +3239,7 @@ for (const s of [0n, 1n, 0xfffffff8n, 0xfffffffffffffff8n, 0x0123456789abcdefn])
 
         let ref_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
             let mut d = base_desc(id, TypeKind::Reference { pointee, mutable }, 4);
-            d.js.pointer_form = Some(form);
+            d.js.shape = mires_object::jir::types::JsShape::Pointer(form);
             d
         };
         interns.intern_type(ref_desc(ref_mut_arr16, ARR_U64_16, true, PointerForm::Thin));
@@ -3411,12 +3429,10 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
         interns.intern_type(int_desc(U32, false, 32, IntRepr::Number));
 
         let analyze = |func: &Func| {
-            let opts = Opts {
-                optimizer: OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            };
-            let plan = fuse::plan(func, None, &interns.types, &interns, &opts);
+            let opts = Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let plan = fuse::plan_raw(func, None, &interns.types, &interns, &opts);
             let mut defs: IndexVec<ValueId, Option<(u32, u32)>> =
                 IndexVec::from_elem(None, func.values.len());
             for (bi, block) in func.blocks.iter_enumerated() {
@@ -3428,18 +3444,18 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
             }
             let carried = std::collections::BTreeMap::new();
             let empty_split = std::collections::BTreeSet::new();
-            analyze_i64_function(
+            analyze_i64_function(&I64AnalysisInputs {
                 func,
-                &plan,
-                &interns.types,
-                &interns,
-                &defs,
-                &carried,
-                None,
-                None,
-                None,
-                &empty_split,
-            )
+                plan: &plan,
+                table: &interns.types,
+                interns: &interns,
+                defs: &defs,
+                carried_pairs: &carried,
+                abi: None,
+                target_abi: None,
+                i128_limb_values: None,
+                split_i64_fields: &empty_split,
+            })
         };
 
         // 1. Strength-reduction shape: `let y: u128 = (x as u128) * m; let z: u64 = (y >> 64) as u64;`
@@ -3471,7 +3487,10 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
         );
         let sh64 = b1.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 64,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -3655,7 +3674,7 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
     #[test]
     fn pair_array_maybe_uninit_slice_offset_and_transmute_transfer() {
         use mires_object::jir::semantic::UnaryOp;
-        use mires_object::jir::types::{AdtKind, AdtMeta, TransparentField};
+        use mires_object::jir::types::TransparentField;
 
         const MU_U64: TypeId = TypeId(40);
         const ARR_MU4: TypeId = TypeId(41);
@@ -3688,22 +3707,26 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
                     local_hash: 4040,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Union {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Union {
                     name: mu_name,
-                    fields: mu_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(mu_fields),
+                    opaque: false,
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
-        mu_desc.js.int = Some(IntFacts {
+        mu_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: mires_object::jir::types::IntWidth::W64,
         });
         mu_desc.js.crosses_transparent_union = true;
-        mu_desc.js.transparent = Some(TransparentField { field: 1, ty: U64 });
+        mu_desc.js.transparent = Some(TransparentField {
+            field: mires_object::jir::types::FieldIdx(1),
+            ty: U64,
+        });
         mu_desc.js.peeled = U64;
-        mu_desc.js.fields = mu_fields;
         interns.intern_type(mu_desc);
 
         interns.intern_type(array_desc(ARR_MU4, MU_U64, 4));
@@ -3726,7 +3749,7 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
             },
             4,
         );
-        raw_mu.js.pointer_form = Some(PointerForm::Slot);
+        raw_mu.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_mu);
 
         let mut b = FuncBuilder::new(item(400), sig(vec![U64], U64));
@@ -4275,24 +4298,26 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
         interns: &Interns,
         flat_plan: &crate::plan::flat_i64_array::FlatI64ArrayPlan,
     ) -> String {
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
-        let plan = fuse::plan(func, None, &interns.types, interns, &opts);
-        let structured = structure::structure(func, &plan, &interns.types).expect("structure");
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plan = fuse::plan_raw(func, None, &interns.types, interns, &opts);
+        let structured = structure::structure_raw(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            flat_i64_array: Some(flat_plan),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             func,
             &plan,
             &interns.types,
             interns,
             &opts,
             &summary,
-            crate::lower::js::ProgramPlans {
-                flat_i64_array: Some(flat_plan),
-                ..crate::lower::js::ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         for &v in &plan.physical_slots {
@@ -4456,17 +4481,18 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
                     local_hash: 705,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_name,
-                    fields: st_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(st_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             64,
         );
         st.js.is_indirect = true;
         st.js.needs_clone = true;
-        st.js.fields = st_fields;
         interns.intern_type(st);
         interns.intern_type(ref_desc(
             FLAT_MUT_STATE_BOX,
@@ -4910,12 +4936,10 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
         let r = b.op(FuncBuilder::ENTRY, OpKind::Deref(r_ptr), U64, NO_ORIGIN);
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
         let func = b.finish();
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
-        let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plan = fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
         let mut defs = IndexVec::from_elem(None, func.values.len());
         for (bi, blk) in func.blocks.iter_enumerated() {
             for (oi, op) in blk.all_ops().enumerate() {
@@ -4925,18 +4949,21 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
             }
         }
         let empty_split = std::collections::BTreeSet::new();
+        let empty_carried = std::collections::BTreeMap::new();
         let analysis = analyze_i64_function_with_flat(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &defs,
-            &std::collections::BTreeMap::new(),
-            None,
-            None,
+            &I64AnalysisInputs {
+                func: &func,
+                plan: &plan,
+                table: &interns.types,
+                interns: &interns,
+                defs: &defs,
+                carried_pairs: &empty_carried,
+                abi: None,
+                target_abi: None,
+                i128_limb_values: None,
+                split_i64_fields: &empty_split,
+            },
             Some(&flat_plan),
-            None,
-            &empty_split,
         );
         assert!(
             !analysis
@@ -4962,12 +4989,10 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
         let mixed = u64_const(&mut b, FuncBuilder::ENTRY, 0x1234_5678_9abc_def0);
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let func = b.finish();
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
-        let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plan = fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("flat_agg"), None);
         let mut cx = JsCx::new(
             &func,
@@ -5073,21 +5098,18 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
         interns: &Interns,
         flat_plan: &crate::plan::flat_i64_array::FlatI64ArrayPlan,
     ) -> crate::lower::js::function::LoweredOutput {
-        use crate::lower::js::function::lower_func_with_flat_and_erased_facts;
-        use crate::lower::{
-            CallRetargets, LowerInput, LowerPassPlans, LoweringPhase, NestedClone, StrWireRepr,
-        };
+        use crate::lower::js::function::lower_final_verified;
+        use crate::lower::{CallRetargets, FinalPhase, LowerInput, StrWireRepr, WholeProgramPlans};
         use mires_object::index_vec::IndexVec;
         use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
 
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let verified = func
             .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
-            .expect("valid SSA IR");
+            .expect("valid SSA IR")
+            .into_abi_rewritten_unchanged();
         let js_name = JsName::new(name.to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), Some(verified.item))
             .with_abi(Some(verified.sig.abi));
@@ -5102,36 +5124,29 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
         let drop_glue = crate::lower::js::host::DropGlueIndex::default();
         let vtables = crate::lower::js::unsize::VtableIndex::default();
         let call_retargets = CallRetargets::default();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            flat_i64_array: Some(flat_plan),
+            ..WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
             body: crate::item::BodyRef::Decoded(&body),
             origins: None,
+            origin_object: None,
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: &drop_glue,
-            vtables: &vtables,
-            phase: LoweringPhase::Final {
-                abi: None,
-                bigints: None,
-            },
+            plans: &plans,
             call_retargets: &call_retargets,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            ascii: None,
         };
-        lower_func_with_flat_and_erased_facts(
-            &input,
-            &verified,
-            LowerPassPlans::default(),
-            Some(flat_plan),
-            None,
-        )
-        .expect("end-to-end lower_func with FlatI64ArrayPlan succeeds")
+        lower_final_verified(&input, &verified, FinalPhase::default())
+            .expect("end-to-end lower_final_verified with FlatI64ArrayPlan succeeds")
     }
 
     #[expect(
@@ -5140,8 +5155,10 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
     )]
     #[test]
     fn end_to_end_lower_func_flat_i64_array_state_update_is_bigint_free_and_bit_exact() {
-        use crate::lower::js::function::lower_static_with_plans;
-        use crate::lower::{CallRetargets, LowerInput, LoweringPhase, NestedClone, StrWireRepr};
+        use crate::lower::js::function::lower_static;
+        use crate::lower::{
+            CallRetargets, LowerInput, LoweringPhase, StrWireRepr, WholeProgramPlans,
+        };
         use mires_object::jir::semantic::{Body, StaticBody};
 
         let (mut interns, _) = flat_i64_test_fixture();
@@ -5247,7 +5264,10 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
         );
         let sh = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 13, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 13,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -5351,11 +5371,11 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
             OpKind::Const(ConstTree::Aggregate(vec![
                 ConstTree::Scalar {
                     bits: 0x0123_4567_89ab_cdef,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
                 ConstTree::Scalar {
                     bits: u128::from(u64::MAX),
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
             ])),
             ARR_U64_2,
@@ -5380,47 +5400,48 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
             init: ConstTree::Aggregate(vec![
                 ConstTree::Scalar {
                     bits: 0xfeed_face_cafe_babe,
-                    bytes: 8,
+                    width: mires_object::jir::types::IntWidth::W64,
                 },
-                ConstTree::Scalar { bits: 0, bytes: 8 },
+                ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W64,
+                },
             ]),
         });
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = crate::lower::js::host::ItemIndex::default();
         let drop_glue = crate::lower::js::host::DropGlueIndex::default();
         let vtables = crate::lower::js::unsize::VtableIndex::default();
         let call_retargets = CallRetargets::default();
+        let static_plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            flat_i64_array: Some(&flat_plan),
+            ..WholeProgramPlans::default()
+        };
         let static_input = LowerInput {
             name: &static_name,
             summary: &static_summary,
             body: crate::item::BodyRef::Decoded(&static_body),
             origins: None,
+            origin_object: None,
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: &drop_glue,
-            vtables: &vtables,
-            phase: LoweringPhase::Final {
+            plans: &static_plans,
+            call_retargets: &call_retargets,
+            str_repr: StrWireRepr::Bytes,
+            ascii: None,
+        };
+        let static_out = lower_static(
+            &static_input,
+            LoweringPhase::Final {
                 abi: None,
                 bigints: None,
             },
-            call_retargets: &call_retargets,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            nested_clone: NestedClone::default(),
-            str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
-        };
-        let static_out = lower_static_with_plans(
-            &static_input,
-            &crate::lower::plan::Plan::default(),
-            None,
-            Some(&flat_plan),
         )
         .expect("static lowering succeeds");
         assert_eq!(static_out.ast_verified, crate::opt::witness::enabled());
@@ -5723,23 +5744,25 @@ if (su[0] !== 0xfeedfacecafebaben || su[1] !== 0n) throw new Error("FLAT_STATIC 
         let pidx = b_p.param(USIZE, NO_ORIGIN);
         b_p.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let func_p = b_p.finish();
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
-        let plan_p = fuse::plan(&func_p, None, &interns.types, &interns, &opts);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plan_p = fuse::plan_raw(&func_p, None, &interns.types, &interns, &opts);
         let summary_p = ItemSummary::synthetic_available(JsName::from("place_fallback"), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            flat_i64_array: Some(&flat_plan),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func_p,
             &plan_p,
             &interns.types,
             &interns,
             &opts,
             &summary_p,
-            crate::lower::js::ProgramPlans {
-                flat_i64_array: Some(&flat_plan),
-                ..crate::lower::js::ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_2,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         cx.bind_expr(pu, jsast::id("u_arr"));
@@ -5948,11 +5971,6 @@ for (let k = 0; k < 4; k++) {{
         interns.intern_type(unit_d);
 
         // `MaybeUninit<u64>`: transparent union over `u64` (8 bytes).
-        let mu_fields = vec![FieldDescriptor {
-            key: FieldKey::Transparent,
-            ty: U64,
-            offset: 0,
-        }];
         let mut mu_d = base_desc(
             MAYBE_UNINIT_U64,
             TypeKind::Adt {
@@ -5961,27 +5979,31 @@ for (let k = 0; k < 4; k++) {{
                     local_hash: 740,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Union {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Union {
                     name: sym_mu,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(sym_val),
                         ty: U64,
                         offset: 0,
-                    }],
+                    }]),
+                    opaque: false,
                 },
-                meta: Default::default(),
             },
             8,
         );
         mu_d.js.crosses_transparent_union = true;
-        mu_d.js.transparent =
-            Some(mires_object::jir::types::TransparentField { field: 0, ty: U64 });
-        mu_d.js.peeled = U64;
-        mu_d.js.int = Some(mires_object::jir::types::IntFacts {
-            signed: false,
-            width: mires_object::jir::types::IntWidth::W64,
+        mu_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: U64,
         });
-        mu_d.js.fields = mu_fields;
+        mu_d.js.peeled = U64;
+        mu_d.js.shape =
+            mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W64,
+            });
         interns.intern_type(mu_d);
 
         interns.intern_type(array_desc(ARR_MU_4, MAYBE_UNINIT_U64, 4));
@@ -5998,7 +6020,7 @@ for (let k = 0; k < 4; k++) {{
             },
             8,
         );
-        raw_sl_mu.js.pointer_form = Some(PointerForm::FatSlice);
+        raw_sl_mu.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.intern_type(raw_sl_mu);
         let mut raw_mu_elem = base_desc(
             RAW_MUT_MU_U64,
@@ -6008,7 +6030,7 @@ for (let k = 0; k < 4; k++) {{
             },
             4,
         );
-        raw_mu_elem.js.pointer_form = Some(PointerForm::Slot);
+        raw_mu_elem.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_mu_elem);
 
         let g_fields = vec![
@@ -6031,17 +6053,18 @@ for (let k = 0; k < 4; k++) {{
                     local_hash: 746,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: sym_guard,
-                    fields: g_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(g_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: Default::default(),
             },
             12,
         );
         g_d.js.is_indirect = true;
         g_d.js.needs_clone = true;
-        g_d.js.fields = g_fields;
         interns.intern_type(g_d);
 
         // Function: fills `[MaybeUninit<u64>; 4]` with `(seed + i * 0x100000001)` using
@@ -6080,7 +6103,10 @@ for (let k = 0; k < 4; k++) {{
         );
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -6103,7 +6129,10 @@ for (let k = 0; k < 4; k++) {{
         let i = b.block_param(loop_hdr, USIZE, NO_ORIGIN);
         let four = b.op(
             loop_hdr,
-            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 4,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -6155,7 +6184,7 @@ for (let k = 0; k < 4; k++) {{
             loop_body,
             OpKind::Const(ConstTree::Scalar {
                 bits: 0x0000_0001_0000_0001,
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             }),
             U64,
             NO_ORIGIN,
@@ -6196,7 +6225,10 @@ for (let k = 0; k < 4; k++) {{
         );
         let one = b.op(
             loop_body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -6332,7 +6364,7 @@ for (const s of seeds) {{
             },
             8,
         );
-        raw_sl.js.pointer_form = Some(PointerForm::FatSlice);
+        raw_sl.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.intern_type(raw_sl);
         let mut raw_u64 = base_desc(
             RAW_U64,
@@ -6342,7 +6374,7 @@ for (const s of seeds) {{
             },
             4,
         );
-        raw_u64.js.pointer_form = Some(PointerForm::Slot);
+        raw_u64.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_u64);
         let nn_fields = vec![FieldDescriptor {
             key: FieldKey::Name(ptr_field),
@@ -6357,20 +6389,21 @@ for (const s of seeds) {{
                     local_hash: 752,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: nn_name,
-                    fields: nn_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(nn_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: Default::default(),
             },
             4,
         );
         nn_d.js.transparent = Some(mires_object::jir::types::TransparentField {
-            field: 0,
+            field: mires_object::jir::types::FieldIdx(0),
             ty: RAW_U64,
         });
         nn_d.js.peeled = RAW_U64;
-        nn_d.js.fields = nn_fields;
         interns.intern_type(nn_d);
 
         // `sum_state_iter(state: &mut FlatStateBox) -> u64`:
@@ -6455,13 +6488,19 @@ for (const s of seeds) {{
         );
         let zero_u = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
         let zero_64 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 8 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W64,
+            }),
             U64,
             NO_ORIGIN,
         );
@@ -6541,7 +6580,10 @@ for (const s of seeds) {{
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -6642,19 +6684,28 @@ if (got !== expected) throw new Error(`mismatch got=${{got.toString(16)}} exp=${
         let x = b.op(entry, OpKind::Deref(elem_ptr), U64, NO_ORIGIN);
         let c14 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 14, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 14,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
         let c18 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 18, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 18,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
         let c41 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 41, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 41,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -6811,31 +6862,31 @@ for (let i = 0; i < 8; i++) {{
                     local_hash: 780,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Union {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Union {
                     name: sym_mu,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(sym_val),
                         ty: U64,
                         offset: 0,
-                    }],
+                    }]),
+                    opaque: false,
                 },
-                meta: Default::default(),
             },
             8,
         );
         mu_d.js.crosses_transparent_union = true;
-        mu_d.js.transparent =
-            Some(mires_object::jir::types::TransparentField { field: 0, ty: U64 });
-        mu_d.js.peeled = U64;
-        mu_d.js.int = Some(mires_object::jir::types::IntFacts {
-            signed: false,
-            width: mires_object::jir::types::IntWidth::W64,
-        });
-        mu_d.js.fields = vec![FieldDescriptor {
-            key: FieldKey::Transparent,
+        mu_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
             ty: U64,
-            offset: 0,
-        }];
+        });
+        mu_d.js.peeled = U64;
+        mu_d.js.shape =
+            mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W64,
+            });
         interns.intern_type(mu_d);
 
         interns.intern_type(array_desc(FLAT_ARR_MU_16, FLAT_MU_U64, 16));
@@ -6847,7 +6898,7 @@ for (let i = 0; i < 8; i++) {{
             },
             4,
         );
-        raw_mut.js.pointer_form = Some(PointerForm::Slot);
+        raw_mut.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_mut);
         let mut raw_const = base_desc(
             FLAT_RAW_CONST_MU_U64,
@@ -6857,7 +6908,7 @@ for (let i = 0; i < 8; i++) {{
             },
             4,
         );
-        raw_const.js.pointer_form = Some(PointerForm::Slot);
+        raw_const.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(raw_const);
 
         let mut tup2 = base_desc(
@@ -6867,18 +6918,20 @@ for (let i = 0; i < 8; i++) {{
         );
         tup2.js.is_indirect = true;
         tup2.js.needs_clone = true;
-        tup2.js.fields = vec![
-            FieldDescriptor {
-                key: FieldKey::Index(0),
-                ty: ARR_U64_16,
-                offset: 0,
-            },
-            FieldDescriptor {
-                key: FieldKey::Index(1),
-                ty: ARR_U64_16,
-                offset: 128,
-            },
-        ];
+        tup2.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: ARR_U64_16,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: ARR_U64_16,
+                    offset: 128,
+                },
+            ]),
+        );
         interns.intern_type(tup2);
 
         let mut tup_arr_u64 = base_desc(
@@ -6888,18 +6941,20 @@ for (let i = 0; i < 8; i++) {{
         );
         tup_arr_u64.js.is_indirect = true;
         tup_arr_u64.js.needs_clone = true;
-        tup_arr_u64.js.fields = vec![
-            FieldDescriptor {
-                key: FieldKey::Index(0),
-                ty: ARR_U64_16,
-                offset: 0,
-            },
-            FieldDescriptor {
-                key: FieldKey::Index(1),
-                ty: U64,
-                offset: 128,
-            },
-        ];
+        tup_arr_u64.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: ARR_U64_16,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: U64,
+                    offset: 128,
+                },
+            ]),
+        );
         interns.intern_type(tup_arr_u64);
 
         (interns, flat_plan, sym_wvm, sym_rvc)
@@ -6966,7 +7021,10 @@ for (let i = 0; i < 8; i++) {{
         }
         let zero_u = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -6983,7 +7041,10 @@ for (let i = 0; i < 8; i++) {{
         let curr = b.block_param(hdr, ARR_U64_16, NO_ORIGIN);
         let two = b.op(
             hdr,
-            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -7083,7 +7144,7 @@ for (let i = 0; i < 8; i++) {{
             body,
             OpKind::Const(ConstTree::Scalar {
                 bits: 0x55aa_55aa_1234_5678,
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             }),
             U64,
             NO_ORIGIN,
@@ -7138,7 +7199,10 @@ for (let i = 0; i < 8; i++) {{
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -7203,7 +7267,10 @@ for (let i = 0; i < 8; i++) {{
         );
         let zero_u = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -7215,7 +7282,10 @@ for (let i = 0; i < 8; i++) {{
         let i = b.block_param(hdr, USIZE, NO_ORIGIN);
         let sixteen = b.op(
             hdr,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -7265,7 +7335,7 @@ for (let i = 0; i < 8; i++) {{
             body,
             OpKind::Const(ConstTree::Scalar {
                 bits: 0x0000_0001_0000_0001,
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             }),
             U64,
             NO_ORIGIN,
@@ -7305,7 +7375,10 @@ for (let i = 0; i < 8; i++) {{
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -7496,7 +7569,7 @@ if (unpackU64(a1, 7) !== exp1) throw new Error("mutating a0 must not affect a1")
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: 0xdead_beef_cafe_babe,
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             }),
             U64,
             NO_ORIGIN,
@@ -7666,16 +7739,17 @@ if (unpackU64(h1, 9) !== exp1) throw new Error("mutating h0 must not affect h1")
                     local_hash: 500,
                 },
                 args: vec![],
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: sym_box,
-                    fields: holder_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(holder_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             16,
         );
         holder_d.js.is_indirect = true;
-        holder_d.js.fields = holder_fields;
         interns.intern_type(holder_d);
 
         let empty_flat = crate::plan::flat_i64_array::FlatI64ArrayPlan::default();
@@ -7728,7 +7802,10 @@ if (unpackU64(h1, 9) !== exp1) throw new Error("mutating h0 must not affect h1")
         let p1 = b2.param(U64, NO_ORIGIN);
         let z0 = b2.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 8 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W64,
+            }),
             U64,
             NO_ORIGIN,
         );

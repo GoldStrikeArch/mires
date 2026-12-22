@@ -91,27 +91,34 @@ struct CandidateSet {
     shadowed: BuiltinShadow,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct BuiltinShadow {
-    math: bool,
-    number: bool,
-    boolean: bool,
-    bigint: bool,
-    int32_array: bool,
-    uint32_array: bool,
-}
+/// Compact bitset tracking whether JS global builtins are shadowed by local bindings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BuiltinShadow(u8);
 
 impl BuiltinShadow {
+    const MATH: u8 = 1 << 0;
+    const NUMBER: u8 = 1 << 1;
+    const BOOLEAN: u8 = 1 << 2;
+    const BIGINT: u8 = 1 << 3;
+    const INT32_ARRAY: u8 = 1 << 4;
+    const UINT32_ARRAY: u8 = 1 << 5;
+
     fn observe(&mut self, name: &str) {
-        match name {
-            "Math" => self.math = true,
-            "Number" => self.number = true,
-            "Boolean" => self.boolean = true,
-            "BigInt" => self.bigint = true,
-            "Int32Array" => self.int32_array = true,
-            "Uint32Array" => self.uint32_array = true,
-            _ => {}
-        }
+        let bit = match name {
+            "Math" => Self::MATH,
+            "Number" => Self::NUMBER,
+            "Boolean" => Self::BOOLEAN,
+            "BigInt" => Self::BIGINT,
+            "Int32Array" => Self::INT32_ARRAY,
+            "Uint32Array" => Self::UINT32_ARRAY,
+            _ => return,
+        };
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
     }
 }
 
@@ -681,7 +688,7 @@ impl<'a> LivenessScan<'a> {
     fn walk_assign_target_subexprs(&mut self, target: &AssignTarget, live: &mut LocalBitSet) {
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(o, _) => self.walk_expr(o, live),
+            AssignTarget::Member { object: o, .. } => self.walk_expr(o, live),
             AssignTarget::Index(o, i) => {
                 self.walk_expr(i, live);
                 self.walk_expr(o, live);
@@ -831,7 +838,7 @@ fn const_ushr_positive_shift(e: &Expr) -> bool {
 }
 
 fn is_bigint_as_int_32(e: &Expr, shadow: BuiltinShadow) -> bool {
-    if shadow.bigint {
+    if shadow.has(BuiltinShadow::BIGINT) {
         return false;
     }
     let Expr::Call(callee, args) = e else {
@@ -981,8 +988,10 @@ fn expr_bucket(
             expr_bucket(l, lookup, shadow).join(expr_bucket(r, lookup, shadow))
         }
         Expr::New(ctor, _) => match ctor.as_ref() {
-            Expr::Ident(id) if id == "Int32Array" && !shadow.int32_array => ValueBucket::Int32Array,
-            Expr::Ident(id) if id == "Uint32Array" && !shadow.uint32_array => {
+            Expr::Ident(id) if id == "Int32Array" && !shadow.has(BuiltinShadow::INT32_ARRAY) => {
+                ValueBucket::Int32Array
+            }
+            Expr::Ident(id) if id == "Uint32Array" && !shadow.has(BuiltinShadow::UINT32_ARRAY) => {
                 ValueBucket::Uint32Array
             }
             _ => ValueBucket::Other,
@@ -994,7 +1003,7 @@ fn expr_bucket(
             _ => ValueBucket::Other,
         },
         Expr::Call(c, args) => {
-            if !shadow.math {
+            if !shadow.has(BuiltinShadow::MATH) {
                 if let Some(m) = math_member(c) {
                     return match m {
                         "imul" | "clz32" => ValueBucket::Int32,
@@ -1003,7 +1012,7 @@ fn expr_bucket(
                 }
             }
             if let Expr::Member(obj, m) = c.as_ref() {
-                if !shadow.bigint
+                if !shadow.has(BuiltinShadow::BIGINT)
                     && matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
                     && (m == "asIntN" || m == "asUintN")
                 {
@@ -1024,7 +1033,7 @@ fn expr_bucket(
                     return ValueBucket::Bool;
                 }
             } else if let Expr::Ident(id) = c.as_ref() {
-                if id == "Number" && !shadow.number {
+                if id == "Number" && !shadow.has(BuiltinShadow::NUMBER) {
                     if args.len() == 1
                         && args[0]
                             .as_value()
@@ -1034,10 +1043,10 @@ fn expr_bucket(
                     }
                     return ValueBucket::Number;
                 }
-                if id == "BigInt" && !shadow.bigint {
+                if id == "BigInt" && !shadow.has(BuiltinShadow::BIGINT) {
                     return ValueBucket::BigInt;
                 }
-                if id == "Boolean" && !shadow.boolean {
+                if id == "Boolean" && !shadow.has(BuiltinShadow::BOOLEAN) {
                     return ValueBucket::Bool;
                 }
             }

@@ -15,7 +15,7 @@ pub mod verify;
 mod tests;
 
 /// Wire schema version for the serialized JIR types.
-pub const JIR_SCHEMA: u16 = 38;
+pub const JIR_SCHEMA: u16 = 39;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,9 +42,10 @@ pub use summary::{
     SemanticKey, SequenceShape, SummaryPayload, ValidatedPhysicalSummary,
 };
 pub use types::{
-    AdtKind, AdtMeta, BoundaryKind, CoroutineDesc, DropKind, EnumRepr, EnumTagLayout,
-    ExportFieldDefault, ExportFieldPolicy, ExportSchema, FloatWidth, IntWidth, LayoutShape,
-    SavedLocal, SavedLocalId, SigDescriptor, SigTable, SpecializedEnumRepr, TypeDescriptor,
-    TypeTable, TypeTableIter, WireEnumRepr,
+    AdtKind, BoundaryKind, CoroutineDesc, DropKind, EnumBoundaryKind, EnumMeta, EnumRepr,
+    EnumTagLayout, ExportFieldDefault, ExportFieldPolicy, ExportSchema, FieldIdx, FloatWidth,
+    HeapAllocator, IntWidth, JsShape, LayoutShape, SavedLocal, SavedLocalId, SigDescriptor,
+    SigTable, SpecializedEnumRepr, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
+    TypeTable, TypeTableIter, VariantIdx, WellKnownAdt, WireEnumRepr,
 };
 pub use verify::{VerifyError, VerifyErrorKind};

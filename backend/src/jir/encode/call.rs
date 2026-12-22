@@ -309,8 +309,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 // (MIRES-020). The bits are the tuple as memory would hold it, so they go back
                 // into a scratch allocation laid out for the tuple, and the tuple is decoded from
                 // there exactly as an in-memory pack is.
-                OperandKind::Constant(Constant::Scalar { bits, bytes }) => {
-                    let scratch = ScalarInt::try_from_uint(bits, Size::from_bytes(bytes))
+                OperandKind::Constant(Constant::Scalar { bits, width }) => {
+                    let scratch = ScalarInt::try_from_uint(bits, Size::from_bytes(width.bytes()))
                         .and_then(|int| crate::const_raw::scratch_alloc(tcx, int, pack_ty))
                         .ok_or_else(|| EncodeDecline::ConstantNoLayout {
                             ty: type_name(pack_ty),
@@ -509,7 +509,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             if let Some(operation) =
                 crate::jir::classify::standard_operation(tcx, definition, arguments)
             {
-                return call_semantic_for_operation(operation);
+                // Never fall back from a resolved concrete impl to a trait default method for
+                // `PartialOrdLt`: e.g. `Reverse::lt` and custom user `PartialOrd::lt` impls
+                // intentionally do not classify as `PartialOrdLt`.
+                if !(operation == StandardOperation::PartialOrdLt && resolved.is_some()) {
+                    return call_semantic_for_operation(operation);
+                }
             }
         }
         if tcx.is_foreign_item(definition) {

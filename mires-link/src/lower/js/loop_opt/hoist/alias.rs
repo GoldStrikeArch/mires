@@ -82,7 +82,7 @@ pub(super) fn propagate_loop_slice_aliases_expr(
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     match lhs {
                         AssignTarget::Ident(_) => {}
-                        AssignTarget::Member(base, _) => self.visit_expr_mut(base),
+                        AssignTarget::Member { object: base, .. } => self.visit_expr_mut(base),
                         AssignTarget::Index(base, key) => {
                             self.visit_expr_mut(base);
                             if !matches!(key.as_ref(), Expr::Str(_)) {
@@ -127,7 +127,7 @@ pub(super) fn propagate_loop_slice_aliases_assign(
                         }
                     }
                 }
-                AssignTarget::Member(base, _) => {
+                AssignTarget::Member { object: base, .. } => {
                     propagate_loop_slice_aliases_expr(base, aliases, local_names);
                     let mut w = HashSet::new();
                     collect_written_idents_expr(base, &mut w);
@@ -629,9 +629,9 @@ impl Visit for PropWriteCollector<'_> {
         }
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
             match lhs {
-                AssignTarget::Member(obj, prop) => {
+                AssignTarget::Member { object: obj, prop } => {
                     if let Expr::Ident(id) = obj.as_ref() {
-                        self.0.insert((id.clone(), prop.clone()));
+                        self.0.insert((id.clone(), prop.as_str().to_owned()));
                     }
                 }
                 AssignTarget::Index(obj, key) => {
@@ -677,7 +677,7 @@ pub(super) fn replace_hoisted_props_stmt(
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     match lhs {
                         AssignTarget::Ident(_) => {}
-                        AssignTarget::Member(base, _) => self.visit_expr_mut(base),
+                        AssignTarget::Member { object: base, .. } => self.visit_expr_mut(base),
                         AssignTarget::Index(base, key) => {
                             self.visit_expr_mut(base);
                             if !matches!(key.as_ref(), Expr::Str(_)) {

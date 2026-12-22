@@ -6,7 +6,7 @@ use mires_object::index_vec::IndexVec;
 use crate::analysis::intrinsic::{BitOpKind, FloatOpKind, IntrinsicId, UncheckedArithOp};
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
-    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CallSemantic, ConstTree, DropGlue, HostPayload, TypeId};
 use crate::jir::types::TypeKind;
@@ -383,20 +383,16 @@ fn push_dead(
 /// swept in one linear pass. When `pure_call` is provided, a `Call` with an unused result
 /// (normally `Effect` to [`op_purity`]) is also deleted if the effects-summary oracle vouches that
 /// its callee neither writes nor observes state.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass fused use/cell-count scan and backward worklist sweep sharing scratch buffers"
-)]
-pub(super) fn remove_dead_ops(
-    func: &mut Func,
+fn scan_dead_ops_inputs(
+    func: &Func,
     table: &TypeTable,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,
     interns: Option<&Interns>,
+    has_cells: bool,
     scratch: &mut DceScratch,
-) -> DeadOpsOutcome {
+) -> (usize, usize) {
     let n_values = func.values.len();
     let n_cells = func.cells.len();
-    let has_cells = n_cells > 0;
 
     reset_index_vec(&mut scratch.val_uses, n_values, 0);
     reset_index_vec(&mut scratch.deletable_def, n_values, DefLoc::NONE);
@@ -562,41 +558,55 @@ pub(super) fn remove_dead_ops(
             }
         }
     }
+    (seen_defs, total_plain_ops)
+}
 
-    // Clears unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
-    // `SetInsert`, `Remove`) so Phase C emits void fast paths (`m.set(k, v)`, `s.add(k)`,
-    // `m.delete(k)`) without pre-lookups, `Option`/`bool` boxing, or `arguments.length` guards.
-    // Must run AFTER the backward dead-op worklist whenever `initial_dead` is non-empty so results
-    // whose only uses were dead stores/copies/no-op drops are cleared in the same pass.
-    let clear_unused_native_map_results =
-        |func: &mut Func, val_uses: &IndexVec<ValueId, u32>| -> bool {
-            let mut cleared = false;
-            for block in &mut func.blocks {
-                for op in &mut block.plain_ops {
-                    if let OpKind::NativeMap(m) = &op.kind {
-                        if m.action.produces_value().is_none() {
-                            if let Some(res) = op.result {
-                                if val_uses[res] == 0 {
-                                    op.result = None;
-                                    cleared = true;
-                                }
-                            }
+/// Clears unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
+/// `SetInsert`, `Remove`) so Phase C emits void fast paths (`m.set(k, v)`, `s.add(k)`,
+/// `m.delete(k)`) without pre-lookups, `Option`/`bool` boxing, or `arguments.length` guards.
+fn clear_unused_native_map_results(
+    func: &mut FuncMut<'_>,
+    val_uses: &IndexVec<ValueId, u32>,
+) -> bool {
+    let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let OpKind::NativeMap(m) = &op.kind {
+                if m.action.produces_value().is_none() {
+                    if let Some(res) = op.result {
+                        if val_uses[res] == 0 {
+                            to_clear.push((bb, oi));
                         }
                     }
                 }
             }
-            cleared
-        };
-
-    if initial_dead.is_empty() {
-        let cleared_results = clear_unused_native_map_results(func, val_uses);
-        return DeadOpsOutcome {
-            changed: cleared_results,
-            all_values_alive: !cleared_results && seen_defs == n_values,
-        };
+        }
     }
+    if to_clear.is_empty() {
+        return false;
+    }
+    for (bb, oi) in to_clear {
+        func.plain_ops_mut(bb)[oi].result = None;
+    }
+    true
+}
 
+fn sweep_dead_worklist(
+    func: &Func,
+    has_cells: bool,
+    total_plain_ops: usize,
+    scratch: &mut DceScratch,
+) {
     let n_blocks = func.blocks.len();
+    let val_uses = &mut scratch.val_uses;
+    let deletable_def = &scratch.deletable_def;
+    let cell_used = &mut scratch.cell_used;
+    let cell_observed = &mut scratch.cell_observed;
+    let cell_store_head = &scratch.cell_store_head;
+    let cell_alloc_head = &scratch.cell_alloc_head;
+    let cell_store_nodes = &scratch.cell_store_nodes;
+    let cell_alloc_nodes = &scratch.cell_alloc_nodes;
+
     let block_offsets = &mut scratch.dead_block_offsets;
     block_offsets.clear();
     block_offsets.reserve(n_blocks);
@@ -612,7 +622,7 @@ pub(super) fn remove_dead_ops(
     reset_index_vec(block_has_dead, n_blocks, false);
     let queue = &mut scratch.dead_queue;
     queue.clear();
-    for &(b_id, op_idx) in initial_dead.iter() {
+    for &(b_id, op_idx) in scratch.initial_dead.iter() {
         push_dead(
             b_id,
             op_idx,
@@ -719,8 +729,34 @@ pub(super) fn remove_dead_ops(
             }
         }
     }
+}
 
-    for (b_id, block) in func.blocks.iter_enumerated_mut() {
+pub(super) fn remove_dead_ops(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    pure_call: Option<&dyn Fn(&RCallee) -> bool>,
+    interns: Option<&Interns>,
+    scratch: &mut DceScratch,
+) -> DeadOpsOutcome {
+    let n_values = func.values.len();
+    let has_cells = !func.cells.is_empty();
+    let (seen_defs, total_plain_ops) =
+        scan_dead_ops_inputs(func, table, pure_call, interns, has_cells, scratch);
+
+    if scratch.initial_dead.is_empty() {
+        let cleared_results = clear_unused_native_map_results(func, &scratch.val_uses);
+        return DeadOpsOutcome {
+            changed: cleared_results,
+            all_values_alive: !cleared_results && seen_defs == n_values,
+        };
+    }
+
+    sweep_dead_worklist(func, has_cells, total_plain_ops, scratch);
+
+    let block_offsets = &scratch.dead_block_offsets;
+    let dead_mask = &scratch.dead_mask;
+    let block_has_dead = &scratch.block_has_dead;
+    for (b_id, block) in func.blocks_mut().iter_enumerated_mut() {
         if !block_has_dead[b_id] {
             continue;
         }
@@ -732,7 +768,7 @@ pub(super) fn remove_dead_ops(
             keep
         });
     }
-    let _ = clear_unused_native_map_results(func, val_uses);
+    let _ = clear_unused_native_map_results(func, &scratch.val_uses);
     DeadOpsOutcome {
         changed: true,
         all_values_alive: false,
@@ -760,17 +796,11 @@ const FLAG_MOVED: u8 = 1 << 2;
 const FLAG_MUTATED: u8 = 1 << 3;
 const FLAG_LIVE_PARAM: u8 = 1 << 4;
 
-/// Collects dead non-entry block parameters and trivial replacement candidates in one analysis pass.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass fused edge/use/mutation/constant scan and parameter-liveness analysis sharing scratch buffers"
-)]
-fn collect_trivial_param_candidates(
-    func: &Func,
-    table: &TypeTable,
+fn scan_param_uses_and_edges<'a>(
+    func: &'a Func,
     constant_merge: bool,
     scratch: &mut DceScratch,
-) -> TrivialParamCandidates {
+) -> Vec<&'a [ValueId]> {
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
 
@@ -815,7 +845,7 @@ fn collect_trivial_param_candidates(
     edge_head.resize(param_blocks.len(), u32::MAX);
     let edge_next = &mut scratch.edge_next;
     edge_next.clear();
-    let mut edge_slices: Vec<&[ValueId]> = Vec::new();
+    let mut edge_slices: Vec<&'a [ValueId]> = Vec::new();
 
     let mark_live = |v: ValueId,
                      param_of: &IndexVec<ValueId, DefLoc>,
@@ -939,10 +969,60 @@ fn collect_trivial_param_candidates(
             cur = edge_next[cur as usize];
         }
     }
-    let mut dead_params: Vec<(RBlockId, usize)> = Vec::new();
 
-    // Every parameter that could go, and what would replace it.
-    let mut candidates: Vec<(RBlockId, usize, ValueId, Replacement)> = Vec::new();
+    edge_slices
+}
+
+fn classify_trivial_param(
+    func: &Func,
+    table: &TypeTable,
+    scratch: &DceScratch,
+    edge_slices: &[&[ValueId]],
+    slot: (u32, usize, ValueId),
+    constant_merge: bool,
+) -> Option<Replacement> {
+    let (head, position, param) = slot;
+    let uses = &scratch.val_uses;
+    let flags = &scratch.val_flags;
+    let edge_next = &scratch.edge_next;
+    let const_def_loc = &scratch.const_def_loc;
+
+    let mut first: Option<ValueId> = None;
+    let mut all_same = true;
+    let mut passed_len = 0usize;
+    let mut has_self_edge = false;
+    let mut cur = head;
+    while cur != u32::MAX {
+        match edge_slices[cur as usize].get(position) {
+            None => return None,
+            Some(&arg) if arg == param => {
+                has_self_edge = true;
+            }
+            Some(&arg) => {
+                passed_len += 1;
+                match first {
+                    None => first = Some(arg),
+                    Some(f) if f == arg => {}
+                    Some(_) => all_same = false,
+                }
+            }
+        }
+        cur = edge_next[cur as usize];
+    }
+    let first = first?;
+    if all_same {
+        if (flags[first] & FLAG_MOVED) == 0
+            && (flags[param] & FLAG_MOVED) == 0
+            && (stays_named(uses, flags, first, passed_len)
+                || (passed_len == 1 && uses[first] == 1 && (flags[first] & FLAG_IS_VIEW) != 0))
+        {
+            return Some(Replacement::Value(first));
+        }
+        return None;
+    }
+    if !constant_merge {
+        return None;
+    }
     let const_tree_of = |v: ValueId| -> Option<&ConstTree> {
         let (b, oi) = const_def_loc.get(v)?.get()?;
         match &func.blocks[b].plain_ops[oi].kind {
@@ -950,92 +1030,65 @@ fn collect_trivial_param_candidates(
             _ => None,
         }
     };
-    for (slot_idx, &block_id) in param_blocks.iter().enumerate() {
+    let tree = const_tree_of(first)?;
+    let ty = func.values[first].ty;
+    let allocates_identity = matches!(
+        tree,
+        ConstTree::Reference(_) | ConstTree::Slice(_) | ConstTree::Dyn { .. }
+    );
+    if (flags[param] & FLAG_MUTATED) != 0
+        || (has_self_edge && allocates_identity)
+        || func.values[param].ty != ty
+        || func.values[param].carrier != Carrier::Baseline
+        || !is_rematerializable_const_ty(table, ty)
+    {
+        return None;
+    }
+    let mut c = head;
+    while c != u32::MAX {
+        let arg = edge_slices[c as usize][position];
+        if arg != param
+            && (func.values[arg].ty != ty
+                || (flags[arg] & FLAG_MUTATED) != 0
+                || const_tree_of(arg) != Some(tree))
+        {
+            return None;
+        }
+        c = edge_next[c as usize];
+    }
+    Some(Replacement::Constant(tree.clone(), ty))
+}
+
+/// Collects dead non-entry block parameters and trivial replacement candidates in one analysis pass.
+fn collect_trivial_param_candidates(
+    func: &Func,
+    table: &TypeTable,
+    constant_merge: bool,
+    scratch: &mut DceScratch,
+) -> TrivialParamCandidates {
+    let edge_slices = scan_param_uses_and_edges(func, constant_merge, scratch);
+    let mut dead_params: Vec<(RBlockId, usize)> = Vec::new();
+    let mut candidates: Vec<(RBlockId, usize, ValueId, Replacement)> = Vec::new();
+    for (slot_idx, &block_id) in scratch.param_blocks.iter().enumerate() {
         let block = &func.blocks[block_id];
-        let head = edge_head[slot_idx];
+        let head = scratch.edge_head[slot_idx];
         for (position, &param) in block.params.iter().enumerate() {
-            if (flags[param] & FLAG_LIVE_PARAM) == 0 {
+            if (scratch.val_flags[param] & FLAG_LIVE_PARAM) == 0 {
                 dead_params.push((block_id, position));
                 continue;
             }
             if head == u32::MAX {
                 continue;
             }
-            let mut first: Option<ValueId> = None;
-            let mut all_same = true;
-            let mut passed_len = 0usize;
-            let mut complete = true;
-            let mut has_self_edge = false;
-            let mut cur = head;
-            while cur != u32::MAX {
-                match edge_slices[cur as usize].get(position) {
-                    None => {
-                        complete = false;
-                        break;
-                    }
-                    Some(&arg) if arg == param => {
-                        has_self_edge = true;
-                    }
-                    Some(&arg) => {
-                        passed_len += 1;
-                        match first {
-                            None => first = Some(arg),
-                            Some(f) if f == arg => {}
-                            Some(_) => all_same = false,
-                        }
-                    }
-                }
-                cur = edge_next[cur as usize];
-            }
-            let (true, Some(first)) = (complete, first) else {
-                continue;
-            };
-            if all_same {
-                if (flags[first] & FLAG_MOVED) == 0
-                    && (flags[param] & FLAG_MOVED) == 0
-                    && (stays_named(uses, flags, first, passed_len)
-                        || (passed_len == 1
-                            && uses[first] == 1
-                            && (flags[first] & FLAG_IS_VIEW) != 0))
-                {
-                    candidates.push((block_id, position, param, Replacement::Value(first)));
-                }
-            } else if constant_merge {
-                if let Some(tree) = const_tree_of(first) {
-                    let ty = func.values[first].ty;
-                    let allocates_identity = matches!(
-                        tree,
-                        ConstTree::Reference(_) | ConstTree::Slice(_) | ConstTree::Dyn { .. }
-                    );
-                    let mut equal_constants = (flags[param] & FLAG_MUTATED) == 0
-                        && !(has_self_edge && allocates_identity)
-                        && func.values[param].ty == ty
-                        && func.values[param].carrier == Carrier::Baseline
-                        && is_rematerializable_const_ty(table, ty);
-                    if equal_constants {
-                        let mut c = head;
-                        while c != u32::MAX {
-                            let arg = edge_slices[c as usize][position];
-                            if arg != param
-                                && (func.values[arg].ty != ty
-                                    || (flags[arg] & FLAG_MUTATED) != 0
-                                    || const_tree_of(arg) != Some(tree))
-                            {
-                                equal_constants = false;
-                                break;
-                            }
-                            c = edge_next[c as usize];
-                        }
-                    }
-                    if equal_constants {
-                        candidates.push((
-                            block_id,
-                            position,
-                            param,
-                            Replacement::Constant(tree.clone(), ty),
-                        ));
-                    }
-                }
+            if let Some(replacement) = classify_trivial_param(
+                func,
+                table,
+                scratch,
+                &edge_slices,
+                (head, position, param),
+                constant_merge,
+            ) {
+                candidates.push((block_id, position, param, replacement));
             }
         }
     }
@@ -1050,7 +1103,7 @@ fn collect_trivial_param_candidates(
 /// that pass equal constant *values* through different `Const` ops (same tree, same type) are
 /// one value too: the merge folds to a fresh constant at the block's head.
 pub(super) fn remove_trivial_params(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     constant_merge: bool,
     scratch: &mut DceScratch,
@@ -1114,7 +1167,7 @@ pub(super) fn remove_trivial_params(
         positions.sort_unstable();
         positions.dedup();
     }
-    for (block_id, block) in func.blocks.iter_enumerated_mut() {
+    for (block_id, block) in func.blocks_mut().iter_enumerated_mut() {
         for &position in dropped[block_id].iter().rev() {
             block.params.remove(position);
         }
@@ -1133,7 +1186,7 @@ pub(super) fn remove_trivial_params(
         });
     }
     if has_substitution {
-        substitute(func, &scratch.val_remap);
+        substitute(func.raw_mut(), &scratch.val_remap);
     }
     true
 }
@@ -1167,10 +1220,10 @@ fn stays_named(
 /// substituted first, and only unreachable blocks can name a value an unreachable block defined.
 pub(crate) fn compact_values(func: &mut Func) {
     let mut scratch = DceScratch::default();
-    compact_values_with_scratch(func, &mut scratch);
+    let _ = FuncMut::track(func, |fm| compact_values_with_scratch(fm, &mut scratch));
 }
 
-pub(super) fn compact_values_with_scratch(func: &mut Func, scratch: &mut DceScratch) {
+pub(super) fn compact_values_with_scratch(func: &mut FuncMut<'_>, scratch: &mut DceScratch) {
     let n_values = func.values.len();
     reset_index_vec(&mut scratch.val_flags, n_values, 0);
     let alive = &mut scratch.val_flags;
@@ -1198,6 +1251,7 @@ pub(super) fn compact_values_with_scratch(func: &mut Func, scratch: &mut DceScra
     if alive_count == n_values {
         return;
     }
+    let func = func.raw_mut();
     let remap = &mut scratch.val_remap;
     remap.clear();
     remap.reserve(n_values);

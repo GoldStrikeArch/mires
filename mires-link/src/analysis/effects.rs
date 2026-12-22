@@ -1759,27 +1759,16 @@ mod tests {
     #[test]
     fn clone_ops_use_callee_effects_for_non_primitive_elements() {
         use crate::jir::types::{
-            AdtMeta, AllocatorIdentity, JsFacts, LayoutFacts, RepresentationCandidate,
-            TypeDescriptor,
+            AdtKind, HeapAllocator, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructCandidate, StructMeta, TypeDescriptor,
         };
+        use mires_object::index_vec::IndexVec;
         let make_ty = |id: TypeId, kind: TypeKind| TypeDescriptor {
             id,
             name: None,
             kind,
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         };
         let elem_u32 = TypeId(20);
         let elem_spy = TypeId(21);
@@ -1789,10 +1778,9 @@ mod tests {
         let slice_spy = TypeId(25);
         let ref_slice_u32 = TypeId(26);
         let ref_slice_spy = TypeId(27);
-        let vec_meta = AdtMeta {
-            candidate: RepresentationCandidate::Vec,
-            allocator: AllocatorIdentity::Global,
-            ..AdtMeta::default()
+        let vec_meta = StructMeta {
+            candidate: StructCandidate::Vec(HeapAllocator::Global),
+            ..StructMeta::default()
         };
 
         let run = |op: StandardOperation, arg_ty: TypeId, ret_ty: TypeId| {
@@ -1812,11 +1800,13 @@ mod tests {
                         local_hash: 60,
                     },
                     args: Vec::new(),
-                    kind: mires_object::jir::types::AdtKind::Struct {
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
                     },
-                    meta: AdtMeta::default(),
                 },
             ));
             prog.interns.types.insert(make_ty(
@@ -1827,11 +1817,13 @@ mod tests {
                         local_hash: 61,
                     },
                     args: vec![elem_u32],
-                    kind: mires_object::jir::types::AdtKind::Struct {
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
+                        meta: vec_meta,
                     },
-                    meta: vec_meta,
                 },
             ));
             prog.interns.types.insert(make_ty(
@@ -1842,11 +1834,13 @@ mod tests {
                         local_hash: 62,
                     },
                     args: vec![elem_spy],
-                    kind: mires_object::jir::types::AdtKind::Struct {
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
+                        meta: vec_meta,
                     },
-                    meta: vec_meta,
                 },
             ));
             prog.interns
@@ -1952,19 +1946,7 @@ mod tests {
                 name: None,
                 kind,
                 layout,
-                js: JsFacts {
-                    int: None,
-                    is_indirect: false,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: id,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
-                },
+                js: JsFacts::plain(id),
             }
         };
         let elem_plain = TypeId(10);
@@ -1992,11 +1974,13 @@ mod tests {
                         local_hash: 50,
                     },
                     args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
@@ -2008,11 +1992,13 @@ mod tests {
                         local_hash: 51,
                     },
                     args: vec![elem_plain],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
@@ -2024,11 +2010,13 @@ mod tests {
                         local_hash: 51,
                     },
                     args: vec![elem_drop],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
@@ -2092,19 +2080,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         };
         let mut prog = Prog::new();
         let target_name = prog.intern("pure_fn");
@@ -2197,19 +2173,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         };
         prog.interns
             .types
@@ -2308,19 +2272,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         };
         let check_cast = |from_ty: TypeId, to_ty: TypeId| {
             let mut prog = Prog::new();
@@ -2427,19 +2379,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         };
         prog.interns
             .types
@@ -2452,11 +2392,13 @@ mod tests {
                     local_hash: 10,
                 },
                 args: vec![TY],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
         ));
         prog.interns.types.insert(make_ty(
@@ -3001,19 +2943,7 @@ mod tests {
                 name: None,
                 kind,
                 layout,
-                js: JsFacts {
-                    int: None,
-                    is_indirect: false,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: id,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
-                },
+                js: JsFacts::plain(id),
             }
         };
         let plain = TypeId(20);
@@ -3039,17 +2969,21 @@ mod tests {
                         local_hash: 60,
                     },
                     args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
-            let mut meta = mires_object::jir::types::AdtMeta::default();
+            let mut meta = mires_object::jir::types::StructMeta::default();
             if custom_alloc {
-                meta.allocator = AllocatorIdentity::Custom;
+                meta.candidate = mires_object::jir::types::StructCandidate::BTreeMap(
+                    mires_object::jir::types::HeapAllocator::Custom,
+                );
             }
             prog.interns.types.insert(make_ty(
                 map_ty,
@@ -3059,11 +2993,13 @@ mod tests {
                         local_hash: 61,
                     },
                     args,
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: mires_object::jir::StrId(0),
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
+                        meta,
                     },
-                    meta,
                 },
                 true,
             ));
@@ -3550,19 +3486,7 @@ mod corpus {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(ty),
         });
         let name = interns.intern_str("identity");
         let missing = interns.intern_str("unavailable");
@@ -3619,7 +3543,7 @@ mod corpus {
         };
         pointer.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
         pointer.js.peeled = pointer_ty;
-        pointer.js.pointer_form = Some(PointerForm::Slot);
+        pointer.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(pointer);
         let mut sig = signature(2);
         sig.arguments[0] = pointer_ty;

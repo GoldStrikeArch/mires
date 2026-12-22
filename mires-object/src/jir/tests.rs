@@ -13,28 +13,20 @@ use super::summary::NormalizedBody;
 use super::types::*;
 
 fn scalar(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
-    let int = match kind {
-        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-        _ => None,
+    let shape = match kind {
+        TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+        _ => JsShape::Plain,
     };
+    let mut js = JsFacts::plain(TypeId(id));
+    js.is_indirect = size == 0;
+    js.byte_element = matches!(kind_bits(id), 8);
+    js.shape = shape;
     TypeDescriptor {
         id: TypeId(id),
         name: None,
         kind,
         layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).expect("non-zero align")),
-        js: JsFacts {
-            int,
-            is_indirect: size == 0,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: matches!(kind_bits(id), 8),
-            fields: Vec::new(),
-        },
+        js,
     }
 }
 
@@ -90,32 +82,34 @@ fn build_interns() -> Interns {
     option.kind = TypeKind::Adt {
         def: def(10),
         args: vec![I32],
+        abi: NominalAbi::Rust,
+        boundary: PinnedBoundary::None,
         kind: AdtKind::Enum {
-            variants: vec![
+            variants: IndexVec::from(vec![
                 VariantDescriptor {
                     name: none,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
                     logical_discr: 0,
                 },
                 VariantDescriptor {
                     name: some,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(interns.intern_str("_0")),
                         ty: I32,
                         offset: 4,
-                    }],
+                    }]),
                     logical_discr: 1,
                 },
-            ],
+            ]),
             tag_layout: EnumTagLayout::Direct(IntWidth::W32),
             result_ok_variant: None,
             tag_key: None,
+            meta: EnumMeta::default(),
         },
-        meta: AdtMeta::default(),
     };
     option.js.is_indirect = true;
     option.js.needs_clone = true;
-    option.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    option.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(option);
 
     let mut dynamic = scalar(5, TypeKind::Opaque, 0);
@@ -132,37 +126,34 @@ fn build_interns() -> Interns {
         pointee: I32,
         mutable: false,
     };
-    reference.js.pointer_form = Some(PointerForm::Slot);
+    reference.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.intern_type(reference);
 
     let mut nonzero = scalar(7, TypeKind::Opaque, 4);
     nonzero.kind = TypeKind::Adt {
         def: def(30),
         args: vec![I32],
+        abi: NominalAbi::Transparent,
+        boundary: PinnedBoundary::None,
         kind: AdtKind::Struct {
             name: empty,
-            fields: vec![FieldDescriptor {
+            fields: IndexVec::from(vec![FieldDescriptor {
                 key: FieldKey::Transparent,
                 ty: I32,
                 offset: 0,
-            }],
-        },
-        meta: AdtMeta {
-            abi: NominalAbi::Transparent,
-            ..AdtMeta::default()
+            }]),
+            meta: StructMeta::default(),
         },
     };
-    nonzero.js.transparent = Some(TransparentField { field: 0, ty: I32 });
+    nonzero.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: I32,
+    });
     nonzero.js.peeled = I32;
-    nonzero.js.int = Some(IntFacts {
+    nonzero.js.shape = JsShape::Int(IntFacts {
         signed: true,
         width: IntWidth::W32,
     });
-    nonzero.js.fields = vec![FieldDescriptor {
-        key: FieldKey::Transparent,
-        ty: I32,
-        offset: 0,
-    }];
     interns.intern_type(nonzero);
 
     let mut coroutine = scalar(8, TypeKind::Opaque, 16);
@@ -177,12 +168,13 @@ fn build_interns() -> Interns {
     });
     coroutine.js.is_indirect = true;
     coroutine.js.needs_clone = true;
-    coroutine.js.enum_repr = Some(WireEnumRepr::State);
-    coroutine.js.fields = vec![FieldDescriptor {
-        key: FieldKey::Index(0),
-        ty: I32,
-        offset: 0,
-    }];
+    coroutine.js.shape = JsShape::Coroutine {
+        upvar_fields: IndexVec::from(vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: I32,
+            offset: 0,
+        }]),
+    };
     interns.intern_type(coroutine);
     interns
 }
@@ -200,7 +192,7 @@ fn constant_i32(value: u128) -> Operand {
         ty: I32,
         kind: OperandKind::Constant(Constant::Scalar {
             bits: value,
-            bytes: 4,
+            width: IntWidth::W32,
         }),
     }
 }
@@ -299,7 +291,7 @@ fn build_body(interns: &mut Interns) -> Body {
                                     crate_id: 1,
                                     local_hash: 10,
                                 },
-                                variant: 0,
+                                variant: VariantIdx(0),
                                 active_field: None,
                             },
                             result: OPTION_I32,
@@ -526,7 +518,10 @@ fn static_and_vtable_bodies_verify() {
     let static_body = Body::Static(StaticBody {
         item,
         ty: I32,
-        init: ConstTree::Scalar { bits: 5, bytes: 4 },
+        init: ConstTree::Scalar {
+            bits: 5,
+            width: IntWidth::W32,
+        },
         mutable: true,
     });
     static_body
@@ -575,33 +570,45 @@ fn type_table_helpers_answer_like_v1() {
     assert_eq!(types.int_repr(OPTION_I32), IntRepr::Number);
     assert_eq!(
         types.enum_repr(OPTION_I32),
-        Some(EnumRepr::Tag { fieldless: false })
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
     );
-    assert_eq!(types.enum_repr(CORO), Some(EnumRepr::State));
+    assert_eq!(
+        types.enum_repr(CORO),
+        Some(EnumRepr::Wire(WireEnumRepr::State))
+    );
     assert!(types.byte_element(U8));
     assert_eq!(types.pointer_form(REF_I32), Some(PointerForm::Slot));
     assert_eq!(types.variants(OPTION_I32).len(), 2);
-    assert_eq!(types.variant_with_discriminant(OPTION_I32, 1), Some(1));
+    assert_eq!(
+        types.variant_with_discriminant(OPTION_I32, 1),
+        Some(VariantIdx(1))
+    );
     assert_eq!(types.variant_with_discriminant(OPTION_I32, 9), None);
 
     // Field keys: an enum reads its downcast variant, a transparent wrapper is its field, a
     // coroutine reads upvars by index and saved locals by `$sN`.
-    let some_payload = types.field(OPTION_I32, Some(1), 0).expect("Some._0");
+    let some_payload = types
+        .field(OPTION_I32, Some(VariantIdx(1)), FieldIdx(0))
+        .expect("Some._0");
     assert_eq!(some_payload.ty, I32);
     assert!(matches!(some_payload.key, FieldKey::Name(_)));
     assert_eq!(
-        types.field(NONZERO_I32, None, 0).map(|field| field.key),
+        types
+            .field(NONZERO_I32, None, FieldIdx(0))
+            .map(|field| field.key),
         Some(FieldKey::Transparent)
     );
     assert_eq!(
-        types.field(UNIT, None, 0).map(|field| field.key),
+        types.field(UNIT, None, FieldIdx(0)).map(|field| field.key),
         Some(FieldKey::Transparent)
     );
     assert_eq!(
-        types.field(CORO, None, 0).map(|field| field.key),
+        types.field(CORO, None, FieldIdx(0)).map(|field| field.key),
         Some(FieldKey::Index(0))
     );
-    let saved = types.field(CORO, Some(1), 1).expect("state 1 field 1");
+    let saved = types
+        .field(CORO, Some(VariantIdx(1)), FieldIdx(1))
+        .expect("state 1 field 1");
     assert_eq!(saved.ty, U8);
     assert_eq!(
         saved.key,
@@ -796,49 +803,45 @@ fn boundary_kind_verifies_and_roundtrips() {
                 local_hash: 1,
             },
             args: vec![TypeId(1)],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: super::interns::StrId(0),
-                fields: Vec::new(),
-            },
-            meta: AdtMeta {
-                candidate: RepresentationCandidate::Box,
-                allocator: AllocatorIdentity::Global,
-                boundary_kind: BoundaryKind::Box,
-                ..AdtMeta::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Box(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
             },
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: TypeId(2),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(TypeId(2)),
     };
     table.insert(box_desc.clone());
     table.verify().expect("valid Box boundary_kind verifies");
 
-    let encoded = postcard::to_allocvec(&table).expect("encode v26 type table");
-    let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode v26 type table");
+    let encoded = postcard::to_allocvec(&table).expect("encode type table");
+    let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode type table");
     assert_eq!(decoded, table);
     assert_eq!(
         decoded.get(TypeId(2)).map(TypeDescriptor::boundary_kind),
         Some(BoundaryKind::Box)
     );
+    assert_eq!(
+        decoded.get(TypeId(2)).map(TypeDescriptor::allocator),
+        Some(AllocatorIdentity::Global)
+    );
 
-    // Enum boundary kind on a struct must be rejected by TypeTable::verify.
-    box_desc.adt_meta_mut().expect("adt meta").boundary_kind = BoundaryKind::Option;
-    let mut bad_enum = TypeTable::new();
-    bad_enum.insert(i32_desc);
-    bad_enum.insert(box_desc);
-    assert!(bad_enum.verify().is_err());
+    // Conflicting heap allocators between StructCandidate and StructBoundaryKind must be rejected.
+    box_desc
+        .struct_meta_mut()
+        .expect("struct meta")
+        .boundary_kind = StructBoundaryKind::Box(HeapAllocator::Custom);
+    let mut bad_alloc = TypeTable::new();
+    bad_alloc.insert(i32_desc);
+    bad_alloc.insert(box_desc);
+    assert!(bad_alloc.verify().is_err());
 }
 
 #[test]
@@ -866,38 +869,28 @@ fn export_schemas_and_boundary_kinds_verify_and_roundtrip() {
                 local_hash: 2,
             },
             args: vec![TypeId(1)],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: host_box_name,
-                fields: Vec::new(),
-            },
-            meta: AdtMeta {
-                boundary_kind: BoundaryKind::HostBox,
-                ..AdtMeta::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostBox,
+                    ..StructMeta::default()
+                },
             },
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: TypeId(2),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(TypeId(2)),
     };
     interns.intern_type(host_box_desc);
     interns.intern_export_schema(
         TypeId(2),
         super::ExportSchema::try_new(
-            vec![(0, variant_js)],
+            vec![(VariantIdx(0), variant_js)],
             vec![(
-                0,
-                0,
+                VariantIdx(0),
+                FieldIdx(0),
                 super::ExportFieldPolicy::Wire {
                     rename: Some(field_js),
                     default: super::ExportFieldDefault::Default(Some(DirectItemRef {
@@ -932,7 +925,7 @@ fn export_schemas_and_boundary_kinds_verify_and_roundtrip() {
     assert_eq!(
         decoded
             .export_schema(TypeId(2))
-            .and_then(|s| s.variant_name(0)),
+            .and_then(|s| s.variant_name(VariantIdx(0))),
         Some(variant_js)
     );
 }
@@ -948,52 +941,48 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
         },
         4,
     );
-    table.insert(i32_desc.clone());
+    table.insert(i32_desc);
 
-    let mk_struct = |id: u128, candidate: RepresentationCandidate| TypeDescriptor {
-        id: TypeId(id),
-        name: None,
-        kind: TypeKind::Adt {
-            def: DefinitionId {
-                crate_id: 3,
-                local_hash: id as u64,
+    let mk_struct = |id: u128, candidate: StructCandidate| {
+        let mut js = JsFacts::plain(TypeId(id));
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: id as u64,
+                },
+                args: vec![TypeId(1)],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: super::interns::StrId(0),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate,
+                        ..StructMeta::default()
+                    },
+                },
             },
-            args: vec![TypeId(1)],
-            kind: AdtKind::Struct {
-                name: super::interns::StrId(0),
-                fields: Vec::new(),
-            },
-            meta: AdtMeta {
-                candidate,
-                allocator: AllocatorIdentity::Global,
-                ..AdtMeta::default()
-            },
-        },
-        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: true,
-            needs_clone: true,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js,
+        }
     };
 
     for (id, cand) in [
-        (2, RepresentationCandidate::Box),
-        (3, RepresentationCandidate::Vec),
-        (4, RepresentationCandidate::String),
-        (5, RepresentationCandidate::BTreeMap),
+        (2, StructCandidate::Box(HeapAllocator::Global)),
+        (3, StructCandidate::Vec(HeapAllocator::Global)),
+        (4, StructCandidate::String),
+        (5, StructCandidate::BTreeMap(HeapAllocator::Global)),
     ] {
         table.insert(mk_struct(id, cand));
     }
 
+    let mut enum_js = JsFacts::plain(TypeId(6));
+    enum_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
     let enum_desc = TypeDescriptor {
         id: TypeId(6),
         name: None,
@@ -1003,49 +992,41 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
                 local_hash: 6,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![VariantDescriptor {
+                variants: IndexVec::from(vec![VariantDescriptor {
                     name: super::interns::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
                     logical_discr: 0,
-                }],
+                }]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
-            },
-            meta: AdtMeta {
-                candidate: RepresentationCandidate::StructuralEqEnum,
-                ..AdtMeta::default()
+                meta: EnumMeta {
+                    structural_eq: true,
+                    boundary_kind: EnumBoundaryKind::None,
+                },
             },
         },
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: TypeId(6),
-            unsized_tail: None,
-            enum_repr: Some(WireEnumRepr::Tag { fieldless: true }),
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: enum_js,
     };
     table.insert(enum_desc);
     table.verify().expect("valid new candidates verify");
     assert!(table.is_primitive_enum(TypeId(6)));
+    assert_eq!(
+        table.get(TypeId(6)).map(TypeDescriptor::candidate),
+        Some(RepresentationCandidate::StructuralEqEnum)
+    );
+    assert_eq!(
+        table.get(TypeId(4)).map(TypeDescriptor::allocator),
+        Some(AllocatorIdentity::Global)
+    );
 
     let encoded = postcard::to_allocvec(&table).expect("encode table");
     let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode table");
     assert_eq!(decoded, table);
-
-    // Negative: StructuralEqEnum on a struct must be rejected.
-    let mut bad_enum_cand = TypeTable::new();
-    bad_enum_cand.insert(i32_desc);
-    bad_enum_cand.insert(mk_struct(10, RepresentationCandidate::StructuralEqEnum));
-    assert!(bad_enum_cand.verify().is_err());
 }
 
 #[test]
@@ -1115,29 +1096,29 @@ fn layout_enum_coroutine_and_export_invariants() {
     let mut interns = build_interns();
     assert_eq!(
         interns.types.enum_repr(OPTION_I32),
-        Some(EnumRepr::Tag { fieldless: false })
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
     );
     assert!(!interns.types.is_primitive_enum(OPTION_I32));
     interns.types.set_specialized_enum_repr(
         OPTION_I32,
         SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
         },
     );
     interns.types.set_sentinel_none(Some("$sn".to_owned()));
     assert_eq!(
         interns.types.enum_repr(OPTION_I32),
-        Some(EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        })
+        Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        }))
     );
     let wire_bytes = postcard::to_allocvec(&interns.types).expect("encode TypeTable");
     let decoded_types: TypeTable = postcard::from_bytes(&wire_bytes).expect("decode TypeTable");
     assert_eq!(
         decoded_types.enum_repr(OPTION_I32),
-        Some(EnumRepr::Tag { fieldless: false }),
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })),
         "postcard round-trip must drop link-time SpecializedEnumRepr overlay"
     );
     assert_eq!(decoded_types.sentinel_none(), None);
@@ -1151,7 +1132,7 @@ fn layout_enum_coroutine_and_export_invariants() {
         ..
     } = &mut bad_result_ok.get_mut(OPTION_I32).unwrap().kind
     {
-        *result_ok_variant = Some(2);
+        *result_ok_variant = Some(VariantIdx(2));
     }
     assert!(bad_result_ok.verify().is_err());
 
@@ -1162,8 +1143,8 @@ fn layout_enum_coroutine_and_export_invariants() {
     } = &mut bad_niche.get_mut(OPTION_I32).unwrap().kind
     {
         *tag_layout = EnumTagLayout::Niche(Niche {
-            untagged_variant: 5,
-            niche_field: vec![0],
+            untagged_variant: VariantIdx(5),
+            niche_field: vec![FieldIdx(0)],
             niche_start: 0,
             valid_range: (1, 1),
         });
@@ -1177,18 +1158,37 @@ fn layout_enum_coroutine_and_export_invariants() {
     }
     assert!(bad_coro.verify().is_err());
 
-    // Primitives carry no AdtMeta; ExportSchema rejects duplicate keys & non-ADT targets.
-    assert!(interns.types.get(I32).unwrap().adt_meta().is_none());
-    assert!(interns.types.get(OPTION_I32).unwrap().adt_meta().is_some());
+    // Primitives carry no struct/enum meta; ExportSchema rejects duplicate keys & non-ADT targets.
+    assert!(interns.types.get(I32).unwrap().struct_meta().is_none());
+    assert!(interns.types.get(I32).unwrap().enum_meta().is_none());
+    assert!(interns.types.get(OPTION_I32).unwrap().enum_meta().is_some());
+    assert!(interns
+        .types
+        .get(OPTION_I32)
+        .unwrap()
+        .struct_meta()
+        .is_none());
 
     let k_a = interns.intern_str("a");
     let k_b = interns.intern_str("b");
-    assert!(super::ExportSchema::try_new(vec![(0, k_a), (0, k_b)], Vec::new()).is_err());
+    assert!(super::ExportSchema::try_new(
+        vec![(VariantIdx(0), k_a), (VariantIdx(0), k_b)],
+        Vec::new(),
+    )
+    .is_err());
     assert!(super::ExportSchema::try_new(
         Vec::new(),
         vec![
-            (0, 0, super::ExportFieldPolicy::Omit { default_fn: None }),
-            (0, 0, super::ExportFieldPolicy::Omit { default_fn: None }),
+            (
+                VariantIdx(0),
+                FieldIdx(0),
+                super::ExportFieldPolicy::Omit { default_fn: None }
+            ),
+            (
+                VariantIdx(0),
+                FieldIdx(0),
+                super::ExportFieldPolicy::Omit { default_fn: None }
+            ),
         ],
     )
     .is_err());
@@ -1196,8 +1196,8 @@ fn layout_enum_coroutine_and_export_invariants() {
         Vec::new(),
         vec![
             (
-                0,
-                0,
+                VariantIdx(0),
+                FieldIdx(0),
                 super::ExportFieldPolicy::Wire {
                     rename: Some(k_a),
                     default: super::ExportFieldDefault::Required,
@@ -1205,8 +1205,8 @@ fn layout_enum_coroutine_and_export_invariants() {
                 },
             ),
             (
-                0,
-                1,
+                VariantIdx(0),
+                FieldIdx(1),
                 super::ExportFieldPolicy::Wire {
                     rename: Some(k_a),
                     default: super::ExportFieldDefault::Required,
@@ -1221,7 +1221,7 @@ fn layout_enum_coroutine_and_export_invariants() {
     let mut bad_export = build_interns();
     bad_export.intern_export_schema(
         I32,
-        super::ExportSchema::try_new(vec![(0, StrId(0))], Vec::new()).unwrap(),
+        super::ExportSchema::try_new(vec![(VariantIdx(0), StrId(0))], Vec::new()).unwrap(),
     );
     assert!(bad_export.verify_export_schemas().is_err());
 
@@ -1351,8 +1351,14 @@ fn vtables_static_paths_and_calls_roundtrip() {
             ConstTree::ConstSlot {
                 index: 1,
                 elements: vec![
-                    ConstTree::Scalar { bits: 10, bytes: 4 },
-                    ConstTree::Scalar { bits: 20, bytes: 4 },
+                    ConstTree::Scalar {
+                        bits: 10,
+                        width: IntWidth::W32,
+                    },
+                    ConstTree::Scalar {
+                        bits: 20,
+                        width: IntWidth::W32,
+                    },
                 ],
             },
             ConstTree::StaticField {
@@ -1512,7 +1518,14 @@ fn standard_operation_iter_all_decodes_beyond_single_byte_varint() {
     assert!(all_ops.contains(&StandardOperation::TypeIdPartialEq));
     assert!(all_ops.contains(&StandardOperation::TypeIdPartialNe));
     assert!(all_ops.contains(&StandardOperation::RcNew));
-    assert_eq!(all_ops.last(), Some(&StandardOperation::VecExtendFromVec));
+    assert!(all_ops.contains(&StandardOperation::PanicHasCustomHook));
+    assert!(all_ops.contains(&StandardOperation::PanicHookInstall));
+    assert!(all_ops.contains(&StandardOperation::SliceRevSwap));
+    assert!(all_ops.contains(&StandardOperation::SliceAlignTo));
+    assert!(all_ops.contains(&StandardOperation::SliceCmp));
+    assert!(all_ops.contains(&StandardOperation::PtrSwapNonOverlapping));
+    assert!(all_ops.contains(&StandardOperation::PartialOrdLt));
+    assert_eq!(all_ops.last(), Some(&StandardOperation::ZipNew));
 }
 
 impl Interns {

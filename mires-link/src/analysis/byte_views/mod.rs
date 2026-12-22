@@ -270,31 +270,74 @@ impl ScalarOrigin {
 /// Byte-view hazards discovered in one function (or accumulated across the program).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ByteViewHazard {
-    pub(crate) raw_byte_derefs: bool,
-    pub(crate) scalar_byte_views: bool,
-    pub(crate) raw_alloc_candidate: bool,
-    pub(crate) has_catch_unwind_checks: bool,
+    bits: u8,
 }
 
 impl ByteViewHazard {
+    pub(crate) const RAW_BYTE_DEREFS: u8 = 1 << 0;
+    pub(crate) const SCALAR_BYTE_VIEWS: u8 = 1 << 1;
+    pub(crate) const RAW_ALLOC_CANDIDATE: u8 = 1 << 2;
+    pub(crate) const HAS_CATCH_UNWIND_CHECKS: u8 = 1 << 3;
+
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { bits: 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn with_if(mut self, mask: u8, cond: bool) -> Self {
+        if cond {
+            self.bits |= mask;
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn has(self, mask: u8) -> bool {
+        (self.bits & mask) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, mask: u8) {
+        self.bits |= mask;
+    }
+
+    #[inline]
+    pub(crate) const fn raw_byte_derefs(self) -> bool {
+        self.has(Self::RAW_BYTE_DEREFS)
+    }
+
+    #[inline]
+    pub(crate) const fn scalar_byte_views(self) -> bool {
+        self.has(Self::SCALAR_BYTE_VIEWS)
+    }
+
+    #[inline]
+    pub(crate) const fn raw_alloc_candidate(self) -> bool {
+        self.has(Self::RAW_ALLOC_CANDIDATE)
+    }
+
+    #[inline]
+    pub(crate) const fn has_catch_unwind_checks(self) -> bool {
+        self.has(Self::HAS_CATCH_UNWIND_CHECKS)
+    }
+
+    #[inline]
     pub(crate) fn merge(&mut self, other: Self) {
-        self.raw_byte_derefs |= other.raw_byte_derefs;
-        self.scalar_byte_views |= other.scalar_byte_views;
-        self.raw_alloc_candidate |= other.raw_alloc_candidate;
-        self.has_catch_unwind_checks |= other.has_catch_unwind_checks;
+        self.bits |= other.bits;
     }
 
     pub(super) fn record_cast(&mut self, kind: CastHazardKind) {
         match kind {
-            CastHazardKind::RawByteDeref => self.raw_byte_derefs = true,
-            CastHazardKind::ScalarByteView => self.scalar_byte_views = true,
+            CastHazardKind::RawByteDeref => self.set(Self::RAW_BYTE_DEREFS),
+            CastHazardKind::ScalarByteView => self.set(Self::SCALAR_BYTE_VIEWS),
         }
     }
 
     pub(crate) fn into_plan(self) -> ByteViewPlan {
-        if self.raw_byte_derefs || self.raw_alloc_candidate {
+        if self.raw_byte_derefs() || self.raw_alloc_candidate() {
             ByteViewPlan::RawByteDerefs
-        } else if self.scalar_byte_views {
+        } else if self.scalar_byte_views() {
             ByteViewPlan::DirectInline
         } else {
             ByteViewPlan::ProxyFreeElideScalar
@@ -408,10 +451,10 @@ fn finalize_byte_view_plan(
     roots_and_addr_taken: &BTreeSet<JsName>,
     debug: bool,
 ) -> ByteViewPlan {
-    if hazards.raw_byte_derefs {
+    if hazards.raw_byte_derefs() {
         return ByteViewPlan::RawByteDerefs;
     }
-    if hazards.has_catch_unwind_checks
+    if hazards.has_catch_unwind_checks()
         && !solve_catch_unwind_trampolines(summaries.iter().map(|(n, s)| (*n, s)))
     {
         if debug {
@@ -419,8 +462,8 @@ fn finalize_byte_view_plan(
         }
         return ByteViewPlan::RawByteDerefs;
     }
-    if hazards.raw_alloc_candidate {
-        if hazards.scalar_byte_views {
+    if hazards.raw_alloc_candidate() {
+        if hazards.scalar_byte_views() {
             if debug {
                 eprintln!(
                     "[bv] raw_alloc_candidate combined with scalar_byte_views -> RawByteDerefs"
@@ -525,7 +568,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
                     false,
                 );
                 local.merge(fn_hazards);
-                if local.raw_byte_derefs {
+                if local.raw_byte_derefs() {
                     raw_found.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -537,7 +580,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
         });
         for (partial, partial_summaries) in partials {
             hazards.merge(partial);
-            if hazards.raw_byte_derefs {
+            if hazards.raw_byte_derefs() {
                 return ByteViewPlan::RawByteDerefs;
             }
             summaries.extend(partial_summaries);
@@ -554,7 +597,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
                 false,
             );
             hazards.merge(fn_hazards);
-            if hazards.raw_byte_derefs {
+            if hazards.raw_byte_derefs() {
                 return ByteViewPlan::RawByteDerefs;
             }
             if !fn_summary.is_empty() {
@@ -563,7 +606,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    if !hazards.raw_alloc_candidate && !hazards.has_catch_unwind_checks {
+    if !hazards.raw_alloc_candidate() && !hazards.has_catch_unwind_checks() {
         return hazards.into_plan();
     }
     let blocked = collect_roots_and_non_jir_targets(
@@ -602,20 +645,17 @@ fn analyze_reachable_debug<F: std::borrow::Borrow<Func>>(
         };
         let Ok(func) = entry else {
             eprintln!("[bv] declined func: {}", name.as_str());
-            hazards.raw_byte_derefs = true;
-            hazards.scalar_byte_views = true;
+            hazards.set(ByteViewHazard::RAW_BYTE_DEREFS | ByteViewHazard::SCALAR_BYTE_VIEWS);
             continue;
         };
         let Some(item) = table.get(name) else {
             eprintln!("[bv] missing item: {}", name.as_str());
-            hazards.raw_byte_derefs = true;
-            hazards.scalar_byte_views = true;
+            hazards.set(ByteViewHazard::RAW_BYTE_DEREFS | ByteViewHazard::SCALAR_BYTE_VIEWS);
             continue;
         };
         let Some(interns) = item.jir.interns() else {
             eprintln!("[bv] missing interns: {}", name.as_str());
-            hazards.raw_byte_derefs = true;
-            hazards.scalar_byte_views = true;
+            hazards.set(ByteViewHazard::RAW_BYTE_DEREFS | ByteViewHazard::SCALAR_BYTE_VIEWS);
             continue;
         };
         let (fn_hazards, fn_summary) = analyze_func_with_raw_alloc(

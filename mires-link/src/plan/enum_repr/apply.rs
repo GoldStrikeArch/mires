@@ -9,41 +9,17 @@ use mires_object::jir::semantic::{
     Body, ConstTree, Constant, Operand, OperandKind, Rvalue, StatementKind, Terminator, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, FieldKey, NominalAbi, PinnedBoundary, PointerForm, SpecializedEnumRepr,
-    TransparentField, TypeDescriptor, TypeKind, TypeTable,
+    AdtKind, FieldIdx, FieldKey, JsShape, NominalAbi, PinnedBoundary, PointerForm,
+    SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, TypeTable, VariantIdx,
 };
 
-use crate::analysis::type_escape::{peel_global, transparent_step, InternsKey, TypeCycleGuard};
+use crate::analysis::type_escape::transparent_step;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
+use crate::ptr_key::InternsKey;
 
+use super::universe::{apply_newtype_erasures_in, newtype_chain_depth, PeeledFactsCopy};
 use super::EnumReprPlan;
-
-/// Computes topological erasure depth for a candidate newtype so inner newtypes are applied
-/// before outer newtypes wrapping them.
-fn newtype_chain_depth(
-    start: TypeId,
-    erasures: &BTreeMap<TypeId, TransparentField>,
-    mut lookup_inner: impl FnMut(TypeId) -> Option<TypeId>,
-) -> u32 {
-    let mut cur = start;
-    let mut depth = 0u32;
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(cur) {
-        let next = erasures
-            .get(&cur)
-            .map(|tf| tf.ty)
-            .or_else(|| lookup_inner(cur));
-        match next {
-            Some(n) if n != cur => {
-                depth += 1;
-                cur = n;
-            }
-            _ => break,
-        }
-    }
-    depth
-}
 
 /// Applies `erasures` to `global_types` before enum niche selection so `Option<Newtype>` observes
 /// the exact peeled inner type.
@@ -51,42 +27,7 @@ pub(super) fn apply_newtype_erasures_to_global(
     global_types: &mut BTreeMap<TypeId, TypeDescriptor>,
     erasures: &BTreeMap<TypeId, TransparentField>,
 ) {
-    let mut ordered: Vec<(u32, TypeId, TransparentField)> = erasures
-        .iter()
-        .map(|(&id, &tf)| {
-            let depth = newtype_chain_depth(id, erasures, |t| {
-                global_types.get(&t).and_then(transparent_step)
-            });
-            (depth, id, tf)
-        })
-        .collect();
-    ordered.sort_by_key(|&(d, id, _)| (d, id));
-
-    for (_, id, tf) in ordered {
-        let target_peeled = peel_global(tf.ty, global_types);
-        let Some(target) = global_types.get(&target_peeled).cloned() else {
-            continue;
-        };
-        if let Some(desc) = global_types.get_mut(&id) {
-            apply_transparent_facts(desc, tf, &target);
-        }
-    }
-
-    // Cascade `peeled` + facts on any pre-existing outer transparent / `Pattern` wrappers.
-    let wrapper_ids: Vec<TypeId> = global_types
-        .values()
-        .filter_map(|d| (d.js.peeled != d.id).then_some(d.id))
-        .collect();
-    for id in wrapper_ids {
-        let new_peeled = peel_global(id, global_types);
-        if global_types[&id].js.peeled != new_peeled {
-            if let Some(target) = global_types.get(&new_peeled).cloned() {
-                if let Some(desc) = global_types.get_mut(&id) {
-                    copy_peeled_facts(desc, &target);
-                }
-            }
-        }
-    }
+    apply_newtype_erasures_in(global_types, erasures);
 }
 
 fn apply_transparent_facts(
@@ -94,37 +35,11 @@ fn apply_transparent_facts(
     tf: TransparentField,
     target: &TypeDescriptor,
 ) {
-    desc.js.transparent = Some(tf);
-    copy_peeled_facts(desc, target);
-    if let Some(field) = desc.js.fields.get_mut(tf.field as usize) {
-        field.key = FieldKey::Transparent;
-    }
-    if let TypeKind::Adt {
-        kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
-        ..
-    } = &mut desc.kind
-    {
-        if let Some(field) = fields.get_mut(tf.field as usize) {
-            field.key = FieldKey::Transparent;
-        }
-    }
+    PeeledFactsCopy::from_desc(target).apply_transparent_to(desc, tf);
 }
 
 fn copy_peeled_facts(desc: &mut TypeDescriptor, target: &TypeDescriptor) {
-    let crosses_union = desc.js.crosses_transparent_union || target.js.crosses_transparent_union;
-    desc.js.peeled = target.js.peeled;
-    desc.js.int = target.js.int;
-    desc.js.is_indirect = if crosses_union {
-        false
-    } else {
-        target.js.is_indirect
-    };
-    desc.js.needs_clone = target.js.needs_clone;
-    desc.js.enum_repr = target.js.enum_repr;
-    desc.js.pointer_form = target.js.pointer_form;
-    desc.js.byte_element = target.js.byte_element;
-    desc.js.unsized_tail = target.js.unsized_tail;
-    desc.js.crosses_transparent_union = crosses_union;
+    PeeledFactsCopy::from_desc(target).apply_to(desc);
 }
 
 /// Applies `plan` (`newtype_erasures`, `decisions`, and `immutable_int_tag_enums`) to every live
@@ -164,11 +79,12 @@ fn rewrite_shared_interns_inner(
     let sentinel_str = plan.sentinel_none.as_ref().map(JsName::as_str);
     let err_box_str = plan.err_box_ctor.as_ref().map(JsName::as_str);
 
-    // Phase 1: immutably borrow `table` to collect unique `Interns` referenced by `names`, then
-    // clone and specialize them in parallel before mutating `table`.
-    let (mutated_interns, rewritten_arcs) = {
-        let mut seen_keys: BTreeSet<InternsKey> = BTreeSet::new();
-        let mut unique_interns: Vec<(InternsKey, &Interns)> = Vec::new();
+    // Phase 1: immutably borrow `table` to deduplicate unique `Interns` referenced by `names`
+    // using lifetime-branded keys, capturing `InternsSnapshot`s that keep every original `Arc`
+    // alive across Phase 2 without ABA reuse. Then clone and specialize in parallel.
+    let mut unique_snaps = Vec::new();
+    {
+        let mut seen_keys: BTreeSet<InternsKey<'_>> = BTreeSet::new();
         for name in names {
             let Some(item) = table.get(name) else {
                 continue;
@@ -176,16 +92,27 @@ fn rewrite_shared_interns_inner(
             let Some(orig_interns) = item.jir.interns() else {
                 continue;
             };
-            let key = InternsKey::of(orig_interns);
-            if seen_keys.insert(key) {
-                unique_interns.push((key, orig_interns));
+            if seen_keys.insert(InternsKey::of(orig_interns)) {
+                if let Some(snap) = item.jir.snapshot_interns() {
+                    unique_snaps.push(snap);
+                }
             }
         }
+    }
+    if unique_snaps.is_empty() {
+        return;
+    }
+
+    let built: Vec<(usize, Arc<Interns>)> = {
+        let unique_interns: Vec<(usize, &Interns)> = unique_snaps
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, snap)| snap.interns().map(|interns| (idx, interns)))
+            .collect();
         if unique_interns.is_empty() {
             return;
         }
-
-        let rewrite_one = |&(key, orig): &(InternsKey, &Interns)| -> (InternsKey, Arc<Interns>) {
+        let rewrite_one = |&(idx, orig): &(usize, &Interns)| -> (usize, Arc<Interns>) {
             let mut cloned = orig.clone();
             apply_decisions_to_table(
                 &mut cloned.types,
@@ -197,30 +124,29 @@ fn rewrite_shared_interns_inner(
             );
             split_float_keys_on_int_tag_enums(&mut cloned, &plan.decisions);
             cloned.types.compact_base();
-            (key, Arc::new(cloned))
+            (idx, Arc::new(cloned))
         };
-
-        let built: Vec<(InternsKey, Arc<Interns>)> =
-            if unique_interns.len() > 2 && crate::par::num_threads() > 1 {
-                crate::par::map(&unique_interns, rewrite_one)
-            } else {
-                unique_interns.iter().map(rewrite_one).collect()
-            };
-
-        let mut mutated_interns: BTreeMap<InternsKey, Arc<Interns>> = BTreeMap::new();
-        let mut rewritten_arcs: BTreeSet<InternsKey> = BTreeSet::new();
-        for (key, arc) in built {
-            rewritten_arcs.insert(InternsKey::of(&arc));
-            mutated_interns.insert(key, arc);
+        if unique_interns.len() > 2 && crate::par::num_threads() > 1 {
+            crate::par::map(&unique_interns, rewrite_one)
+        } else {
+            unique_interns.iter().map(rewrite_one).collect()
         }
-        (mutated_interns, rewritten_arcs)
     };
 
-    // Phase 2: swap specialized `Arc<Interns>` handles into `table` and unwrap newly erased
-    // `ConstTree::Aggregate` constants. Pin replaced `Arc<Interns>` allocations until both loops
-    // finish so glibc tcache cannot reuse an original address while lookups are still live.
+    // Borrow keys directly from `unique_snaps` and `built`, both of which remain immutable and
+    // live across Phase 2 so the borrow checker enforces ABA safety statically.
+    let mut mutated_interns: BTreeMap<InternsKey<'_>, &Arc<Interns>> = BTreeMap::new();
+    let mut rewritten_arcs: BTreeSet<InternsKey<'_>> = BTreeSet::new();
+    for (idx, arc) in &built {
+        if let Some(orig) = unique_snaps[*idx].interns() {
+            mutated_interns.insert(InternsKey::of(orig), arc);
+        }
+        rewritten_arcs.insert(InternsKey::of(arc));
+    }
+
+    // Phase 2: install specialized `Arc<Interns>` handles into `table` and unwrap newly erased
+    // `ConstTree::Aggregate` constants.
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
-    let mut pinned_orig: Vec<Arc<Interns>> = Vec::new();
     for name in names {
         if !seen_names.insert(name.as_str()) {
             continue;
@@ -235,12 +161,10 @@ fn rewrite_shared_interns_inner(
         if rewritten_arcs.contains(&key) {
             continue;
         }
-        let Some(shared) = mutated_interns.get(&key) else {
+        let Some(&shared) = mutated_interns.get(&key) else {
             continue;
         };
-        if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
-            pinned_orig.push(prev);
-        }
+        item.jir.use_shared_interns(Arc::clone(shared));
         if !plan.newtype_erasures.is_empty() {
             if let Some(body) = item.jir.body_mut() {
                 let _ = rewrite_body_const_trees(body, &shared.types, &plan.newtype_erasures);
@@ -258,10 +182,8 @@ fn rewrite_shared_interns_inner(
             if rewritten_arcs.contains(&key) {
                 continue;
             }
-            if let Some(shared) = mutated_interns.get(&key) {
-                if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
-                    pinned_orig.push(prev);
-                }
+            if let Some(&shared) = mutated_interns.get(&key) {
+                item.jir.use_shared_interns(Arc::clone(shared));
                 if !plan.newtype_erasures.is_empty() {
                     if let Some(body) = item.jir.body_mut() {
                         let _ =
@@ -271,7 +193,6 @@ fn rewrite_shared_interns_inner(
             }
         }
     }
-    drop(pinned_orig);
 }
 
 /// Re-applies `plan.newtype_erasures` `ConstTree` rewrites onto `names` after evicted function
@@ -411,7 +332,7 @@ fn rewrite_const_tree(
                 ..
             } = &desc.kind
             {
-                let idx = tf.field as usize;
+                let idx = tf.field.as_usize();
                 if fields.len() == sfields.len() && idx < fields.len() {
                     let inner = std::mem::replace(&mut fields[idx], ConstTree::Unit);
                     *tree = inner;
@@ -491,7 +412,7 @@ fn rewrite_const_tree(
                 ..
             } = &desc.kind
             {
-                if let Some(v) = variants.get(*variant as usize) {
+                if let Some(v) = variants.get(*variant) {
                     for (sub, fd) in fields.iter_mut().zip(&v.fields) {
                         changed |= rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
                     }
@@ -569,7 +490,7 @@ impl TableDecisionBuckets {
                 } = &desc.kind
                 {
                     if let Some(payload_ty) = variants
-                        .get(some_variant as usize)
+                        .get(some_variant)
                         .and_then(|v| v.fields.first())
                         .map(|f| f.ty)
                     {
@@ -588,8 +509,8 @@ impl TableDecisionBuckets {
                 } = &desc.kind
                 {
                     if let Some(payload_ty) = variants
-                        .get(some_variant as usize)
-                        .and_then(|v| v.fields.get(some_field as usize))
+                        .get(some_variant)
+                        .and_then(|v| v.fields.get(some_field))
                         .map(|f| f.ty)
                     {
                         out.sentinel_niches.push((id, repr, payload_ty));
@@ -609,12 +530,12 @@ impl TableDecisionBuckets {
                 {
                     if let (Some(ok_ty), Some(err_ty)) = (
                         variants
-                            .get(ok_variant as usize)
-                            .and_then(|v| v.fields.get(ok_field as usize))
+                            .get(ok_variant)
+                            .and_then(|v| v.fields.get(ok_field))
                             .map(|f| f.ty),
                         variants
-                            .get(err_variant as usize)
-                            .and_then(|v| v.fields.get(err_field as usize))
+                            .get(err_variant)
+                            .and_then(|v| v.fields.get(err_field))
                             .map(|f| f.ty),
                     ) {
                         out.err_boxes.push((id, repr, ok_ty, err_ty));
@@ -822,7 +743,7 @@ fn apply_decisions_to_table(
     let ref_updates: Vec<TypeId> = table
         .iter()
         .filter_map(|desc| {
-            if desc.js.pointer_form != Some(PointerForm::Thin) {
+            if desc.js.pointer_form() != Some(PointerForm::Thin) {
                 return None;
             }
             let TypeKind::Reference { pointee, .. } = desc.kind else {
@@ -845,7 +766,7 @@ fn apply_decisions_to_table(
         .collect();
     for id in ref_updates {
         if let Some(desc) = table.get_mut(id) {
-            desc.js.pointer_form = Some(PointerForm::Slot);
+            desc.js.shape = JsShape::Pointer(PointerForm::Slot);
         }
     }
 
@@ -857,8 +778,8 @@ fn apply_decisions_to_table(
                 return None;
             }
             let target = table.get(peeled)?;
-            if target.js.pointer_form != desc.js.pointer_form {
-                Some((desc.id, target.js.pointer_form))
+            if target.js.pointer_form() != desc.js.pointer_form() {
+                Some((desc.id, target.js.pointer_form()))
             } else {
                 None
             }
@@ -866,7 +787,11 @@ fn apply_decisions_to_table(
         .collect();
     for (id, pointer_form) in ptr_wrapper_updates {
         if let Some(desc) = table.get_mut(id) {
-            desc.js.pointer_form = pointer_form;
+            if let Some(pf) = pointer_form {
+                desc.js.shape = JsShape::Pointer(pf);
+            } else if matches!(desc.js.shape, JsShape::Pointer(_)) {
+                desc.js.shape = JsShape::Plain;
+            }
         }
     }
 }
@@ -1016,7 +941,7 @@ fn split_float_keys_on_int_tag_enums(
             mires_object::jir::interns::StrId,
             mires_object::jir::interns::StrId,
         )> = Vec::with_capacity(renames.len());
-        let mut float_positions: Vec<(usize, usize, mires_object::jir::interns::StrId)> =
+        let mut float_positions: Vec<(VariantIdx, FieldIdx, mires_object::jir::interns::StrId)> =
             Vec::new();
         for (orig_k, new_k) in &renames {
             let new_sym = interns.intern_str(new_k);
@@ -1029,8 +954,8 @@ fn split_float_keys_on_int_tag_enums(
                 ..
             } = &desc.kind
             {
-                for (vi, variant) in variants.iter().enumerate() {
-                    for (fi, field) in variant.fields.iter().enumerate() {
+                for (vi, variant) in variants.iter_enumerated() {
+                    for (fi, field) in variant.fields.iter_enumerated() {
                         if interns.types.is_zst(field.ty) {
                             continue;
                         }

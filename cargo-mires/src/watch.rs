@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::build;
+use crate::build_cmd;
 use crate::cli::BuildCliOptions;
 use crate::error::Result;
 use crate::link;
@@ -29,16 +29,16 @@ pub const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
 /// Safe upper bound below macOS's 104-byte `sockaddr_un.sun_path` limit.
 const MAX_UNIX_SOCK_PATH_LEN: usize = 96;
 
-/// Framed `DaemonRequest::Ping` (`len=3`, protocol v1, tag=0, payload=None).
+/// Framed `DaemonRequest::Ping` (`len=2`, protocol v2, `WireDaemonRequest::Ping`).
 #[cfg(unix)]
-const PING_FRAME: [u8; 7] = [0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+const PING_FRAME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
 
-/// Framed `DaemonRequest::Shutdown` (`len=3`, protocol v1, tag=1, payload=None).
+/// Framed `DaemonRequest::Shutdown` (`len=2`, protocol v2, `WireDaemonRequest::Shutdown`).
 #[cfg(unix)]
-const SHUTDOWN_FRAME: [u8; 7] = [0x03, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00];
+const SHUTDOWN_FRAME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x02, 0x01];
 
 #[cfg(unix)]
-const DAEMON_PROTOCOL_VERSION: u8 = 1;
+const DAEMON_PROTOCOL_VERSION: u8 = 2;
 #[cfg(unix)]
 const DAEMON_RESP_PONG_TAG: u8 = 0;
 
@@ -490,7 +490,7 @@ fn send_daemon_shutdown(socket_path: &Path) -> bool {
 }
 
 fn run_once(opts: &BuildCliOptions) {
-    if let Err(err) = build::run_build(opts) {
+    if let Err(err) = build_cmd::run_build(opts) {
         eprintln!("error: {err}");
     }
 }
@@ -762,29 +762,20 @@ mod tests {
         let server = thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut frame = [0u8; 7];
+                let mut frame = [0u8; 6];
                 if stream.read_exact(&mut frame).is_err() {
                     continue;
                 }
                 if frame == PING_FRAME {
-                    // Minimal valid Pong response header (`version=1`, `tag=0`, `Some(...)`).
-                    let pong_payload = [
-                        DAEMON_PROTOCOL_VERSION,
-                        DAEMON_RESP_PONG_TAG,
-                        1,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ];
+                    // Minimal valid Pong response (`version=2`, `WireDaemonResponse::Pong { 0, 0, 0 }`).
+                    let pong_payload = [DAEMON_PROTOCOL_VERSION, DAEMON_RESP_PONG_TAG, 0, 0, 0];
                     let len = (pong_payload.len() as u32).to_le_bytes();
                     stream.write_all(&len).expect("write pong len");
                     stream.write_all(&pong_payload).expect("write pong payload");
                     stream.flush().expect("flush pong");
                 } else if frame == SHUTDOWN_FRAME {
                     saw_shutdown_bg.store(true, Ordering::SeqCst);
-                    let reply = [DAEMON_PROTOCOL_VERSION, 1, 0, 0, 0];
+                    let reply = [DAEMON_PROTOCOL_VERSION, 1];
                     let len = (reply.len() as u32).to_le_bytes();
                     if stream.write_all(&len).is_ok()
                         && stream.write_all(&reply).is_ok()

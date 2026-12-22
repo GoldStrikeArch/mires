@@ -10,9 +10,10 @@ use mires_object::jir::semantic::{
     StandardOperation,
 };
 use mires_object::jir::types::{
-    AdtKind, AdtMeta, AllocatorIdentity, DropKind, EnumTagLayout, FieldDescriptor, FieldKey,
-    IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, RepresentationCandidate,
-    SpecializedEnumRepr, TypeDescriptor, VariantDescriptor, WireEnumRepr,
+    AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator,
+    IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+    SpecializedEnumRepr, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
+    VariantDescriptor, VariantIdx, WireEnumRepr,
 };
 use mires_object::object::Linkage;
 
@@ -21,28 +22,18 @@ use crate::opts::Profile;
 
 fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let id = TypeId(id);
-    let int = match kind {
-        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-        _ => None,
-    };
+    let mut js = JsFacts::plain(id);
+    js.is_indirect = is_indirect;
+    js.needs_clone = is_indirect;
+    if let TypeKind::Integer { signed, width } = kind {
+        js.shape = JsShape::Int(IntFacts { signed, width });
+    }
     TypeDescriptor {
         id,
         name: None,
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
-        js: JsFacts {
-            int,
-            is_indirect,
-            needs_clone: is_indirect,
-            peeled: id,
-            transparent: None,
-            crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
-            byte_element: false,
-            pointer_form: None,
-            fields: Vec::new(),
-        },
+        js,
     }
 }
 
@@ -300,55 +291,43 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
 
     let native = BTreeMap::new();
     let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = analyze_reachable(&table, &funcs, &native, &speed_opts, bv_clean);
-    assert!(plan.typed_heap_enabled);
-    assert!(plan.raw_alloc_reachable);
+    assert!(plan.typed_heap_enabled());
+    assert!(plan.raw_alloc_reachable());
     assert!(
-        !plan.non_rc_raw_alloc_reachable,
+        !plan.non_rc_raw_alloc_reachable(),
         "RC-only raw alloc must leave non_rc_raw_alloc_reachable false"
     );
-    assert!(!plan.any_boxed);
+    assert!(!plan.any_boxed());
 
     // ReleaseSize also uses Gen-2 universal Tier A when optimized; OptimizerMode::Off disables
     // Tier A even if a release profile is set (`js-profile=release-speed js-opt=off`).
-    let size_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSize),
-        ..crate::opts::Opts::default()
-    };
+    let size_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSize));
     let size_plan = analyze_reachable(&table, &funcs, &native, &size_opts, bv_clean);
-    assert!(size_plan.typed_heap_enabled);
-    assert!(!size_plan.non_rc_raw_alloc_reachable);
+    assert!(size_plan.typed_heap_enabled());
+    assert!(!size_plan.non_rc_raw_alloc_reachable());
 
-    let dev_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::default(),
-        profile: Some(Profile::Dev),
-        ..crate::opts::Opts::default()
-    };
+    let dev_opts = crate::opts::Opts::default().with_profile(Some(Profile::Dev));
     let dev_plan = analyze_reachable(&table, &funcs, &native, &dev_opts, bv_clean);
-    assert!(!dev_plan.typed_heap_enabled);
-    assert!(dev_plan.non_rc_raw_alloc_reachable);
+    assert!(!dev_plan.typed_heap_enabled());
+    assert!(dev_plan.non_rc_raw_alloc_reachable());
 
-    let opt_off_speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::default(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opt_off_speed_opts = crate::opts::Opts::default().with_profile(Some(Profile::ReleaseSpeed));
     let opt_off_plan = analyze_reachable(&table, &funcs, &native, &opt_off_speed_opts, bv_clean);
-    assert!(!opt_off_plan.typed_heap_enabled);
-    assert!(opt_off_plan.non_rc_raw_alloc_reachable);
+    assert!(!opt_off_plan.typed_heap_enabled());
+    assert!(opt_off_plan.non_rc_raw_alloc_reachable());
 
     // Scalar byte views / raw_byte_derefs WITHOUT Tier-A-incompatible byte-to-non-scalar
     // retypes keep Tier A enabled when optimized.
     let bv_dirty = ByteViewPlan::RawByteDerefs;
     let dirty_plan = analyze_reachable(&table, &funcs, &native, &speed_opts, bv_dirty);
-    assert!(dirty_plan.typed_heap_enabled);
-    assert!(dirty_plan.native_vec_enabled);
+    assert!(dirty_plan.typed_heap_enabled());
+    assert!(dirty_plan.native_vec_enabled());
 }
 
 #[test]
@@ -390,11 +369,13 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         TypeKind::Adt {
             def: def_boxed,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: x_key,
-                fields: vec![field.clone()],
+                fields: IndexVec::from(vec![field.clone()]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -404,11 +385,13 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         TypeKind::Adt {
             def: def_plain,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: x_key,
-                fields: vec![field],
+                fields: IndexVec::from(vec![field]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -431,7 +414,7 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         4,
         false,
     );
-    rp_boxed.js.pointer_form = Some(PointerForm::Slot);
+    rp_boxed.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(rp_boxed);
     let mut rp_arr = make_desc(
         31,
@@ -442,7 +425,7 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         4,
         false,
     );
-    rp_arr.js.pointer_form = Some(PointerForm::Slot);
+    rp_arr.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(rp_arr);
 
     let func = empty_func(
@@ -494,36 +477,31 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
     let mut acc = BoxScanAcc::default();
     scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
     let plan = HeapPlan {
-        typed_heap_enabled: true,
         typed_heap_mode: TypedHeapMode::Unregistered,
-        native_string_enabled: false,
-        string_capacity_observed: false,
-        native_vec_enabled: false,
-        utf16_str_enabled: false,
-        rc_retype_reachable: false,
-        raw_alloc_reachable: false,
-        non_rc_raw_alloc_reachable: false,
-        any_boxed: acc.boxed.any_boxed(),
-        boxed_defs: acc.boxed.boxed_defs,
-        boxed_non_adt_keys: acc.boxed.boxed_non_adt_keys,
-        all_non_adt_boxed: acc.boxed.all_non_adt_boxed,
-        all_adts_boxed: acc.boxed.all_adts_boxed,
+        flags: HeapPlanFlags::empty(),
+        raw_alloc_reach: RawAllocReach::None,
+        boxed_defs: TrackedSet::from_parts(acc.boxed.all_adts_boxed, acc.boxed.boxed_defs),
+        boxed_non_adt_keys: TrackedSet::from_parts(
+            acc.boxed.all_non_adt_boxed,
+            acc.boxed.boxed_non_adt_keys,
+        ),
         raw_field_projected_defs: acc.raw_field_projected.boxed_defs,
         raw_field_projected_non_adt_keys: acc.raw_field_projected.boxed_non_adt_keys,
         smi_u32_fields: BTreeSet::new(),
         split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
-        fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: AddrFreeRefParams::default(),
-        observed_zst_fields: BTreeSet::new(),
-        all_zst_fields_observed: false,
+        unsize_vtables: BTreeMap::new(),
+        std_crate_ids: BTreeSet::new(),
+        observed_zst_fields: TrackedSet::empty(),
         world2_mode: World2Mode::Off,
+        ext: Some(std::sync::Arc::new(HeapPlanExt::default())),
     };
     assert!(plan.needs_box_tracking(&interns.types, boxed_adt));
     assert!(!plan.needs_box_tracking(&interns.types, plain_adt));
     assert!(
-        !plan.all_non_adt_boxed && plan.boxed_non_adt_keys.is_empty(),
+        plan.boxed_non_adt_keys.is_empty(),
         "TypeKind::Array is not a _boxes slot pointee"
     );
 }
@@ -562,15 +540,17 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         TypeKind::Adt {
             def: adt_def,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: x_key,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(x_key),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -584,7 +564,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         4,
         false,
     );
-    raw_adt.js.pointer_form = Some(PointerForm::Slot);
+    raw_adt.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(raw_adt);
     let raw_adt_ty = TypeId(21);
 
@@ -611,7 +591,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         4,
         false,
     );
-    raw_tup_a.js.pointer_form = Some(PointerForm::Slot);
+    raw_tup_a.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(raw_tup_a);
 
     // 1. RawView on a boxed cell or deref of a raw slot pointer must NOT mark `adt_ty`.
@@ -679,31 +659,26 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
     let mut acc = BoxScanAcc::default();
     scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
     let plan = HeapPlan {
-        typed_heap_enabled: true,
         typed_heap_mode: TypedHeapMode::Unregistered,
-        native_string_enabled: false,
-        string_capacity_observed: false,
-        native_vec_enabled: false,
-        utf16_str_enabled: false,
-        rc_retype_reachable: false,
-        raw_alloc_reachable: false,
-        non_rc_raw_alloc_reachable: false,
-        any_boxed: true,
-        boxed_defs: acc.boxed.boxed_defs,
-        boxed_non_adt_keys: acc.boxed.boxed_non_adt_keys,
-        all_non_adt_boxed: acc.boxed.all_non_adt_boxed,
-        all_adts_boxed: acc.boxed.all_adts_boxed,
+        flags: HeapPlanFlags::empty(),
+        raw_alloc_reach: RawAllocReach::None,
+        boxed_defs: TrackedSet::from_parts(acc.boxed.all_adts_boxed, acc.boxed.boxed_defs),
+        boxed_non_adt_keys: TrackedSet::from_parts(
+            acc.boxed.all_non_adt_boxed,
+            acc.boxed.boxed_non_adt_keys,
+        ),
         raw_field_projected_defs: acc.raw_field_projected.boxed_defs,
         raw_field_projected_non_adt_keys: acc.raw_field_projected.boxed_non_adt_keys,
         smi_u32_fields: BTreeSet::new(),
         split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
-        fat_str: false,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params: AddrFreeRefParams::default(),
-        observed_zst_fields: BTreeSet::new(),
-        all_zst_fields_observed: false,
+        unsize_vtables: BTreeMap::new(),
+        std_crate_ids: BTreeSet::new(),
+        observed_zst_fields: TrackedSet::empty(),
         world2_mode: World2Mode::Off,
+        ext: Some(std::sync::Arc::new(HeapPlanExt::default())),
     };
     assert!(
         !plan.needs_box_tracking(&interns.types, adt_ty),
@@ -759,15 +734,17 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
                     local_hash: hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: x_key,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(x_key),
                         ty: u32_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -789,21 +766,22 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
                     local_hash: 100,
                 },
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: len_key,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(len_key),
                         ty: usize_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
         );
-        desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        desc.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         interns.types.insert(desc);
         let mut rdesc = make_desc(
             ref_id,
@@ -814,7 +792,7 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
             4,
             false,
         );
-        rdesc.js.pointer_form = Some(PointerForm::Thin);
+        rdesc.js.shape = JsShape::Pointer(PointerForm::Thin);
         interns.types.insert(rdesc);
         (TypeId(vec_id), TypeId(ref_id))
     };
@@ -993,14 +971,12 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
         &table,
         &funcs,
         &BTreeMap::new(),
-        &crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        },
+        &crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed)),
         ByteViewPlan::proxy_free_elide_scalar(),
     );
-    assert!(plan.native_vec_enabled);
+    assert!(plan.native_vec_enabled());
     assert!(plan.is_packed_arr_vec(&interns.types, vec_clean));
     assert!(!plan.is_packed_arr_vec(&interns.types, vec_cap));
     assert!(!plan.is_packed_arr_vec(&interns.types, vec_ptr));
@@ -1152,15 +1128,13 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
     funcs.insert(hook_name, Ok(hook_func));
 
     let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_clean);
-    assert!(plan.non_rc_raw_alloc_reachable);
+    assert!(plan.non_rc_raw_alloc_reachable());
     assert!(
-        !plan.typed_heap_enabled,
+        !plan.typed_heap_enabled(),
         "non-RC raw dealloc must keep Box/RawVec on the unified _blocks heap"
     );
 }
@@ -1214,15 +1188,17 @@ fn scan_func_for_boxes_marks_raw_view_containers_and_raw_zst_erasure() {
             TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: name_key,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: field_key,
                         ty: fty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -1275,7 +1251,7 @@ fn scan_func_for_boxes_marks_raw_view_containers_and_raw_zst_erasure() {
             4,
             false,
         );
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(d);
     }
 
@@ -1391,7 +1367,7 @@ fn make_ptr_desc(id: u128, pointee: TypeId, raw: bool, mutable: bool) -> TypeDes
         TypeKind::Reference { pointee, mutable }
     };
     let mut d = make_desc(id, kind, 4, false);
-    d.js.pointer_form = Some(if raw {
+    d.js.shape = JsShape::Pointer(if raw {
         PointerForm::Slot
     } else {
         PointerForm::Thin
@@ -1440,9 +1416,11 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
         TypeKind::Adt {
             def: pair_def,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: a_key,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(a_key),
                         ty: u32_ty,
@@ -1453,9 +1431,9 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
                         ty: u32_ty,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -1555,16 +1533,14 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
     let mut funcs = BTreeMap::new();
     funcs.insert(root_name, Ok(func));
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
     let clean_plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_clean);
-    assert!(clean_plan.typed_heap_enabled);
-    assert!(clean_plan.native_vec_enabled);
-    assert!(clean_plan.native_string_enabled);
+    assert!(clean_plan.typed_heap_enabled());
+    assert!(clean_plan.native_vec_enabled());
+    assert!(clean_plan.native_string_enabled());
     assert!(
         !clean_plan.boxed_defs.contains(&pair_def),
         "clean byte views elide copy_one_boxed"
@@ -1573,9 +1549,9 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
     let bv_scalar = ByteViewPlan::direct_inline();
     let scalar_plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_scalar);
     assert!(
-        scalar_plan.typed_heap_enabled
-            && scalar_plan.native_vec_enabled
-            && scalar_plan.native_string_enabled,
+        scalar_plan.typed_heap_enabled()
+            && scalar_plan.native_vec_enabled()
+            && scalar_plan.native_string_enabled(),
         "!elide_scale_scalar without byte-to-non-scalar retypes must keep Tier A / native_vec / native_string ON"
     );
     assert!(
@@ -1624,9 +1600,11 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                 local_hash: 20,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: a_key,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(a_key),
                         ty: u32_ty,
@@ -1637,9 +1615,9 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                         ty: u32_ty,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -1652,15 +1630,17 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                 local_hash: 21,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: a_key,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(a_key),
                     ty: u8_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         1,
         true,
@@ -1673,11 +1653,9 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
         .insert(make_ptr_desc(8, byte_struct_ty, true, true));
     interns.types.insert(make_ptr_desc(9, bool_ty, true, true));
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let bv_raw = ByteViewPlan::RawByteDerefs;
 
     for (label, target_ptr_ty) in [
@@ -1733,7 +1711,7 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
 
         let plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_raw);
         assert!(
-            !plan.typed_heap_enabled && !plan.native_vec_enabled,
+            !plan.typed_heap_enabled() && !plan.native_vec_enabled(),
             "{label} on arbitrary param pointer must fail closed"
         );
     }
@@ -1803,9 +1781,11 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
             TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mask_key,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(mask_key),
                             ty: u32_ty,
@@ -1816,9 +1796,9 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
                             ty: ptr_u8_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
@@ -1831,9 +1811,11 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         TypeKind::Adt {
             def: entry_def,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: k_key,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(k_key),
                         ty: u32_ty,
@@ -1844,9 +1826,9 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
                         ty: u32_ty,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -1889,7 +1871,10 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         Op {
             result: Some(ValueId(1)),
             origin: OriginId(0),
-            kind: OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            kind: OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W32,
+            }),
         },
         Op {
             result: Some(ValueId(2)),
@@ -2110,11 +2095,9 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
     funcs.insert(entry_name, Ok(entry_fn));
     funcs.insert(do_alloc_name, Ok(do_alloc_fn));
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv)
 }
 
@@ -2126,42 +2109,44 @@ fn isolated_raw_alloc_adt_unlocks_tier_a_and_fails_closed_on_violations() {
     // Self-contained raw-alloc ADT (like `hashbrown::RawTableInner`): isolated!
     let iso = run_raw_table_scenario(RawTableScenario::Isolated, bv_raw);
     assert!(
-        iso.raw_alloc_reachable,
+        iso.raw_alloc_reachable(),
         "raw_alloc_reachable must stay true so Box::drop uses t_dealloc_maybe"
     );
     assert!(
-        !iso.non_rc_raw_alloc_reachable,
+        !iso.non_rc_raw_alloc_reachable(),
         "isolated raw-alloc ADT must clear non_rc_raw_alloc_reachable"
     );
     assert!(
-        iso.typed_heap_enabled && iso.native_vec_enabled && iso.native_string_enabled,
+        iso.typed_heap_enabled() && iso.native_vec_enabled() && iso.native_string_enabled(),
         "isolated raw-alloc ADT must keep typed_heap, native_vec, and native_string ON"
     );
 
     // Violation A: writing an arbitrary pointer into the ADT's raw-alloc field fails closed.
     let poisoned = run_raw_table_scenario(RawTableScenario::PoisonedWrite, bv_raw);
-    assert!(poisoned.non_rc_raw_alloc_reachable);
-    assert!(!poisoned.typed_heap_enabled && !poisoned.native_vec_enabled);
+    assert!(poisoned.non_rc_raw_alloc_reachable());
+    assert!(!poisoned.typed_heap_enabled() && !poisoned.native_vec_enabled());
 
     // Violation B: `Vec::from_raw_parts` alongside non-RC raw alloc fails closed.
     let from_raw = run_raw_table_scenario(RawTableScenario::WithVecFromRawParts, bv_raw);
-    assert!(from_raw.non_rc_raw_alloc_reachable);
-    assert!(!from_raw.typed_heap_enabled && !from_raw.native_vec_enabled);
+    assert!(from_raw.non_rc_raw_alloc_reachable());
+    assert!(!from_raw.typed_heap_enabled() && !from_raw.native_vec_enabled());
 
     // Violation C: transmuting a forged struct into the raw-alloc ADT fails closed.
     let forged = run_raw_table_scenario(RawTableScenario::TransmuteForge, bv_raw);
-    assert!(forged.non_rc_raw_alloc_reachable);
-    assert!(!forged.typed_heap_enabled && !forged.native_vec_enabled);
+    assert!(forged.non_rc_raw_alloc_reachable());
+    assert!(!forged.typed_heap_enabled() && !forged.native_vec_enabled());
 
     // Isolated raw-alloc ADT even with `!raw_byte_derefs` (Catch-22 fixed!): unlocks Tier A
     // (`Unregistered`), `native_vec`, and `native_string`, while setting
     // `isolated_raw_alloc_needs_byte_slice_ref` so functions touching raw allocs keep the barrier.
     let no_bv = run_raw_table_scenario(RawTableScenario::Isolated, bv_clean);
     assert!(
-        !no_bv.non_rc_raw_alloc_reachable,
+        !no_bv.non_rc_raw_alloc_reachable(),
         "isolated raw-alloc ADT without raw_byte_derefs must NOT be poisoned by the old Catch-22"
     );
-    assert!(no_bv.typed_heap_enabled && no_bv.native_vec_enabled && no_bv.native_string_enabled);
+    assert!(
+        no_bv.typed_heap_enabled() && no_bv.native_vec_enabled() && no_bv.native_string_enabled()
+    );
     assert!(
         no_bv.isolated_raw_alloc_needs_byte_slice_ref(),
         "isolated raw alloc without raw_byte_derefs must flag isolated_raw_alloc_needs_byte_slice_ref"
@@ -2256,11 +2241,9 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
         );
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name, Ok(entry_fn));
-        let speed_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let speed_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -2271,23 +2254,23 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
     };
 
     let decoupled = run_case(None);
-    assert!(!decoupled.typed_heap_enabled && !decoupled.native_vec_enabled);
+    assert!(!decoupled.typed_heap_enabled() && !decoupled.native_vec_enabled());
     assert!(
-        decoupled.native_string_enabled,
+        decoupled.native_string_enabled(),
         "native_string stays ON when typed_heap/native_vec are off and no String<->Vec conversion is reached"
     );
 
     let into_bytes = run_case(Some(StandardOperation::NativeStrIntoBytes));
-    assert!(!into_bytes.typed_heap_enabled && !into_bytes.native_vec_enabled);
+    assert!(!into_bytes.typed_heap_enabled() && !into_bytes.native_vec_enabled());
     assert!(
-        into_bytes.native_string_enabled,
+        into_bytes.native_string_enabled(),
         "NativeStrIntoBytes stays compatible with _blocks via _blk_alloc in nstr_into_vec"
     );
 
     let from_vec = run_case(Some(StandardOperation::NativeStrFromVec));
-    assert!(!from_vec.typed_heap_enabled && !from_vec.native_vec_enabled);
+    assert!(!from_vec.typed_heap_enabled() && !from_vec.native_vec_enabled());
     assert!(
-        from_vec.native_string_enabled,
+        from_vec.native_string_enabled(),
         "NativeStrFromVec resolves numeric raw-alloc pointers via __rt.resolve_addr"
     );
 
@@ -2321,16 +2304,18 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
                 local_hash: 10,
             },
             args: vec![u8_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: vec_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
     );
-    vec_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+    vec_desc.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Unknown);
     interns.types.insert(vec_desc);
     let mut str_desc = make_desc(
         4,
@@ -2340,20 +2325,22 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
                 local_hash: 11,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: str_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(vec_field),
                     ty: vec_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
     );
-    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     interns.types.insert(str_desc);
 
     let mut internal_fn = empty_func(
@@ -2431,11 +2418,9 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
     );
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name, Ok(internal_fn));
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let accessed = analyze_reachable(
         &table,
         &funcs,
@@ -2444,7 +2429,7 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
         ByteViewPlan::proxy_free_elide_scalar(),
     );
     assert!(
-        !accessed.native_string_enabled,
+        !accessed.native_string_enabled(),
         "direct String.vec field access must still disable native_string"
     );
 }
@@ -2488,17 +2473,19 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 local_hash: 10,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
     );
     str_desc.layout.drop = DropKind::Structural;
-    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     table.insert(str_desc);
 
     // Newtype-erased `Box<dyn Trait>`: outer `needs_drop`/`has_own_drop` are true, while
@@ -2511,15 +2498,17 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 local_hash: 11,
             },
             args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: v_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: raw_ptr_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         false,
@@ -2527,7 +2516,7 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
     box_desc.layout.drop = DropKind::Own;
     box_desc.js.peeled = raw_ptr_ty;
     box_desc.js.transparent = Some(TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: raw_ptr_ty,
     });
     table.insert(box_desc);
@@ -2541,11 +2530,13 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 local_hash: 12,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: v_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         0,
         false,
@@ -2562,9 +2553,11 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 local_hash: 13,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: v_name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: u32_ty,
@@ -2575,9 +2568,9 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                         ty: zst_drop_ty,
                         offset: 0,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         false,
@@ -2585,7 +2578,7 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
     wrap_zst.layout.drop = DropKind::Structural;
     wrap_zst.js.peeled = u32_ty;
     wrap_zst.js.transparent = Some(TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: u32_ty,
     });
     table.insert(wrap_zst);
@@ -2599,15 +2592,17 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 local_hash: 14,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: v_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: str_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
@@ -2615,7 +2610,7 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
     wrap_str.layout.drop = DropKind::Structural;
     wrap_str.js.peeled = str_ty;
     wrap_str.js.transparent = Some(TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: str_ty,
     });
     table.insert(wrap_str);
@@ -2629,15 +2624,17 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 local_hash: 15,
             },
             args: vec![box_dyn_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: v_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: box_dyn_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         false,
@@ -2645,7 +2642,7 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
     md_desc.layout.drop = DropKind::None;
     md_desc.js.peeled = raw_ptr_ty;
     md_desc.js.transparent = Some(TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: box_dyn_ty,
     });
     table.insert(md_desc);
@@ -2664,18 +2661,19 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                     local_hash: 20,
                 },
                 args: vec![elem_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
         v.layout.drop = DropKind::Own;
-        v.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        v.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        v.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         table.insert(v);
     }
 
@@ -2722,26 +2720,24 @@ fn decoupled_fat_str_preserves_native_string_only_when_string_prov_unobserved() 
     table.insert(JsName::new("root".into()), root_item);
     funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let bv = ByteViewPlan::default();
 
     let decoupled =
         analyze_reachable_with_str_prov(&table, &funcs, &BTreeMap::new(), &opts, bv, true, false);
-    assert!(decoupled.fat_str);
+    assert!(decoupled.fat_str());
     assert!(
-        decoupled.native_string_enabled,
+        decoupled.native_string_enabled(),
         "fat_str=true with unobserved String provenance must keep native_string enabled"
     );
 
     let observed =
         analyze_reachable_with_str_prov(&table, &funcs, &BTreeMap::new(), &opts, bv, true, true);
-    assert!(observed.fat_str);
+    assert!(observed.fat_str());
     assert!(
-        !observed.native_string_enabled,
+        !observed.native_string_enabled(),
         "observed String provenance must fail closed and disable native_string"
     );
 }
@@ -2789,11 +2785,13 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             TypeKind::Adt {
                 def: s_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_vname,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
@@ -2806,26 +2804,28 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
 
         let map_kind = if mode == "enum_boxed" {
             AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: interns.intern_str("A"),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: interns.intern_str("B"),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             }
         } else {
             AdtKind::Struct {
                 name: interns.intern_str("Map"),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             }
         };
         interns.types.insert(make_desc(
@@ -2833,8 +2833,9 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             TypeKind::Adt {
                 def: map_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: map_kind,
-                meta: AdtMeta::default(),
             },
             16,
             true,
@@ -2854,10 +2855,10 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
         dyn_desc.layout = LayoutFacts::unknown(false);
         interns.types.insert(dyn_desc);
         let mut ref_dyn = make_ptr_desc(31, dyn_ty, false, false);
-        ref_dyn.js.pointer_form = Some(PointerForm::FatDyn);
+        ref_dyn.js.shape = JsShape::Pointer(PointerForm::FatDyn);
         interns.types.insert(ref_dyn);
         let mut ptr_dyn = make_ptr_desc(32, dyn_ty, true, false);
-        ptr_dyn.js.pointer_form = Some(PointerForm::FatDyn);
+        ptr_dyn.js.shape = JsShape::Pointer(PointerForm::FatDyn);
         interns.types.insert(ptr_dyn);
 
         let mk_op = |res: Option<u32>, kind: OpKind| Op {
@@ -2991,11 +2992,9 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -3009,37 +3008,37 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
 
     let clean = build_analysis("clean");
     assert!(
-        clean.plain_box_only && !clean.plan.any_boxed && clean.plan.boxed_defs.is_empty(),
+        clean.plain_box_only && !clean.plan.any_boxed() && clean.plan.boxed_defs.is_empty(),
         "clean ZST ref-erasure + read-only DormantMutRef struct + unref-free dyn must enable plain_box_only"
     );
 
     let zst_cmp = build_analysis("zst_cmp");
     assert!(
-        !zst_cmp.plain_box_only && zst_cmp.plan.any_boxed,
+        !zst_cmp.plain_box_only && zst_cmp.plan.any_boxed(),
         "comparing *const () must fail closed and retain ZST-erased refs in boxed_defs"
     );
 
     let dyn_unref = build_analysis("dyn_unref");
     assert!(
-        !dyn_unref.plain_box_only && dyn_unref.plan.any_boxed,
+        !dyn_unref.plain_box_only && dyn_unref.plan.any_boxed(),
         "coercing &dyn Trait -> *const dyn Trait (unref) must fail closed"
     );
 
     let store = build_analysis("store_through");
     assert!(
-        !store.plain_box_only && store.plan.any_boxed,
+        !store.plain_box_only && store.plan.any_boxed(),
         "StoreThrough on *mut Map must require WeakMap box tracking"
     );
 
     let ptr_eq = build_analysis("ptr_eq");
     assert!(
-        !ptr_eq.plain_box_only && ptr_eq.plan.any_boxed,
+        !ptr_eq.plain_box_only && ptr_eq.plan.any_boxed(),
         "pointer equality on *mut Map must require WeakMap box tracking"
     );
 
     let enum_boxed = build_analysis("enum_boxed");
     assert!(
-        !enum_boxed.plain_box_only && enum_boxed.plan.any_boxed,
+        !enum_boxed.plain_box_only && enum_boxed.plan.any_boxed(),
         "multi-variant enum raw box must fail closed and keep WeakMap tracking"
     );
 }
@@ -3096,37 +3095,39 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
             TypeKind::Adt {
                 def: entry_def,
                 args: vec![payload_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_vacant,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: usize_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_occupied,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: payload_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
         );
-        entry_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        entry_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(entry_desc);
         interns
             .types
@@ -3222,11 +3223,9 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -3293,11 +3292,13 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
             TypeKind::Adt {
                 def: zst_def,
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: z_name,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             0,
             false,
@@ -3311,37 +3312,39 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
             TypeKind::Adt {
                 def: entry_def,
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_vacant,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: usize_ty,
                                 offset: 8,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_tag,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: zst_ty,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
             true,
         );
-        entry_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        entry_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(entry_desc);
         interns
             .types
@@ -3436,11 +3439,9 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         let analysis = analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -3478,23 +3479,11 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
 fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
     use mires_object::jir::interns::StrId;
     use mires_object::jir::types::{
-        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
-        PinnedBoundary, RepresentationCandidate, TransparentField, VariantDescriptor,
+        EnumRepr, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PinnedBoundary,
+        TransparentField, VariantDescriptor,
     };
 
-    let base_js = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        pointer_form: None,
-        byte_element: false,
-        enum_repr: None,
-        unsized_tail: None,
-        fields: Vec::new(),
-    };
+    let base_js = JsFacts::plain;
 
     let mut interns = Interns::new();
     let s_f0 = interns.intern_str("_0");
@@ -3507,7 +3496,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
     let mk_prim = |id: u32, kind: TypeKind, size: u64| {
         let mut js = base_js(TypeId(id as u128));
         if let TypeKind::Integer { signed, width } = kind {
-            js.int = Some(IntFacts { signed, width });
+            js.shape = JsShape::Int(IntFacts { signed, width });
         }
         TypeDescriptor {
             id: TypeId(id as u128),
@@ -3615,21 +3604,23 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                         local_hash: id.0 as u64,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: vname,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Transparent,
                             ty: inner,
                             offset: 0,
-                        }],
+                        }]),
+                        meta: StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(align).unwrap()),
                 js: {
                     let mut js = base_js(peeled);
                     js.transparent = Some(TransparentField {
-                        field: 0,
+                        field: FieldIdx(0),
                         ty: inner,
                     });
                     js
@@ -3653,67 +3644,29 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                        repr: EnumRepr,
                        tags: &[i128],
                        payload: bool| {
-        let variants = tags
+        let variants: IndexVec<VariantIdx, VariantDescriptor> = tags
             .iter()
             .enumerate()
             .map(|(i, &logical)| VariantDescriptor {
                 name: if i == 0 { s_a } else { s_b },
                 fields: if payload && i == 1 {
-                    vec![FieldDescriptor {
+                    IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_f0),
                         ty: t_u32,
                         offset: 4,
-                    }]
+                    }])
                 } else {
-                    Vec::new()
+                    IndexVec::new()
                 },
                 logical_discr: logical,
             })
             .collect();
         let (wire_repr, spec_repr) = match repr {
-            EnumRepr::Number { width, signed } => (WireEnumRepr::Number { width, signed }, None),
-            EnumRepr::Tag { fieldless } => (WireEnumRepr::Tag { fieldless }, None),
-            EnumRepr::State => (WireEnumRepr::State, None),
-            EnumRepr::IntTag { fieldless } => (
-                WireEnumRepr::Tag { fieldless },
-                Some(SpecializedEnumRepr::IntTag { fieldless }),
-            ),
-            EnumRepr::NullNiche {
-                none_variant,
-                some_variant,
-            } => (
-                WireEnumRepr::Tag { fieldless: false },
-                Some(SpecializedEnumRepr::NullNiche {
-                    none_variant,
-                    some_variant,
-                }),
-            ),
-            EnumRepr::SentinelNiche {
-                none_variant,
-                some_variant,
-                some_field,
-            } => (
-                WireEnumRepr::Tag { fieldless: false },
-                Some(SpecializedEnumRepr::SentinelNiche {
-                    none_variant,
-                    some_variant,
-                    some_field,
-                }),
-            ),
-            EnumRepr::ErrBox {
-                ok_variant,
-                ok_field,
-                err_variant,
-                err_field,
-            } => (
-                WireEnumRepr::Tag { fieldless: false },
-                Some(SpecializedEnumRepr::ErrBox {
-                    ok_variant,
-                    ok_field,
-                    err_variant,
-                    err_field,
-                }),
-            ),
+            EnumRepr::Wire(w) => (w, None),
+            EnumRepr::Specialized(s) => {
+                let fieldless = matches!(s, SpecializedEnumRepr::IntTag { fieldless: true });
+                (WireEnumRepr::Tag { fieldless }, Some(s))
+            }
         };
         let tag_width = IntWidth::from_bytes(size as u8).unwrap_or(IntWidth::W8);
         interns.types.insert(TypeDescriptor {
@@ -3725,18 +3678,20 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                     local_hash: id.0 as u64,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
                     variants,
                     tag_layout: EnumTagLayout::Direct(tag_width),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
             js: {
                 let mut js = base_js(id);
-                js.enum_repr = Some(wire_repr);
+                js.shape = JsShape::Enum(wire_repr);
                 js
             },
         });
@@ -3749,10 +3704,10 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         &mut interns,
         t_num_i16,
         2,
-        EnumRepr::Number {
+        EnumRepr::Wire(WireEnumRepr::Number {
             width: IntWidth::W16,
             signed: true,
-        },
+        }),
         &[0, 1],
         false,
     );
@@ -3760,10 +3715,10 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         &mut interns,
         t_num_u64,
         8,
-        EnumRepr::Number {
+        EnumRepr::Wire(WireEnumRepr::Number {
             width: IntWidth::W64,
             signed: false,
-        },
+        }),
         &[0, 1],
         false,
     );
@@ -3771,7 +3726,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         &mut interns,
         t_inttag_u8,
         1,
-        EnumRepr::IntTag { fieldless: true },
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
         &[0, 1],
         false,
     );
@@ -3780,7 +3735,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         &mut interns,
         t_inttag_nonzero,
         1,
-        EnumRepr::IntTag { fieldless: true },
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
         &[1, 0],
         false,
     );
@@ -3788,7 +3743,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         &mut interns,
         t_inttag_payload,
         8,
-        EnumRepr::IntTag { fieldless: false },
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
         &[0, 1],
         true,
     );
@@ -3796,24 +3751,26 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         &mut interns,
         t_null_niche,
         4,
-        EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        },
+        EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        }),
         &[0, 1],
         true,
     );
 
     let mut d_host = mk_wrap(t_host, t_u32, t_u32, s_a, 4, 4);
-    d_host.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
+    if let TypeKind::Adt { boundary, .. } = &mut d_host.kind {
+        *boundary = PinnedBoundary::Host;
+    }
     interns.types.insert(d_host);
 
     let mut d_bk = mk_wrap(t_boundary_kind, t_u32, t_u32, s_a, 4, 4);
-    d_bk.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::Option;
+    d_bk.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::String;
     interns.types.insert(d_bk);
 
     let mut d_cand = mk_wrap(t_candidate, t_u32, t_u32, s_a, 4, 4);
-    d_cand.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+    d_cand.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
     interns.types.insert(d_cand);
 
     let mut d_mu = mk_wrap(t_maybe_uninit, t_u32, t_u32, s_a, 4, 4);
@@ -4017,9 +3974,11 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
             TypeKind::Adt {
                 def: change_def,
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: c_name,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_name),
                             ty: u8_ty,
@@ -4030,9 +3989,9 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
                             ty: usize_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
@@ -4189,11 +4148,9 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         let mut funcs = BTreeMap::new();
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         (
             analyze_reachable_with_str_prov_ex(
                 &table,
@@ -4391,11 +4348,9 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
         );
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name, Ok(func));
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -4407,13 +4362,13 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
 
     let clean = run_case(true);
     assert!(
-        clean.typed_heap_enabled && !clean.non_rc_raw_alloc_reachable,
+        clean.typed_heap_enabled() && !clean.non_rc_raw_alloc_reachable(),
         "12-hop raw-alloc chain to __rust_dealloc must converge and keep Tier A enabled"
     );
 
     let unverified = run_case(false);
     assert!(
-        !unverified.typed_heap_enabled && unverified.non_rc_raw_alloc_reachable,
+        !unverified.typed_heap_enabled() && unverified.non_rc_raw_alloc_reachable(),
         "12-hop external parameter chain to __rust_dealloc must converge and fail closed"
     );
 }
@@ -4513,9 +4468,11 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
             TypeKind::Adt {
                 def: node_def,
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_node,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_tag),
                             ty: u8_ty,
@@ -4526,9 +4483,9 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
                             ty: usize_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -4544,15 +4501,17 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
             TypeKind::Adt {
                 def: outer_def,
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_outer,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_inner),
                         ty: node_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -4886,7 +4845,10 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
                     ),
                     mk_op(
                         Some(c7.0),
-                        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 7,
+                            width: IntWidth::W8,
+                        }),
                     ),
                     mk_op(
                         None,
@@ -5155,7 +5117,10 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
                 root_ops.extend([
                     mk_op(
                         Some(one.0),
-                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     mk_op(Some(sl.0), OpKind::SliceView { ptr: r, len: one }),
                 ]);
@@ -5376,11 +5341,9 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
             borrow_ret_fn,
         );
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         let analysis = analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -6032,11 +5995,9 @@ fn windowed_chunk_slice_params_fixpoint_and_adversarial_escapes() {
         leaf_fn,
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let analysis = analyze_reachable_with_str_prov_ex(
         &table,
         &funcs,
@@ -6134,9 +6095,11 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
                     local_hash: 50,
                 },
                 args: vec![mut_u8_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Union {
                     name: k_uninit,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_uninit),
                             ty: unit_ty,
@@ -6147,9 +6110,9 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
                             ty: mut_u8_ty,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    opaque: false,
                 },
-                meta: AdtMeta::default(),
             },
             4,
             false,
@@ -6162,9 +6125,11 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
                     local_hash: 51,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Union {
                     name: k_u,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_u),
                             ty: usize_ty,
@@ -6175,9 +6140,9 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
                             ty: mut_u8_ty,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    opaque: false,
                 },
-                meta: AdtMeta::default(),
             },
             4,
             false,
@@ -6204,7 +6169,10 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
         let mut ops = vec![
             mk_op(
                 Some(3),
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
             ),
             // NonNull::dangling() (`1 as *mut u8`): small const < 4096 must NOT trigger.
             mk_op(
@@ -6245,7 +6213,7 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
                     Some(5),
                     OpKind::Const(ConstTree::Scalar {
                         bits: 8192,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                 ));
                 ops.push(mk_op(
@@ -6353,11 +6321,9 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
             );
         }
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -6429,7 +6395,7 @@ fn has_int_to_ptr_flags_int_ptr_to_ptr_casts_while_excluding_u8_alloc_and_unit_e
     };
     let mk_raw_ptr = |id: TypeId, pointee: TypeId, mutable: bool| {
         let mut d = make_desc(id.0, TypeKind::RawPointer { pointee, mutable }, 4, false);
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = JsShape::Pointer(PointerForm::Slot);
         d
     };
     let mk_unsized = |id: TypeId, kind: TypeKind| {
@@ -6457,10 +6423,10 @@ fn has_int_to_ptr_flags_int_ptr_to_ptr_casts_while_excluding_u8_alloc_and_unit_e
     interns.intern_type(mk_unsized(slice_usize_ty, TypeKind::Slice(usize_ty)));
     interns.intern_type(mk_unsized(slice_fn_ptr_ty, TypeKind::Slice(fn_ptr_ty)));
     let mut d_rs_u = mk_raw_ptr(raw_slice_usize_ty, slice_usize_ty, false);
-    d_rs_u.js.pointer_form = Some(PointerForm::FatSlice);
+    d_rs_u.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.intern_type(d_rs_u);
     let mut d_rs_f = mk_raw_ptr(raw_slice_fn_ptr_ty, slice_fn_ptr_ty, false);
-    d_rs_f.js.pointer_form = Some(PointerForm::FatSlice);
+    d_rs_f.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.intern_type(d_rs_f);
 
     let check = |from: TypeId, to: TypeId| -> bool {
@@ -6547,12 +6513,12 @@ fn has_int_to_ptr_checks_composite_and_union_pointer_offsets_precisely() {
             4,
             false,
         );
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = JsShape::Pointer(PointerForm::Slot);
         d
     };
     let mk_tup = |id: TypeId, a: TypeId, b: TypeId| {
         let mut d = make_desc(id.0, TypeKind::Tuple(vec![a, b]), 8, true);
-        d.js.fields = vec![
+        d.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Index(0),
                 ty: a,
@@ -6563,7 +6529,7 @@ fn has_int_to_ptr_checks_composite_and_union_pointer_offsets_precisely() {
                 ty: b,
                 offset: 4,
             },
-        ];
+        ]));
         d
     };
 
@@ -6606,10 +6572,11 @@ fn has_int_to_ptr_checks_composite_and_union_pointer_offsets_precisely() {
                 local_hash: 99,
             },
             args: Vec::new(),
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Union {
                 name: k_union_name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(k_addr),
                         ty: usize_ty,
@@ -6620,7 +6587,8 @@ fn has_int_to_ptr_checks_composite_and_union_pointer_offsets_precisely() {
                         ty: fn_ptr_ty,
                         offset: 0,
                     },
-                ],
+                ]),
+                opaque: false,
             },
         },
         4,
@@ -6818,7 +6786,10 @@ fn windowed_chunk_slice_params_accepts_pointer_preserving_transmute_and_rejects_
             ),
             mk_op(
                 Some(4),
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 Some(5),
@@ -6962,11 +6933,9 @@ fn windowed_chunk_slice_params_accepts_pointer_preserving_transmute_and_rejects_
         funcs.insert(js, Ok(f));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let analysis = analyze_reachable_with_str_prov_ex(
         &table,
         &funcs,
@@ -7117,16 +7086,12 @@ fn typed_heap_mode_classifies_off_blk_registered_and_unregistered_soundly() {
         funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
 
         let opts = match case {
-            Case::UnisolatedRawAllocDev => crate::opts::Opts {
-                optimizer: crate::opts::OptimizerConfig::default(),
-                profile: Some(Profile::Dev),
-                ..crate::opts::Opts::default()
-            },
-            _ => crate::opts::Opts {
-                optimizer: crate::opts::OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::Opts::default()
-            },
+            Case::UnisolatedRawAllocDev => {
+                crate::opts::Opts::default().with_profile(Some(Profile::Dev))
+            }
+            _ => crate::opts::Opts::default()
+                .with_optimized()
+                .with_profile(Some(Profile::ReleaseSpeed)),
         };
         let bv = match case {
             Case::UnisolatedRawAllocWithRawByteDerefs => ByteViewPlan::RawByteDerefs,
@@ -7147,7 +7112,7 @@ fn typed_heap_mode_classifies_off_blk_registered_and_unregistered_soundly() {
     assert_eq!(clean.typed_heap_mode, TypedHeapMode::Unregistered);
     assert_eq!(clean.plan.typed_heap_mode, TypedHeapMode::Unregistered);
     assert_eq!(clean.plan.typed_heap_mode(), TypedHeapMode::Unregistered);
-    assert!(clean.plan.typed_heap_enabled);
+    assert!(clean.plan.typed_heap_enabled());
     assert!(clean.plan.is_unregistered_typed_heap());
     assert!(clean.plan.has_typed_heap());
     assert!(!clean.plan.is_blk_registered_typed_heap());
@@ -7156,8 +7121,8 @@ fn typed_heap_mode_classifies_off_blk_registered_and_unregistered_soundly() {
     assert_eq!(blk.typed_heap_mode, TypedHeapMode::BlkRegistered);
     assert_eq!(blk.plan.typed_heap_mode, TypedHeapMode::BlkRegistered);
     assert_eq!(blk.plan.typed_heap_mode(), TypedHeapMode::BlkRegistered);
-    assert!(!blk.plan.typed_heap_enabled);
-    assert!(blk.plan.non_rc_raw_alloc_reachable);
+    assert!(!blk.plan.typed_heap_enabled());
+    assert!(blk.plan.non_rc_raw_alloc_reachable());
     assert!(blk.plan.has_typed_heap());
     assert!(blk.plan.is_blk_registered_typed_heap());
     assert!(!blk.plan.is_unregistered_typed_heap());
@@ -7180,32 +7145,22 @@ fn typed_heap_mode_classifies_off_blk_registered_and_unregistered_soundly() {
         assert!(!out.plan.is_unregistered_typed_heap(), "{label}");
     }
 
-    // Verify HeapPlan helper methods for both canonical and legacy BlkRegistered plan literals.
-    let blk_plan = HeapPlan {
-        typed_heap_enabled: false,
-        typed_heap_mode: TypedHeapMode::BlkRegistered,
-        non_rc_raw_alloc_reachable: true,
-        raw_alloc_reachable: true,
-        ..HeapPlan::default()
-    };
+    // Verify HeapPlan typed-heap predicates derive strictly from `TypedHeapMode`.
+    let blk_plan = HeapPlan::default()
+        .with_typed_heap_mode(TypedHeapMode::BlkRegistered)
+        .with_raw_alloc_reach(RawAllocReach::General);
     assert_eq!(blk_plan.typed_heap_mode(), TypedHeapMode::BlkRegistered);
+    assert!(!blk_plan.typed_heap_enabled());
     assert!(blk_plan.has_typed_heap());
     assert!(blk_plan.is_blk_registered_typed_heap());
     assert!(!blk_plan.is_unregistered_typed_heap());
 
-    let legacy_blk_plan = HeapPlan {
-        typed_heap_enabled: true,
-        non_rc_raw_alloc_reachable: true,
-        raw_alloc_reachable: true,
-        ..HeapPlan::default()
-    };
-    assert_eq!(
-        legacy_blk_plan.typed_heap_mode(),
-        TypedHeapMode::BlkRegistered
-    );
-    assert!(legacy_blk_plan.has_typed_heap());
-    assert!(legacy_blk_plan.is_blk_registered_typed_heap());
-    assert!(!legacy_blk_plan.is_unregistered_typed_heap());
+    let unreg_plan = HeapPlan::default().with_typed_heap_mode(TypedHeapMode::Unregistered);
+    assert_eq!(unreg_plan.typed_heap_mode(), TypedHeapMode::Unregistered);
+    assert!(unreg_plan.typed_heap_enabled());
+    assert!(unreg_plan.has_typed_heap());
+    assert!(!unreg_plan.is_blk_registered_typed_heap());
+    assert!(unreg_plan.is_unregistered_typed_heap());
 }
 
 #[test]
@@ -7297,9 +7252,11 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
             TypeKind::Adt {
                 def: raw_table_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_mask,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_mask),
                             ty: u32_ty,
@@ -7310,9 +7267,9 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
                             ty: ptr_u8_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -7325,15 +7282,17 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
             TypeKind::Adt {
                 def: node_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_table,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(k_table),
                         ty: raw_table_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -7344,15 +7303,17 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
             TypeKind::Adt {
                 def: nn_def,
                 args: vec![u8_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_ptr,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(k_ptr),
                         ty: ptr_u8_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             4,
             false,
@@ -7478,7 +7439,10 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
                 ),
                 mk_op(
                     Some(2),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W8,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -7580,7 +7544,10 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
                 ),
                 mk_op(
                     Some(2),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W8,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -7612,7 +7579,10 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
         let mut entry_ops = vec![
             mk_op(
                 Some(1),
-                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
             ),
             direct_call(
                 Some(2),
@@ -7817,7 +7787,10 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
                     mk_op(None, OpKind::CellAlloc(CellId(0))),
                     mk_op(
                         Some(13),
-                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     mk_op(
                         None,
@@ -8012,11 +7985,9 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
             );
         }
 
-        let speed_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let speed_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -8034,7 +8005,7 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
     ] {
         let plan = run(ok_case);
         assert!(
-            plan.typed_heap_enabled && !plan.non_rc_raw_alloc_reachable,
+            plan.typed_heap_enabled() && !plan.non_rc_raw_alloc_reachable(),
             "Tier-A isolation must stay ON for {ok_case:?}, got {plan:?}"
         );
     }
@@ -8047,7 +8018,7 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
     ] {
         let plan = run(bad_case);
         assert!(
-            !plan.typed_heap_enabled && plan.non_rc_raw_alloc_reachable,
+            !plan.typed_heap_enabled() && plan.non_rc_raw_alloc_reachable(),
             "Tier-A isolation MUST fail closed for {bad_case:?}, got {plan:?}"
         );
     }
@@ -8111,9 +8082,11 @@ fn direct_field_ref_typed_swap_keeps_container_unboxed_and_escaping_raw_still_bo
             TypeKind::Adt {
                 def: node_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_tag,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_tag),
                             ty: u8_ty,
@@ -8124,9 +8097,9 @@ fn direct_field_ref_typed_swap_keeps_container_unboxed_and_escaping_raw_still_bo
                             ty: usize_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -8413,11 +8386,9 @@ fn direct_field_ref_typed_swap_keeps_container_unboxed_and_escaping_raw_still_bo
             funcs.insert(js, Ok(f));
         }
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         let plan = analyze_reachable(
             &table,
             &funcs,
@@ -8482,29 +8453,26 @@ fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_sli
                 local_hash: 1,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: sym_wrap,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Transparent,
                     ty: ref_slice_arr16_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         false,
     );
     wrap_desc.js.peeled = ref_slice_arr16_ty;
     wrap_desc.js.transparent = Some(mires_object::jir::types::TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: ref_slice_arr16_ty,
     });
-    wrap_desc.js.fields = vec![FieldDescriptor {
-        key: FieldKey::Transparent,
-        ty: ref_slice_arr16_ty,
-        offset: 0,
-    }];
 
     let ctx_fields = vec![
         FieldDescriptor {
@@ -8518,7 +8486,7 @@ fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_sli
             offset: 4,
         },
     ];
-    let mut ctx_desc = make_desc(
+    let ctx_desc = make_desc(
         10,
         TypeKind::Adt {
             def: DefinitionId {
@@ -8526,16 +8494,17 @@ fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_sli
                 local_hash: 2,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: sym_ctx,
-                fields: ctx_fields.clone(),
+                fields: IndexVec::from(ctx_fields),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
     );
-    ctx_desc.js.fields = ctx_fields;
 
     for desc in [
         make_desc(
@@ -8775,7 +8744,10 @@ fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_sli
         vec![
             mk_op(
                 Some(1),
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 None,
@@ -8803,7 +8775,10 @@ fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_sli
         vec![
             mk_op(
                 Some(1),
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 None,
@@ -8967,17 +8942,19 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 100,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: type_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
     );
     str_desc.layout.drop = DropKind::Structural;
-    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     table.insert(str_desc);
 
     let mk_vec = |id: u128, elem: TypeId| {
@@ -8989,18 +8966,19 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                     local_hash: 101,
                 },
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: type_name,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
         v.layout.drop = DropKind::Own;
-        v.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        v.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        v.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         v
     };
     table.insert(mk_vec(3, i32_ty));
@@ -9014,9 +8992,11 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 102,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: type_name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(label_name),
                         ty: str_ty,
@@ -9027,9 +9007,9 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                         ty: i32_ty,
                         offset: 12,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -9053,32 +9033,34 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 103,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: var_a,
                         logical_discr: 0,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: str_ty,
                             offset: 0,
-                        }],
+                        }]),
                     },
                     VariantDescriptor {
                         name: var_b,
                         logical_discr: 1,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: vec_i32_ty,
                             offset: 0,
-                        }],
+                        }]),
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -9095,28 +9077,30 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 104,
             },
             args: vec![str_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: var_a,
                         logical_discr: 0,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                     },
                     VariantDescriptor {
                         name: var_b,
                         logical_discr: 1,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: str_ty,
                             offset: 0,
-                        }],
+                        }]),
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -9133,15 +9117,17 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 105,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: type_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(label_name),
                     ty: str_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
@@ -9158,11 +9144,13 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 106,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: type_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         0,
         false,
@@ -9179,9 +9167,11 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 107,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: type_name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(label_name),
                         ty: str_ty,
@@ -9197,9 +9187,9 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                         ty: zst_own_drop_ty,
                         offset: 16,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -9216,32 +9206,34 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 108,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: var_a,
                         logical_discr: 0,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: str_ty,
                             offset: 0,
-                        }],
+                        }]),
                     },
                     VariantDescriptor {
                         name: var_b,
                         logical_discr: 1,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: own_drop_struct_ty,
                             offset: 0,
-                        }],
+                        }]),
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -9258,15 +9250,17 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 109,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Union {
                 name: type_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(count_name),
                     ty: i32_ty,
                     offset: 0,
-                }],
+                }]),
+                opaque: false,
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -9283,8 +9277,9 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 110,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Opaque,
-            meta: AdtMeta::default(),
         },
         8,
         true,
@@ -9301,15 +9296,17 @@ fn ty_effectively_needs_drop_recurses_into_plain_structs_enums_and_rejects_own_d
                 local_hash: 111,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: type_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(extra_name),
                     ty: cyclic_struct_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         true,
@@ -9435,9 +9432,11 @@ fn world2_mode_activates_when_raw_alloc_reachable_and_respects_pod_only() {
             default_allocator: false,
             raw_alloc_non_rc: true,
             has_int_to_ptr: true,
-            has_ptr_mask_or_bitop: true,
-            has_over_aligned: true,
-            has_mixed_scalar_retype: true,
+            func_flags: World2FuncFlags {
+                has_ptr_mask_or_bitop: true,
+                has_over_aligned: true,
+                has_mixed_scalar_retype: true,
+            },
         })
     );
     // Pure World-1 safe crates (and raw-alloc-only crates without World-2 hazards) stay Off.
@@ -9459,14 +9458,20 @@ fn world2_mode_activates_when_raw_alloc_reachable_and_respects_pod_only() {
     assert_eq!(
         World2Mode::Off,
         World2Mode::compute(World2Demand {
-            has_over_aligned: true,
+            func_flags: World2FuncFlags {
+                has_over_aligned: true,
+                ..World2FuncFlags::default()
+            },
             ..base
         })
     );
     assert_eq!(
         World2Mode::Off,
         World2Mode::compute(World2Demand {
-            has_mixed_scalar_retype: true,
+            func_flags: World2FuncFlags {
+                has_mixed_scalar_retype: true,
+                ..World2FuncFlags::default()
+            },
             ..base
         })
     );
@@ -9479,16 +9484,25 @@ fn world2_mode_activates_when_raw_alloc_reachable_and_respects_pod_only() {
         },
         World2Demand {
             raw_alloc_non_rc: true,
-            has_over_aligned: true,
+            func_flags: World2FuncFlags {
+                has_over_aligned: true,
+                ..World2FuncFlags::default()
+            },
             ..base
         },
         World2Demand {
             raw_alloc_non_rc: true,
-            has_mixed_scalar_retype: true,
+            func_flags: World2FuncFlags {
+                has_mixed_scalar_retype: true,
+                ..World2FuncFlags::default()
+            },
             ..base
         },
         World2Demand {
-            has_ptr_mask_or_bitop: true,
+            func_flags: World2FuncFlags {
+                has_ptr_mask_or_bitop: true,
+                ..World2FuncFlags::default()
+            },
             ..base
         },
     ] {
@@ -9577,9 +9591,11 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
                     local_hash: 20,
                 },
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_vec,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_buf),
                             ty: u32_ty,
@@ -9590,15 +9606,14 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
                             ty: u32_ty,
                             offset: 8,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        d.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         d
     };
     interns.types.insert(mk_vec(4, u8_ty));
@@ -9612,20 +9627,22 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
                 local_hash: 21,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_vec),
                     ty: vec_u8_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
     );
-    d_str.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    d_str.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     interns.types.insert(d_str);
 
     interns.types.insert(make_desc(
@@ -9636,9 +9653,11 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
                 local_hash: 70,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_node,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(s_name),
                         ty: str_ty,
@@ -9649,9 +9668,9 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
                         ty: vec_u32_ty,
                         offset: 12,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         24,
         true,
@@ -9666,21 +9685,23 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
                     local_hash: hash,
                 },
                 args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Union {
                     name: s_mu,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_val),
                         ty: inner,
                         offset: 0,
-                    }],
+                    }]),
+                    opaque: false,
                 },
-                meta: AdtMeta::default(),
             },
             size,
             false,
         );
         d.js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: inner,
         });
         d.js.peeled = inner;
@@ -9716,11 +9737,9 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
     interns.types.insert(mk_arr(25, str_ty, 3, 12));
     interns.types.insert(mk_arr(26, str_ty, 0, 12));
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let run_case = |op: Op, from_ty: TypeId, to_ty: TypeId| {
         let mut func = empty_func(
@@ -9783,11 +9802,13 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
             None,
         );
         assert_eq!(
-            solved.analysis.plan.native_string_enabled, whole.native_string_enabled,
+            solved.analysis.plan.native_string_enabled(),
+            whole.native_string_enabled(),
             "partition_facts native_string must agree with whole-program analysis"
         );
         assert_eq!(
-            solved.analysis.plan.native_vec_enabled, whole.native_vec_enabled,
+            solved.analysis.plan.native_vec_enabled(),
+            whole.native_vec_enabled(),
             "partition_facts native_vec must agree with whole-program analysis"
         );
         assert_eq!(
@@ -9807,7 +9828,7 @@ fn opaque_array_and_single_elem_transmutes_preserve_native_vec_and_string_and_fa
             "partition_facts is_native_vec_ty(Vec<u32>) must agree with whole-program analysis"
         );
         (
-            whole.native_string_enabled,
+            whole.native_string_enabled(),
             whole.is_native_vec_ty(&interns.types, vec_u8_ty),
             whole.is_native_vec_ty(&interns.types, vec_u32_ty),
         )
@@ -10014,15 +10035,17 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
                     local_hash: hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_node,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_children),
                         ty: TypeId(vec_id),
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
@@ -10035,21 +10058,22 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
                     local_hash: 100,
                 },
                 args: vec![TypeId(node_id)],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_len,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(s_len),
                         ty: usize_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        v.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        v.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        v.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         interns.types.insert(v);
     };
 
@@ -10067,33 +10091,35 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
                     local_hash: hash,
                 },
                 args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_payload),
                                 ty: inner,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
             true,
         );
-        d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         d
     };
     interns.types.insert(mk_opt(12, node_clean_ty, 10));
@@ -10111,7 +10137,7 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
         8,
         false,
     );
-    d_ref_slice.js.pointer_form = Some(PointerForm::FatSlice);
+    d_ref_slice.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(d_ref_slice);
 
     let mut d_ref_global = make_desc(
@@ -10123,7 +10149,7 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
         4,
         false,
     );
-    d_ref_global.js.pointer_form = Some(PointerForm::Thin);
+    d_ref_global.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(d_ref_global);
 
     interns.types.insert(make_desc(
@@ -10134,15 +10160,17 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
                 local_hash: 40,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Union {
                 name: s_union,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_payload),
                     ty: node_union_ty,
                     offset: 0,
-                }],
+                }]),
+                opaque: false,
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
@@ -10222,7 +10250,7 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
             result: Some(ValueId(1)),
             origin: OriginId(0),
             kind: OpKind::Const(ConstTree::Variant {
-                variant: 0,
+                variant: VariantIdx(0),
                 fields: Vec::new(),
             }),
         },
@@ -10237,7 +10265,7 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
             result: Some(ValueId(4)),
             origin: OriginId(0),
             kind: OpKind::Const(ConstTree::Variant {
-                variant: 1,
+                variant: VariantIdx(1),
                 fields: vec![ConstTree::Aggregate(vec![ConstTree::Aggregate(Vec::new())])],
             }),
         },
@@ -10279,11 +10307,9 @@ fn packed_arr_vec_const_tree_ignores_empty_variants_and_slices_and_fails_closed(
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name.clone(), Ok(func));
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let whole = analyze_reachable(
         &table,
         &funcs,
@@ -10431,7 +10457,10 @@ fn world2_auto_routing_signals_and_partition_facts_parity() {
     let const_u32 = |v: ValueId, bits: u128| Op {
         result: Some(v),
         origin: OriginId(0),
-        kind: OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+        kind: OpKind::Const(ConstTree::Scalar {
+            bits,
+            width: IntWidth::W32,
+        }),
     };
 
     let run_both = |entry_func: Func,
@@ -10469,11 +10498,9 @@ fn world2_auto_routing_signals_and_partition_facts_parity() {
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name.clone(), Ok(entry_func));
         let opts = if opt {
-            crate::opts::Opts {
-                optimizer: crate::opts::OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::Opts::default()
-            }
+            crate::opts::Opts::default()
+                .with_optimized()
+                .with_profile(Some(Profile::ReleaseSpeed))
         } else {
             crate::opts::Opts::default()
         };
@@ -10660,7 +10687,7 @@ fn world2_auto_routing_signals_and_partition_facts_parity() {
             World2Mode::Active { all_raw: false }
         );
         assert!(
-            mono_opt.plan.typed_heap_enabled,
+            mono_opt.plan.typed_heap_enabled(),
             "isolated raw alloc should preserve Tier-A fast paths alongside World2Mode::Active"
         );
         let (mono_dev, _) = run_both(
@@ -10880,7 +10907,7 @@ fn world2_auto_routing_signals_and_partition_facts_parity() {
             true,
         );
         assert_eq!(mono.plan.world2_mode, World2Mode::Active { all_raw: false });
-        assert!(mono.plan.typed_heap_enabled);
+        assert!(mono.plan.typed_heap_enabled());
     }
 }
 
@@ -10901,14 +10928,16 @@ fn per_type_native_vec_internals_isolates_disqualified_vec_from_clean_vec() {
     };
 
     let make_vec_desc = |id: u128, elem: TypeId| {
-        let mut d = make_desc(
+        make_desc(
             id,
             TypeKind::Adt {
                 def: vec_def,
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_vec,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_buf),
                             ty: u32_ty,
@@ -10919,30 +10948,16 @@ fn per_type_native_vec_internals_isolates_disqualified_vec_from_clean_vec() {
                             ty: u32_ty,
                             offset: 8,
                         },
-                    ],
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Vec,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
             },
             12,
             true,
-        );
-        d.js.fields = vec![
-            FieldDescriptor {
-                key: FieldKey::Name(s_buf),
-                ty: u32_ty,
-                offset: 0,
-            },
-            FieldDescriptor {
-                key: FieldKey::Name(s_len),
-                ty: u32_ty,
-                offset: 8,
-            },
-        ];
-        d
+        )
     };
 
     interns
@@ -11010,11 +11025,9 @@ fn per_type_native_vec_internals_isolates_disqualified_vec_from_clean_vec() {
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name.clone(), Ok(entry_fn));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let mono = analyze_reachable(
         &table,
         &funcs,
@@ -11022,7 +11035,7 @@ fn per_type_native_vec_internals_isolates_disqualified_vec_from_clean_vec() {
         &opts,
         ByteViewPlan::proxy_free_elide_scalar(),
     );
-    assert!(mono.native_vec_enabled);
+    assert!(mono.native_vec_enabled());
     assert!(
         !mono.is_native_vec_ty(&interns.types, vec_u8_ty),
         "Vec<u8> whose internal buf field was projected must be disqualified"
@@ -11086,9 +11099,11 @@ fn per_type_rc_retype_isolates_retyped_rc_slice_from_unrelated_rc_slice() {
             TypeKind::Adt {
                 def: rc_inner_def,
                 args: vec![tail_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_rc_inner,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_strong),
                             ty: usize_ty,
@@ -11104,34 +11119,17 @@ fn per_type_rc_retype_isolates_retyped_rc_slice_from_unrelated_rc_slice() {
                             ty: tail_ty,
                             offset: 8,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
         );
-        d.js.unsized_tail = Some(mires_object::jir::types::TransparentField {
-            field: 2,
+        d.js.shape = JsShape::UnsizedTail(mires_object::jir::types::TransparentField {
+            field: FieldIdx(2),
             ty: tail_ty,
         });
-        d.js.fields = vec![
-            FieldDescriptor {
-                key: FieldKey::Name(s_strong),
-                ty: usize_ty,
-                offset: 0,
-            },
-            FieldDescriptor {
-                key: FieldKey::Name(s_weak),
-                ty: usize_ty,
-                offset: 4,
-            },
-            FieldDescriptor {
-                key: FieldKey::Name(s_value),
-                ty: tail_ty,
-                offset: 8,
-            },
-        ];
         d
     };
     let make_raw_ptr = |id: u128, pointee: TypeId| {
@@ -11144,7 +11142,7 @@ fn per_type_rc_retype_isolates_retyped_rc_slice_from_unrelated_rc_slice() {
             8,
             false,
         );
-        d.js.pointer_form = Some(PointerForm::FatSlice);
+        d.js.shape = JsShape::Pointer(PointerForm::FatSlice);
         d
     };
 
@@ -11234,11 +11232,9 @@ fn per_type_rc_retype_isolates_retyped_rc_slice_from_unrelated_rc_slice() {
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name.clone(), Ok(entry_fn));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let mono = analyze_reachable(
         &table,
         &funcs,
@@ -11304,14 +11300,15 @@ fn per_type_vec_from_raw_parts_failure_disqualifies_only_offending_vec_type() {
             TypeKind::Adt {
                 def: vec_def,
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_vec,
-                    fields: Vec::new(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Vec,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
             },
             12,
@@ -11327,7 +11324,7 @@ fn per_type_vec_from_raw_parts_failure_disqualifies_only_offending_vec_type() {
         4,
         false,
     );
-    p_u8_desc.js.pointer_form = Some(PointerForm::Slot);
+    p_u8_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
 
     interns
         .types
@@ -11490,11 +11487,9 @@ fn per_type_vec_from_raw_parts_failure_disqualifies_only_offending_vec_type() {
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name, Ok(entry_fn));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = analyze_reachable(
         &table,
         &funcs,
@@ -11506,7 +11501,7 @@ fn per_type_vec_from_raw_parts_failure_disqualifies_only_offending_vec_type() {
         plan.is_unregistered_typed_heap(),
         "per-type Vec::from_raw_parts failure with isolated raw alloc must keep Tier A Unregistered"
     );
-    assert!(plan.native_vec_enabled);
+    assert!(plan.native_vec_enabled());
     assert!(plan.has_vec_from_raw_disqualified());
     assert!(
         !plan.is_native_vec_ty(&interns.types, vec_u8_ty),
@@ -11593,11 +11588,13 @@ fn ty_needs_box_tracking_distinguishes_boxed_vs_unboxed_array_elements() {
         TypeKind::Adt {
             def: def_boxed,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_boxed,
-                fields: vec![field.clone()],
+                fields: IndexVec::from(vec![field.clone()]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -11607,11 +11604,13 @@ fn ty_needs_box_tracking_distinguishes_boxed_vs_unboxed_array_elements() {
         TypeKind::Adt {
             def: def_plain,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_plain,
-                fields: vec![field],
+                fields: IndexVec::from(vec![field]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -11643,7 +11642,7 @@ fn ty_needs_box_tracking_distinguishes_boxed_vs_unboxed_array_elements() {
         4,
         false,
     );
-    p_arr_desc.js.pointer_form = Some(PointerForm::Slot);
+    p_arr_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(p_arr_desc);
     let mut p_boxed_desc = make_desc(
         ptr_boxed_adt.0,
@@ -11654,7 +11653,7 @@ fn ty_needs_box_tracking_distinguishes_boxed_vs_unboxed_array_elements() {
         4,
         false,
     );
-    p_boxed_desc.js.pointer_form = Some(PointerForm::Slot);
+    p_boxed_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(p_boxed_desc);
 
     // Take `RawView` of `[u8; 4]` (recorded in `boxed_array_elems`) and `BoxedS` + observe its
@@ -11730,11 +11729,9 @@ fn ty_needs_box_tracking_distinguishes_boxed_vs_unboxed_array_elements() {
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name, Ok(entry_fn));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = analyze_reachable(
         &table,
         &funcs,
@@ -11742,7 +11739,7 @@ fn ty_needs_box_tracking_distinguishes_boxed_vs_unboxed_array_elements() {
         &opts,
         ByteViewPlan::proxy_free_elide_scalar(),
     );
-    assert!(plan.any_boxed, "RawView of BoxedS sets any_boxed");
+    assert!(plan.any_boxed(), "RawView of BoxedS sets any_boxed");
     assert!(
         plan.ty_needs_box_tracking(&interns.types, boxed_adt),
         "boxed ADT must require box tracking"
@@ -11815,23 +11812,25 @@ fn evicted_fn_preserves_rc_alloc_slice_and_vec_item_tys() {
                 local_hash: 901,
             },
             args: vec![slice_u8],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_rc_inner,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_value),
                     ty: slice_u8,
                     offset: 8,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         0,
         true,
     );
     rc_inner_desc.layout =
         LayoutFacts::unsized_layout(8, std::num::NonZeroU64::new(4).expect("align"));
-    rc_inner_desc.js.unsized_tail = Some(mires_object::jir::types::TransparentField {
-        field: 0,
+    rc_inner_desc.js.shape = JsShape::UnsizedTail(mires_object::jir::types::TransparentField {
+        field: FieldIdx(0),
         ty: slice_u8,
     });
     interns.types.insert(rc_inner_desc);
@@ -11845,7 +11844,7 @@ fn evicted_fn_preserves_rc_alloc_slice_and_vec_item_tys() {
         8,
         false,
     );
-    ptr_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    ptr_desc.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ptr_desc);
 
     interns.types.insert(make_desc(
@@ -11856,14 +11855,15 @@ fn evicted_fn_preserves_rc_alloc_slice_and_vec_item_tys() {
                 local_hash: 902,
             },
             args: vec![u8_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_vec,
-                fields: Vec::new(),
-            },
-            meta: AdtMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                ..AdtMeta::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
             },
         },
         12,
@@ -12010,14 +12010,11 @@ fn evicted_fn_preserves_rc_alloc_slice_and_vec_item_tys() {
         Some((rc_inner_u8, Some(slice_u8)))
     );
 
-    let mut plan = HeapPlan {
-        rc_retype_reachable: true,
-        ..HeapPlan::default()
-    };
-    plan.addr_free_ref_params.ext = Some(std::sync::Arc::new(HeapPlanExt {
-        rc_retyped_types: BTreeSet::from([rc_inner_u8, slice_u8]),
+    let mut plan = HeapPlan::default().with_rc_retype_reachable(true);
+    plan.set_ext(HeapPlanExt {
+        rc_retyped: TrackedSet::Exact(BTreeSet::from([rc_inner_u8, slice_u8])),
         ..HeapPlanExt::default()
-    }));
+    });
     assert!(
         !plan.skips_hook(rc_item),
         "EvictedFn RcAllocSlice for a retyped Rc<[u8]> must NOT be skipped"
@@ -12112,7 +12109,7 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
             true,
         ));
         let mut heap_tup_desc = make_desc(7, TypeKind::Tuple(vec![ptr_u8_ty, usize_ty]), 8, true);
-        heap_tup_desc.js.fields = vec![
+        heap_tup_desc.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Index(0),
                 ty: ptr_u8_ty,
@@ -12123,16 +12120,18 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
                 ty: usize_ty,
                 offset: 4,
             },
-        ];
+        ]));
         interns.types.insert(heap_tup_desc);
         interns.types.insert(make_desc(
             8,
             TypeKind::Adt {
                 def: union_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Union {
                     name: k_sv_data,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_inline),
                             ty: inline_arr_ty,
@@ -12143,9 +12142,9 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
                             ty: heap_tup_ty,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    opaque: false,
                 },
-                meta: AdtMeta::default(),
             },
             16,
             true,
@@ -12155,9 +12154,11 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
             TypeKind::Adt {
                 def: sv_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_sv,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_capacity),
                             ty: usize_ty,
@@ -12168,9 +12169,9 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
                             ty: union_data_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             20,
             true,
@@ -12241,7 +12242,10 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
         let mut from_inline_ops = vec![
             mk_op(
                 Some(1),
-                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 4,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 Some(2),
@@ -12291,11 +12295,17 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
         let mut from_heap_ops = vec![
             mk_op(
                 Some(1),
-                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 Some(2),
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
             ),
             foreign_call(Some(3), 1, sym_alloc, vec![ValueId(1), ValueId(2)]),
         ];
@@ -12372,15 +12382,24 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
         let mut bb0_ops = vec![
             mk_op(
                 Some(3),
-                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 16,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 Some(4),
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
             ),
             mk_op(
                 Some(5),
-                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 32,
+                    width: IntWidth::W32,
+                }),
             ),
             // Disjoint sibling borrow `&mut (*sv).data.heap.1` must NOT poison `heap.0`!
             mk_op(
@@ -12628,11 +12647,9 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
             table.insert(JsName::new(sym.to_owned()), item);
         }
 
-        let speed_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let speed_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -12644,9 +12661,9 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
 
     let ok_plan = run(Case::ValidTryGrow);
     assert!(
-        ok_plan.typed_heap_enabled
-            && !ok_plan.non_rc_raw_alloc_reachable
-            && ok_plan.native_vec_enabled,
+        ok_plan.typed_heap_enabled()
+            && !ok_plan.non_rc_raw_alloc_reachable()
+            && ok_plan.native_vec_enabled(),
         "AdtKind::Union SmallVec::try_grow must preserve Unregistered typed_heap and native_vec, got {ok_plan:?}"
     );
 
@@ -12657,7 +12674,7 @@ fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed(
     ] {
         let bad_plan = run(bad);
         assert!(
-            !bad_plan.typed_heap_enabled && bad_plan.non_rc_raw_alloc_reachable,
+            !bad_plan.typed_heap_enabled() && bad_plan.non_rc_raw_alloc_reachable(),
             "AdtKind::Union isolation MUST fail closed for {bad:?}, got {bad_plan:?}"
         );
     }
@@ -12781,21 +12798,23 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             TypeKind::Adt {
                 def: enum_data_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: k_inline,
                             logical_discr: 0,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: inline_arr_ty,
                                 offset: 0,
-                            }],
+                            }]),
                         },
                         VariantDescriptor {
                             name: k_heap,
                             logical_discr: 1,
-                            fields: vec![
+                            fields: IndexVec::from(vec![
                                 FieldDescriptor {
                                     key: FieldKey::Index(0),
                                     ty: ptr_u8_ty,
@@ -12806,14 +12825,14 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
                                     ty: usize_ty,
                                     offset: 4,
                                 },
-                            ],
+                            ]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: Some(k_sv_data),
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             36,
             true,
@@ -12823,9 +12842,11 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             TypeKind::Adt {
                 def: sv_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_sv,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_cap),
                             ty: usize_ty,
@@ -12836,9 +12857,9 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
                             ty: enum_data_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             40,
             true,
@@ -12853,7 +12874,7 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             12,
             true,
         );
-        triple_desc.js.fields = vec![
+        triple_desc.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Index(0),
                 ty: ptr_u8_ty,
@@ -12869,35 +12890,37 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
                 ty: usize_ty,
                 offset: 8,
             },
-        ];
+        ]));
         interns.types.insert(triple_desc);
         interns.types.insert(make_desc(
             13,
             TypeKind::Adt {
                 def: opt_def,
                 args: vec![ptr_u8_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: k_none,
                             logical_discr: 0,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                         },
                         VariantDescriptor {
                             name: k_some,
                             logical_discr: 1,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: ptr_u8_ty,
                                 offset: 0,
-                            }],
+                            }]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: Some(k_some),
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -12907,32 +12930,34 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             TypeKind::Adt {
                 def: res_def,
                 args: vec![ptr_u8_ty, unit_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: k_ok,
                             logical_discr: 0,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: ptr_u8_ty,
                                 offset: 0,
-                            }],
+                            }]),
                         },
                         VariantDescriptor {
                             name: k_err,
                             logical_discr: 1,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: unit_ty,
                                 offset: 0,
-                            }],
+                            }]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
-                    result_ok_variant: Some(0),
+                    result_ok_variant: Some(VariantIdx(0)),
                     tag_key: Some(k_ok),
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -12997,7 +13022,10 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
         }
         size_ops.push(mk_op(
             Some(0),
-            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 8,
+                width: IntWidth::W32,
+            }),
         ));
         let mut size_fn = empty_func(10, size_ops, vec![vd(usize_ty)]);
         size_fn.sig.result = usize_ty;
@@ -13009,7 +13037,10 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             vec![
                 mk_op(
                     Some(2),
-                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 foreign_call(
                     None,
@@ -13065,7 +13096,10 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
                 ),
                 mk_op(
                     Some(16),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -13310,7 +13344,10 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
                 ),
                 mk_op(
                     Some(21),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -13336,7 +13373,10 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
         let mut tg_bb2_ops = vec![
             mk_op(
                 Some(12),
-                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 4,
+                    width: IntWidth::W32,
+                }),
             ),
             foreign_call(
                 Some(13),
@@ -13488,7 +13528,10 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             vec![
                 mk_op(
                     Some(3),
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(4),
@@ -13626,11 +13669,9 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
             table.insert(JsName::new(sym.to_owned()), item);
         }
 
-        let speed_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let speed_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -13642,9 +13683,9 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
 
     let ok_plan = run(Case::Valid);
     assert!(
-        ok_plan.typed_heap_enabled
-            && !ok_plan.non_rc_raw_alloc_reachable
-            && ok_plan.native_vec_enabled,
+        ok_plan.typed_heap_enabled()
+            && !ok_plan.non_rc_raw_alloc_reachable()
+            && ok_plan.native_vec_enabled(),
         "Enum SmallVec::try_grow with single-pred params, 0-arg const size(), correlated triple_mut, and local Option/Result temps must preserve Tier-A, got {ok_plan:?}"
     );
 
@@ -13657,7 +13698,7 @@ fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding
     ] {
         let bad_plan = run(bad);
         assert!(
-            !bad_plan.typed_heap_enabled && bad_plan.non_rc_raw_alloc_reachable,
+            !bad_plan.typed_heap_enabled() && bad_plan.non_rc_raw_alloc_reachable(),
             "Enum SmallVec isolation MUST fail closed for {bad:?}, got {bad_plan:?}"
         );
     }
@@ -13772,21 +13813,23 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
             TypeKind::Adt {
                 def: enum_data_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: k_inline,
                             logical_discr: 0,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: inline_arr_ty,
                                 offset: 0,
-                            }],
+                            }]),
                         },
                         VariantDescriptor {
                             name: k_heap,
                             logical_discr: 1,
-                            fields: vec![
+                            fields: IndexVec::from(vec![
                                 FieldDescriptor {
                                     key: FieldKey::Index(0),
                                     ty: ptr_u8_ty,
@@ -13797,14 +13840,14 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                                     ty: usize_ty,
                                     offset: 4,
                                 },
-                            ],
+                            ]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: Some(k_sv_data),
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             36,
             true,
@@ -13814,9 +13857,11 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
             TypeKind::Adt {
                 def: sv_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: k_sv,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_cap),
                             ty: usize_ty,
@@ -13832,9 +13877,9 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                             ty: usize_ty,
                             offset: 40,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             44,
             true,
@@ -13849,7 +13894,7 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
             12,
             true,
         );
-        triple_desc.js.fields = vec![
+        triple_desc.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Index(0),
                 ty: ptr_u8_ty,
@@ -13865,7 +13910,7 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ty: usize_ty,
                 offset: 8,
             },
-        ];
+        ]));
         interns.types.insert(triple_desc);
         interns
             .types
@@ -14075,7 +14120,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ),
                 mk_op(
                     Some(26),
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -14125,7 +14173,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ),
                 mk_op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(5),
@@ -14147,7 +14198,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ),
                 mk_op(
                     Some(9),
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(10),
@@ -14193,7 +14247,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
             let bb3_ops = vec![
                 mk_op(
                     Some(22),
-                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 foreign_call(
                     Some(23),
@@ -14259,7 +14316,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ),
                 mk_op(
                     Some(9),
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(10),
@@ -14286,7 +14346,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ),
                 mk_op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(5),
@@ -14354,7 +14417,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                     plain_ops: vec![
                         mk_op(
                             Some(22),
-                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 4,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         foreign_call(
                             Some(23),
@@ -14398,7 +14464,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                 ),
                 mk_op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(5),
@@ -14435,7 +14504,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                         ),
                         mk_op(
                             Some(9),
-                            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 8,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         mk_op(
                             Some(10),
@@ -14475,7 +14547,7 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                             Some(9),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: thresh,
-                                bytes: 4,
+                                width: IntWidth::W32,
                             }),
                         ),
                         mk_op(
@@ -14544,7 +14616,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
                     plain_ops: vec![
                         mk_op(
                             Some(22),
-                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 4,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         foreign_call(
                             Some(23),
@@ -14579,7 +14654,10 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
             vec![
                 mk_op(
                     Some(2),
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(3),
@@ -14678,11 +14756,9 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
             );
         }
 
-        let speed_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let speed_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -14699,7 +14775,9 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
     ] {
         let plan = run(ok);
         assert!(
-            plan.typed_heap_enabled && !plan.non_rc_raw_alloc_reachable && plan.native_vec_enabled,
+            plan.typed_heap_enabled()
+                && !plan.non_rc_raw_alloc_reachable()
+                && plan.native_vec_enabled(),
             "post-inline structural predicate equivalence MUST preserve Tier-A for {ok:?}, got {plan:?}"
         );
     }
@@ -14713,7 +14791,7 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
     ] {
         let plan = run(bad);
         assert!(
-            !plan.typed_heap_enabled && plan.non_rc_raw_alloc_reachable,
+            !plan.typed_heap_enabled() && plan.non_rc_raw_alloc_reachable(),
             "structural predicate equivalence MUST fail closed for {bad:?}, got {plan:?}"
         );
     }
@@ -14766,15 +14844,17 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
                 local_hash: 201,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_droppable,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_val),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -14790,15 +14870,17 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
                 local_hash: 202,
             },
             args: vec![droppable_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_raw_vec,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_val),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -14815,11 +14897,11 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
         4,
         false,
     );
-    ref_raw_vec_desc.js.pointer_form = Some(PointerForm::Slot);
+    ref_raw_vec_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ref_raw_vec_desc);
 
     let make_vec_desc = |id: u128, elem: TypeId| {
-        let fields = vec![
+        let fields = IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Name(s_buf),
                 ty: raw_vec_ty,
@@ -14830,27 +14912,27 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
                 ty: u32_ty,
                 offset: 4,
             },
-        ];
+        ]);
         let mut d = make_desc(
             id,
             TypeKind::Adt {
                 def: vec_def,
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_vec,
-                    fields: fields.clone(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Vec,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+                    fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
             },
             8,
             true,
         );
         d.layout.drop = DropKind::Own;
-        d.js.fields = fields;
         d
     };
     interns
@@ -14867,7 +14949,7 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
         4,
         false,
     );
-    ptr_vec_desc.js.pointer_form = Some(PointerForm::Slot);
+    ptr_vec_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ptr_vec_desc);
 
     let mut ref_vec_desc = make_desc(
@@ -14879,7 +14961,7 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
         4,
         false,
     );
-    ref_vec_desc.js.pointer_form = Some(PointerForm::Slot);
+    ref_vec_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ref_vec_desc);
 
     let val_def = |ty: TypeId| ValueDef {
@@ -15062,11 +15144,9 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
         funcs.insert(vec_drop_impl_name.clone(), Ok(vec_drop_impl_fn));
         funcs.insert(raw_vec_dg_name.clone(), Ok(raw_vec_dg_fn));
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         let mono = analyze_reachable(
             &table,
             &funcs,
@@ -15096,7 +15176,7 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
     let (clean_mono, clean_part) = run_case(false);
     for (label, plan) in [("mono", &clean_mono), ("partition", &clean_part)] {
         assert!(
-            plan.native_vec_enabled,
+            plan.native_vec_enabled(),
             "{label}: clean vec drop keeps native_vec"
         );
         assert!(
@@ -15112,7 +15192,7 @@ fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
     let (spliced_mono, spliced_part) = run_case(true);
     for (label, plan) in [("mono", &spliced_mono), ("partition", &spliced_part)] {
         assert!(
-            plan.native_vec_enabled,
+            plan.native_vec_enabled(),
             "{label}: per-type disqualification must keep global native_vec_enabled"
         );
         assert!(
@@ -15159,18 +15239,19 @@ fn ty_effectively_needs_drop_for_heap_recurses_into_closure_upvars() {
                 local_hash: 20,
             },
             args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_rc,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_ptr),
                     ty: u32_ty,
                     offset: 0,
-                }],
-            },
-            meta: AdtMeta {
-                candidate: RepresentationCandidate::Rc,
-                allocator: AllocatorIdentity::Global,
-                ..AdtMeta::default()
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
             },
         },
         4,
@@ -15187,15 +15268,17 @@ fn ty_effectively_needs_drop_for_heap_recurses_into_closure_upvars() {
                 local_hash: 30,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_droppable,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_val),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -15278,7 +15361,7 @@ fn ty_effectively_needs_drop_for_heap_recurses_into_closure_upvars() {
 #[test]
 fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dangling() {
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, TransparentField,
+        AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, TransparentField,
         VariantDescriptor,
     };
 
@@ -15355,9 +15438,11 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
             TypeKind::Adt {
                 def: def_raw,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_mask,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_mask),
                             ty: t_u32,
@@ -15368,9 +15453,9 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
                             ty: t_ptr_u8,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -15385,9 +15470,11 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
             TypeKind::Adt {
                 def: def_map,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_map,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(s_zst),
                             ty: t_unit,
@@ -15398,16 +15485,16 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
                             ty: t_raw_table,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             true,
         );
         map_desc.js.peeled = t_raw_table;
         map_desc.js.transparent = Some(TransparentField {
-            field: 1,
+            field: FieldIdx(1),
             ty: t_raw_table,
         });
         let _ = s_inner;
@@ -15420,24 +15507,26 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
             TypeKind::Adt {
                 def: def_align,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
                     tag_layout: EnumTagLayout::Direct(IntWidth::W32),
                     result_ok_variant: None,
                     tag_key: None,
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_a1,
                             logical_discr: 1,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                         },
                         VariantDescriptor {
                             name: s_a8,
                             logical_discr: 8,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                         },
-                    ],
+                    ]),
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             4,
             false,
@@ -15619,7 +15708,10 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
             Op {
                 result: Some(ValueId(2)),
                 origin: OriginId(0),
-                kind: OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
             },
             Op {
                 result: Some(ValueId(3)),
@@ -15926,11 +16018,9 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
         funcs.insert(do_alloc_name, Ok(do_alloc_fn));
         funcs.insert(helper_name, Ok(helper_fn));
 
-        let speed_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let speed_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed));
         analyze_reachable(
             &table,
             &funcs,
@@ -15942,35 +16032,285 @@ fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dang
 
     let ok_wrap = run(Mode::TransparentWrapperAndReadOnlyDrop);
     assert!(
-        ok_wrap.typed_heap_enabled
-            && ok_wrap.native_vec_enabled
-            && !ok_wrap.non_rc_raw_alloc_reachable,
+        ok_wrap.typed_heap_enabled()
+            && ok_wrap.native_vec_enabled()
+            && !ok_wrap.non_rc_raw_alloc_reachable(),
         "transparent wrapper MapWrap + read-only Drop helper must preserve Tier-A isolation"
     );
 
     let ok_dangling = run(Mode::FieldlessEnumDanglingPasses);
     assert!(
-        ok_dangling.typed_heap_enabled
-            && ok_dangling.native_vec_enabled
-            && !ok_dangling.non_rc_raw_alloc_reachable,
+        ok_dangling.typed_heap_enabled()
+            && ok_dangling.native_vec_enabled()
+            && !ok_dangling.non_rc_raw_alloc_reachable(),
         "fieldless enum (Alignment) transmute to thin raw pointer must preserve Tier-A isolation"
     );
 
     let bad_mut = run(Mode::MutatingFieldCalleeFailsClosed);
     assert!(
-        bad_mut.non_rc_raw_alloc_reachable && !bad_mut.typed_heap_enabled,
+        bad_mut.non_rc_raw_alloc_reachable() && !bad_mut.typed_heap_enabled(),
         "callee mutating &mut isolated field MUST fail closed"
     );
 
     let bad_esc = run(Mode::EscapingFieldCalleeFailsClosed);
     assert!(
-        bad_esc.non_rc_raw_alloc_reachable && !bad_esc.typed_heap_enabled,
+        bad_esc.non_rc_raw_alloc_reachable() && !bad_esc.typed_heap_enabled(),
         "callee returning &mut isolated field MUST fail closed"
     );
 
     let bad_reexpose = run(Mode::ReexposedFieldlessEnumFailsClosed);
     assert!(
-        bad_reexpose.non_rc_raw_alloc_reachable && !bad_reexpose.typed_heap_enabled,
+        bad_reexpose.non_rc_raw_alloc_reachable() && !bad_reexpose.typed_heap_enabled(),
         "re-exposing a no_prov_dangling pointer via PointerExposeProvenance->PointerWithExposedProvenance MUST fail closed"
     );
+}
+
+#[test]
+fn tracked_set_full_api_and_lattice_invariants() {
+    let mut set: TrackedSet<u32> = TrackedSet::default();
+    assert!(set.is_empty());
+    assert!(!set.is_all());
+    assert_eq!(set, TrackedSet::empty());
+    assert!(!set.contains(&1));
+    assert_eq!(set.exact(), Some(&BTreeSet::new()));
+
+    assert!(set.insert(10));
+    assert!(!set.insert(10));
+    assert!(!set.is_empty());
+    assert!(set.contains(&10));
+    assert!(!set.contains(&20));
+    set.extend_exact([20, 30]);
+    assert_eq!(set.exact_len(), 3);
+    assert!(set.contains(&20) && set.contains(&30));
+
+    let mut other = TrackedSet::empty();
+    other.insert(30);
+    other.insert(40);
+    set.union_with(&other);
+    assert_eq!(set.exact(), Some(&BTreeSet::from([10, 20, 30, 40])));
+
+    let all_set: TrackedSet<u32> = TrackedSet::all();
+    assert!(all_set.is_all());
+    assert!(!all_set.is_empty());
+    assert!(all_set.contains(&999));
+    assert_eq!(all_set.exact(), None);
+
+    let mut via_union = set.clone();
+    via_union.union_with(&all_set);
+    assert!(via_union.is_all());
+    assert!(via_union.contains(&12345));
+
+    set.mark_all();
+    assert!(set.is_all());
+    assert!(!set.insert(50));
+    set.extend_exact([60, 70]);
+    assert!(set.is_all());
+    assert_eq!(set, TrackedSet::all());
+}
+
+#[test]
+fn missing_heap_plan_ext_fails_closed_on_all_extended_queries() {
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let vec_u32_ty = TypeId(2);
+    let rc_inner_ty = TypeId(3);
+    let pair_ty = TypeId(4);
+
+    interns.types.insert(make_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    let vec_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 11,
+    };
+    let s_vec = interns.intern_str("Vec");
+    interns.types.insert(make_desc(
+        2,
+        TypeKind::Adt {
+            def: vec_def,
+            args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    ));
+
+    interns
+        .types
+        .insert(make_desc(4, TypeKind::Tuple(vec![u32_ty, u32_ty]), 8, true));
+
+    // Plan with `ext: None` despite optimistic scalar flags must fail closed on every ext query.
+    let no_ext = HeapPlan {
+        typed_heap_mode: TypedHeapMode::Unregistered,
+        flags: HeapPlanFlags::from_bits(
+            HeapPlanFlags::NATIVE_VEC
+                | HeapPlanFlags::NATIVE_STRING
+                | HeapPlanFlags::STRING_CAPACITY_OBSERVED,
+        ),
+        raw_alloc_reach: RawAllocReach::None,
+        boxed_defs: TrackedSet::empty(),
+        boxed_non_adt_keys: TrackedSet::empty(),
+        observed_zst_fields: TrackedSet::empty(),
+        ext: None,
+        ..HeapPlan::default()
+    };
+    assert!(
+        !no_ext.is_native_vec_ty(&interns.types, vec_u32_ty),
+        "missing ext must fail closed to false on is_native_vec_ty"
+    );
+    assert!(
+        no_ext.has_disqualified_vecs(),
+        "missing ext must fail closed to true on has_disqualified_vecs"
+    );
+    assert!(
+        no_ext.has_vec_from_raw_disqualified(),
+        "missing ext must fail closed to true on has_vec_from_raw_disqualified"
+    );
+    assert!(
+        no_ext.disqualified_vecs().is_all(),
+        "missing ext must fail closed to TrackedSet::All on disqualified_vecs"
+    );
+    assert!(
+        no_ext.is_rc_retyped(rc_inner_ty),
+        "missing ext must fail closed to true on is_rc_retyped"
+    );
+    assert!(
+        no_ext.isolated_raw_alloc_needs_byte_slice_ref(),
+        "Unregistered plan with missing ext must fail closed to true on isolated_raw_alloc_needs_byte_slice_ref"
+    );
+    assert!(
+        no_ext.ty_needs_box_tracking(&interns.types, pair_ty),
+        "missing ext must fail closed to true on ty_needs_box_tracking for indirect types"
+    );
+
+    // Conservative `Off` plan with `ext: None` must NOT claim isolated raw allocations.
+    assert!(
+        !HeapPlan::default().isolated_raw_alloc_needs_byte_slice_ref(),
+        "Off/DEFAULT_HEAP_PLAN without ext has no isolated raw allocations"
+    );
+
+    // Populating clean `HeapPlanExt` unlocks exact per-type answers.
+    let with_ext = no_ext.with_clean_ext();
+    assert!(with_ext.is_native_vec_ty(&interns.types, vec_u32_ty));
+    assert!(!with_ext.has_disqualified_vecs());
+    assert!(!with_ext.has_vec_from_raw_disqualified());
+    assert!(with_ext.disqualified_vecs().is_empty());
+    assert!(!with_ext.is_rc_retyped(rc_inner_ty));
+    assert!(!with_ext.isolated_raw_alloc_needs_byte_slice_ref());
+    assert!(!with_ext.ty_needs_box_tracking(&interns.types, pair_ty));
+}
+
+#[test]
+fn heap_facade_key_equality_and_hash_parity() {
+    let hash_of = |plan: &HeapPlan| {
+        let mut h = Hasher128::new();
+        plan.cache_observable().hash_into(&mut h);
+        h.finish()
+    };
+
+    let def_a = DefinitionId {
+        crate_id: 1,
+        local_hash: 10,
+    };
+    let def_b = DefinitionId {
+        crate_id: 2,
+        local_hash: 20,
+    };
+    let base =
+        HeapPlan::test_unregistered().with_boxed_defs(TrackedSet::Exact(BTreeSet::from([def_a])));
+
+    // `identity_free_array_params` is intentionally excluded from `cache_observable()`.
+    let mut with_id_free = base.clone();
+    with_id_free.set_identity_free_array_params(BTreeMap::from([(JsName::from("f"), 1)]));
+    assert_eq!(base.cache_observable(), with_id_free.cache_observable());
+    assert_eq!(hash_of(&base), hash_of(&with_id_free));
+
+    // Changing any global scalar/mode flag changes both `cache_observable()` and `hash_into`.
+    let mut utf16 = base.clone();
+    utf16.set_utf16_str_enabled(true);
+    assert_ne!(base.cache_observable(), utf16.cache_observable());
+    assert_ne!(hash_of(&base), hash_of(&utf16));
+
+    let mut fat = base.clone();
+    fat.set_fat_str(true);
+    assert_ne!(base.cache_observable(), fat.cache_observable());
+    assert_ne!(hash_of(&base), hash_of(&fat));
+
+    let saturated = base.clone().with_boxed_defs(TrackedSet::all());
+    assert_ne!(base.cache_observable(), saturated.cache_observable());
+    assert_ne!(hash_of(&base), hash_of(&saturated));
+
+    // Adding a second exact boxed_def changes `cache_observable()` equality (Stage 2 drift check)
+    // while keeping `hash_into` unchanged (narrow Stage 1 key; per-partition slice hashes sets).
+    let more_defs = base
+        .clone()
+        .with_boxed_defs(TrackedSet::Exact(BTreeSet::from([def_a, def_b])));
+    assert_ne!(base.cache_observable(), more_defs.cache_observable());
+    assert_eq!(hash_of(&base), hash_of(&more_defs));
+
+    // `without_ext()` ignores `ext` differences while keeping all other fields compared.
+    let mut ext_changed = base.clone();
+    ext_changed.set_ext(HeapPlanExt {
+        isolated_raw_alloc_needs_byte_slice_ref: true,
+        ..HeapPlanExt::default()
+    });
+    assert_ne!(base.cache_observable(), ext_changed.cache_observable());
+    assert_eq!(
+        base.cache_observable().without_ext(),
+        ext_changed.cache_observable().without_ext()
+    );
+}
+
+#[test]
+fn heap_reach_flags_merge_and_derived_queries() {
+    let mut a = HeapReachFlags::default();
+    assert!(!a.raw_alloc_reach.any());
+    assert!(!a.string_capacity_observed());
+    assert!(!a.effective_has_int_to_ptr());
+    assert_eq!(World2Mode::compute(a.world2_demand(true)), World2Mode::Off);
+
+    a.raw_alloc_reach = RawAllocReach::RcSyncOnly;
+    a.set(HeapReachFlags::HAS_INT_TO_PTR);
+    a.set(HeapReachFlags::NATIVE_STR_CAPACITY);
+    assert!(a.raw_alloc_reach.any());
+    assert!(!a.raw_alloc_reach.non_rc());
+    assert!(a.effective_has_int_to_ptr());
+    assert!(a.string_capacity_observed());
+    assert_eq!(World2Mode::compute(a.world2_demand(true)), World2Mode::Off);
+
+    let mut b = HeapReachFlags {
+        raw_alloc_reach: RawAllocReach::General,
+        ..Default::default()
+    };
+    b.set(HeapReachFlags::W2_PTR_MASK_OR_BITOP);
+    b.set(HeapReachFlags::RC_RETYPE_REACHABLE);
+
+    a.merge(b);
+    assert!(a.raw_alloc_reach.non_rc());
+    assert!(a.has(HeapReachFlags::RC_RETYPE_REACHABLE));
+    let demand = a.world2_demand(true);
+    assert!(
+        demand.raw_alloc_non_rc && demand.func_flags.has_ptr_mask_or_bitop && demand.has_int_to_ptr
+    );
+    assert_eq!(
+        World2Mode::compute(demand),
+        World2Mode::Active { all_raw: false }
+    );
+    assert_eq!(World2Mode::compute(a.world2_demand(false)), World2Mode::Off);
 }

@@ -19,12 +19,13 @@ use mires_object::object::ItemKind;
 
 use crate::analysis::type_escape::{
     child_escape_flags, descriptor_escape_flags, for_each_child_type, is_js_boundary_item,
-    lookup_desc, peel_global, ChildTypeMode, InternsKey, TypeEscapeAudit, TypeEscapeFlags,
+    lookup_desc, peel_global, ChildTypeMode, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
 use crate::opt::pass_config::PassConfig;
 use crate::opts::Opts;
 use crate::plan::smi_fields::{SmiEscapeSink, SmiFuncScanner, SmiScanState};
+use crate::ptr_key::InternsKey;
 
 use super::analyze::{is_zst_global, single_non_zst_field};
 
@@ -92,7 +93,7 @@ pub(super) fn build_drop_glue_by_ty<'a>(
                 .jir
                 .summary()
                 .and_then(|s| s.thin())
-                .and_then(|t| t.drop_glue_ty)
+                .and_then(|t| t.drop_glue_ty())
                 .or_else(|| match item.jir.semantic()? {
                     BodySemantic::DropGlue { ty, .. } => Some(ty),
                     _ => None,
@@ -134,7 +135,7 @@ pub(super) fn collect_interns_map_entry_options(
         }
         let TypeKind::Adt {
             args,
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         } = &desc.kind
         else {
@@ -166,7 +167,7 @@ pub(super) const ENUM_SHAPE_V1_SINGLE_IS_0: u8 = 1 << 1;
 /// if any variant field descriptor is absent from `interns.types`.
 pub(super) fn compute_enum_key_shape(desc: &TypeDescriptor, interns: &Interns) -> Option<u8> {
     if !matches!(
-        desc.js.enum_repr,
+        desc.js.enum_repr(),
         Some(WireEnumRepr::Tag { fieldless: false })
     ) || desc.tag_key().is_some()
     {
@@ -189,8 +190,14 @@ pub(super) fn compute_enum_key_shape(desc: &TypeDescriptor, interns: &Interns) -
     }
     let mut shape = 0u8;
     for (vi, bit) in [
-        (0usize, ENUM_SHAPE_V0_SINGLE_IS_0),
-        (1usize, ENUM_SHAPE_V1_SINGLE_IS_0),
+        (
+            mires_object::jir::types::VariantIdx(0),
+            ENUM_SHAPE_V0_SINGLE_IS_0,
+        ),
+        (
+            mires_object::jir::types::VariantIdx(1),
+            ENUM_SHAPE_V1_SINGLE_IS_0,
+        ),
     ] {
         let mut single: Option<FieldKey> = None;
         let mut multi = false;
@@ -239,7 +246,7 @@ pub(super) fn collect_interns_enum_key_shapes(interns: &Interns, out: &mut BTree
 pub(super) fn collect_table_enum_key_shapes(
     table: &BTreeMap<JsName, LinkItem>,
 ) -> BTreeMap<TypeId, u8> {
-    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    let mut seen_interns: BTreeSet<InternsKey<'_>> = BTreeSet::new();
     let mut out = BTreeMap::new();
     for item in table.values() {
         let Some(interns) = item.jir.interns() else {
@@ -257,7 +264,7 @@ pub(super) fn collect_table_enum_key_shapes(
 pub(super) fn collect_table_map_entry_options(
     table: &BTreeMap<JsName, LinkItem>,
 ) -> Vec<(TypeId, TypeId)> {
-    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    let mut seen_interns: BTreeSet<InternsKey<'_>> = BTreeSet::new();
     let mut out = BTreeSet::new();
     for item in table.values() {
         let Some(interns) = item.jir.interns() else {
@@ -287,13 +294,6 @@ pub(super) fn apply_global_descriptor_pins(
                 ..
             } = &desc.kind
             {
-                for field in &desc.js.fields {
-                    audit.mark_direct(field.ty, TypeEscapeFlags::NEWTYPE_PINNED);
-                    audit.mark_direct(
-                        peel_global(field.ty, global_types),
-                        TypeEscapeFlags::NEWTYPE_PINNED,
-                    );
-                }
                 for f in fields {
                     audit.mark_direct(f.ty, TypeEscapeFlags::NEWTYPE_PINNED);
                     audit.mark_direct(
@@ -416,9 +416,10 @@ pub(super) fn exclude_boundary_host_hashmap_entry_options_from_facts(
             continue;
         };
         let matches_val = args.first().is_some_and(|t| val_tys.contains(t))
-            || variants
-                .iter()
-                .any(|v| v.fields.len() == 1 && val_tys.contains(&v.fields[0].ty));
+            || variants.iter().any(|v| {
+                v.fields.len() == 1
+                    && val_tys.contains(&v.fields[mires_object::jir::types::FieldIdx(0)].ty)
+            });
         if matches_val {
             audit.mark_direct(
                 peel_global(id, global_types),
@@ -543,7 +544,10 @@ impl SmiEscapeSink for ChunkSmiSink<'_> {
 
 /// Scans one chunk of live items against `ctx` and returns raw per-chunk facts for deterministic
 /// merge.
-pub(super) fn scan_items_chunk(ctx: &ScanSharedCtx<'_>, items: &[&LinkItem]) -> RawScanOutput {
+pub(super) fn scan_items_chunk<'a>(
+    ctx: &'a ScanSharedCtx<'a>,
+    items: &[&'a LinkItem],
+) -> RawScanOutput {
     let mut out = RawScanOutput::default();
     let mut smi = SmiScanState::default();
     {
@@ -566,19 +570,19 @@ pub(super) fn scan_items_chunk(ctx: &ScanSharedCtx<'_>, items: &[&LinkItem]) -> 
 /// and `smi_u32_fields` disqualifications.
 struct EnumBoundaryScanner<'a, 'b> {
     ctx: &'a ScanSharedCtx<'a>,
-    seen_interns: BTreeSet<InternsKey>,
-    seen_sig_interns: BTreeSet<InternsKey>,
+    seen_interns: BTreeSet<InternsKey<'a>>,
+    seen_sig_interns: BTreeSet<InternsKey<'a>>,
     out: &'b mut RawScanOutput,
 }
 
 impl<'a> EnumBoundaryScanner<'a, '_> {
-    fn record_sig_edges(&mut self, interns: &Interns) {
+    fn record_sig_edges(&mut self, interns: &'a Interns) {
         if self.seen_sig_interns.insert(InternsKey::of(interns)) {
             collect_interns_fn_sig_edges(interns, &mut self.out.fn_sig_edges);
         }
     }
 
-    fn walk_mutated(&mut self, ty: TypeId, interns: &Interns) {
+    fn walk_mutated(&mut self, ty: TypeId, interns: &'a Interns) {
         self.record_sig_edges(interns);
         self.out.seed_closure(ty, TypeEscapeFlags::MUTATED);
     }
@@ -587,7 +591,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         &mut self,
         place: &Place,
         locals: &[crate::jir::semantic::Local],
-        interns: &Interns,
+        interns: &'a Interns,
     ) {
         if let Some(local_def) = locals.get(place.local.0 as usize) {
             self.walk_mutated(local_def.ty, interns);
@@ -595,17 +599,22 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         self.walk_mutated(place.ty, interns);
     }
 
-    fn walk_excluded(&mut self, ty: TypeId, interns: &Interns) {
+    fn walk_excluded(&mut self, ty: TypeId, interns: &'a Interns) {
         self.record_sig_edges(interns);
         self.out.seed_closure(ty, TypeEscapeFlags::UNLOWERED_REF);
     }
 
-    fn walk_both(&mut self, ty: TypeId, interns: &Interns) {
+    fn walk_both(&mut self, ty: TypeId, interns: &'a Interns) {
         self.record_sig_edges(interns);
         self.out.seed_closure(ty, TypeEscapeFlags::HOST_BOUNDARY);
     }
 
-    fn seed_signature_closure(&mut self, body: &Body, flags: TypeEscapeFlags, interns: &Interns) {
+    fn seed_signature_closure(
+        &mut self,
+        body: &Body,
+        flags: TypeEscapeFlags,
+        interns: &'a Interns,
+    ) {
         self.record_sig_edges(interns);
         match body {
             Body::Function(fn_body) => {
@@ -619,7 +628,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
     }
 
-    fn walk_signature_exported(&mut self, body: &Body, interns: &Interns) {
+    fn walk_signature_exported(&mut self, body: &Body, interns: &'a Interns) {
         self.seed_signature_closure(
             body,
             TypeEscapeFlags::EXPORTED | TypeEscapeFlags::HOST_BOUNDARY,
@@ -627,15 +636,15 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         );
     }
 
-    fn walk_signature_both(&mut self, body: &Body, interns: &Interns) {
+    fn walk_signature_both(&mut self, body: &Body, interns: &'a Interns) {
         self.seed_signature_closure(body, TypeEscapeFlags::HOST_BOUNDARY, interns);
     }
 
-    fn walk_signature_excluded(&mut self, body: &Body, interns: &Interns) {
+    fn walk_signature_excluded(&mut self, body: &Body, interns: &'a Interns) {
         self.seed_signature_closure(body, TypeEscapeFlags::UNLOWERED_REF, interns);
     }
 
-    fn scan_item(&mut self, item: &LinkItem, smi: &mut SmiScanState) {
+    fn scan_item(&mut self, item: &'a LinkItem, smi: &mut SmiScanState) {
         let Some(interns) = item.jir.interns() else {
             return;
         };
@@ -758,7 +767,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         stmt: &Statement,
         locals: &[crate::jir::semantic::Local],
         local: &TypeTable,
-        interns: &Interns,
+        interns: &'a Interns,
         smi: &mut SmiFuncScanner<'_>,
     ) {
         match &stmt.kind {
@@ -921,7 +930,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         item_is_offered: bool,
         locals: &[crate::jir::semantic::Local],
         local: &TypeTable,
-        interns: &Interns,
+        interns: &'a Interns,
         smi: &mut SmiFuncScanner<'_>,
     ) {
         match term {
@@ -961,7 +970,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         call: &Call,
         item_is_offered: bool,
         local: &TypeTable,
-        interns: &Interns,
+        interns: &'a Interns,
         smi: &mut SmiFuncScanner<'_>,
     ) {
         if let Some(function) = call.callee.indirect_function() {
@@ -1003,7 +1012,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                     .ctx
                     .global_types
                     .get(&peeled)
-                    .is_some_and(|d| d.js.enum_repr.is_some())
+                    .is_some_and(|d| d.js.enum_repr().is_some())
                 {
                     self.out.mark_direct(peeled, TypeEscapeFlags::UNLOWERED_REF);
                 }
@@ -1273,7 +1282,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         &mut self,
         intrinsic: HostIntrinsic,
         call: &Call,
-        interns: &Interns,
+        interns: &'a Interns,
     ) -> bool {
         // 0. Module-level constant hoisting (`init`, `once`) and dynamic chunk loading
         // (`importchunk`). `init`/`once` invoke an offered zero-capture Rust initializer whose
@@ -1448,7 +1457,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 .is_some_and(|item| !item.linkage.is_exported() && item.dts.is_none())
     }
 
-    fn scan_operand_consts(&mut self, op: &Operand, local: &TypeTable, interns: &Interns) {
+    fn scan_operand_consts(&mut self, op: &Operand, local: &TypeTable, interns: &'a Interns) {
         let OperandKind::Constant(constant) = &op.kind else {
             return;
         };
@@ -1569,7 +1578,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         tree: &ConstTree,
         ty: TypeId,
         local: &TypeTable,
-        interns: &Interns,
+        interns: &'a Interns,
         depth: u32,
     ) {
         if depth > 64 {
@@ -1729,7 +1738,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                         ..
                     } = &desc.kind
                     {
-                        if let Some(v) = variants.get(*variant as usize) {
+                        if let Some(v) = variants.get(*variant) {
                             for (f, fd) in fields.iter().zip(&v.fields) {
                                 self.scan_const_tree(f, fd.ty, local, interns, depth + 1);
                             }
@@ -1797,7 +1806,9 @@ pub(super) fn option_ref_inner_pointee(
     else {
         return None;
     };
-    let some_field = variants.iter().find(|v| v.fields.len() == 1)?.fields[0].ty;
+    let some_field = variants.iter().find(|v| v.fields.len() == 1)?.fields
+        [mires_object::jir::types::FieldIdx(0)]
+    .ty;
     let ref_desc = lookup_desc(peel_global(some_field, global), local, global)?;
     match ref_desc.kind {
         TypeKind::Reference { pointee, .. } => Some(pointee),

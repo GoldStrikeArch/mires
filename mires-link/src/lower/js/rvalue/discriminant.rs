@@ -51,7 +51,7 @@ impl<'a> JsCx<'a> {
             return Ok(jsast::num(0));
         };
         let discr_repr = table.int_repr(discr_ty);
-        if repr == EnumRepr::State {
+        if repr == EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::State) {
             if table.variant_count(peeled) <= 1 {
                 if as_tag {
                     if let Some(tag) = value::variant_tag(table, self.interns, peeled, 0) {
@@ -104,7 +104,10 @@ impl<'a> JsCx<'a> {
                     ..
                 },
                 ..
-            }) if !matches!(repr, EnumRepr::Number { .. })
+            }) if !matches!(
+                repr,
+                EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Number { .. })
+            )
         );
         if inhabited.len() <= 1 || untagged {
             let index = inhabited.first().copied().unwrap_or(0) as u32;
@@ -158,10 +161,10 @@ impl<'a> JsCx<'a> {
             ));
         };
         if let Some((none_variant, some_variant, _)) = repr.niche_variants() {
-            if variant == some_variant {
+            if variant == some_variant.as_u32() {
                 return Ok(Vec::new());
             }
-            if variant == none_variant {
+            if variant == none_variant.as_u32() {
                 let Some(none_expr) = value::niche_none_expr(table, repr) else {
                     return Err(decline(
                         OpClass::Statement,
@@ -176,7 +179,7 @@ impl<'a> JsCx<'a> {
             ));
         }
         if let Some((ok_variant, _, err_variant, _)) = repr.err_box_variants() {
-            if variant == ok_variant || variant == err_variant {
+            if variant == ok_variant.as_u32() || variant == err_variant.as_u32() {
                 return Ok(Vec::new());
             }
             return Err(decline(
@@ -191,18 +194,28 @@ impl<'a> JsCx<'a> {
             ));
         };
         match repr {
-            EnumRepr::Tag { fieldless: false }
-            | EnumRepr::IntTag { fieldless: false }
-            | EnumRepr::State => Ok(vec![jsast::assign_stmt(
+            EnumRepr::Wire(
+                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }
+                | mires_object::jir::types::WireEnumRepr::State,
+            )
+            | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                fieldless: false,
+            }) => Ok(vec![jsast::assign_stmt(
                 jsast::AssignTarget::member(self.read_place(&place), TAG),
                 tag,
             )]),
-            EnumRepr::Number { .. }
-            | EnumRepr::Tag { fieldless: true }
-            | EnumRepr::IntTag { fieldless: true } => self.write_place(place, ty, tag),
-            EnumRepr::NullNiche { .. }
-            | EnumRepr::SentinelNiche { .. }
-            | EnumRepr::ErrBox { .. } => unreachable!(),
+            EnumRepr::Wire(
+                mires_object::jir::types::WireEnumRepr::Number { .. }
+                | mires_object::jir::types::WireEnumRepr::Tag { fieldless: true },
+            )
+            | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                fieldless: true,
+            }) => self.write_place(place, ty, tag),
+            EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
+                | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
+                | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. },
+            ) => unreachable!(),
         }
     }
 

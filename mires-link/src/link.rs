@@ -36,6 +36,7 @@ pub(crate) mod thin_lto;
 pub(crate) use chunks::has_discovered_chunks;
 pub(crate) use chunks::is_chunked;
 pub(crate) use emit::is_namer_name;
+pub(crate) use emit::EmittedItem;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
 
 use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig};
@@ -48,7 +49,7 @@ use emit::print_units_with_opts;
 use emit::{
     build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks, print_units,
     select_box_sym_mode_with_prescan, shim_import, stub_missing_checked,
-    stub_missing_checked_with_live, PrintedUnit, Unit,
+    stub_missing_checked_with_live, Unit, UnitDest,
 };
 use facades::{byte_string_facades, js_export_facades};
 use statics::{InitializedItem, Placed};
@@ -61,16 +62,14 @@ pub(crate) const SHIM_NAMESPACE: &str = "__rt";
 /// The whole of `mires-link` hangs off this: the manifest names the objects, the rlibs, the output
 /// and the options, and nothing else about the compilation is visible from here.
 pub fn run(manifest: &Manifest) -> u32 {
-    run_with_test_main(manifest, None)
+    run_with_caches(manifest, None, None)
 }
 
 /// Returns `true` only for one-shot CLI links (`mires-link --manifest` / `--link`, never `--daemon`
 /// or library callers) that completed with zero errors, allowing the process to hand whole-program
 /// arenas back to the OS on exit instead of spending hundreds of milliseconds freeing them.
-fn should_skip_cli_exit_cleanup(dcx: &Sink) -> bool {
-    dcx.errors() == 0
-        && crate::daemon::active_caches().is_none()
-        && crate::env::oneshot_exit_enabled()
+fn should_skip_cli_exit_cleanup(dcx: &Sink, caches: Option<&crate::daemon::LinkCaches>) -> bool {
+    dcx.errors() == 0 && caches.is_none() && crate::env::oneshot_exit_enabled()
 }
 
 /// Runs one link step with an optional resolved test harness `main` symbol.
@@ -79,19 +78,32 @@ fn should_skip_cli_exit_cleanup(dcx: &Sink) -> bool {
 /// synthesizes `export function main() { return <sym>(); }` on ES module outputs before finalizing
 /// the artifact manifest.
 pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -> u32 {
+    run_with_caches(manifest, test_main, None)
+}
+
+/// Runs one link step with an optional test harness `main` symbol and explicit in-RAM daemon
+/// caches ([`crate::daemon::LinkCaches`]).
+pub(crate) fn run_with_caches(
+    manifest: &Manifest,
+    test_main: Option<&str>,
+    caches: Option<&crate::daemon::LinkCaches>,
+) -> u32 {
     let total_scope = crate::profile::scope("link.total");
     let dcx = Sink::new();
     let opts = &manifest.opts;
     let read_scope = crate::profile::scope("link.read");
 
-    let mut items = Read::new(manifest.opts.source_map, manifest.sources.iter().cloned());
+    let mut items = Read::new(manifest.opts.source_map(), manifest.sources.iter().cloned());
     let mut demoted_js_export_crates: BTreeSet<String> = BTreeSet::new();
     read_all_inputs(
         &dcx,
-        &manifest.objects,
-        &manifest.rlibs,
-        opts,
-        test_main,
+        &ReadInputsCfg {
+            objects: &manifest.objects,
+            rlibs: &manifest.rlibs,
+            opts,
+            test_main,
+        },
+        caches,
         &mut items,
         &mut demoted_js_export_crates,
     );
@@ -118,25 +130,25 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
 
     match manifest.output.as_deref() {
         Some(path) => {
-            let program = emit(&dcx, opts, &sources, inputs, Some(path), test_main);
+            let program = emit(&dcx, opts, &sources, inputs, Some(path), test_main, caches);
             let _write_scope = crate::profile::scope("link.write_out");
             if let Err(err) = fs::write(path, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
             }
-            if should_skip_cli_exit_cleanup(&dcx) {
+            if should_skip_cli_exit_cleanup(&dcx, caches) {
                 std::mem::forget(program);
             }
         }
         // Nothing to hang a `.map` off: a program on stdout has no path to name one after.
         None => {
-            let program = emit(&dcx, opts, &sources, inputs, None, test_main);
+            let program = emit(&dcx, opts, &sources, inputs, None, test_main, caches);
             print!("{program}");
-            if should_skip_cli_exit_cleanup(&dcx) {
+            if should_skip_cli_exit_cleanup(&dcx, caches) {
                 std::mem::forget(program);
             }
         }
     }
-    if should_skip_cli_exit_cleanup(&dcx) {
+    if should_skip_cli_exit_cleanup(&dcx, caches) {
         std::mem::forget(sources);
     }
     drop(total_scope);
@@ -157,8 +169,20 @@ fn emit(
     inputs: LinkInputs,
     path: Option<&Path>,
     test_main: Option<&str>,
+    caches: Option<&crate::daemon::LinkCaches>,
 ) -> String {
-    resolve_with_inputs(dcx, opts, sources, inputs, "program", path, test_main)
+    resolve_with_inputs(
+        dcx,
+        opts,
+        sources,
+        inputs,
+        ResolveTarget {
+            label: "program",
+            path,
+            test_main,
+            caches,
+        },
+    )
 }
 
 /// Extracts a normalized Rust crate name (`-` → `_`) from an `.rlib` path.
@@ -205,7 +229,7 @@ fn process_rlib_linkage(
 ) {
     let crate_from_path = rlib_crate_name(path);
     let reexport_crate = crate_from_path.as_ref().is_some_and(|c| {
-        opts.reexport_crates
+        opts.reexport_crates()
             .iter()
             .any(|r| r == c || r.replace('-', "_") == *c)
     });
@@ -216,7 +240,7 @@ fn process_rlib_linkage(
         let was_js_export = item.linkage.is_exported() && is_js_export_item(item);
         let promoted_root = item.linkage.is_exported()
             && opts
-                .roots
+                .roots()
                 .iter()
                 .any(|root| root == item.name.as_str() && test_main != Some(root.as_str()));
         if promoted_root {
@@ -444,6 +468,13 @@ enum DecodedMember {
     Error(String),
 }
 
+struct ReadInputsCfg<'a> {
+    objects: &'a [std::path::PathBuf],
+    rlibs: &'a [std::path::PathBuf],
+    opts: &'a Opts,
+    test_main: Option<&'a str>,
+}
+
 /// Reads all object files and dependency `.rlib` archives, parallelizing file I/O and object
 /// decoding across worker threads while preserving exact input order for items, headers,
 /// source-conflict diagnostics, and dependency linkage demotion.
@@ -453,24 +484,19 @@ enum DecodedMember {
 /// `libm`, `fmt`, and panic machinery for programs that never call them.
 fn read_all_inputs(
     dcx: &Sink,
-    objects: &[std::path::PathBuf],
-    rlibs: &[std::path::PathBuf],
-    opts: &Opts,
-    test_main: Option<&str>,
+    cfg: &ReadInputsCfg<'_>,
+    caches: Option<&crate::daemon::LinkCaches>,
     items: &mut Read,
     demoted_js_export_crates: &mut BTreeSet<String>,
 ) {
-    if let Some(caches) = crate::daemon::active_caches() {
-        read_all_inputs_cached(
-            dcx,
-            objects,
-            rlibs,
-            opts,
-            test_main,
-            items,
-            demoted_js_export_crates,
-            &caches.objects,
-        );
+    let ReadInputsCfg {
+        objects,
+        rlibs,
+        opts,
+        test_main,
+    } = *cfg;
+    if let Some(caches) = caches {
+        read_all_inputs_cached(dcx, cfg, items, demoted_js_export_crates, &caches.objects);
         return;
     }
 
@@ -639,20 +665,19 @@ fn read_all_inputs(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors read_all_inputs signature with daemon ObjectFileCache"
-)]
 fn read_all_inputs_cached(
     dcx: &Sink,
-    objects: &[std::path::PathBuf],
-    rlibs: &[std::path::PathBuf],
-    opts: &Opts,
-    test_main: Option<&str>,
+    cfg: &ReadInputsCfg<'_>,
     items: &mut Read,
     demoted_js_export_crates: &mut BTreeSet<String>,
     cache: &crate::daemon::ObjectFileCache,
 ) {
+    let ReadInputsCfg {
+        objects,
+        rlibs,
+        opts,
+        test_main,
+    } = *cfg;
     let collect_sources = items.sources.is_enabled();
     let loaded_objects = if objects.len() > 1 && crate::par::num_threads() > 1 {
         crate::par::map(objects, |path| {
@@ -782,23 +807,53 @@ struct DedupedTable<'a> {
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
+    caches: Option<&'a crate::daemon::LinkCaches>,
 }
 
 /// Sentinel stored in `parent_idx` for reachability roots (no parent in the BFS tree).
 const NO_PARENT: u32 = u32::MAX;
 
-struct DecodedProgram<'a> {
+/// Shared link-graph state carried by both [`EagerProgram`] and [`LazyProgram`].
+struct DecodedCore<'a> {
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: partition::CguPartitionMap,
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
+    caches: Option<&'a crate::daemon::LinkCaches>,
     reachable: Vec<JsName>,
     /// Index into `reachable` of the item that first discovered each entry (`NO_PARENT` for roots).
     parent_idx: Vec<u32>,
     initial_count: usize,
+}
+
+/// Fully eagerly decoded program prepared for monolithic lowering (`MonolithicDev` /
+/// `MonolithicOpt`).
+struct EagerProgram<'a> {
+    core: DecodedCore<'a>,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
+}
+
+/// Summary-first lazily decoded program prepared for partitioned lowering (`PartitionedBaseline` /
+/// `ThinLto`) so cache hits never decompress non-exported item bodies.
+struct LazyProgram<'a> {
+    core: DecodedCore<'a>,
+}
+
+/// Single lane-selection dispatch unifying eager vs lazy reachability decoding with lowering lane
+/// execution (no second dispatch inside `compile`).
+enum SelectedLane<'a> {
+    MonolithicDev(EagerProgram<'a>),
+    MonolithicOpt(EagerProgram<'a>),
+    PartitionedBaseline {
+        program: LazyProgram<'a>,
+        cache_dir: std::path::PathBuf,
+    },
+    ThinLto {
+        program: LazyProgram<'a>,
+        cache_dir: Option<std::path::PathBuf>,
+    },
 }
 
 /// Result of pre-scanning ThinLTO function bodies for `BoxSymMode::NonEnumerable` triggers.
@@ -821,6 +876,7 @@ struct LoweredProgram<'a> {
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
+    caches: Option<&'a crate::daemon::LinkCaches>,
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
     lane_run: compile::LaneRun,
@@ -829,28 +885,54 @@ struct LoweredProgram<'a> {
     pruned_dropped_bytes: usize,
 }
 
-/// One step in the finalized main-unit print order, avoiding self-referential borrows against
+/// One step in a finalized unit's print order, avoiding self-referential borrows against
 /// [`FinalizedProgram::table`].
-enum FinalizedStep {
+pub(super) enum FinalizedStep {
     Item(JsName),
-    Cycle(Vec<LinkItem>),
+    Cycle(Vec<EmittedItem>),
+}
+
+/// Mode-specific emission plan produced by [`LoweredProgram::finalize`].
+///
+/// Replaces boolean `is_split()` / `use_dev_modules()` dispatch across finalization, emission,
+/// and sidecar reporting with an exhaustive enum carrying only the fields needed by each mode.
+enum FinalizedEmitPlan<'a> {
+    SingleUnit {
+        output: Option<&'a Path>,
+        layout: Vec<FinalizedStep>,
+        stubs: Vec<EmittedItem>,
+        test_main: Option<&'a str>,
+        box_sym_mode: crate::runtime_emit::BoxSymMode,
+        /// Retained only when `--js-opt-report` is requested so `report::write` can inspect
+        /// pre-emit `LinkItem` metadata; `None` in normal builds so all JIR is dropped upfront.
+        report_table: Option<BTreeMap<JsName, LinkItem>>,
+        reachable: Vec<JsName>,
+        parent_idx: Vec<u32>,
+        dedup: crate::link_dedup::DedupSummary,
+        pruned_dropped_items: usize,
+        pruned_dropped_bytes: usize,
+    },
+    SplitChunks {
+        output: &'a Path,
+        shared_name: String,
+        planned: Option<chunks::PlannedChunks>,
+    },
+    DevEsm {
+        out_path: &'a Path,
+        layout: Vec<FinalizedStep>,
+        stubs: Vec<EmittedItem>,
+        reachable: Vec<JsName>,
+        test_main: Option<&'a str>,
+    },
 }
 
 struct FinalizedProgram<'a> {
-    table: BTreeMap<JsName, LinkItem>,
-    cgu_map: partition::CguPartitionMap,
+    table: BTreeMap<JsName, EmittedItem>,
+    opts: Opts,
     conflicts: Option<Vec<ConflictRecord>>,
-    config: ResolvedLinkConfig<'a>,
-    test_main: Option<&'a str>,
-    reachable: Vec<JsName>,
-    parent_idx: Vec<u32>,
-    dedup: crate::link_dedup::DedupSummary,
     lane_run: compile::LaneRun,
-    layout: Vec<FinalizedStep>,
-    stubs: Vec<LinkItem>,
-    precomputed_box_sym: Option<crate::runtime_emit::BoxSymMode>,
-    pruned_dropped_items: usize,
-    pruned_dropped_bytes: usize,
+    caches: Option<&'a crate::daemon::LinkCaches>,
+    plan: FinalizedEmitPlan<'a>,
 }
 
 impl<'a> DedupedTable<'a> {
@@ -860,6 +942,7 @@ impl<'a> DedupedTable<'a> {
         mut inputs: LinkInputs,
         path: Option<&'a Path>,
         test_main: Option<&'a str>,
+        caches: Option<&'a crate::daemon::LinkCaches>,
     ) -> Option<Self> {
         if let Some(shim_module) = opts.esm_shim_module() {
             inputs.items.push(shim_import(opts, shim_module));
@@ -868,7 +951,7 @@ impl<'a> DedupedTable<'a> {
             }
         }
 
-        let mut conflicts = opts.jir_dump_conflicts.as_ref().map(|_| Vec::new());
+        let mut conflicts = opts.jir_dump_conflicts().map(|_| Vec::new());
         let mut table =
             dedup_with_source_ranks(dcx, inputs.items, &inputs.source_ranks, conflicts.as_mut());
         if let Some(main_sym) = test_main {
@@ -889,10 +972,32 @@ impl<'a> DedupedTable<'a> {
             conflicts,
             config,
             test_main,
+            caches,
         })
     }
 
-    fn reach_and_decode(mut self, dcx: &Sink) -> DecodedProgram<'a> {
+    /// Selects the lowering lane ONCE and prepares the matching eager or lazy decoded program.
+    fn select_lane(self, dcx: &Sink) -> SelectedLane<'a> {
+        let _prof = crate::profile::scope("link.reach");
+        if thin_lto_enabled(&self.config.opts) {
+            let cache_dir = partition::active_cache_dir_for_thin_lto(&self.config.opts);
+            SelectedLane::ThinLto {
+                program: self.into_lazy(dcx),
+                cache_dir,
+            }
+        } else if let Some(cache_dir) = partition::active_cache_dir(&self.config.opts) {
+            SelectedLane::PartitionedBaseline {
+                program: self.into_lazy(dcx),
+                cache_dir,
+            }
+        } else if self.config.opts.is_optimized() {
+            SelectedLane::MonolithicOpt(self.into_eager(dcx))
+        } else {
+            SelectedLane::MonolithicDev(self.into_eager(dcx))
+        }
+    }
+
+    fn into_eager(mut self, dcx: &Sink) -> EagerProgram<'a> {
         let (mut reachable, mut parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         let initial_count = reachable.len();
         decode_reachable_bodies(
@@ -906,23 +1011,26 @@ impl<'a> DedupedTable<'a> {
         let (pruned_dropped_items, pruned_dropped_bytes) =
             prune_unreachable_table(&mut self.table, &reachable, self.test_main);
         // Retain bodies for retries and origins for diagnostics during lowering.
-        release_table_object_sections(&self.table, true, partition::OriginPolicy::All);
-        DecodedProgram {
-            table: self.table,
-            cgu_map: self.cgu_map,
-            conflicts: self.conflicts,
-            config: self.config,
-            test_main: self.test_main,
-            reachable,
-            parent_idx,
-            initial_count,
+        release_table_object_sections(&self.table, true, partition::OriginPolicy::All, self.caches);
+        EagerProgram {
+            core: DecodedCore {
+                table: self.table,
+                cgu_map: self.cgu_map,
+                conflicts: self.conflicts,
+                config: self.config,
+                test_main: self.test_main,
+                caches: self.caches,
+                reachable,
+                parent_idx,
+                initial_count,
+            },
             pruned_dropped_items,
             pruned_dropped_bytes,
         }
     }
 
     /// Cache hits should require only summaries for non-exported items.
-    fn reach_for_partitioned(mut self, dcx: &Sink) -> DecodedProgram<'a> {
+    fn into_lazy(mut self, dcx: &Sink) -> LazyProgram<'a> {
         let (mut reachable, mut parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         let initial_count = reachable.len();
         if self.table.contains_key(SHIM_NAMESPACE)
@@ -1011,50 +1119,149 @@ impl<'a> DedupedTable<'a> {
         }
         // Probing non-exported objects for workspace sources would decompress
         // intern tables even on a cache hit.
-        release_table_object_sections(&self.table, true, partition::OriginPolicy::All);
-        DecodedProgram {
-            table: self.table,
-            cgu_map: self.cgu_map,
-            conflicts: self.conflicts,
-            config: self.config,
-            test_main: self.test_main,
-            reachable,
-            parent_idx,
-            initial_count,
-            pruned_dropped_items: 0,
-            pruned_dropped_bytes: 0,
+        release_table_object_sections(&self.table, true, partition::OriginPolicy::All, self.caches);
+        LazyProgram {
+            core: DecodedCore {
+                table: self.table,
+                cgu_map: self.cgu_map,
+                conflicts: self.conflicts,
+                config: self.config,
+                test_main: self.test_main,
+                caches: self.caches,
+                reachable,
+                parent_idx,
+                initial_count,
+            },
         }
     }
 }
 
-impl<'a> DecodedProgram<'a> {
-    fn run_lane(mut self, dcx: &Sink) -> LoweredProgram<'a> {
-        materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
-        let (lane_run, mut box_sym_prescan) = compile::run_with_cgu(
-            dcx,
-            &mut self.table,
-            &self.reachable,
-            &self.config.opts,
-            &self.cgu_map,
-        );
+impl<'a> SelectedLane<'a> {
+    fn run(self, dcx: &Sink) -> LoweredProgram<'a> {
+        match self {
+            Self::MonolithicDev(mut prog) => {
+                materialize_synthesized_items(
+                    &mut prog.core.table,
+                    &prog.core.reachable,
+                    &prog.core.config.opts,
+                );
+                let output = compile::run_monolithic_dev(
+                    dcx,
+                    &mut prog.core.table,
+                    &prog.core.reachable,
+                    &prog.core.config.opts,
+                );
+                prog.core.finish_lane(
+                    dcx,
+                    output,
+                    prog.pruned_dropped_items,
+                    prog.pruned_dropped_bytes,
+                )
+            }
+            Self::MonolithicOpt(mut prog) => {
+                materialize_synthesized_items(
+                    &mut prog.core.table,
+                    &prog.core.reachable,
+                    &prog.core.config.opts,
+                );
+                let output = compile::run_monolithic_opt(
+                    dcx,
+                    &mut prog.core.table,
+                    &prog.core.reachable,
+                    &prog.core.config.opts,
+                );
+                prog.core.finish_lane(
+                    dcx,
+                    output,
+                    prog.pruned_dropped_items,
+                    prog.pruned_dropped_bytes,
+                )
+            }
+            Self::PartitionedBaseline {
+                mut program,
+                cache_dir,
+            } => {
+                materialize_synthesized_items(
+                    &mut program.core.table,
+                    &program.core.reachable,
+                    &program.core.config.opts,
+                );
+                let output = compile::run_partitioned_baseline_lane(
+                    dcx,
+                    &mut program.core.table,
+                    &program.core.reachable,
+                    &program.core.config.opts,
+                    &cache_dir,
+                    &program.core.cgu_map,
+                    program.core.caches,
+                );
+                program.core.finish_lane(dcx, output, 0, 0)
+            }
+            Self::ThinLto {
+                mut program,
+                cache_dir,
+            } => {
+                materialize_synthesized_items(
+                    &mut program.core.table,
+                    &program.core.reachable,
+                    &program.core.config.opts,
+                );
+                let output = compile::run_thin_lto_lane(
+                    dcx,
+                    &mut program.core.table,
+                    &program.core.reachable,
+                    &program.core.config.opts,
+                    cache_dir.as_deref(),
+                    &program.core.cgu_map,
+                    program.core.caches,
+                );
+                program.core.finish_lane(dcx, output, 0, 0)
+            }
+        }
+    }
+}
+
+impl<'a> DecodedCore<'a> {
+    fn finish_lane(
+        self,
+        dcx: &Sink,
+        output: compile::LaneOutput,
+        pruned_dropped_items: usize,
+        pruned_dropped_bytes: usize,
+    ) -> LoweredProgram<'a> {
+        let Self {
+            mut table,
+            cgu_map,
+            conflicts,
+            config,
+            test_main,
+            caches,
+            mut reachable,
+            mut parent_idx,
+            initial_count,
+        } = self;
+        let compile::LaneOutput {
+            lane_run,
+            mut box_sym_prescan,
+        } = output;
         // On warm-cache ThinLTO hits, root/test_main entry points (e.g. `fn main()`) may still be
         // `LinkJir::Encoded` because only `is_exported()` items were eagerly decoded. Decode those
         // entry points (and any `(js_export wrapper)` `$rs` inner target) before dropping backing
         // S3 sections so `select_box_sym_mode_with_prescan` can verify entry boundary types and
         // enable `BoxSymMode::FastDirect` on both cold and warm ThinLTO builds.
         if box_sym_prescan == BoxSymPrescan::BodiesSafe
-            && !self.config.is_split()
-            && self.config.opts.is_optimized()
+            && matches!(config.target, LinkTarget::Single { .. })
+            && config.opts.is_optimized()
         {
             let mut entry_names: Vec<JsName> = Vec::new();
-            for name in &self.reachable {
-                let Some(item) = self.table.get(name) else {
+            for name in &reachable {
+                let Some(item) = table.get(name) else {
                     continue;
                 };
                 let is_entry = item.linkage.is_exported()
                     || item.linkage.is_root()
-                    || self.config.opts.roots.iter().any(|r| r == name.as_str())
-                    || self.test_main == Some(name.as_str());
+                    || config.opts.roots().iter().any(|r| r == name.as_str())
+                    || test_main == Some(name.as_str());
                 if !is_entry {
                     continue;
                 }
@@ -1067,7 +1274,7 @@ impl<'a> DecodedProgram<'a> {
                     let prefix = format!("{}$rs", item.name.as_str());
                     for r in &item.refs {
                         if r.as_str().starts_with(&prefix) {
-                            if let Some(inner) = self.table.get(r) {
+                            if let Some(inner) = table.get(r) {
                                 if inner.jir.has_body()
                                     && (inner.jir.fn_signature().is_none()
                                         || inner.jir.interns().is_none())
@@ -1080,7 +1287,7 @@ impl<'a> DecodedProgram<'a> {
                 }
             }
             for entry_name in entry_names {
-                if let Some(item) = self.table.get_mut(&entry_name) {
+                if let Some(item) = table.get_mut(&entry_name) {
                     if item.jir.decode_with_origins(false).is_err()
                         || partition::body_needs_box_sym_non_enum(
                             item.jir.body(),
@@ -1094,7 +1301,7 @@ impl<'a> DecodedProgram<'a> {
             }
         }
         // Lowering has finished, so retries and lazy origin reads are complete.
-        release_table_object_sections(&self.table, false, partition::OriginPolicy::None);
+        release_table_object_sections(&table, false, partition::OriginPolicy::None, caches);
         if crate::opt::witness::strict_zero_failures() {
             eprintln!(
                 "[witness] recorded={} failed={}",
@@ -1110,26 +1317,27 @@ impl<'a> DecodedProgram<'a> {
                 ));
             }
         }
-        let pre_changed = self.initial_count != self.reachable.len()
+        let pre_changed = initial_count != reachable.len()
             || lane_run.added_items()
             || lane_run.references_changed();
         if pre_changed {
             let _prof = crate::profile::scope("link.run_lane.rereach");
-            (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
-            materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
+            (reachable, parent_idx) = reach_indexed(dcx, &table, &config.opts);
+            materialize_synthesized_items(&mut table, &reachable, &config.opts);
         }
         LoweredProgram {
-            table: self.table,
-            cgu_map: self.cgu_map,
-            conflicts: self.conflicts,
-            config: self.config,
-            test_main: self.test_main,
-            reachable: self.reachable,
-            parent_idx: self.parent_idx,
+            table,
+            cgu_map,
+            conflicts,
+            config,
+            test_main,
+            caches,
+            reachable,
+            parent_idx,
             lane_run,
             box_sym_prescan,
-            pruned_dropped_items: self.pruned_dropped_items,
-            pruned_dropped_bytes: self.pruned_dropped_bytes,
+            pruned_dropped_items,
+            pruned_dropped_bytes,
         }
     }
 }
@@ -1197,20 +1405,20 @@ fn render_synthesized_item(
                 }
             };
             let mut decl = crate::jsast::function(item.name.as_str(), params.clone(), body_stmts);
-            if opts.minify.is_enabled() {
+            if opts.minify().is_enabled() {
                 crate::minify::shorten_locals_for_measurement(&mut decl);
             }
             let mut stmts = Vec::with_capacity(2);
-            if opts.comments && !item.debug_path.is_empty() {
+            if opts.comments() && !item.debug_path.is_empty() {
                 stmts.push(crate::jsast::comment(item.debug_path.clone()));
             }
             stmts.push(decl);
-            let style = if opts.minify.is_enabled() {
-                crate::jsast::Style::Compact
+            let style = if opts.minify().is_enabled() {
+                crate::jsast::Style::compact()
             } else {
                 crate::jsast::Style::Readable
             };
-            crate::jsast::program_to_string_styled_for_target(&stmts, style, opts.ecma_target)
+            crate::jsast::program_to_string_styled_for_target(&stmts, style, opts.ecma_target())
         }
         SynthesizedItem::ExternImport {
             exported_name,
@@ -1218,7 +1426,7 @@ fn render_synthesized_item(
         } => {
             let local = item.name.as_str();
             let mut out = String::new();
-            if opts.comments && !item.debug_path.is_empty() {
+            if opts.comments() && !item.debug_path.is_empty() {
                 push_item_comment(&mut out, &item.debug_path);
             }
             if exported_name == "default" {
@@ -1242,7 +1450,7 @@ fn render_synthesized_item(
         }
         SynthesizedItem::GlobalAsmPoison { message } => {
             let mut out = String::new();
-            if opts.comments && !item.debug_path.is_empty() {
+            if opts.comments() && !item.debug_path.is_empty() {
                 push_item_comment(&mut out, &item.debug_path);
             }
             out.push_str("let ");
@@ -1422,7 +1630,7 @@ impl<'a> LoweredProgram<'a> {
         js_export_changed || bstr_changed || self.reachable.len() != pre_len
     }
 
-    fn finalize(mut self, dcx: &Sink) -> FinalizedProgram<'a> {
+    fn finalize(mut self, dcx: &Sink, label: &str) -> FinalizedProgram<'a> {
         let _finalize_scope = crate::profile::scope("link.finalize");
         let facades_changed =
             crate::profile::time("link.finalize.facades", || self.install_facades(dcx));
@@ -1430,158 +1638,252 @@ impl<'a> LoweredProgram<'a> {
             let _prof = crate::profile::scope("link.finalize.rereach");
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         }
-        let unit_test_main = match &self.config.target {
-            LinkTarget::Single { .. } => self.test_main.filter(|sym| self.table.contains_key(*sym)),
-            LinkTarget::Split { .. } => None,
-        };
-        let precomputed_box_sym = if !self.config.is_split()
-            && (self.config.opts.optimization_report.is_none()
-                || self.box_sym_prescan != BoxSymPrescan::NotScanned)
-        {
-            if !self.config.opts.is_optimized() {
-                Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
-            } else {
-                let items: Vec<&LinkItem> = self
-                    .reachable
-                    .iter()
-                    .filter_map(|name| self.table.get(name))
-                    .collect();
-                let probe_unit = Unit {
-                    label: String::new(),
-                    dest: self.config.target.unit_dest(),
-                    items,
-                    exports: BTreeSet::new(),
-                    test_main: unit_test_main,
-                };
-                Some(select_box_sym_mode_with_prescan(
-                    &self.config.opts,
-                    1,
-                    &probe_unit,
-                    self.box_sym_prescan,
-                ))
-            }
+
+        let opts = self.config.opts;
+        let is_single = matches!(self.config.target, LinkTarget::Single { .. });
+        let unit_test_main = if is_single {
+            self.test_main.filter(|sym| self.table.contains_key(*sym))
         } else {
             None
         };
-        // Strip remaining decoded JIR bodies, evicted headers, origin tables, backing `Object`s,
-        // and `Interns` right after facade installation and `box_sym` probing (before
-        // `link_dedup::merge_duplicates`, `layout`, and printing allocate peak buffers).
-        if !self.config.is_split()
-            && self.config.opts.optimization_report.is_none()
+        let is_dev_esm = matches!(self.config.target, LinkTarget::Single { output: Some(_) })
+            && opts.use_dev_modules()
+            && opts.optimization_report().is_none();
+
+        let mut precomputed_box_sym = if is_single
+            && !is_dev_esm
+            && opts.optimization_report().is_none()
             && self.conflicts.is_none()
         {
-            let _prof = crate::profile::scope("link.strip_jir");
-            strip_table_jir_bodies(&mut self.table, &mut []);
+            Some(compute_box_sym_mode(
+                &opts,
+                &self.table,
+                &self.reachable,
+                unit_test_main,
+                self.box_sym_prescan,
+            ))
+        } else {
+            None
+        };
+
+        // Release heavy decoded JIR bodies, evicted headers, origin tables, backing `Object`s,
+        // and `Interns` before `link_dedup` allocates peak buffers. Summaries stay intact (no
+        // hollowing) until the `LinkItem -> EmittedItem` transition drops all remaining JIR
+        // payloads structurally. Keep backing `Object`s in `dev_esm` when `cgu_map` is non-empty
+        // so CGU partition buckets are extracted during `EmittedItem` conversion.
+        if is_single
+            && (!is_dev_esm || self.cgu_map.is_empty())
+            && opts.optimization_report().is_none()
+            && self.conflicts.is_none()
+        {
+            let _prof = crate::profile::scope("link.release_jir_bodies");
+            release_jir_bodies_for_dedup(&mut self.table);
         }
+
         let mut dedup = crate::profile::time("link.dedup", || {
             crate::link_dedup::merge_duplicates(
                 &mut self.table,
                 &self.reachable,
                 &BTreeSet::new(),
-                &self.config.opts,
+                &opts,
                 self.conflicts.as_mut(),
             )
         });
         if dedup.references_changed() {
             let _prof = crate::profile::scope("link.finalize.rereach");
-            (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
+            (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &opts);
             dedup.retain_reachable(&self.reachable);
         }
-        if self.config.opts.needs_lane_telemetry() {
+        if opts.needs_lane_telemetry() {
             self.lane_run.retain_reachable(&self.reachable);
         }
         report_wasm_bindgen_imports(dcx, &self.table, &self.reachable, &self.parent_idx);
-        let (stubs, layout) = if self.config.is_split() {
-            // The partition owns all split layouts, including the primary module. An item
-            // reachable from the primary may actually need to be initialized in shared.
-            (Vec::new(), Vec::new())
-        } else {
-            // When a large fraction of `table` is reachable (typical on whole-program builds), scan
-            // the already-sorted `BTreeMap` once to obtain sorted live `&LinkItem`s, zombie presence,
-            // and the O(1) live membership set — avoiding 3 separate full `BTreeMap::get` passes and
-            // an `O(N log N)` name sort across `zombies`, `stubs`, and `layout`.
-            let dense_live = if self.reachable.len() * 4 >= self.table.len() {
-                let live_set: HashSet<&str> = self.reachable.iter().map(JsName::as_str).collect();
-                if live_set.len() == self.reachable.len() {
-                    let mut sorted_live: Vec<&LinkItem> = Vec::with_capacity(self.reachable.len());
-                    let mut has_zombies = false;
-                    for (name, item) in &self.table {
-                        if live_set.contains(name.as_str()) {
-                            if !item.zombies.is_empty() {
-                                has_zombies = true;
-                            }
-                            sorted_live.push(item);
-                        }
-                    }
-                    Some((sorted_live, live_set, has_zombies))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
 
-            {
-                let _prof = crate::profile::scope("link.finalize.zombies");
-                let has_zombies = match &dense_live {
-                    Some((_, _, has)) => *has,
-                    None => self.reachable.iter().any(|name| {
-                        self.table
-                            .get(name)
-                            .is_some_and(|item| !item.zombies.is_empty())
-                    }),
-                };
-                if has_zombies {
-                    let parents = materialize_parents(&self.reachable, &self.parent_idx);
-                    report_zombies(
-                        dcx,
-                        &self.table,
-                        &self.reachable,
-                        &parents,
-                        None,
-                        &mut BTreeSet::new(),
-                    );
+        match self.config.target {
+            LinkTarget::Split {
+                output,
+                shared_name,
+                chunks,
+            } => {
+                // The partition owns all split layouts, including the primary module. An item
+                // reachable from the primary may actually need to be initialized in shared.
+                let planned = chunks::plan_chunks(
+                    dcx,
+                    &opts,
+                    &self.table,
+                    &self.cgu_map,
+                    &shared_name,
+                    &chunks,
+                    label,
+                );
+                let table = convert_table_to_emitted(self.table, &self.cgu_map);
+                FinalizedProgram {
+                    table,
+                    opts,
+                    conflicts: self.conflicts,
+                    lane_run: self.lane_run,
+                    caches: self.caches,
+                    plan: FinalizedEmitPlan::SplitChunks {
+                        output,
+                        shared_name,
+                        planned,
+                    },
                 }
             }
-            let stubs = crate::profile::time("link.finalize.stubs", || match &dense_live {
-                Some((sorted_live, live_set, _)) => {
-                    stub_missing_checked_with_live(dcx, &self.table, sorted_live, live_set)
+            LinkTarget::Single { output } => {
+                let (stubs, layout) = finalize_single_unit_layout(
+                    dcx,
+                    &self.table,
+                    &self.cgu_map,
+                    &self.reachable,
+                    &self.parent_idx,
+                );
+                if let Some(out_path) = output
+                    .filter(|_| opts.use_dev_modules() && opts.optimization_report().is_none())
+                {
+                    let table = convert_table_to_emitted(self.table, &self.cgu_map);
+                    return FinalizedProgram {
+                        table,
+                        opts,
+                        conflicts: self.conflicts,
+                        lane_run: self.lane_run,
+                        caches: self.caches,
+                        plan: FinalizedEmitPlan::DevEsm {
+                            out_path,
+                            layout,
+                            stubs,
+                            reachable: self.reachable,
+                            test_main: unit_test_main,
+                        },
+                    };
                 }
-                None => stub_missing_checked(dcx, &self.table, &self.reachable),
-            });
-            let placed = crate::profile::time("link.finalize.layout", || match &dense_live {
-                Some((sorted_live, _, _)) => layout_sorted_items(sorted_live),
-                None => layout(&self.table, &self.reachable),
-            });
-            let layout = crate::profile::time("link.finalize.statics", || {
-                statics::initialize_all(dcx, placed)
-                    .into_iter()
-                    .map(|step| match step {
-                        InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
-                        InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
-                    })
-                    .collect()
-            });
-            drop(dense_live);
-            (stubs, layout)
-        };
-        FinalizedProgram {
-            table: self.table,
-            cgu_map: self.cgu_map,
-            conflicts: self.conflicts,
-            config: self.config,
-            test_main: self.test_main,
-            reachable: self.reachable,
-            parent_idx: self.parent_idx,
-            dedup,
-            lane_run: self.lane_run,
-            layout,
-            stubs,
-            precomputed_box_sym,
-            pruned_dropped_items: self.pruned_dropped_items,
-            pruned_dropped_bytes: self.pruned_dropped_bytes,
+                let box_sym_mode = precomputed_box_sym.take().unwrap_or_else(|| {
+                    compute_box_sym_mode(
+                        &opts,
+                        &self.table,
+                        &self.reachable,
+                        unit_test_main,
+                        self.box_sym_prescan,
+                    )
+                });
+                let (table, report_table) = if opts.optimization_report().is_some() {
+                    let emitted = convert_table_ref_to_emitted(&self.table, &self.cgu_map);
+                    (emitted, Some(self.table))
+                } else {
+                    (convert_table_to_emitted(self.table, &self.cgu_map), None)
+                };
+                FinalizedProgram {
+                    table,
+                    opts,
+                    conflicts: self.conflicts,
+                    lane_run: self.lane_run,
+                    caches: self.caches,
+                    plan: FinalizedEmitPlan::SingleUnit {
+                        output,
+                        layout,
+                        stubs,
+                        test_main: unit_test_main,
+                        box_sym_mode,
+                        report_table,
+                        reachable: self.reachable,
+                        parent_idx: self.parent_idx,
+                        dedup,
+                        pruned_dropped_items: self.pruned_dropped_items,
+                        pruned_dropped_bytes: self.pruned_dropped_bytes,
+                    },
+                }
+            }
         }
     }
+}
+
+fn compute_box_sym_mode(
+    opts: &Opts,
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    test_main: Option<&str>,
+    prescan: BoxSymPrescan,
+) -> crate::runtime_emit::BoxSymMode {
+    if !opts.is_optimized() {
+        return crate::runtime_emit::BoxSymMode::NonEnumerable;
+    }
+    let items: Vec<&LinkItem> = reachable
+        .iter()
+        .filter_map(|name| table.get(name))
+        .collect();
+    select_box_sym_mode_with_prescan(opts, 1, &items, false, test_main, prescan)
+}
+
+fn finalize_single_unit_layout(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    cgu_map: &partition::CguPartitionMap,
+    reachable: &[JsName],
+    parent_idx: &[u32],
+) -> (Vec<EmittedItem>, Vec<FinalizedStep>) {
+    // When a large fraction of `table` is reachable (typical on whole-program builds), scan
+    // the already-sorted `BTreeMap` once to obtain sorted live `&LinkItem`s, zombie presence,
+    // and the O(1) live membership set — avoiding 3 separate full `BTreeMap::get` passes and
+    // an `O(N log N)` name sort across `zombies`, `stubs`, and `layout`.
+    let dense_live = if reachable.len() * 4 >= table.len() {
+        let live_set: HashSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        if live_set.len() == reachable.len() {
+            let mut sorted_live: Vec<&LinkItem> = Vec::with_capacity(reachable.len());
+            let mut has_zombies = false;
+            for (name, item) in table {
+                if live_set.contains(name.as_str()) {
+                    if !item.zombies.is_empty() {
+                        has_zombies = true;
+                    }
+                    sorted_live.push(item);
+                }
+            }
+            Some((sorted_live, live_set, has_zombies))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    {
+        let _prof = crate::profile::scope("link.finalize.zombies");
+        let has_zombies = match &dense_live {
+            Some((_, _, has)) => *has,
+            None => reachable
+                .iter()
+                .any(|name| table.get(name).is_some_and(|item| !item.zombies.is_empty())),
+        };
+        if has_zombies {
+            let parents = materialize_parents(reachable, parent_idx);
+            report_zombies(dcx, table, reachable, &parents, None, &mut BTreeSet::new());
+        }
+    }
+    let stubs = crate::profile::time("link.finalize.stubs", || match &dense_live {
+        Some((sorted_live, live_set, _)) => {
+            stub_missing_checked_with_live(dcx, table, sorted_live, live_set)
+        }
+        None => stub_missing_checked(dcx, table, reachable),
+    });
+    let placed = crate::profile::time("link.finalize.layout", || match &dense_live {
+        Some((sorted_live, _, _)) => layout_sorted_items(sorted_live),
+        None => layout(table, reachable),
+    });
+    let layout = crate::profile::time("link.finalize.statics", || {
+        statics::initialize_all(dcx, placed)
+            .into_iter()
+            .map(|step| match step {
+                InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
+                InitializedItem::Cycle(items) => FinalizedStep::Cycle(
+                    items
+                        .into_iter()
+                        .map(|item| EmittedItem::from_link_item(item, cgu_map))
+                        .collect(),
+                ),
+            })
+            .collect()
+    });
+    (stubs, layout)
 }
 
 fn prune_unreachable_table(
@@ -1626,10 +1928,11 @@ fn release_table_object_sections(
     table: &BTreeMap<JsName, LinkItem>,
     keep_bodies: bool,
     origin_policy: partition::OriginPolicy,
+    caches: Option<&crate::daemon::LinkCaches>,
 ) {
     // Daemon mode caches `Arc<Object>` across links in `ObjectFileCache`; never hollow shared
     // section buffers while a daemon cache is active.
-    if crate::daemon::active_caches().is_some() {
+    if caches.is_some() {
         return;
     }
     let mut seen: HashSet<usize> = HashSet::new();
@@ -1644,192 +1947,133 @@ fn release_table_object_sections(
     }
 }
 
-#[expect(dead_code, reason = "fields retained solely to drop in parallel")]
-struct DroppedSummaryPayload {
-    link_name: JsName,
-    deps: Vec<JsName>,
-    linkage: crate::item::Linkage,
-    abi: Option<crate::jir::semantic::AbiSignature>,
-    physical: Option<mires_object::jir::summary::PhysicalSummary>,
-    thin: Option<mires_object::jir::summary::ThinSummary>,
-}
-
-/// Releases heap-allocated fields inside `summary` (`deps`, `link_name`, `linkage`, `abi`,
-/// `physical`, `thin`) while retaining inline `key.item` (`emit::root_identity`), `semantic_hash`,
-/// and `class` (`link_dedup::choose_alias_body`).
-fn hollow_summary_for_emit(
-    summary: &mut mires_object::jir::summary::ItemSummary,
-) -> DroppedSummaryPayload {
-    let link_name = std::mem::replace(&mut summary.key.link_name, JsName::new(String::new()));
-    let deps = std::mem::take(&mut summary.deps);
-    let linkage = std::mem::replace(&mut summary.linkage, crate::item::Linkage::internal());
-    let (abi, physical, thin) = match &mut summary.payload {
-        mires_object::jir::summary::SummaryPayload::Available {
-            abi,
-            physical,
-            thin,
-            ..
-        } => (abi.take(), physical.take(), thin.take()),
-        mires_object::jir::summary::SummaryPayload::Unavailable { .. }
-        | mires_object::jir::summary::SummaryPayload::Synthesized(_) => (None, None, None),
-    };
-    DroppedSummaryPayload {
-        link_name,
-        deps,
-        linkage,
-        abi,
-        physical,
-        thin,
-    }
-}
-
 #[expect(
     dead_code,
     reason = "payloads are held solely to be dropped in parallel across worker threads"
 )]
-enum StrippedJirPayload {
+enum ReleasedJirPayload {
     Object(Box<mires_object::object::Object>),
     Interns(Box<crate::jir::interns::Interns>),
     Decoded {
         body: Option<Box<crate::jir::Body>>,
         header: Option<Box<crate::item::FnBodyHeader>>,
         origins: Option<Box<crate::jir::origin::OriginTable>>,
-        summary: Box<DroppedSummaryPayload>,
     },
 }
 
-fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [FinalizedStep]) {
+/// Drops heavy JIR bodies, evicted headers, origin tables, backing `Object`s, and `Interns` in
+/// parallel before `link_dedup::merge_duplicates` runs, keeping `ItemSummary` intact until the
+/// `LinkItem -> EmittedItem` type transition drops all remaining JIR payloads structurally.
+fn release_jir_bodies_for_dedup(table: &mut BTreeMap<JsName, LinkItem>) {
     if crate::par::num_threads() <= 1 {
         for item in table.values_mut() {
-            strip_item_jir_bodies(item);
-        }
-        for step in layout {
-            if let FinalizedStep::Cycle(items) = step {
-                for item in items {
-                    strip_item_jir_bodies(item);
+            match std::mem::take(&mut item.jir) {
+                crate::item::LinkJir::Decoded { summary, .. }
+                | crate::item::LinkJir::EvictedFn { summary, .. }
+                | crate::item::LinkJir::Encoded { summary, .. }
+                | crate::item::LinkJir::SummaryOnly { summary, .. } => {
+                    item.jir = crate::item::LinkJir::SummaryOnly {
+                        summary,
+                        linked_interns: None,
+                    };
                 }
+                crate::item::LinkJir::Synthesized => {}
             }
         }
         return;
     }
 
-    let mut heavy: Vec<StrippedJirPayload> = Vec::new();
-    let mut payloads: Vec<Option<StrippedJirPayload>> = Vec::with_capacity(table.len());
-
-    let mut strip_one = |item: &mut LinkItem| match std::mem::take(&mut item.jir) {
-        crate::item::LinkJir::Encoded {
-            mut summary,
-            object,
-            linked_interns,
-        } => {
-            let dropped_summary = hollow_summary_for_emit(&mut summary);
-            item.jir = crate::item::LinkJir::SummaryOnly {
-                summary,
-                linked_interns: None,
-            };
-            if let Ok(owned) = std::sync::Arc::try_unwrap(object) {
-                heavy.push(StrippedJirPayload::Object(Box::new(owned)));
-            }
-            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
-            {
-                heavy.push(StrippedJirPayload::Interns(Box::new(owned)));
-            }
-            payloads.push(Some(StrippedJirPayload::Decoded {
-                body: None,
-                header: None,
-                origins: None,
-                summary: Box::new(dropped_summary),
-            }));
-        }
-        crate::item::LinkJir::Decoded {
-            mut summary,
-            object,
-            linked_interns,
-            body,
-            origins,
-        } => {
-            let dropped_summary = hollow_summary_for_emit(&mut summary);
-            item.jir = crate::item::LinkJir::SummaryOnly {
-                summary,
-                linked_interns: None,
-            };
-            if let Some(owned) = object.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok()) {
-                heavy.push(StrippedJirPayload::Object(Box::new(owned)));
-            }
-            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
-            {
-                heavy.push(StrippedJirPayload::Interns(Box::new(owned)));
-            }
-            payloads.push(Some(StrippedJirPayload::Decoded {
-                body: Some(body),
-                header: None,
-                origins,
-                summary: Box::new(dropped_summary),
-            }));
-        }
-        crate::item::LinkJir::EvictedFn {
-            mut summary,
-            object,
-            linked_interns,
-            header,
-            origins,
-        } => {
-            let dropped_summary = hollow_summary_for_emit(&mut summary);
-            item.jir = crate::item::LinkJir::SummaryOnly {
-                summary,
-                linked_interns: None,
-            };
-            if let Ok(owned) = std::sync::Arc::try_unwrap(object) {
-                heavy.push(StrippedJirPayload::Object(Box::new(owned)));
-            }
-            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
-            {
-                heavy.push(StrippedJirPayload::Interns(Box::new(owned)));
-            }
-            payloads.push(Some(StrippedJirPayload::Decoded {
-                body: None,
-                header: Some(header),
-                origins,
-                summary: Box::new(dropped_summary),
-            }));
-        }
-        crate::item::LinkJir::SummaryOnly {
-            mut summary,
-            linked_interns,
-        } => {
-            let dropped_summary = hollow_summary_for_emit(&mut summary);
-            item.jir = crate::item::LinkJir::SummaryOnly {
-                summary,
-                linked_interns: None,
-            };
-            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
-            {
-                heavy.push(StrippedJirPayload::Interns(Box::new(owned)));
-            }
-            payloads.push(Some(StrippedJirPayload::Decoded {
-                body: None,
-                header: None,
-                origins: None,
-                summary: Box::new(dropped_summary),
-            }));
-        }
-        crate::item::LinkJir::Synthesized => {}
-    };
+    let mut heavy: Vec<ReleasedJirPayload> = Vec::new();
+    let mut payloads: Vec<Option<ReleasedJirPayload>> = Vec::with_capacity(table.len());
 
     for item in table.values_mut() {
-        strip_one(item);
-    }
-    for step in layout {
-        if let FinalizedStep::Cycle(items) = step {
-            for item in items {
-                strip_one(item);
+        match std::mem::take(&mut item.jir) {
+            crate::item::LinkJir::Encoded {
+                summary,
+                object,
+                linked_interns,
+            } => {
+                item.jir = crate::item::LinkJir::SummaryOnly {
+                    summary,
+                    linked_interns: None,
+                };
+                if let Ok(owned) = std::sync::Arc::try_unwrap(object) {
+                    heavy.push(ReleasedJirPayload::Object(Box::new(owned)));
+                }
+                if let Some(owned) =
+                    linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+                {
+                    heavy.push(ReleasedJirPayload::Interns(Box::new(owned)));
+                }
             }
+            crate::item::LinkJir::Decoded {
+                summary,
+                object,
+                linked_interns,
+                body,
+                origins,
+            } => {
+                item.jir = crate::item::LinkJir::SummaryOnly {
+                    summary,
+                    linked_interns: None,
+                };
+                if let Some(owned) = object.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok()) {
+                    heavy.push(ReleasedJirPayload::Object(Box::new(owned)));
+                }
+                if let Some(owned) =
+                    linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+                {
+                    heavy.push(ReleasedJirPayload::Interns(Box::new(owned)));
+                }
+                payloads.push(Some(ReleasedJirPayload::Decoded {
+                    body: Some(body),
+                    header: None,
+                    origins,
+                }));
+            }
+            crate::item::LinkJir::EvictedFn {
+                summary,
+                object,
+                linked_interns,
+                header,
+                origins,
+            } => {
+                item.jir = crate::item::LinkJir::SummaryOnly {
+                    summary,
+                    linked_interns: None,
+                };
+                if let Ok(owned) = std::sync::Arc::try_unwrap(object) {
+                    heavy.push(ReleasedJirPayload::Object(Box::new(owned)));
+                }
+                if let Some(owned) =
+                    linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+                {
+                    heavy.push(ReleasedJirPayload::Interns(Box::new(owned)));
+                }
+                payloads.push(Some(ReleasedJirPayload::Decoded {
+                    body: None,
+                    header: Some(header),
+                    origins,
+                }));
+            }
+            crate::item::LinkJir::SummaryOnly {
+                summary,
+                linked_interns,
+            } => {
+                item.jir = crate::item::LinkJir::SummaryOnly {
+                    summary,
+                    linked_interns: None,
+                };
+                if let Some(owned) =
+                    linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+                {
+                    heavy.push(ReleasedJirPayload::Interns(Box::new(owned)));
+                }
+            }
+            crate::item::LinkJir::Synthesized => {}
         }
     }
 
-    // Interleave heavy `Object`/`Interns` entries evenly across `payloads` so one parallel
-    // `for_each_mut` wave drops objects, interns, and decoded bodies concurrently without extra
-    // chunk vector moves or `Vec<()>` return allocations.
     if !heavy.is_empty() {
         if payloads.is_empty() {
             payloads = heavy.into_iter().map(Some).collect();
@@ -1851,199 +2095,261 @@ fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [
     }
 }
 
-fn strip_item_jir_bodies(item: &mut LinkItem) {
-    match std::mem::take(&mut item.jir) {
-        crate::item::LinkJir::Decoded { mut summary, .. }
-        | crate::item::LinkJir::EvictedFn { mut summary, .. }
-        | crate::item::LinkJir::Encoded { mut summary, .. }
-        | crate::item::LinkJir::SummaryOnly { mut summary, .. } => {
-            drop(hollow_summary_for_emit(&mut summary));
-            item.jir = crate::item::LinkJir::SummaryOnly {
-                summary,
-                linked_interns: None,
-            };
+/// Consumes `table`, transitioning every `LinkItem` into a JIR-free [`EmittedItem`] and dropping
+/// all remaining [`crate::item::LinkJir`] payloads (including summaries) in parallel.
+fn convert_table_to_emitted(
+    table: BTreeMap<JsName, LinkItem>,
+    cgu_map: &partition::CguPartitionMap,
+) -> BTreeMap<JsName, EmittedItem> {
+    let _prof = crate::profile::scope("link.to_emitted");
+    let use_par = crate::par::num_threads() > 1 && table.len() > 256;
+    let mut emitted = BTreeMap::new();
+    let mut jirs: Vec<Option<crate::item::LinkJir>> = if use_par {
+        Vec::with_capacity(table.len())
+    } else {
+        Vec::new()
+    };
+    for (name, item) in table {
+        let (emitted_item, jir) = EmittedItem::from_link_item_splitting_jir(item, cgu_map);
+        emitted.insert(name, emitted_item);
+        if use_par && !matches!(jir, crate::item::LinkJir::Synthesized) {
+            jirs.push(Some(jir));
         }
-        crate::item::LinkJir::Synthesized => {}
     }
+    if jirs.len() > 1 {
+        crate::par::for_each_mut(&mut jirs, |slot| {
+            *slot = None;
+        });
+    }
+    emitted
 }
 
-fn parallel_drop_cleanup(
-    table: BTreeMap<JsName, LinkItem>,
+fn convert_table_ref_to_emitted(
+    table: &BTreeMap<JsName, LinkItem>,
+    cgu_map: &partition::CguPartitionMap,
+) -> BTreeMap<JsName, EmittedItem> {
+    table
+        .iter()
+        .map(|(name, item)| (name.clone(), EmittedItem::from_link_item_ref(item, cgu_map)))
+        .collect()
+}
+
+fn parallel_drop_cleanup<E: Send>(
+    table: BTreeMap<JsName, EmittedItem>,
     lane_run: compile::LaneRun,
-    reachable: Vec<JsName>,
-    layout: Vec<FinalizedStep>,
+    extra: E,
 ) {
     if table.len() <= 2048 || crate::par::num_threads() <= 1 {
         drop(table);
         drop(lane_run);
-        drop(reachable);
-        drop(layout);
+        drop(extra);
         return;
     }
     std::thread::scope(|scope| {
         scope.spawn(|| {
             drop(lane_run);
-            drop(reachable);
-            drop(layout);
+            drop(extra);
         });
-        let mut entries: Vec<Option<(JsName, LinkItem)>> = table.into_iter().map(Some).collect();
+        let mut entries: Vec<Option<(JsName, EmittedItem)>> = table.into_iter().map(Some).collect();
         crate::par::for_each_mut(&mut entries, |slot| {
             *slot = None;
         });
     });
 }
 
-impl FinalizedProgram<'_> {
-    fn ordered_items(&self) -> Vec<&LinkItem> {
-        let mut ordered: Vec<&LinkItem> = Vec::with_capacity(self.layout.len() + self.stubs.len());
-        for step in &self.layout {
-            match step {
-                FinalizedStep::Item(name) => {
-                    if let Some(item) = self.table.get(name) {
-                        ordered.push(item);
-                    }
+fn ordered_items<'a>(
+    table: &'a BTreeMap<JsName, EmittedItem>,
+    layout: &'a [FinalizedStep],
+    stubs: &'a [EmittedItem],
+) -> Vec<&'a EmittedItem> {
+    let mut ordered: Vec<&EmittedItem> = Vec::with_capacity(layout.len() + stubs.len());
+    for step in layout {
+        match step {
+            FinalizedStep::Item(name) => {
+                if let Some(item) = table.get(name) {
+                    ordered.push(item);
                 }
-                FinalizedStep::Cycle(items) => ordered.extend(items.iter()),
             }
+            FinalizedStep::Cycle(items) => ordered.extend(items.iter()),
         }
-        ordered.extend(self.stubs.iter());
-        ordered
     }
+    ordered.extend(stubs.iter());
+    ordered
+}
 
-    fn emit(mut self, dcx: &Sink, sources: &BTreeMap<String, String>, label: &str) -> String {
-        let unit_test_main = match &self.config.target {
-            LinkTarget::Single { .. } => self.test_main.filter(|sym| self.table.contains_key(*sym)),
-            LinkTarget::Split { .. } => None,
-        };
-        if self.config.opts.use_dev_modules()
-            && !self.config.is_split()
-            && self.config.opts.optimization_report.is_none()
-        {
-            if let Some(out_path) = self.config.output() {
+impl FinalizedProgram<'_> {
+    fn emit(self, dcx: &Sink, sources: &BTreeMap<String, String>, label: &str) -> String {
+        let Self {
+            table,
+            opts,
+            conflicts,
+            lane_run,
+            caches,
+            plan,
+        } = self;
+        match plan {
+            FinalizedEmitPlan::DevEsm {
+                out_path,
+                layout,
+                stubs,
+                reachable,
+                test_main,
+            } => {
                 let out = crate::profile::time("link.dev_esm", || {
-                    dev_esm::emit_dev_esm_with_cgu(
-                        dcx,
-                        &self.config.opts,
-                        sources,
-                        &self.table,
-                        &self.reachable,
-                        &self.stubs,
-                        &self.layout,
-                        out_path,
-                        unit_test_main,
-                        &self.cgu_map,
+                    dev_esm::emit_dev_esm(
+                        dcx, &opts, sources, &table, &reachable, &stubs, &layout, out_path,
+                        test_main,
                     )
                 });
-                write_reports_and_sidecars(dcx, label, &self, None);
+                write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
                 {
                     let _prof = crate::profile::scope("link.cleanup");
-                    if should_skip_cli_exit_cleanup(dcx) {
+                    if should_skip_cli_exit_cleanup(dcx, caches) {
+                        std::mem::forget((table, lane_run, reachable, layout, stubs, conflicts));
+                    } else {
+                        parallel_drop_cleanup(table, lane_run, (reachable, layout, stubs));
+                    }
+                }
+                out.entry_js
+            }
+            FinalizedEmitPlan::SplitChunks {
+                output,
+                shared_name,
+                planned,
+            } => {
+                let Some(planned) = planned else {
+                    return String::new();
+                };
+                let Some((mut printed, deployment)) = write_chunks(
+                    dcx,
+                    &opts,
+                    sources,
+                    &table,
+                    output,
+                    &shared_name,
+                    &planned,
+                    label,
+                    &lane_run,
+                ) else {
+                    return String::new();
+                };
+                write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
+                if dcx.errors() == 0 {
+                    crate::profile::time("link.manifest", || {
+                        finalize_deployment_manifest(dcx, output, deployment);
+                    });
+                }
+                let text = std::mem::take(&mut printed.text);
+                {
+                    let _prof = crate::profile::scope("link.cleanup");
+                    if should_skip_cli_exit_cleanup(dcx, caches) {
+                        std::mem::forget((printed, table, lane_run, planned, conflicts));
+                    } else {
+                        drop(printed);
+                        parallel_drop_cleanup(table, lane_run, planned);
+                    }
+                }
+                text
+            }
+            FinalizedEmitPlan::SingleUnit {
+                output,
+                layout,
+                stubs,
+                test_main,
+                box_sym_mode,
+                report_table,
+                reachable,
+                parent_idx,
+                dedup,
+                pruned_dropped_items,
+                pruned_dropped_bytes,
+            } => {
+                let unit = Unit {
+                    label: label.to_owned(),
+                    dest: UnitDest::from_opt_path(output),
+                    items: ordered_items(&table, &layout, &stubs),
+                    exports: BTreeSet::new(),
+                    test_main,
+                };
+                let mut printed = crate::profile::time("link.print", || {
+                    print_units(
+                        dcx,
+                        &opts,
+                        sources,
+                        std::slice::from_ref(&unit),
+                        lane_run.wide_byte_views(),
+                        lane_run.world2_mode(),
+                        emit::InlineRuntime::Local(box_sym_mode),
+                    )
+                });
+                let deployment = crate::profile::time("link.manifest", || {
+                    build_deployment_manifest(
+                        &opts,
+                        &unit,
+                        &mut printed,
+                        label,
+                        output,
+                        false,
+                        lane_run.react_report(),
+                    )
+                });
+                let mut printed = printed.pop().expect("one primary unit");
+                if let (Some(report_path), Some(link_table)) =
+                    (opts.optimization_report(), &report_table)
+                {
+                    let parents = materialize_parents(&reachable, &parent_idx);
+                    crate::report::write(&crate::report::ReportInput {
+                        dcx,
+                        opts: &opts,
+                        path: Path::new(report_path),
+                        label,
+                        program_bytes: printed.text.len(),
+                        item_bytes: &printed.item_bytes,
+                        synthesized_bytes: printed.synthesized_bytes,
+                        table: link_table,
+                        reachable: &reachable,
+                        parents: &parents,
+                        dedup: &dedup,
+                        lane: Some(&lane_run),
+                        pruned_dropped_items,
+                        pruned_dropped_bytes,
+                    });
+                }
+                write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
+
+                if let Some(path) = output.filter(|_| dcx.errors() == 0) {
+                    crate::profile::time("link.manifest", || {
+                        finalize_deployment_manifest(dcx, path, deployment);
+                    });
+                }
+
+                let text = std::mem::take(&mut printed.text);
+                {
+                    let _prof = crate::profile::scope("link.cleanup");
+                    if should_skip_cli_exit_cleanup(dcx, caches) {
                         std::mem::forget((
-                            self.table,
-                            self.lane_run,
-                            self.reachable,
-                            self.layout,
-                            self.stubs,
-                            self.dedup,
-                            self.cgu_map,
-                            self.conflicts,
+                            printed,
+                            table,
+                            lane_run,
+                            reachable,
+                            layout,
+                            stubs,
+                            dedup,
+                            report_table,
+                            conflicts,
                         ));
                     } else {
+                        drop(printed);
                         parallel_drop_cleanup(
-                            self.table,
-                            self.lane_run,
-                            self.reachable,
-                            self.layout,
+                            table,
+                            lane_run,
+                            (reachable, layout, stubs, dedup, report_table),
                         );
                     }
                 }
-                return out.entry_js;
+                text
             }
         }
-        // When `--jir-dump-conflicts` deferred JIR stripping until after `link_dedup`, finish
-        // stripping before unit printing allocates the renamed corpus and final JS text.
-        if !self.config.is_split()
-            && self.config.opts.optimization_report.is_none()
-            && self.conflicts.is_some()
-        {
-            let _prof = crate::profile::scope("link.strip_jir");
-            strip_table_jir_bodies(&mut self.table, &mut self.layout);
-        }
-        let (printed, deployment) = if let Some(split) = self.config.target.as_split() {
-            let Some(output) = write_chunks(
-                dcx,
-                &self.config.opts,
-                sources,
-                &self.table,
-                &split,
-                label,
-                &self.lane_run,
-            ) else {
-                return String::new();
-            };
-            output
-        } else {
-            let unit = Unit {
-                label: label.to_owned(),
-                dest: self.config.target.unit_dest(),
-                items: self.ordered_items(),
-                exports: BTreeSet::new(),
-                test_main: unit_test_main,
-            };
-            let mut printed = crate::profile::time("link.print", || {
-                print_units(
-                    dcx,
-                    &self.config.opts,
-                    sources,
-                    std::slice::from_ref(&unit),
-                    self.lane_run.wide_byte_views(),
-                    self.lane_run.world2_mode(),
-                    emit::InlineRuntime::Local(self.precomputed_box_sym),
-                )
-            });
-            let deployment = crate::profile::time("link.manifest", || {
-                build_deployment_manifest(
-                    &self.config.opts,
-                    &unit,
-                    &mut printed,
-                    label,
-                    self.config.output(),
-                    false,
-                    self.lane_run.react_report(),
-                )
-            });
-            (printed.pop().expect("one primary unit"), deployment)
-        };
-        write_reports_and_sidecars(dcx, label, &self, Some(&printed));
-
-        if let Some(path) = self.config.output().filter(|_| dcx.errors() == 0) {
-            crate::profile::time("link.manifest", || {
-                finalize_deployment_manifest(dcx, path, deployment);
-            });
-        }
-
-        let mut printed = printed;
-        let text = std::mem::take(&mut printed.text);
-        {
-            let _prof = crate::profile::scope("link.cleanup");
-            if should_skip_cli_exit_cleanup(dcx) {
-                std::mem::forget((
-                    printed,
-                    self.table,
-                    self.lane_run,
-                    self.reachable,
-                    self.layout,
-                    self.stubs,
-                    self.dedup,
-                    self.cgu_map,
-                    self.conflicts,
-                ));
-            } else {
-                drop(printed);
-                parallel_drop_cleanup(self.table, self.lane_run, self.reachable, self.layout);
-            }
-        }
-        text
     }
 }
 
@@ -2072,10 +2378,20 @@ fn resolve(
             source_ranks: Vec::new(),
             cgu_map: partition::CguPartitionMap::default(),
         },
-        label,
-        path,
-        test_main,
+        ResolveTarget {
+            label,
+            path,
+            test_main,
+            caches: None,
+        },
     )
+}
+
+struct ResolveTarget<'a> {
+    label: &'a str,
+    path: Option<&'a Path>,
+    test_main: Option<&'a str>,
+    caches: Option<&'a crate::daemon::LinkCaches>,
 }
 
 /// Whether partitioned ThinLTO linking is active for `opts`, honoring `MIRES_THIN_LTO=on|off`
@@ -2095,61 +2411,34 @@ fn resolve_with_inputs(
     opts: &Opts,
     sources: &BTreeMap<String, String>,
     inputs: LinkInputs,
-    label: &str,
-    path: Option<&Path>,
-    test_main: Option<&str>,
+    target: ResolveTarget<'_>,
 ) -> String {
     let Some(deduped) = crate::profile::time("link.dedup_items", || {
-        DedupedTable::from_items(dcx, opts, inputs, path, test_main)
+        DedupedTable::from_items(
+            dcx,
+            opts,
+            inputs,
+            target.path,
+            target.test_main,
+            target.caches,
+        )
     }) else {
         return String::new();
     };
-    let decoded = crate::profile::time("link.reach", || {
-        if thin_lto_enabled(&deduped.config.opts)
-            || partition::active_cache_dir(&deduped.config.opts).is_some()
-        {
-            deduped.reach_for_partitioned(dcx)
-        } else {
-            deduped.reach_and_decode(dcx)
-        }
-    });
-    decoded
-        .run_lane(dcx)
-        .finalize(dcx)
-        .emit(dcx, sources, label)
+    deduped
+        .select_lane(dcx)
+        .run(dcx)
+        .finalize(dcx, target.label)
+        .emit(dcx, sources, target.label)
 }
 
-fn write_reports_and_sidecars(
+fn write_sidecar_reports(
     dcx: &Sink,
-    label: &str,
-    program_state: &FinalizedProgram<'_>,
-    printed: Option<&PrintedUnit>,
+    opts: &Opts,
+    conflicts: &Option<Vec<ConflictRecord>>,
+    lane_run: &compile::LaneRun,
 ) {
-    let opts = &program_state.config.opts;
-    if !program_state.config.is_split() {
-        if let (Some(report_path), Some(program)) = (&opts.optimization_report, printed) {
-            let parents = materialize_parents(&program_state.reachable, &program_state.parent_idx);
-            crate::report::write(&crate::report::ReportInput {
-                dcx,
-                opts,
-                path: Path::new(report_path),
-                label,
-                program_bytes: program.text.len(),
-                item_bytes: &program.item_bytes,
-                synthesized_bytes: program.synthesized_bytes,
-                table: &program_state.table,
-                reachable: &program_state.reachable,
-                parents: &parents,
-                dedup: &program_state.dedup,
-                lane: Some(&program_state.lane_run),
-                pruned_dropped_items: program_state.pruned_dropped_items,
-                pruned_dropped_bytes: program_state.pruned_dropped_bytes,
-            });
-        }
-    }
-
-    if let (Some(dump_path), Some(conflicts)) = (&opts.jir_dump_conflicts, &program_state.conflicts)
-    {
+    if let (Some(dump_path), Some(conflicts)) = (opts.jir_dump_conflicts(), conflicts) {
         if let Err(err) = crate::jir::conflict::write(Path::new(dump_path), conflicts) {
             dcx.err(format!("error writing `{dump_path}`: {err}"));
         }
@@ -2158,14 +2447,13 @@ fn write_reports_and_sidecars(
     if let Some(mode) = crate::env::read_knob(crate::env::EnvKnob::ReactReport) {
         let mode = mode.trim();
         if mode == "1" || mode.eq_ignore_ascii_case("table") {
-            if let Some(react) = program_state.lane_run.react_report() {
+            if let Some(react) = lane_run.react_report() {
                 eprint!("{}", react.format_table());
             } else {
                 eprintln!("React optimization report: none (no React components optimized)");
             }
         } else if mode.eq_ignore_ascii_case("json") {
-            match program_state
-                .lane_run
+            match lane_run
                 .react_report()
                 .and_then(|react| react.to_json_pretty())
             {
@@ -2349,7 +2637,7 @@ fn reach_indexed(
     table: &BTreeMap<JsName, LinkItem>,
     opts: &Opts,
 ) -> (Vec<JsName>, Vec<u32>) {
-    let extra_roots = &opts.roots;
+    let extra_roots = opts.roots();
     for root in extra_roots {
         if !table.contains_key(root.as_str()) {
             dcx.warn(format!(
@@ -2691,20 +2979,11 @@ pub(crate) fn test_jir_i32_object_items(
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: true,
                 width: IntWidth::W32,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: I32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(I32)
         },
     });
     let mut items = Vec::with_capacity(specs.len());
@@ -2734,7 +3013,7 @@ pub(crate) fn test_jir_i32_object_items(
                                 ty: I32,
                                 kind: OperandKind::Constant(Constant::Scalar {
                                     bits: (val as u32) as u128,
-                                    bytes: 4,
+                                    width: IntWidth::W32,
                                 }),
                             }),
                         },
@@ -2882,17 +3161,8 @@ mod tests {
                 kind: TypeKind::Tuple(vec![]),
                 layout: LayoutFacts::zst(),
                 js: JsFacts {
-                    int: None,
                     is_indirect: true,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: ty,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: vec![],
+                    ..JsFacts::plain(ty)
                 },
             });
             let id = ItemId {
@@ -3005,19 +3275,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(vec![]),
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: vec![],
-            },
+            js: JsFacts::plain(id),
         }
     }
 
@@ -3049,20 +3307,22 @@ mod tests {
                 local_hash: 7,
             },
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: cfg_name,
-                fields: vec![],
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         };
         interns.intern_type(cfg_desc);
         interns.intern_export_schema(
             cfg_ty,
-            ExportSchema {
-                variant_names: vec![],
-                fields: vec![(
-                    0,
-                    0,
+            ExportSchema::try_new(
+                vec![],
+                vec![(
+                    VariantIdx(0),
+                    FieldIdx(0),
                     ExportFieldPolicy::Wire {
                         rename: None,
                         default: ExportFieldDefault::Default(Some(DirectItemRef {
@@ -3078,7 +3338,8 @@ mod tests {
                         skip_if_none: false,
                     },
                 )],
-            },
+            )
+            .expect("valid export schema"),
         );
         let body = Body::Function(FnBody {
             item: ItemId {
@@ -3301,7 +3562,7 @@ mod tests {
     use crate::item::{ItemSummary, SummaryPayload};
     use crate::jir::hash::Hash128;
     use crate::jir::semantic::{DefinitionId, ItemId};
-    use crate::opts::{EsmConfig, RuntimeDelivery};
+    use crate::opts::RuntimeDelivery;
 
     #[test]
     fn namer_shape_requires_the_exact_hash_suffix() {
@@ -3622,19 +3883,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(TypeId(id)),
         };
 
         let str_ty = TypeId(1);
@@ -3665,9 +3914,11 @@ mod tests {
                         local_hash: 42,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: loc_name,
-                        fields: vec![
+                        fields: mires_object::index_vec::IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(filename_key),
                                 ty: str_ref_ty,
@@ -3683,9 +3934,9 @@ mod tests {
                                 ty: u32_ty,
                                 offset: 8,
                             },
-                        ],
+                        ]),
+                        meta: StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
             ),
         ]);
@@ -3777,19 +4028,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(TypeId(id)),
         };
 
         let str_ty = TypeId(1);
@@ -3810,9 +4049,11 @@ mod tests {
                             local_hash,
                         },
                         args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
                         kind: mires_object::jir::types::AdtKind::Struct {
                             name: loc_name,
-                            fields: vec![
+                            fields: IndexVec::from(vec![
                                 FieldDescriptor {
                                     key: FieldKey::Name(keys.0),
                                     ty: str_ref_ty,
@@ -3828,9 +4069,9 @@ mod tests {
                                     ty: u32_ty,
                                     offset: 8,
                                 },
-                            ],
+                            ]),
+                            meta: StructMeta::default(),
                         },
-                        meta: mires_object::jir::types::AdtMeta::default(),
                     },
                 )
             };
@@ -3842,27 +4083,10 @@ mod tests {
                 mutable: false,
             },
         );
-        str_ref_desc.js.pointer_form = Some(PointerForm::Str);
+        str_ref_desc.js.shape = JsShape::Pointer(PointerForm::Str);
 
         let mut user_loc_desc = make_loc_struct(user_loc_ty.0, 7, 100, (name_key, x_key, y_key));
         user_loc_desc.js.is_indirect = true;
-        user_loc_desc.js.fields = vec![
-            FieldDescriptor {
-                key: FieldKey::Name(name_key),
-                ty: str_ref_ty,
-                offset: 0,
-            },
-            FieldDescriptor {
-                key: FieldKey::Name(x_key),
-                ty: u32_ty,
-                offset: 4,
-            },
-            FieldDescriptor {
-                key: FieldKey::Name(y_key),
-                ty: u32_ty,
-                offset: 8,
-            },
-        ];
 
         let mut user_loc_ref_desc = make_desc(
             user_loc_ref_ty.0,
@@ -3871,7 +4095,7 @@ mod tests {
                 mutable: false,
             },
         );
-        user_loc_ref_desc.js.pointer_form = Some(PointerForm::Thin);
+        user_loc_ref_desc.js.shape = JsShape::Pointer(PointerForm::Thin);
 
         let mut core_loc_desc =
             make_loc_struct(core_loc_ty.0, 99, 200, (filename_key, line_key, col_key));
@@ -3884,7 +4108,7 @@ mod tests {
                 mutable: false,
             },
         );
-        core_loc_ref_desc.js.pointer_form = Some(PointerForm::Thin);
+        core_loc_ref_desc.js.shape = JsShape::Pointer(PointerForm::Thin);
 
         interns.types = TypeTable::from(vec![
             make_desc(str_ty.0, TypeKind::Str),
@@ -4027,20 +4251,19 @@ mod tests {
         };
 
         let out_path = dir.join("app.js");
+        let emitted_item =
+            EmittedItem::from_link_item(item, &partition::CguPartitionMap::default());
         let unit = Unit {
             label: "program".to_owned(),
             dest: UnitDest::File(out_path),
-            items: vec![&item],
+            items: vec![&emitted_item],
             exports: BTreeSet::new(),
             test_main: None,
         };
         let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn run() {}\n".to_owned())]);
-        let opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::Inline,
-            source_map: true,
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_runtime(RuntimeDelivery::Inline)
+            .with_source_map(true);
 
         let dcx = Sink::new();
         let printed = print_units_with_opts(&dcx, &opts, &sources, &[unit], false);
@@ -4105,6 +4328,8 @@ mod tests {
         );
         ext_item.linkage = Linkage::exported("run".into());
 
+        let ext_item =
+            EmittedItem::from_link_item(ext_item, &partition::CguPartitionMap::default());
         let unit = Unit {
             label: "program".to_owned(),
             dest: UnitDest::File(PathBuf::from("/tmp/nonexistent-test-unit.js")),
@@ -4112,11 +4337,7 @@ mod tests {
             exports: BTreeSet::new(),
             test_main: None,
         };
-        let inline_opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::Inline,
-            ..Opts::default()
-        };
+        let inline_opts = Opts::default().with_runtime(RuntimeDelivery::Inline);
         let dcx = Sink::new();
         let _ = print_units_with_opts(&dcx, &inline_opts, &BTreeMap::new(), &[unit], false);
         assert_eq!(dcx.errors(), 1, "external member in inline mode must error");
@@ -4128,11 +4349,7 @@ mod tests {
             exports: BTreeSet::new(),
             test_main: None,
         };
-        let none_opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let none_opts = Opts::default().with_runtime(RuntimeDelivery::None);
         let dcx_none = Sink::new();
         let printed =
             print_units_with_opts(&dcx_none, &none_opts, &BTreeMap::new(), &[unit_none], false);
@@ -4165,7 +4382,7 @@ mod tests {
         let make_exported = |name: &str, js: &str| {
             let mut item = duplicate(name, js, Some(1), Some(1));
             item.linkage = Linkage::exported(name.into());
-            item
+            EmittedItem::from_link_item(item, &partition::CguPartitionMap::default())
         };
 
         let drop_log = duplicate("let $drops = 0;\n", "let $drops = 0;\n", Some(1), Some(1));
@@ -4173,6 +4390,8 @@ mod tests {
         drop_state.name = JsName::new("$drops".to_owned());
         drop_state.kind = ItemKind::Static;
         drop_state.linkage = Linkage::fixed("$drops".into());
+        let drop_state =
+            EmittedItem::from_link_item(drop_state, &partition::CguPartitionMap::default());
 
         let cls_drop = make_exported(
             "__mires_cls$Counter$__drop",
@@ -4240,11 +4459,7 @@ mod tests {
             exports: BTreeSet::new(),
             test_main: None,
         };
-        let esm_opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let esm_opts = Opts::default().with_runtime(RuntimeDelivery::None);
         let dcx = Sink::new();
         let printed_esm =
             print_units_with_opts(&dcx, &esm_opts, &BTreeMap::new(), &[unit_esm], false);
@@ -4373,13 +4588,7 @@ assert.strictEqual(get_drops(), 2);
             .collect();
 
         // 1. Off ignores discovered chunks.
-        let off_opts = Opts {
-            module: EsmConfig {
-                discover_chunks: DiscoverChunks::Off,
-                ..EsmConfig::default()
-            },
-            ..Opts::default()
-        };
+        let off_opts = Opts::default().with_discover_chunks(DiscoverChunks::Off);
         assert!(!is_chunked(&off_opts, &table));
         let dcx = Sink::new();
         let cfg =
@@ -4390,14 +4599,9 @@ assert.strictEqual(get_drops(), 2);
 
         // 3. Auto + ESM discovers both chunks in deterministic `(chunk.name, export_name)` order
         //    and requires an output path upfront before emitting chunks + shared chunk + roles.
-        let esm_opts = Opts {
-            module: EsmConfig {
-                discover_chunks: DiscoverChunks::Auto,
-                ..EsmConfig::default()
-            },
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let esm_opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_runtime(RuntimeDelivery::None);
         assert!(is_chunked(&esm_opts, &table));
         let dcx_no_out = Sink::new();
         assert!(ResolvedLinkConfig::resolve(&dcx_no_out, &esm_opts, &table, None).is_none());
@@ -4411,17 +4615,44 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(
             cfg.opts.chunks(),
             &[
-                ("bg".to_owned(), "run_worker".to_owned()),
-                ("counter".to_owned(), "mount_counter".to_owned()),
+                (
+                    crate::opts::ChunkName::parse("bg").unwrap(),
+                    "run_worker".to_owned(),
+                ),
+                (
+                    crate::opts::ChunkName::parse("counter").unwrap(),
+                    "mount_counter".to_owned(),
+                ),
             ]
         );
-        let split = cfg.target.as_split().expect("expected split target");
+        let LinkTarget::Split {
+            output,
+            shared_name,
+            chunks,
+        } = &cfg.target
+        else {
+            panic!("expected split target");
+        };
+        let planned = chunks::plan_chunks(
+            &dcx,
+            &cfg.opts,
+            &table,
+            &partition::CguPartitionMap::default(),
+            shared_name,
+            chunks,
+            "app",
+        )
+        .expect("plan split program");
+        let emitted_table =
+            convert_table_ref_to_emitted(&table, &partition::CguPartitionMap::default());
         let (_, deployment) = write_chunks(
             &dcx,
             &cfg.opts,
             &BTreeMap::new(),
-            &table,
-            &split,
+            &emitted_table,
+            output,
+            shared_name,
+            &planned,
             "app",
             &compile::LaneRun::default(),
         )
@@ -4435,11 +4666,13 @@ assert.strictEqual(get_drops(), 2);
         assert!(dir.join("shared.js").exists());
 
         // 4. Explicit `js-chunk=` matching discovered `(name, entry)` deduplicates cleanly.
-        let mut dedup_opts = esm_opts.clone();
-        dedup_opts
-            .module
-            .chunks
-            .push(("counter".to_owned(), "mount_counter".to_owned()));
+        let dedup_opts = esm_opts
+            .clone()
+            .try_with_chunks(vec![(
+                crate::opts::ChunkName::parse("counter").unwrap(),
+                "mount_counter".to_owned(),
+            )])
+            .unwrap();
         let dcx = Sink::new();
         let cfg = ResolvedLinkConfig::resolve(&dcx, &dedup_opts, &table, Some(&out_path))
             .expect("dedup succeeds");
@@ -4447,11 +4680,13 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(cfg.opts.chunks().len(), 2);
 
         // 5. Explicit `js-chunk=` pinning the same name to a different entry errors.
-        let mut conflict_opts = esm_opts.clone();
-        conflict_opts
-            .module
-            .chunks
-            .push(("counter".to_owned(), "run_worker".to_owned()));
+        let conflict_opts = esm_opts
+            .clone()
+            .try_with_chunks(vec![(
+                crate::opts::ChunkName::parse("counter").unwrap(),
+                "run_worker".to_owned(),
+            )])
+            .unwrap();
         let dcx = Sink::new();
         assert!(
             ResolvedLinkConfig::resolve(&dcx, &conflict_opts, &table, Some(&out_path)).is_none()
@@ -4459,8 +4694,10 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(dcx.errors(), 1);
 
         // 6. Discovered chunk name colliding with `shared_chunk` errors.
-        let mut shared_clash_opts = esm_opts.clone();
-        shared_clash_opts.module.shared_chunk = "counter".to_owned();
+        let shared_clash_opts = esm_opts
+            .clone()
+            .try_with_shared_chunk(crate::opts::ChunkName::parse("counter").unwrap())
+            .unwrap();
         let dcx = Sink::new();
         assert!(
             ResolvedLinkConfig::resolve(&dcx, &shared_clash_opts, &table, Some(&out_path))
@@ -4475,16 +4712,11 @@ assert.strictEqual(get_drops(), 2);
             .get_mut(&JsName::new("run_worker".to_owned()))
             .unwrap()
             .linkage = Linkage::exported("run_worker".into()).with_chunk("counter".to_owned());
-        let mjs_opts = Opts {
-            module: EsmConfig {
-                discover_chunks: DiscoverChunks::Auto,
-                chunk_ext: crate::opts::ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            runtime: RuntimeDelivery::None,
-            dts: true,
-            ..Opts::default()
-        };
+        let mjs_opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::None)
+            .with_dts(true);
         let mjs_dir = dir.join("mjs");
         fs::create_dir_all(&mjs_dir).unwrap();
         let mjs_out = mjs_dir.join("app.mjs");
@@ -4492,14 +4724,36 @@ assert.strictEqual(get_drops(), 2);
         let cfg = ResolvedLinkConfig::resolve(&dcx, &mjs_opts, &multi_table, Some(&mjs_out))
             .expect("multi-root chunk");
         assert_eq!(dcx.errors(), 0);
-        assert_eq!(cfg.opts.chunks().len(), 2);
-        let split = cfg.target.as_split().expect("expected split target");
+        assert_eq!(cfg.opts.chunks().len(), 1);
+        let LinkTarget::Split {
+            output,
+            shared_name,
+            chunks,
+        } = &cfg.target
+        else {
+            panic!("expected split target");
+        };
+        assert_eq!(chunks["counter"].entries.len(), 2);
+        let planned = chunks::plan_chunks(
+            &dcx,
+            &cfg.opts,
+            &multi_table,
+            &partition::CguPartitionMap::default(),
+            shared_name,
+            chunks,
+            "app",
+        )
+        .expect("plan split program");
+        let emitted_multi =
+            convert_table_ref_to_emitted(&multi_table, &partition::CguPartitionMap::default());
         let (_, mjs_deployment) = write_chunks(
             &dcx,
             &cfg.opts,
             &BTreeMap::new(),
-            &multi_table,
-            &split,
+            &emitted_multi,
+            output,
+            shared_name,
+            &planned,
             "app",
             &compile::LaneRun::default(),
         )
@@ -4569,7 +4823,16 @@ assert.strictEqual(get_drops(), 2);
                 .collect();
             let names: Vec<JsName> = template_items.iter().map(|it| it.name.clone()).collect();
             materialize_synthesized_items(&mut table, &names, opts);
-            let refs: Vec<&LinkItem> = names.iter().map(|n| &table[n]).collect();
+            let emitted: Vec<EmittedItem> = names
+                .iter()
+                .map(|n| {
+                    EmittedItem::from_link_item_ref(
+                        &table[n],
+                        &partition::CguPartitionMap::default(),
+                    )
+                })
+                .collect();
+            let refs: Vec<&EmittedItem> = emitted.iter().collect();
             let unit = Unit {
                 label: "program".to_owned(),
                 dest: UnitDest::Stdout,
@@ -4584,11 +4847,9 @@ assert.strictEqual(get_drops(), 2);
         };
 
         // Off: allocator shims render in readable form.
-        let off_opts = Opts {
-            runtime: RuntimeDelivery::None,
-            minify: crate::opts::MinifyMode::Off,
-            ..Opts::default()
-        };
+        let off_opts = Opts::default()
+            .with_runtime(RuntimeDelivery::None)
+            .with_minify(crate::opts::MinifyMode::Off);
         let off_text = render(&off_opts);
         assert!(off_text.contains("function __rg_alloc(layout$size, layout$align) {"));
 
@@ -4597,12 +4858,10 @@ assert.strictEqual(get_drops(), 2);
             crate::opts::MinifyMode::Locals,
             crate::opts::MinifyMode::All,
         ] {
-            let opts = Opts {
-                runtime: RuntimeDelivery::None,
-                minify,
-                comments: false,
-                ..Opts::default()
-            };
+            let opts = Opts::default()
+                .with_runtime(RuntimeDelivery::None)
+                .with_minify(minify)
+                .with_comments(false);
             let text = render(&opts);
             assert!(
                 text.contains("function __rg_alloc(a,b){return __rt.alloc(a,b)}\n"),
@@ -4630,6 +4889,7 @@ assert.strictEqual(get_drops(), 2);
         );
         entry.linkage = Linkage::exported("entry".into());
 
+        let entry = EmittedItem::from_link_item(entry, &partition::CguPartitionMap::default());
         let dcx = Sink::new();
         let unit = Unit {
             label: "program".to_owned(),
@@ -4638,13 +4898,10 @@ assert.strictEqual(get_drops(), 2);
             exports: BTreeSet::new(),
             test_main: None,
         };
-        let opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::None,
-            source_map: true,
-            dts: true,
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_runtime(RuntimeDelivery::None)
+            .with_source_map(true)
+            .with_dts(true);
         let printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &[unit], false);
         assert_eq!(printed.len(), 1);
         assert!(dcx.errors() > 0, "invalid output path must emit diagnostic");
@@ -4813,16 +5070,11 @@ assert.strictEqual(get_drops(), 2);
             crate_type: "cdylib".to_owned(),
             output: Some(out_js.clone()),
             rlibs: vec![ui_rlib, other_rlib.clone(), core_rlib.clone()],
-            opts: Opts {
-                module: EsmConfig {
-                    discover_chunks: DiscoverChunks::Auto,
-                    chunk_ext: crate::opts::ChunkExt::Mjs,
-                    ..EsmConfig::default()
-                },
-                runtime: RuntimeDelivery::None,
-                reexport_crates: vec!["my_ui".to_owned()],
-                ..Opts::default()
-            },
+            opts: Opts::default()
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_reexport_crates(vec!["my_ui".to_owned()]),
         };
         assert_eq!(run(&manifest), 0);
         let program = fs::read_to_string(&out_js).expect("read linked program");
@@ -4844,7 +5096,7 @@ assert.strictEqual(get_drops(), 2);
         // 2. Unit test `process_rlib_linkage` demoted-js-export tracking: skips `core`, records
         //    `other_dep`, and preserves `my_ui` when listed.
         let mut demoted = BTreeSet::new();
-        let mut opts_none = Opts::default();
+        let opts_none = Opts::default();
         let mut other_link_items = crate::item::read_object(&crate::item::write_object(
             &other_items,
             "other_dep",
@@ -4883,7 +5135,7 @@ assert.strictEqual(get_drops(), 2);
         assert!(!core_link_items[0].linkage.is_exported());
         assert_eq!(demoted, BTreeSet::from(["other_dep".to_owned()]));
 
-        opts_none.reexport_crates.push("other_dep".to_owned());
+        let opts_reexp = opts_none.with_reexport_crates(vec!["other_dep".to_owned()]);
         let mut other_reexp = crate::item::read_object(&crate::item::write_object(
             &other_items,
             "other_dep",
@@ -4898,7 +5150,7 @@ assert.strictEqual(get_drops(), 2);
         process_rlib_linkage(
             &other_rlib,
             &mut other_reexp,
-            &opts_none,
+            &opts_reexp,
             None,
             &mut demoted2,
         );
@@ -4923,11 +5175,7 @@ assert.strictEqual(get_drops(), 2);
             .insert(JsName::new("__wbindgen_throw".to_owned()));
 
         let dcx = Sink::new();
-        let opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_runtime(RuntimeDelivery::None);
         let text = resolve(
             &dcx,
             &opts,
@@ -5010,7 +5258,18 @@ assert.strictEqual(get_drops(), 2);
         let dcx = Sink::new();
         let mut read = Read::new(false, std::iter::empty());
         let mut demoted = BTreeSet::new();
-        read_all_inputs(&dcx, &objects, &rlibs, &opts, None, &mut read, &mut demoted);
+        read_all_inputs(
+            &dcx,
+            &ReadInputsCfg {
+                objects: &objects,
+                rlibs: &rlibs,
+                opts: &opts,
+                test_main: None,
+            },
+            None,
+            &mut read,
+            &mut demoted,
+        );
 
         // Compare against serial `read_into` + `read_archive_into` reference order.
         let serial_dcx = Sink::new();
@@ -5188,10 +5447,10 @@ assert.strictEqual(get_drops(), 2);
 
         // 1. Minified optimized build with `source_map = false` and `optimization_report = None`:
         //    both objects skip S5 decoding and release compressed S5 bytes immediately.
-        let mut min_opts = Opts::for_profile(Profile::ReleaseSpeed);
-        min_opts.minify = MinifyMode::Locals;
-        min_opts.source_map = false;
-        min_opts.optimization_report = None;
+        let min_opts = Opts::for_profile(Profile::ReleaseSpeed)
+            .with_minify(MinifyMode::Locals)
+            .with_source_map(false)
+            .with_optimization_report(None);
         assert_eq!(
             partition::origin_policy(&min_opts),
             partition::OriginPolicy::None
@@ -5217,7 +5476,7 @@ assert.strictEqual(get_drops(), 2);
         );
 
         // Releasing sections under `OriginPolicy::None` frees compressed S5 bytes immediately.
-        release_table_object_sections(&table, true, partition::origin_policy(&min_opts));
+        release_table_object_sections(&table, true, partition::origin_policy(&min_opts), None);
         assert!(
             table
                 .get_mut(&ws_name)
@@ -5239,8 +5498,7 @@ assert.strictEqual(get_drops(), 2);
 
         // 2. Enabling `source_map` promotes policy to `OriginPolicy::All`, decodes S5 for both,
         //    and retains compressed S5 bytes for rare Phase C retries.
-        let mut sm_opts = min_opts;
-        sm_opts.source_map = true;
+        let sm_opts = min_opts.with_source_map(true);
         assert_eq!(
             partition::origin_policy(&sm_opts),
             partition::OriginPolicy::All
@@ -5252,7 +5510,7 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(sm_dcx.errors(), 0);
         assert!(sm_table[&ws_name].jir.origins().is_some());
         assert!(sm_table[&ext_name].jir.origins().is_some());
-        release_table_object_sections(&sm_table, true, partition::origin_policy(&sm_opts));
+        release_table_object_sections(&sm_table, true, partition::origin_policy(&sm_opts), None);
         assert!(
             sm_table
                 .get_mut(&ws_name)
@@ -5297,14 +5555,9 @@ assert.strictEqual(get_drops(), 2);
         call.linkage = Linkage::exported(call.name.clone()).with_chunk("worker".to_owned());
         let mut idle = duplicate("idle", "function idle() {}\n", Some(3), Some(3));
         idle.linkage = Linkage::exported(idle.name.clone()).with_chunk("idle".to_owned());
-        let opts = Opts {
-            module: EsmConfig {
-                chunk_ext: crate::opts::ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            runtime: RuntimeDelivery::Inline,
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::Inline);
         let dcx = Sink::new();
         let main = resolve(
             &dcx,
@@ -5339,10 +5592,7 @@ assert.strictEqual(get_drops(), 2);
             std::env::temp_dir().join(format!("mires-split-runtime-dev-{}", std::process::id()));
         fs::create_dir_all(&dev_dir).unwrap();
         let dev_out = dev_dir.join("app.mjs");
-        let dev_opts = Opts {
-            profile: Some(crate::opts::Profile::Dev),
-            ..opts
-        };
+        let dev_opts = opts.with_profile(Some(crate::opts::Profile::Dev));
         let mut dev_clock = duplicate(
             "clock",
             "function clock() { return __rt.js_now_ms(); }\n",
@@ -5433,14 +5683,9 @@ assert.strictEqual(get_drops(), 2);
         );
         ssr.refs.insert(ctor.name.clone());
         ssr.linkage = Linkage::exported(ssr.name.clone()).with_chunk("ssr".to_owned());
-        let opts = Opts {
-            module: EsmConfig {
-                chunk_ext: crate::opts::ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            dts: true,
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+            .with_dts(true);
         let dcx = Sink::new();
         let main = resolve(
             &dcx,
@@ -5535,15 +5780,10 @@ assert.strictEqual(get_drops(), 2);
         // 1. Attribute-discovered `#[js_export(chunk = "ssr")]` alongside unchunked `client_app`.
         let out_attr = dir.join("attr").join("index.mjs");
         fs::create_dir_all(out_attr.parent().unwrap()).unwrap();
-        let attr_opts = Opts {
-            module: EsmConfig {
-                discover_chunks: DiscoverChunks::Auto,
-                chunk_ext: crate::opts::ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let attr_opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::None);
         let dcx = Sink::new();
         let primary_attr = resolve(
             &dcx,
@@ -5580,16 +5820,15 @@ assert.strictEqual(get_drops(), 2);
         // 2. Explicit `js-chunk=ssr:render_ssr` alongside unchunked `client_app`.
         let out_cli = dir.join("cli").join("index.mjs");
         fs::create_dir_all(out_cli.parent().unwrap()).unwrap();
-        let cli_opts = Opts {
-            module: EsmConfig {
-                chunks: vec![("ssr".to_owned(), "render_ssr".to_owned())],
-                discover_chunks: DiscoverChunks::Off,
-                chunk_ext: crate::opts::ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let cli_opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Off)
+            .with_chunk_ext(crate::opts::ChunkExt::Mjs)
+            .try_with_chunks(vec![(
+                crate::opts::ChunkName::parse("ssr").unwrap(),
+                "render_ssr".to_owned(),
+            )])
+            .unwrap()
+            .with_runtime(RuntimeDelivery::None);
         let dcx = Sink::new();
         let primary_cli = resolve(
             &dcx,
@@ -5645,10 +5884,7 @@ assert.strictEqual(get_drops(), 2);
             docs: vec![],
         });
         let out = dir.join("raw-name.mjs");
-        let opts = Opts {
-            dts: true,
-            ..attr_opts
-        };
+        let opts = attr_opts.with_dts(true);
         let main = resolve(
             &dcx,
             &opts,
@@ -5696,10 +5932,7 @@ assert.strictEqual(get_drops(), 2);
         uuid_helper.linkage = Linkage::exported("uuid_v4_js".into());
 
         let dcx = Sink::new();
-        let opts = Opts {
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_runtime(RuntimeDelivery::None);
         let _ = resolve(
             &dcx,
             &opts,

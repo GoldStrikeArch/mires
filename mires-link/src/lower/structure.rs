@@ -29,18 +29,27 @@ use std::collections::BTreeMap;
 use structurizer::{Block, BlockId, Cfg, Options, Term};
 
 use crate::jir::decline::{Decline, LowerDecline, OpClass};
-use crate::jir::repr::{BlockTarget, Func, RBlockId, RTerm, ValueId};
+use crate::jir::repr::{BlockTarget, Func, FuncStage, RBlockId, RTerm, ValueId, VerifiedFunc};
 use crate::jir::types::{TypeKind, TypeTable};
 
 use super::plan::{encode, BlockPayload, EdgeKey, Plan, RScrut, Structured};
 
-/// Structures `func` under `plan` using default structurizer options.
-pub fn structure(func: &Func, plan: &Plan, table: &TypeTable) -> Result<Structured, Decline> {
+/// Structures a verified function under `plan` using default structurizer options.
+pub fn structure<S: FuncStage>(
+    func: &VerifiedFunc<S>,
+    plan: &Plan,
+    table: &TypeTable,
+) -> Result<Structured, Decline> {
+    structure_with_options(func.as_func(), plan, table, &Options::default())
+}
+
+/// Structures a raw unverified [`Func`] under `plan` (scratch/test fixtures only).
+pub fn structure_raw(func: &Func, plan: &Plan, table: &TypeTable) -> Result<Structured, Decline> {
     structure_with_options(func, plan, table, &Options::default())
 }
 
 #[cfg(test)]
-pub fn structure_with_dispatch(
+pub fn structure_raw_with_dispatch(
     func: &Func,
     plan: &Plan,
     table: &TypeTable,

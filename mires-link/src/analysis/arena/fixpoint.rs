@@ -17,9 +17,9 @@ use crate::lower::js::value;
 use super::context::{ArenaContextBuilder, ArenaScanTables, FuncArenaContext, ValueClassifier};
 use super::preconditions::PreconditionChecker;
 use super::{
-    adt_def_of, holder_vec_fields, is_unsigned_index_ty, is_unsigned_vec_ty, mask_bits,
-    slice_elem_def, vec_elem_def, vec_ref_elem_def, width_max, ArenaFieldKind, ArenaHandle,
-    ArenaInvariant, LiveProgram, ProgramBoundsFacts, ReachIndexCache, ReturnArenaIndex,
+    adt_def_of, holder_vec_fields, is_unsigned_index_ty, is_unsigned_vec_ty, slice_elem_def,
+    vec_elem_def, vec_ref_elem_def, width_max, ArenaFieldKind, ArenaHandle, ArenaInvariant,
+    LiveProgram, ProgramBoundsFacts, ReachIndexCache, ReturnArenaIndex,
 };
 
 #[derive(Clone, Debug)]
@@ -106,7 +106,7 @@ pub(super) enum ValueArenaClass {
 
 pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
     // Step 1: Discover candidate `elem_def`s from any `Vec<Elem, Global>` in user functions.
-    let TrackedSet::Specific(mut disqualified) = program.poisoned_defs.clone() else {
+    let TrackedSet::Exact(mut disqualified) = program.poisoned_defs.clone() else {
         return;
     };
     let mut candidate_fields = discover_candidates(program, &mut disqualified);
@@ -829,11 +829,11 @@ fn try_summarize_elem_ctor(
             out.push(CtorFieldSrc::Param(pi));
         } else {
             match defs[p] {
-                Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => {
+                Some(OpKind::Const(ConstTree::Scalar { bits, width })) => {
                     let max = types
                         .int_info(types.peeled(func.values[p].ty))
                         .map_or(u128::MAX, |(_, w)| width_max(w));
-                    out.push(CtorFieldSrc::Const(mask_bits(*bits, *bytes).min(max)));
+                    out.push(CtorFieldSrc::Const(width.truncate(*bits).min(max)));
                 }
                 Some(OpKind::Call {
                     semantic:

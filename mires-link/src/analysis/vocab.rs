@@ -345,6 +345,6 @@ mod tests {
         assert!(prog_copy.index.is_empty());
         assert!(prog_copy.live.is_empty());
         assert!(!prog_copy.opts.is_optimized());
-        assert!(!prog_copy.heap.native_vec_enabled);
+        assert!(!prog_copy.heap.native_vec_enabled());
     }
 }

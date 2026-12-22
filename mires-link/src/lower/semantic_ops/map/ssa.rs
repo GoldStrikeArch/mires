@@ -8,9 +8,9 @@
 //! vs `Bytes` vs `FatSlice`, `NativeString` vs baseline) to Phase C.
 
 use mires_jir_ssa::repr::{
-    BlockTarget, Carrier, CarrierPolicy, FuncBuilder, NativeMapAction, NativeMapKey,
-    NativeMapKeyKind, NativeMapKind, NativeMapMeta, NativeMapOp, OpKind, PreAbi, RBlockId, RTerm,
-    SwitchCase, ValueId, VerifiedFunc,
+    BlockTarget, Carrier, CarrierPolicy, FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta,
+    NativeMapOp, NativeMapStorage, OpKind, PreAbi, RBlockId, RTerm, SwitchCase, ValueId,
+    VerifiedFunc,
 };
 use mires_object::jir::origin::OriginId;
 use mires_object::jir::semantic::ItemId;
@@ -18,8 +18,10 @@ use mires_object::jir::types::{TypeDescriptor, TypeId, TypeKind, TypeTable};
 
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SignatureSlot};
 
-use super::classify::{collection_ty_from_sig, validate_collection_desc, KeyKind};
-use super::{MapLowerConfig, MapOp, MapRewriteOpts, NativeCollectionKind};
+use super::classify::{
+    collection_kind_of, collection_ty_from_sig, validate_collection_desc, KeyKind,
+};
+use super::{MapLowerConfig, MapOp, MapStorage, NativeCollectionKind};
 
 const NO_ORIGIN: OriginId = OriginId(0);
 
@@ -57,41 +59,38 @@ fn build_meta(
     k_desc: &TypeDescriptor,
     k_kind: KeyKind,
     raw_v_ty: Option<TypeId>,
-    opts: MapRewriteOpts,
+    storage: MapStorage,
     cfg: MapLowerConfig,
-) -> NativeMapMeta {
-    let (nm_kind, t1_key_code, t1_val_code, t1_key_is_bool) = match (kind, opts.tier1) {
-        (NativeCollectionKind::StdHashSet, Some(t1)) => {
-            (NativeMapKind::Tier1Set, t1.key.code(), -1, t1.key_is_bool)
-        }
-        (NativeCollectionKind::StdHashSet, None) => (NativeMapKind::JsSet, 0, -1, false),
-        (_, Some(t1)) => (
-            NativeMapKind::Tier1Map,
-            t1.key.code(),
-            t1.val.code(),
-            t1.key_is_bool,
-        ),
-        (_, None) => (NativeMapKind::JsMap, 0, -1, false),
-    };
+) -> Option<NativeMapMeta> {
     let is_btree_str = kind == NativeCollectionKind::BTreeMap
         && matches!(k_kind, KeyKind::StrRef | KeyKind::OwnedString);
+    let nm_storage = match (kind, storage) {
+        (NativeCollectionKind::StdHashSet, MapStorage::Tier1(t1)) => NativeMapStorage::Tier1Set {
+            key: t1.key,
+            key_is_bool: t1.key_is_bool,
+        },
+        (NativeCollectionKind::StdHashSet, MapStorage::JsMap { .. }) => NativeMapStorage::JsSet,
+        (_, MapStorage::Tier1(layout)) => NativeMapStorage::Tier1Map {
+            val_ty: raw_v_ty?,
+            layout,
+        },
+        (_, MapStorage::JsMap { .. }) => NativeMapStorage::JsMap {
+            val_ty: raw_v_ty?,
+            unboxed_values: storage.is_unboxed_js_map(),
+            preserve_key: cfg.preserve_key,
+            is_btree_str,
+        },
+    };
     let checks_hash_capacity = matches!(
         kind,
         NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet
     );
-    NativeMapMeta {
+    Some(NativeMapMeta {
         map_ty,
         key_ty: k_desc.id,
-        val_ty: raw_v_ty,
-        kind: nm_kind,
-        unboxed_values: opts.unboxed_values,
-        preserve_key: cfg.preserve_key,
-        tier1_key_code: t1_key_code,
-        tier1_val_code: t1_val_code,
-        tier1_key_is_bool: t1_key_is_bool,
-        is_btree_str,
+        storage: nm_storage,
         checks_hash_capacity,
-    }
+    })
 }
 
 /// Emits SSA extraction for a borrowed lookup key `arg_val: &Q`, returning a [`NativeMapKey`].
@@ -124,13 +123,9 @@ fn emit_ssa_lookup_key(
                 return None;
             }
             let k = b.op(bb, OpKind::Deref(arg_val), pointee, NO_ORIGIN);
-            Some(NativeMapKey {
-                kind: NativeMapKeyKind::Direct {
-                    is_bool: k_desc.kind == TypeKind::Bool,
-                },
-                primary: k,
-                secondary: None,
-                preserve_orig: None,
+            Some(NativeMapKey::Direct {
+                val: k,
+                is_bool: k_desc.kind == TypeKind::Bool,
             })
         }
         KeyKind::PackedIntTuple(spec) => {
@@ -164,55 +159,35 @@ fn emit_ssa_lookup_key(
                 elems[1],
                 NO_ORIGIN,
             );
-            Some(NativeMapKey {
-                kind: NativeMapKeyKind::PackedPair {
-                    a_bits: spec.a_bits,
-                    b_bits: spec.b_bits,
-                    a_bool: spec.a_bool,
-                    b_bool: spec.b_bool,
-                },
-                primary: f0,
-                secondary: Some(f1),
-                preserve_orig: None,
+            Some(NativeMapKey::PackedPair {
+                first: f0,
+                second: f1,
+                a_bits: spec.a.bits,
+                b_bits: spec.b.bits,
+                a_bool: spec.a.is_bool(),
+                b_bool: spec.b.is_bool(),
             })
         }
         KeyKind::StrRef => {
             if q_desc.kind == TypeKind::Str {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::StrRef,
-                    primary: arg_val,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::StrRef { val: arg_val })
             } else if matches!(
                 q_desc.kind,
                 TypeKind::Reference { pointee: p, mutable: false }
                     if table.get(table.peeled(p)).is_some_and(|d| d.kind == TypeKind::Str)
             ) {
                 let s = b.op(bb, OpKind::Deref(arg_val), pointee, NO_ORIGIN);
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::StrRef,
-                    primary: s,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::StrRef { val: s })
             } else {
                 None
             }
         }
         KeyKind::OwnedString => {
             if q_desc.kind == TypeKind::Str {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::StrRef,
-                    primary: arg_val,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::StrRef { val: arg_val })
             } else if q_ty == k_desc.id {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::OwnedString,
-                    primary: arg_val,
-                    secondary: None,
+                Some(NativeMapKey::OwnedString {
+                    val: arg_val,
                     preserve_orig: None,
                 })
             } else {
@@ -221,41 +196,24 @@ fn emit_ssa_lookup_key(
         }
         KeyKind::U16SliceRef => {
             if matches!(q_desc.kind, TypeKind::Slice(_)) {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::U16SliceRef,
-                    primary: arg_val,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::U16SliceRef { val: arg_val })
             } else if matches!(
                 q_desc.kind,
                 TypeKind::Reference { pointee: p, mutable: false }
                     if matches!(table.get(table.peeled(p)).map(|d| &d.kind), Some(TypeKind::Slice(_)))
             ) {
                 let s = b.op(bb, OpKind::Deref(arg_val), pointee, NO_ORIGIN);
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::U16SliceRef,
-                    primary: s,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::U16SliceRef { val: s })
             } else {
                 None
             }
         }
         KeyKind::OwnedU16Vec => {
             if matches!(q_desc.kind, TypeKind::Slice(_)) {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::U16SliceRef,
-                    primary: arg_val,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::U16SliceRef { val: arg_val })
             } else if q_ty == k_desc.id {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::OwnedU16Vec,
-                    primary: arg_val,
-                    secondary: None,
+                Some(NativeMapKey::OwnedU16Vec {
+                    val: arg_val,
                     preserve_orig: None,
                 })
             } else {
@@ -264,41 +222,24 @@ fn emit_ssa_lookup_key(
         }
         KeyKind::U8SliceRef => {
             if matches!(q_desc.kind, TypeKind::Slice(_)) {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::U8SliceRef,
-                    primary: arg_val,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::U8SliceRef { val: arg_val })
             } else if matches!(
                 q_desc.kind,
                 TypeKind::Reference { pointee: p, mutable: false }
                     if matches!(table.get(table.peeled(p)).map(|d| &d.kind), Some(TypeKind::Slice(_)))
             ) {
                 let s = b.op(bb, OpKind::Deref(arg_val), pointee, NO_ORIGIN);
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::U8SliceRef,
-                    primary: s,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::U8SliceRef { val: s })
             } else {
                 None
             }
         }
         KeyKind::OwnedU8Vec => {
             if matches!(q_desc.kind, TypeKind::Slice(_)) {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::U8SliceRef,
-                    primary: arg_val,
-                    secondary: None,
-                    preserve_orig: None,
-                })
+                Some(NativeMapKey::U8SliceRef { val: arg_val })
             } else if q_ty == k_desc.id {
-                Some(NativeMapKey {
-                    kind: NativeMapKeyKind::OwnedU8Vec,
-                    primary: arg_val,
-                    secondary: None,
+                Some(NativeMapKey::OwnedU8Vec {
+                    val: arg_val,
                     preserve_orig: None,
                 })
             } else {
@@ -308,33 +249,30 @@ fn emit_ssa_lookup_key(
     }
 }
 
-/// Emits SSA extraction for an owned key `arg_val: K`, returning a [`NativeMapKey`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "key builder threads SSA builder, target block, type metadata, and preservation flag"
-)]
+struct OwnedKeyArg {
+    val: ValueId,
+    ty: TypeId,
+    preserve: bool,
+}
+
+/// Emits SSA extraction for an owned key `arg.val: K`, returning a [`NativeMapKey`].
 fn emit_ssa_owned_key(
     b: &mut FuncBuilder,
     bb: RBlockId,
     table: &TypeTable,
-    k_desc: &TypeDescriptor,
-    k_kind: KeyKind,
-    arg_val: ValueId,
-    arg_ty: TypeId,
-    preserve_key: bool,
+    validated: &super::classify::ValidatedCollection<'_>,
+    arg: OwnedKeyArg,
 ) -> Option<NativeMapKey> {
-    if table.peeled(arg_ty) != k_desc.id {
+    let k_desc = validated.k_desc;
+    let k_kind = validated.k_kind;
+    if table.peeled(arg.ty) != k_desc.id {
         return None;
     }
-    let preserve_orig = preserve_key.then_some(arg_val);
+    let preserve_orig = arg.preserve.then_some(arg.val);
     match k_kind {
-        KeyKind::Primitive => Some(NativeMapKey {
-            kind: NativeMapKeyKind::Direct {
-                is_bool: k_desc.kind == TypeKind::Bool,
-            },
-            primary: arg_val,
-            secondary: None,
-            preserve_orig,
+        KeyKind::Primitive => Some(NativeMapKey::Direct {
+            val: arg.val,
+            is_bool: k_desc.kind == TypeKind::Bool,
         }),
         KeyKind::PackedIntTuple(spec) => {
             let TypeKind::Tuple(elems) = &k_desc.kind else {
@@ -346,7 +284,7 @@ fn emit_ssa_owned_key(
             let f0 = b.op(
                 bb,
                 OpKind::Field {
-                    base: arg_val,
+                    base: arg.val,
                     variant: None,
                     field: 0,
                 },
@@ -356,59 +294,35 @@ fn emit_ssa_owned_key(
             let f1 = b.op(
                 bb,
                 OpKind::Field {
-                    base: arg_val,
+                    base: arg.val,
                     variant: None,
                     field: 1,
                 },
                 elems[1],
                 NO_ORIGIN,
             );
-            Some(NativeMapKey {
-                kind: NativeMapKeyKind::PackedPair {
-                    a_bits: spec.a_bits,
-                    b_bits: spec.b_bits,
-                    a_bool: spec.a_bool,
-                    b_bool: spec.b_bool,
-                },
-                primary: f0,
-                secondary: Some(f1),
-                preserve_orig,
+            Some(NativeMapKey::PackedPair {
+                first: f0,
+                second: f1,
+                a_bits: spec.a.bits,
+                b_bits: spec.b.bits,
+                a_bool: spec.a.is_bool(),
+                b_bool: spec.b.is_bool(),
             })
         }
-        KeyKind::StrRef => Some(NativeMapKey {
-            kind: NativeMapKeyKind::StrRef,
-            primary: arg_val,
-            secondary: None,
+        KeyKind::StrRef => Some(NativeMapKey::StrRef { val: arg.val }),
+        KeyKind::OwnedString => Some(NativeMapKey::OwnedString {
+            val: arg.val,
             preserve_orig,
         }),
-        KeyKind::OwnedString => Some(NativeMapKey {
-            kind: NativeMapKeyKind::OwnedString,
-            primary: arg_val,
-            secondary: None,
+        KeyKind::U16SliceRef => Some(NativeMapKey::U16SliceRef { val: arg.val }),
+        KeyKind::OwnedU16Vec => Some(NativeMapKey::OwnedU16Vec {
+            val: arg.val,
             preserve_orig,
         }),
-        KeyKind::U16SliceRef => Some(NativeMapKey {
-            kind: NativeMapKeyKind::U16SliceRef,
-            primary: arg_val,
-            secondary: None,
-            preserve_orig,
-        }),
-        KeyKind::OwnedU16Vec => Some(NativeMapKey {
-            kind: NativeMapKeyKind::OwnedU16Vec,
-            primary: arg_val,
-            secondary: None,
-            preserve_orig,
-        }),
-        KeyKind::U8SliceRef => Some(NativeMapKey {
-            kind: NativeMapKeyKind::U8SliceRef,
-            primary: arg_val,
-            secondary: None,
-            preserve_orig,
-        }),
-        KeyKind::OwnedU8Vec => Some(NativeMapKey {
-            kind: NativeMapKeyKind::OwnedU8Vec,
-            primary: arg_val,
-            secondary: None,
+        KeyKind::U8SliceRef => Some(NativeMapKey::U8SliceRef { val: arg.val }),
+        KeyKind::OwnedU8Vec => Some(NativeMapKey::OwnedU8Vec {
+            val: arg.val,
             preserve_orig,
         }),
     }
@@ -445,7 +359,7 @@ pub(crate) fn try_build_ssa_op(
     cx: &LowerCx<'_>,
     kind: NativeCollectionKind,
     op: MapOp,
-    opts: MapRewriteOpts,
+    storage: MapStorage,
     cfg: MapLowerConfig,
 ) -> Option<VerifiedFunc<PreAbi>> {
     // Only lift core collection ops; `Clear`/`Drop` with non-trivial element drop glues stay on
@@ -471,17 +385,21 @@ pub(crate) fn try_build_ssa_op(
 
     let (map_ty, _) = collection_ty_from_sig(cx, op).ok()?;
     let validated = validate_collection_desc(cx, kind, map_ty).ok()?;
-    let peeled_map_ty = cx.table.peeled(map_ty);
+    // Preserve unpeeled `#[repr(transparent)]` `HostHashMap` identity while still peeling
+    // transparent wrappers around `BTreeMap` / `StdHashMap` / `StdHashSet`, matching
+    // `plan::native_types::audit` and `baked_native_map_meta`.
+    let canon_map_ty =
+        collection_kind_of(cx.table, map_ty).map_or_else(|| cx.table.peeled(map_ty), |(_, ty)| ty);
     let raw_v_ty = validated.val.map(|(raw_ty, _)| raw_ty);
     let meta = build_meta(
         kind,
-        peeled_map_ty,
+        canon_map_ty,
         validated.k_desc,
         validated.k_kind,
         raw_v_ty,
-        opts,
+        storage,
         cfg,
-    );
+    )?;
 
     let mut b = FuncBuilder::new(item_id, cx.sig.clone());
     let entry = FuncBuilder::ENTRY;
@@ -704,11 +622,12 @@ pub(crate) fn try_build_ssa_op(
                 &mut b,
                 entry,
                 cx.table,
-                validated.k_desc,
-                validated.k_kind,
-                params[1],
-                arg1_ty,
-                cfg.preserve_key,
+                &validated,
+                OwnedKeyArg {
+                    val: params[1],
+                    ty: arg1_ty,
+                    preserve: cfg.preserve_key,
+                },
             )?;
             let action = if kind == NativeCollectionKind::StdHashSet {
                 NativeMapAction::SetInsert { map, key }

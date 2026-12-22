@@ -132,10 +132,8 @@ fn apply_computes_bytes_min_only_when_lane_telemetry_is_requested() {
     }
 
     let mut with_telemetry = item("one$h1", &["two$h2"]);
-    let on_opts = crate::opts::Opts {
-        optimization_report: Some("/out/opt.json".to_owned()),
-        ..crate::opts::Opts::default()
-    };
+    let on_opts =
+        crate::opts::Opts::default().with_optimization_report(Some("/out/opt.json".to_owned()));
     let applied_on = apply(
         &dcx,
         &mut with_telemetry,
@@ -665,10 +663,11 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         StandardOperation, Statement, StatementKind, Terminator, Unwind,
     };
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+        FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        TypeDescriptor, TypeId, TypeKind,
     };
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{OptimizerConfig, Opts};
+    use crate::opts::Opts;
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{read_object, write_object, JirItem, ObjectIdentity};
 
@@ -690,31 +689,19 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     let mut interns = Interns::new();
     let flat_name = interns.intern_str("flat_callee$h2");
     let push_name = interns.intern_str("vec_push$h3");
-    let empty_js_facts = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let empty_js_facts = JsFacts::plain;
     let u32_desc = TypeDescriptor {
         id: U32,
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             }),
             ..empty_js_facts(U32)
         },
@@ -727,7 +714,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         js: JsFacts {
             is_indirect: true,
             needs_clone: true,
-            fields: vec![
+            shape: JsShape::PositionalFields(IndexVec::from(vec![
                 FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: U32,
@@ -738,7 +725,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                     ty: U32,
                     offset: 4,
                 },
-            ],
+            ])),
             ..empty_js_facts(PAIR)
         },
     };
@@ -776,7 +763,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     };
     let u32_const = |v: u128| Operand {
         ty: U32,
-        kind: OperandKind::Constant(Constant::Scalar { bits: v, bytes: 4 }),
+        kind: OperandKind::Constant(Constant::Scalar {
+            bits: v,
+            width: IntWidth::W32,
+        }),
     };
     let assign = |dest: u32, ty: TypeId, value: Rvalue| Statement {
         kind: StatementKind::Assign {
@@ -836,7 +826,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 kind: OperandKind::Copy(place(
                     1,
                     U32,
-                    vec![Projection::Field { field: 0, ty: U32 }],
+                    vec![Projection::Field {
+                        field: FieldIdx(0),
+                        ty: U32,
+                    }],
                 )),
             }),
         ),
@@ -848,7 +841,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 kind: OperandKind::Copy(place(
                     1,
                     U32,
-                    vec![Projection::Field { field: 1, ty: U32 }],
+                    vec![Projection::Field {
+                        field: FieldIdx(1),
+                        ty: U32,
+                    }],
                 )),
             }),
         ),
@@ -1143,11 +1139,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     ];
     let dcx = Sink::default();
 
-    let opts_on = Opts {
-        optimizer: OptimizerConfig::on(),
-        flat_abi: true,
-        ..Opts::default()
-    };
+    let opts_on = Opts::default().with_optimized().with_flat_abi(true);
     let mut fault_table = pristine_table.clone();
     let fault_run = run_with_opts(
         &dcx,
@@ -1157,11 +1149,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         Some("flat_callee"),
     );
 
-    let opts_flat_off = Opts {
-        optimizer: OptimizerConfig::on(),
-        flat_abi: false,
-        ..Opts::default()
-    };
+    let opts_flat_off = Opts::default().with_optimized().with_flat_abi(false);
     let mut off_table = pristine_table;
     let off_run = run_with_opts(&dcx, &mut off_table, &reachable, &opts_flat_off, None);
 
@@ -1207,7 +1195,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     };
     use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind};
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{OptimizerConfig, Opts};
+    use crate::opts::Opts;
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{read_object, write_object, JirItem, ObjectIdentity};
 
@@ -1233,19 +1221,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     let empty_str = interns.intern_str("empty_drop$h3");
     let host_sec = interns.intern_str("mires.host.isnull");
 
-    let empty_js_facts = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let empty_js_facts = JsFacts::plain;
     interns.types.insert(TypeDescriptor {
         id: UNIT,
         name: None,
@@ -1480,10 +1456,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         table.insert(entry.name.clone(), entry);
     }
 
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_optimized();
     let (items, drop_glue) = item_index(&table);
     let vtables = vtable_index(&table);
     let heap = crate::analysis::heap::HeapPlan::default();
@@ -1530,10 +1503,11 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
         StatementKind, Terminator, Unwind,
     };
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+        FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        TypeDescriptor, TypeId, TypeKind,
     };
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{OptimizerConfig, Opts};
+    use crate::opts::Opts;
     use mires_object::index_vec::IndexVec;
     use mires_object::item::{read_object, write_object, JirItem, LinkJir, ObjectIdentity};
 
@@ -1557,31 +1531,19 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
     let caller_name_str = interns.intern_str("caller$h1");
     let flat_name = interns.intern_str("flat_callee$h2");
     let helper_name = interns.intern_str("inline_helper$h3");
-    let empty_js_facts = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let empty_js_facts = JsFacts::plain;
     let u32_desc = TypeDescriptor {
         id: U32,
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             }),
             ..empty_js_facts(U32)
         },
@@ -1594,7 +1556,7 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
         js: JsFacts {
             is_indirect: true,
             needs_clone: true,
-            fields: vec![
+            shape: JsShape::PositionalFields(IndexVec::from(vec![
                 FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: U32,
@@ -1605,7 +1567,7 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
                     ty: U32,
                     offset: 4,
                 },
-            ],
+            ])),
             ..empty_js_facts(PAIR)
         },
     };
@@ -1643,7 +1605,10 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
     };
     let u32_const = |v: u128| Operand {
         ty: U32,
-        kind: OperandKind::Constant(Constant::Scalar { bits: v, bytes: 4 }),
+        kind: OperandKind::Constant(Constant::Scalar {
+            bits: v,
+            width: IntWidth::W32,
+        }),
     };
     let assign = |dest: u32, ty: TypeId, value: Rvalue| Statement {
         kind: StatementKind::Assign {
@@ -1703,7 +1668,10 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
                 kind: OperandKind::Copy(place(
                     1,
                     U32,
-                    vec![Projection::Field { field: 0, ty: U32 }],
+                    vec![Projection::Field {
+                        field: FieldIdx(0),
+                        ty: U32,
+                    }],
                 )),
             }),
         ),
@@ -1715,7 +1683,10 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
                 kind: OperandKind::Copy(place(
                     1,
                     U32,
-                    vec![Projection::Field { field: 1, ty: U32 }],
+                    vec![Projection::Field {
+                        field: FieldIdx(1),
+                        ty: U32,
+                    }],
                 )),
             }),
         ),
@@ -2018,12 +1989,10 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
 
     // 1. Evicted + ABI-fault retry (re-decodes evicted `Body::Function` from S3 and displaced
     //    `OriginTable` from S5 cleanly).
-    let opts_fault = Opts {
-        optimizer: OptimizerConfig::on(),
-        flat_abi: true,
-        source_map: true,
-        ..Opts::default()
-    };
+    let opts_fault = Opts::default()
+        .with_optimized()
+        .with_flat_abi(true)
+        .with_source_map(true);
     let mut fault_table = pristine_table.clone();
     let fault_run = run_with_opts(
         &dcx,
@@ -2047,12 +2016,10 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
     }
 
     // 2. Evicted + no-fault baseline (`flat_abi = false`).
-    let opts_off = Opts {
-        optimizer: OptimizerConfig::on(),
-        flat_abi: false,
-        source_map: true,
-        ..Opts::default()
-    };
+    let opts_off = Opts::default()
+        .with_optimized()
+        .with_flat_abi(false)
+        .with_source_map(true);
     let mut off_table = pristine_table.clone();
     let off_run = run_with_opts(&dcx, &mut off_table, &reachable, &opts_off, None);
     assert_eq!(off_run.plan_retries, 0);
@@ -2090,12 +2057,10 @@ fn evicted_fn_body_retry_redecodes_bit_for_bit() {
     }
 
     // 4. `!source_map` fast-render path (Track 4 A5) must match JS bit-for-bit with empty map.
-    let opts_no_map = Opts {
-        optimizer: OptimizerConfig::on(),
-        flat_abi: false,
-        source_map: false,
-        ..Opts::default()
-    };
+    let opts_no_map = Opts::default()
+        .with_optimized()
+        .with_flat_abi(false)
+        .with_source_map(false);
     let mut no_map_table = pristine_table;
     let _ = run_with_opts(&dcx, &mut no_map_table, &reachable, &opts_no_map, None);
 

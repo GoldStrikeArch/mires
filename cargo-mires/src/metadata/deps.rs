@@ -1,0 +1,194 @@
+//! Workspace and local path-dependency source file discovery for watch/build tracking.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+
+use crate::cli::CargoSelection;
+use crate::error::{MiresError, Result};
+
+use super::config::PackageContext;
+
+#[derive(Debug, Deserialize)]
+struct CargoDepMetadata {
+    packages: Vec<CargoDepPackage>,
+    resolve: Option<CargoDepResolve>,
+    workspace_root: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepPackage {
+    id: String,
+    source: Option<String>,
+    manifest_path: PathBuf,
+    #[serde(default)]
+    targets: Vec<CargoDepTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepTarget {
+    #[serde(default)]
+    src_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepResolve {
+    #[serde(default)]
+    nodes: Vec<CargoDepNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoDepNode {
+    id: String,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+/// Collect manifests, source directories, and `.rs` files for the target crate and every
+/// transitive local path/workspace dependency so downstream build scripts (`mires-build`)
+/// emit complete `cargo:rerun-if-changed` directives.
+pub fn collect_dep_files(ctx: &PackageContext, cargo: &CargoSelection) -> Vec<PathBuf> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version=1"]);
+    cmd.arg("--manifest-path").arg(&ctx.package.manifest_path);
+    if cargo.no_default_features {
+        cmd.arg("--no-default-features");
+    }
+    if cargo.all_features {
+        cmd.arg("--all-features");
+    }
+    for feat in &cargo.features {
+        cmd.arg("--features").arg(feat);
+    }
+
+    if let Ok(output) = cmd.output() {
+        if output.status.success() {
+            if let Ok(files) = collect_dep_files_from_metadata_json(&output.stdout, &ctx.package.id)
+            {
+                if !files.is_empty() {
+                    return files;
+                }
+            }
+        }
+    }
+
+    let mut fallback = BTreeSet::new();
+    collect_local_package_paths(&ctx.package.manifest_path, &[], &mut fallback);
+    collect_workspace_root_files(&ctx.workspace_root, &mut fallback);
+    fallback.into_iter().collect()
+}
+
+/// Parse `cargo metadata --format-version=1` JSON and collect watched files/directories for
+/// `root_pkg_id` and every transitive local path dependency (`source == null`).
+pub fn collect_dep_files_from_metadata_json(
+    bytes: &[u8],
+    root_pkg_id: &str,
+) -> Result<Vec<PathBuf>> {
+    let meta: CargoDepMetadata = serde_json::from_slice(bytes).map_err(|err| {
+        MiresError::Config(format!(
+            "failed to parse `cargo metadata` dependency graph: {err}"
+        ))
+    })?;
+
+    let pkg_by_id: BTreeMap<&str, &CargoDepPackage> = meta
+        .packages
+        .iter()
+        .map(|pkg| (pkg.id.as_str(), pkg))
+        .collect();
+    let deps_by_id: BTreeMap<&str, &[String]> = meta
+        .resolve
+        .as_ref()
+        .map(|resolve| {
+            resolve
+                .nodes
+                .iter()
+                .map(|node| (node.id.as_str(), node.dependencies.as_slice()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pkg_id);
+    visited.insert(root_pkg_id);
+
+    let mut watched = BTreeSet::new();
+    while let Some(id) = queue.pop_front() {
+        if let Some(pkg) = pkg_by_id.get(id) {
+            if pkg.source.is_none() {
+                let target_srcs: Vec<&Path> = pkg
+                    .targets
+                    .iter()
+                    .filter_map(|t| t.src_path.as_deref())
+                    .collect();
+                collect_local_package_paths(&pkg.manifest_path, &target_srcs, &mut watched);
+            }
+        }
+        if let Some(deps) = deps_by_id.get(id) {
+            for dep in *deps {
+                if visited.insert(dep.as_str()) {
+                    queue.push_back(dep.as_str());
+                }
+            }
+        }
+    }
+
+    collect_workspace_root_files(&meta.workspace_root, &mut watched);
+    Ok(watched.into_iter().collect())
+}
+
+pub(super) fn collect_local_package_paths(
+    manifest_path: &Path,
+    target_srcs: &[&Path],
+    out: &mut BTreeSet<PathBuf>,
+) {
+    out.insert(manifest_path.to_path_buf());
+    if let Some(pkg_dir) = manifest_path.parent() {
+        let src_dir = pkg_dir.join("src");
+        if src_dir.is_dir() {
+            collect_source_tree(&src_dir, out);
+        }
+        let build_rs = pkg_dir.join("build.rs");
+        if build_rs.is_file() {
+            out.insert(build_rs);
+        }
+    }
+    for src in target_srcs {
+        if src.is_file() {
+            out.insert((*src).to_path_buf());
+        }
+    }
+}
+
+fn collect_source_tree(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    out.insert(dir.to_path_buf());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if name != "target" && !name.starts_with('.') {
+                collect_source_tree(&path, out);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.insert(path);
+        }
+    }
+}
+
+pub(super) fn collect_workspace_root_files(workspace_root: &Path, out: &mut BTreeSet<PathBuf>) {
+    let ws_manifest = workspace_root.join("Cargo.toml");
+    if ws_manifest.is_file() {
+        out.insert(ws_manifest);
+    }
+    let ws_lock = workspace_root.join("Cargo.lock");
+    if ws_lock.is_file() {
+        out.insert(ws_lock);
+    }
+}

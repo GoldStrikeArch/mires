@@ -1973,7 +1973,7 @@ fn is_ascii_const(
     match expected {
         AsciiType::SharedStr => is_ascii_str_const(interns, tree),
         AsciiType::EnumStr(spec) => match tree {
-            ConstTree::Variant { variant, fields } => match spec.variant(*variant) {
+            ConstTree::Variant { variant, fields } => match spec.variant(variant.as_u32()) {
                 None => false,
                 Some(None) => true,
                 Some(Some(EnumStrField {
@@ -2001,10 +2001,13 @@ fn is_ascii_const(
 mod tests {
     use super::*;
     use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee, RTerm, SwitchCase};
+    use mires_object::index_vec::IndexVec;
     use mires_object::item::{ItemKind, ItemMap, LinkJir};
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use mires_object::jir::types::{
-        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, TypeDescriptor,
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts,
+        LayoutFacts, NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor,
+        VariantIdx,
     };
     use mires_object::jir::{CallerLocation, InlineHint, OriginId};
     use mires_object::object::Linkage;
@@ -2024,19 +2027,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         }
     }
 
@@ -2065,11 +2056,13 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Struct {
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
         ));
         interns.types.insert(desc(BOOL_TY, TypeKind::Bool));
@@ -2077,7 +2070,7 @@ mod tests {
             USIZE_TY,
             TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
         ));
         interns.types.insert(desc(NEVER_TY, TypeKind::Never));
@@ -2089,28 +2082,30 @@ mod tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: none_str,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: some_str,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: STR_REF,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
-                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    ]),
+                    tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
         ));
         (interns, ascii_str, non_ascii_str, callee_link, helper_link)
@@ -2261,7 +2256,10 @@ mod tests {
         );
         let slice_idx_arg = caller_b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             USIZE_TY,
             o,
         );
@@ -2499,7 +2497,10 @@ mod tests {
         // Back-edge feeds `lit_wide` into `loop_phi` -> `loop_phi` MUST NOT be KnownAscii.
         let cond = caller_b.op(
             loop_b,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             BOOL_TY,
             o,
         );
@@ -2649,7 +2650,10 @@ mod tests {
         );
         let idx = caller_b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             USIZE_TY,
             o,
         );
@@ -2792,7 +2796,7 @@ mod tests {
         let mut_slice_u8_ty = TypeId(28);
         let unit_ty = TypeId(29);
 
-        let mut ns_desc = desc(
+        let ns_desc = desc(
             native_str_ty,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -2800,14 +2804,18 @@ mod tests {
                     local_hash: 20,
                 },
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Struct {
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
         );
-        ns_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
         interns.types.insert(ns_desc);
         interns.types.insert(desc(
             ref_native_str_ty,
@@ -2833,32 +2841,34 @@ mod tests {
                     local_hash: 23,
                 },
                 args: vec![native_str_ty, STR_REF],
-                kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: ok_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: native_str_ty,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: err_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: STR_REF,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
-                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
-                    result_ok_variant: Some(0),
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(VariantIdx(0)),
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
         ));
         interns.types.insert(desc(char_ty, TypeKind::Char));
@@ -2932,7 +2942,7 @@ mod tests {
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(b'-'),
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             char_ty,
             o,
@@ -2952,7 +2962,10 @@ mod tests {
         );
         let mask7 = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W8,
+            }),
             u8_ty,
             o,
         );
@@ -2971,7 +2984,7 @@ mod tests {
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(b'0'),
-                bytes: 1,
+                width: IntWidth::W8,
             }),
             u8_ty,
             o,
@@ -3286,7 +3299,10 @@ mod tests {
         );
         let f_const = sw_b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             BOOL_TY,
             o,
         );
@@ -3391,7 +3407,7 @@ mod tests {
         let native_str_ty = TypeId(40);
         let ref_native_str_ty = TypeId(41);
         let mut_ref_native_str_ty = TypeId(42);
-        let mut ns_desc = desc(
+        let ns_desc = desc(
             native_str_ty,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -3399,14 +3415,18 @@ mod tests {
                     local_hash: 40,
                 },
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Struct {
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
         );
-        ns_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
         interns.types.insert(ns_desc);
         interns.types.insert(desc(
             ref_native_str_ty,

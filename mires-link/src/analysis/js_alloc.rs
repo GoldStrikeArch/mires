@@ -309,8 +309,8 @@ fn hash_assign_target(target: &jsast::AssignTarget, state: &mut impl Hasher) {
     std::mem::discriminant(target).hash(state);
     match target {
         jsast::AssignTarget::Ident(s) => s.hash(state),
-        jsast::AssignTarget::Member(obj, prop) => {
-            hash_expr(obj, state);
+        jsast::AssignTarget::Member { object, prop } => {
+            hash_expr(object, state);
             prop.hash(state);
         }
         jsast::AssignTarget::Index(obj, idx) => {
@@ -503,7 +503,7 @@ impl Walker<'_> {
     fn assign_target(&mut self, target: &jsast::AssignTarget) {
         match target {
             jsast::AssignTarget::Ident(_) => {}
-            jsast::AssignTarget::Member(object, _) => self.expr(object),
+            jsast::AssignTarget::Member { object, .. } => self.expr(object),
             jsast::AssignTarget::Index(object, index) => {
                 self.expr(object);
                 self.expr(index);

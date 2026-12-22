@@ -357,7 +357,13 @@ fn lower_intrinsic_fallback(
 ) -> Res<Lowered> {
     match fallback {
         Some(item) => {
-            let fn_name = cx.interns.str(item.link_name).unwrap_or("").to_owned();
+            let fn_name = cx
+                .interned_str(
+                    item.link_name,
+                    OpClass::Intrinsic,
+                    "intrinsic fallback link name",
+                )?
+                .to_owned();
             let arguments = match captured {
                 Some(arguments) => arguments,
                 None => args
@@ -502,7 +508,10 @@ impl Intrinsic<'_, '_> {
         for _ in 0..8 {
             let op = self.cx.def_of(cur)?;
             match &op.kind {
-                OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }) => {
+                OpKind::Const(ConstTree::Scalar {
+                    bits,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }) => {
                     return u32::try_from(*bits).ok();
                 }
                 OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
@@ -569,6 +578,12 @@ impl Intrinsic<'_, '_> {
         name
     }
 
+    /// Binds `value` into a hoisted temporary in `self.prelude` unless it is already a simple
+    /// atomic expression, returning a reusable [`super::Atom`].
+    fn bind_atom(&mut self, value: Expr) -> super::Atom {
+        self.cx.bind_atom(&mut self.prelude, value)
+    }
+
     /// A `usize` literal, in whichever representation `usize` has on this target.
     fn usize_literal(&self, value: u64) -> Res<Expr> {
         let ty = self.ret_ty()?;
@@ -609,11 +624,11 @@ fn is_zero_offset_transparent_deref_path(
         let Some(tf) = table.get(cur_ty).and_then(|d| d.js.transparent) else {
             return false;
         };
-        if tf.field != *field {
+        if tf.field.as_u32() != *field {
             return false;
         }
         if !table
-            .field(cur_ty, None, *field)
+            .field(cur_ty, None, mires_object::jir::types::FieldIdx(*field))
             .is_some_and(|f| f.key == FieldKey::Transparent && f.offset == 0)
         {
             return false;
@@ -923,7 +938,7 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                 {
                     return None;
                 }
-                if !cx.byte_views.proxy_free() || peeled_pod_field_byte {
+                if !cx.plans.byte_views.proxy_free() || peeled_pod_field_byte {
                     let Some(mires_object::jir::types::TypeKind::Integer {
                         signed,
                         width: mires_object::jir::types::IntWidth::W8,
@@ -941,7 +956,7 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                     return Some(inner_expr);
                 }
                 if cx.is_inline(*inner_val) {
-                    if cx.heap().native_vec_enabled {
+                    if cx.heap().native_vec_enabled() {
                         if let Some(Op {
                             kind:
                                 OpKind::Call {
@@ -1056,15 +1071,14 @@ mod unwrap_slice_view_tests {
     };
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, AllocatorIdentity, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
-        RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
+        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind,
     };
     use mires_object::opts::{OptimizerConfig, Opts, Profile};
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{LowerInput, LoweringPhase, NestedClone, StrWireRepr};
+    use crate::lower::{LowerInput, StrWireRepr};
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
@@ -1078,15 +1092,11 @@ mod unwrap_slice_view_tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: tid,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: size == 1
                     && matches!(
                         int,
@@ -1095,7 +1105,10 @@ mod unwrap_slice_view_tests {
                             ..
                         })
                     ),
-                fields: Vec::new(),
+                shape: match int {
+                    Some(i) => mires_object::jir::types::JsShape::Int(i),
+                    None => mires_object::jir::types::JsShape::Plain,
+                },
             },
         }
     }
@@ -1115,13 +1128,20 @@ mod unwrap_slice_view_tests {
         });
         let js_name = JsName::new("copy_test".to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -1130,26 +1150,18 @@ mod unwrap_slice_view_tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views,
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
         let verified = func
             .clone()
-            .into_verified_carriers::<crate::jir::repr::AnyStage>(
-                input.table,
-                crate::opt::observed_carriers(func),
-            )
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
             .expect("valid test func");
         jsast::stmt_to_string(
-            &crate::lower::lower_func(&input, &verified)
+            &crate::lower::lower_func_probe(&input, &verified)
                 .expect("lower")
                 .decl,
         )
@@ -1210,7 +1222,7 @@ mod unwrap_slice_view_tests {
             },
             4,
         );
-        pc.js.pointer_form = Some(PointerForm::Slot);
+        pc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(pc);
         let mut pm = mk_desc(
             5,
@@ -1220,7 +1232,7 @@ mod unwrap_slice_view_tests {
             },
             4,
         );
-        pm.js.pointer_form = Some(PointerForm::Slot);
+        pm.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(pm);
         let mut sl = mk_desc(6, TypeKind::Slice(u8_ty), 0);
         sl.js.is_indirect = true;
@@ -1235,7 +1247,7 @@ mod unwrap_slice_view_tests {
             },
             8,
         );
-        rsl.js.pointer_form = Some(PointerForm::FatSlice);
+        rsl.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         interns.types.insert(rsl);
         let mut vdesc = mk_desc(
             8,
@@ -1245,14 +1257,17 @@ mod unwrap_slice_view_tests {
                     local_hash: 500,
                 },
                 args: vec![u8_ty],
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: vec_name,
-                    fields: Vec::new(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Vec,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             12,
@@ -1267,7 +1282,7 @@ mod unwrap_slice_view_tests {
             },
             4,
         );
-        rv.js.pointer_form = Some(PointerForm::Thin);
+        rv.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.types.insert(rv);
 
         SliceCopyFixture {
@@ -1363,10 +1378,7 @@ mod unwrap_slice_view_tests {
             }]),
         };
 
-        let no_typed_heap = HeapPlan {
-            native_vec_enabled: true,
-            ..HeapPlan::default()
-        };
+        let no_typed_heap = HeapPlan::default().with_native_vec(true);
         assert!(!no_typed_heap.has_typed_heap());
         let js_proxy_free_no_th = lower_with_plans(
             &opaque_func,
@@ -1467,10 +1479,7 @@ mod unwrap_slice_view_tests {
                 term: RTerm::Return(None),
             }]),
         };
-        let no_typed_heap = HeapPlan {
-            native_vec_enabled: true,
-            ..HeapPlan::default()
-        };
+        let no_typed_heap = HeapPlan::default().with_native_vec(true);
         let js_raw_vec = lower_with_plans(
             &vec_func,
             &fx.interns,

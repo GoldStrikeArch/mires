@@ -243,17 +243,19 @@ mod cell_demotion_tests {
     use crate::jir::interns::Interns;
     use crate::jir::origin::OriginId;
     use crate::jir::repr::{
-        BlockTarget, CellId, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
-        ThrowingOpKind,
+        BlockTarget, CallLikeThrowingOpKind, CellId, FuncBuilder, OpKind, Proj, RCallee, RTerm,
+        Root, SwitchCase,
     };
     use crate::jir::semantic::{
         AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
     };
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
-        TypeKind, VariantDescriptor,
+        EnumMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeKind,
+        VariantDescriptor, VariantIdx,
     };
     use crate::jir::{CallerLocation, InlineHint};
+    use mires_object::index_vec::IndexVec;
 
     const O: OriginId = OriginId(0);
     const I32: TypeId = TypeId(1);
@@ -275,19 +277,7 @@ mod cell_demotion_tests {
     }
 
     fn js_facts(peeled: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(peeled)
     }
 
     fn world() -> Interns {
@@ -300,13 +290,13 @@ mod cell_demotion_tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: true,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
                 ..js_facts(I32)
             },
@@ -327,7 +317,7 @@ mod cell_demotion_tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..js_facts(REF_I32)
             },
         });
@@ -340,7 +330,7 @@ mod cell_demotion_tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..js_facts(MUT_I32)
             },
         });
@@ -362,17 +352,18 @@ mod cell_demotion_tests {
             kind: TypeKind::Adt {
                 def: item(99).definition,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: pair_name,
-                    fields: fields.clone(),
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
-                fields,
                 ..js_facts(PAIR)
             },
         });
@@ -385,7 +376,7 @@ mod cell_demotion_tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Thin),
+                shape: JsShape::Pointer(PointerForm::Thin),
                 ..js_facts(REF_PAIR)
             },
         });
@@ -396,15 +387,17 @@ mod cell_demotion_tests {
             kind: TypeKind::Adt {
                 def: item(98).definition,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Union {
                     name: maybe_name,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(f_a),
                         ty: PAIR,
                         offset: 0,
-                    }],
+                    }]),
+                    opaque: false,
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
@@ -459,7 +452,10 @@ mod cell_demotion_tests {
         let old = b.op(FuncBuilder::ENTRY, OpKind::Deref(r_copy), I32, O);
         let one = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             I32,
             O,
         );
@@ -488,10 +484,7 @@ mod cell_demotion_tests {
         func.verify(table).expect("valid before");
         let before = func.clone();
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimized();
         let mut stats = crate::opt::OptStats::default();
         crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats).expect("opt succeeds");
         func.verify(table).expect("valid after");
@@ -705,10 +698,13 @@ mod cell_demotion_tests {
             let replacement = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
-                    ConstTree::Scalar { bits: 99, bytes: 4 },
+                    ConstTree::Scalar {
+                        bits: 99,
+                        width: IntWidth::W32,
+                    },
                     ConstTree::Scalar {
                         bits: 100,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     },
                 ])])),
                 MAYBE_PAIR,
@@ -742,10 +738,13 @@ mod cell_demotion_tests {
             let replacement = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![
-                    ConstTree::Scalar { bits: 99, bytes: 4 },
+                    ConstTree::Scalar {
+                        bits: 99,
+                        width: IntWidth::W32,
+                    },
                     ConstTree::Scalar {
                         bits: 100,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     },
                 ])])),
                 MAYBE_PAIR,
@@ -809,7 +808,10 @@ mod cell_demotion_tests {
             );
             let zero = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 I32,
                 O,
             );
@@ -839,7 +841,10 @@ mod cell_demotion_tests {
             );
             let one = b.op(
                 lp,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 I32,
                 O,
             );
@@ -1055,7 +1060,7 @@ mod cell_demotion_tests {
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
-                fields: vec![elem_field],
+                shape: JsShape::PositionalFields(IndexVec::from(vec![elem_field])),
                 ..js_facts(PAIR_ARR2)
             },
         });
@@ -1072,13 +1077,19 @@ mod cell_demotion_tests {
         let n = b.param(I32, O);
         let c0 = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             I32,
             O,
         );
         let c1 = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             I32,
             O,
         );
@@ -1269,9 +1280,9 @@ mod cell_demotion_tests {
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: true,
-                    width: mires_object::jir::types::IntWidth::W8,
+                    width: IntWidth::W8,
                 }),
                 ..js_facts(I8)
             },
@@ -1282,34 +1293,36 @@ mod cell_demotion_tests {
             kind: TypeKind::Adt {
                 def: item(910).definition,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_less,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: -1,
                         },
                         VariantDescriptor {
                             name: v_equal,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_greater,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                enum_repr: Some(mires_object::jir::types::WireEnumRepr::Number {
-                    width: mires_object::jir::types::IntWidth::W8,
+                shape: JsShape::Enum(mires_object::jir::types::WireEnumRepr::Number {
+                    width: IntWidth::W8,
                     signed: true,
                 }),
                 ..js_facts(ORDERING)
@@ -1321,40 +1334,44 @@ mod cell_demotion_tests {
             kind: TypeKind::Adt {
                 def: item(911).definition,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: ORDERING,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+                shape: JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+                    fieldless: false,
+                }),
                 ..js_facts(OPT_ORDERING)
             },
         });
         interns.types.set_specialized_enum_repr(
             OPT_ORDERING,
             mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
             },
         );
         interns.intern_type(TypeDescriptor {
@@ -1366,7 +1383,7 @@ mod cell_demotion_tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..js_facts(REF_OPT_ORDERING)
             },
         });
@@ -1379,7 +1396,7 @@ mod cell_demotion_tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
+                shape: JsShape::Pointer(PointerForm::Slot),
                 ..js_facts(REF_ORDERING)
             },
         });
@@ -1408,7 +1425,7 @@ mod cell_demotion_tests {
                 let unwind = b.block();
                 let _ = b.invoke_op(
                     FuncBuilder::ENTRY,
-                    ThrowingOpKind::Call {
+                    CallLikeThrowingOpKind::Call {
                         callee: RCallee::Direct {
                             item: item(902),
                             link_name: callee_name,
@@ -1455,7 +1472,10 @@ mod cell_demotion_tests {
             );
             let f_const = b.op(
                 none_block,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
                 BOOL,
                 O,
             );
@@ -1485,7 +1505,7 @@ mod cell_demotion_tests {
                 some_block,
                 OpKind::Const(ConstTree::Scalar {
                     bits: 255,
-                    bytes: 1,
+                    width: IntWidth::W8,
                 }),
                 I8,
                 O,
@@ -1852,13 +1872,17 @@ mod cell_demotion_tests {
 /// `&mut self` call would then cost every other aggregate in the same function its scalarization.
 mod unit {
     use super::super::*;
-    use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, RTerm, SwitchCase, ThrowingOpKind};
+    use crate::jir::repr::{
+        BlockTarget, CallLikeThrowingOpKind, FuncBuilder, RCallee, RTerm, SwitchCase,
+    };
     use crate::jir::semantic::{AbiSignature, CallSemantic, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind,
-        VariantDescriptor,
+        EnumMeta, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
+        VariantDescriptor, VariantIdx,
     };
     use crate::jir::{CallerLocation, InlineHint, OriginId, StrId};
+    use mires_object::index_vec::IndexVec;
 
     const I32: TypeId = TypeId(1);
     const PAIR: TypeId = TypeId(2);
@@ -1868,19 +1892,13 @@ mod unit {
     const NO_ORIGIN: OriginId = OriginId(0);
 
     fn js(peeled: TypeId, fields: Vec<FieldDescriptor>, needs_clone: bool) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: needs_clone,
-            needs_clone,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields,
+        let mut facts = JsFacts::plain(peeled);
+        facts.is_indirect = needs_clone;
+        facts.needs_clone = needs_clone;
+        if !fields.is_empty() {
+            facts.shape = JsShape::PositionalFields(IndexVec::from(fields));
         }
+        facts
     }
 
     fn descriptor(id: TypeId, kind: TypeKind, js: JsFacts) -> TypeDescriptor {
@@ -1902,15 +1920,15 @@ mod unit {
         };
         let mut table = TypeTable::new();
         let mut int = js(I32, Vec::new(), false);
-        int.int = Some(IntFacts {
+        int.shape = JsShape::Int(IntFacts {
             signed: true,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         });
         table.insert(descriptor(
             I32,
             TypeKind::Integer {
                 signed: true,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             int,
         ));
@@ -1922,13 +1940,15 @@ mod unit {
                     local_hash: 2,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![field(0), field(1)],
+                    fields: IndexVec::from(vec![field(0), field(1)]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
-            js(PAIR, vec![field(0), field(1)], true),
+            js(PAIR, Vec::new(), true),
         ));
         table.insert(descriptor(
             REF,
@@ -1954,7 +1974,7 @@ mod unit {
             },
             js(VIEW, Vec::new(), true),
         );
-        view.js.pointer_form = Some(crate::jir::types::PointerForm::FatSlice);
+        view.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::FatSlice);
         table.insert(view);
         table
     }
@@ -2068,8 +2088,14 @@ mod unit {
             let pair = b.op(
                 entry,
                 OpKind::Const(ConstTree::Aggregate(vec![
-                    ConstTree::Scalar { bits: 1, bytes: 4 },
-                    ConstTree::Scalar { bits: 2, bytes: 4 },
+                    ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    },
+                    ConstTree::Scalar {
+                        bits: 2,
+                        width: IntWidth::W32,
+                    },
                 ])),
                 PAIR,
                 OriginId(6),
@@ -2089,7 +2115,7 @@ mod unit {
             for value in std::iter::once(native).chain(native_read) {
                 func.values[value].carrier = Carrier::NativeBox;
             }
-            let policy = crate::opt::observed_carriers(&func);
+            let policy = CarrierPolicy::BASELINE.with(Carrier::NativeBox);
             func.verify_carriers(&table, policy).unwrap();
             let stats = run(&mut func, &table);
             assert_eq!(
@@ -2142,8 +2168,14 @@ mod unit {
         let pair = b.op(
             entry,
             OpKind::Const(ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 1, bytes: 4 },
-                ConstTree::Scalar { bits: 2, bytes: 4 },
+                ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                },
+                ConstTree::Scalar {
+                    bits: 2,
+                    width: IntWidth::W32,
+                },
             ])),
             PAIR,
             NO_ORIGIN,
@@ -2175,7 +2207,7 @@ mod unit {
         for value in [native, copied, merged] {
             func.values[value].carrier = Carrier::NativeBox;
         }
-        let policy = crate::opt::observed_carriers(&func);
+        let policy = CarrierPolicy::BASELINE.with(Carrier::NativeBox);
         func.verify_carriers(&table, policy).unwrap();
         let retained: Vec<_> = func
             .values
@@ -2246,7 +2278,10 @@ mod unit {
         let local = b.op(entry, OpKind::Copy(returned), PAIR, NO_ORIGIN);
         let seven = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         );
@@ -2323,7 +2358,7 @@ mod unit {
                 entry,
                 OpKind::Const(ConstTree::Scalar {
                     bits: value,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 I32,
                 NO_ORIGIN,
@@ -2435,7 +2470,10 @@ mod unit {
         let merge = b.block();
         let cond = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         );
@@ -2457,7 +2495,7 @@ mod unit {
                 right,
                 OpKind::Const(ConstTree::Scalar {
                     bits: value,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 I32,
                 NO_ORIGIN,
@@ -2526,7 +2564,8 @@ mod unit {
         };
         let mut tbl = table();
         let mut state_js = js(STATE, Vec::new(), true);
-        state_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        state_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         tbl.insert(descriptor(
             STATE,
             TypeKind::Adt {
@@ -2535,34 +2574,36 @@ mod unit {
                     local_hash: 10,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(1),
-                            fields: vec![field(0)],
+                            fields: IndexVec::from(vec![field(0)]),
                             logical_discr: 1,
                         },
                         VariantDescriptor {
                             name: StrId(2),
-                            fields: vec![field(0), field(1)],
+                            fields: IndexVec::from(vec![field(0), field(1)]),
                             logical_discr: 2,
                         },
                         VariantDescriptor {
                             name: StrId(3),
-                            fields: vec![field(0)],
+                            fields: IndexVec::from(vec![field(0)]),
                             logical_discr: 3,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             state_js,
         ));
@@ -2583,13 +2624,15 @@ mod unit {
                     local_hash: 12,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: nine_fields.clone(),
+                    fields: IndexVec::from(nine_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
-            js(NINE_FIELD, nine_fields, true),
+            js(NINE_FIELD, Vec::new(), true),
         ));
         (tbl, STATE, REF_STATE, NINE_FIELD)
     }
@@ -2684,7 +2727,10 @@ mod unit {
         let limit = b.param(I32, NO_ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         );
@@ -2708,7 +2754,10 @@ mod unit {
         let state_p = b.block_param(header, state_ty, NO_ORIGIN);
         let one = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             I32,
             NO_ORIGIN,
         );
@@ -2926,7 +2975,7 @@ mod unit {
         let c_idle = b.op(
             left,
             OpKind::Const(ConstTree::Variant {
-                variant: 0,
+                variant: VariantIdx(0),
                 fields: Vec::new(),
             }),
             state_ty,
@@ -3070,7 +3119,8 @@ mod unit {
         // `enum Mode { Unit(()), Other }` — `fieldless: true`, yet variant 0 carries a ZST field.
         let mode_ty = TypeId(11);
         let mut mode_js = js(mode_ty, Vec::new(), false);
-        mode_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: true });
+        mode_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: true });
         tbl.insert(descriptor(
             mode_ty,
             TypeKind::Adt {
@@ -3079,35 +3129,38 @@ mod unit {
                     local_hash: 81,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: zst_ty,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(1),
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             mode_js,
         ));
 
         let outer_ty = TypeId(12);
         let mut outer_js = js(outer_ty, Vec::new(), true);
-        outer_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        outer_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         tbl.insert(descriptor(
             outer_ty,
             TypeKind::Adt {
@@ -3116,32 +3169,34 @@ mod unit {
                     local_hash: 82,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: I32,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(1),
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: mode_ty,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             outer_js,
         ));
@@ -3199,7 +3254,7 @@ mod unit {
         let mode = b.op(
             right,
             OpKind::Const(ConstTree::Variant {
-                variant: 1,
+                variant: VariantIdx(1),
                 fields: Vec::new(),
             }),
             mode_ty,
@@ -3301,7 +3356,8 @@ mod unit {
         ));
         let enum_ty = TypeId(11);
         let mut enum_js = js(enum_ty, Vec::new(), true);
-        enum_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        enum_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         tbl.insert(descriptor(
             enum_ty,
             TypeKind::Adt {
@@ -3310,28 +3366,30 @@ mod unit {
                     local_hash: 84,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(1),
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: pair_ty,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             enum_js,
         ));
@@ -3475,7 +3533,7 @@ mod unit {
         );
         let call_res = b.invoke_op(
             entry,
-            ThrowingOpKind::Call {
+            CallLikeThrowingOpKind::Call {
                 callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
@@ -3728,13 +3786,15 @@ mod unit {
                     local_hash: 88,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![outer_field.clone()],
+                    fields: IndexVec::from(vec![outer_field]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
-            js(OUTER, vec![outer_field], true),
+            js(OUTER, Vec::new(), true),
         ));
         tbl.insert(descriptor(
             REF_I32,
@@ -3901,7 +3961,7 @@ mod unit {
             );
             let bytes = u64::from(width.bytes());
             d.layout = LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap());
-            d.js.int = Some(crate::jir::types::IntFacts {
+            d.js.shape = JsShape::Int(crate::jir::types::IntFacts {
                 signed: false,
                 width,
             });
@@ -4022,7 +4082,10 @@ mod unit {
             } else {
                 b.op(
                     entry,
-                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 2,
+                        width: IntWidth::W32,
+                    }),
                     U32,
                     NO_ORIGIN,
                 )
@@ -4040,7 +4103,10 @@ mod unit {
             );
             let c4 = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 4,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 NO_ORIGIN,
             );
@@ -4179,7 +4245,7 @@ mod unit {
             );
             let bytes = u64::from(width.bytes());
             d.layout = LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap());
-            d.js.int = Some(crate::jir::types::IntFacts {
+            d.js.shape = JsShape::Int(crate::jir::types::IntFacts {
                 signed: false,
                 width,
             });
@@ -4311,7 +4377,10 @@ mod unit {
         );
         let c4 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 4,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -4412,7 +4481,7 @@ mod unit {
                 js(id, Vec::new(), false),
             );
             d.layout = LayoutFacts::sized(u64::from(width.bytes()), std::num::NonZeroU64::MIN);
-            d.js.int = Some(crate::jir::types::IntFacts {
+            d.js.shape = JsShape::Int(crate::jir::types::IntFacts {
                 signed: false,
                 width,
             });
@@ -4625,22 +4694,22 @@ mod unit {
             },
             js(U8, Vec::new(), false),
         );
-        d_u8.js.int = Some(crate::jir::types::IntFacts {
+        d_u8.js.shape = JsShape::Int(crate::jir::types::IntFacts {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W8,
+            width: IntWidth::W8,
         });
         tbl.insert(d_u8);
         let mut d_u32 = descriptor(
             U32,
             TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             js(U32, Vec::new(), false),
         );
-        d_u32.js.int = Some(crate::jir::types::IntFacts {
+        d_u32.js.shape = JsShape::Int(crate::jir::types::IntFacts {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         });
         tbl.insert(d_u32);
         tbl.insert(descriptor(
@@ -4672,13 +4741,15 @@ mod unit {
                     local_hash: 53,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: wrap_fields.clone(),
+                    fields: IndexVec::from(wrap_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
-            js(BUF_WRAP, wrap_fields, true),
+            js(BUF_WRAP, Vec::new(), true),
         ));
         tbl.insert(descriptor(
             RAW_BUF,
@@ -4741,7 +4812,10 @@ mod unit {
             let entry = FuncBuilder::ENTRY;
             let zero = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
                 U8,
                 NO_ORIGIN,
             );
@@ -4821,7 +4895,10 @@ mod unit {
             } else {
                 b.op(
                     entry,
-                    OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 10,
+                        width: IntWidth::W32,
+                    }),
                     U32,
                     NO_ORIGIN,
                 )
@@ -4904,9 +4981,9 @@ mod unit {
             },
             js(USIZE, Vec::new(), false),
         );
-        d_usize.js.int = Some(crate::jir::types::IntFacts {
+        d_usize.js.shape = JsShape::Int(crate::jir::types::IntFacts {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         });
         tbl.insert(d_usize);
 
@@ -4967,7 +5044,10 @@ mod unit {
             } else {
                 b.op(
                     entry,
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
                     USIZE,
                     NO_ORIGIN,
                 )
@@ -5027,12 +5107,13 @@ mod unit {
         ));
         let mut opt_js = js(OPT_PAIR, Vec::new(), false);
         opt_js.needs_clone = true;
-        opt_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        opt_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         tbl.set_specialized_enum_repr(
             OPT_PAIR,
             mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
             },
         );
         tbl.insert(descriptor(
@@ -5043,28 +5124,30 @@ mod unit {
                     local_hash: 82,
                 },
                 args: vec![PAIR],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(1),
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: PAIR,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             opt_js,
         ));
@@ -5081,13 +5164,15 @@ mod unit {
                     local_hash: 80,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: holder_fields.clone(),
+                    fields: IndexVec::from(holder_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
-            js(HOLDER, holder_fields, true),
+            js(HOLDER, Vec::new(), true),
         ));
         tbl.insert(descriptor(
             REF_HOLDER,
@@ -5309,7 +5394,7 @@ mod unit {
             );
             let bytes = u64::from(width.bytes());
             d.layout = LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap());
-            d.js.int = Some(crate::jir::types::IntFacts { signed, width });
+            d.js.shape = JsShape::Int(crate::jir::types::IntFacts { signed, width });
             d
         };
         tbl.insert(make_int(U8, false, IntWidth::W8));
@@ -5699,7 +5784,7 @@ mod unit {
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: 124,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             NO_ORIGIN,
@@ -5814,7 +5899,7 @@ mod unit {
             );
             let bytes = u64::from(width.bytes());
             d.layout = LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap());
-            d.js.int = Some(crate::jir::types::IntFacts { signed, width });
+            d.js.shape = JsShape::Int(crate::jir::types::IntFacts { signed, width });
             d
         };
         tbl.insert(make_int(U8, false, IntWidth::W8));
@@ -5949,7 +6034,7 @@ mod unit {
                     entry,
                     OpKind::Const(ConstTree::Scalar {
                         bits: u128::from(k as u32),
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                     I32,
                     NO_ORIGIN,
@@ -6110,7 +6195,8 @@ mod unit {
         let mut tbl = table();
         let mut opt_js = js(OPT_PAIR, Vec::new(), true);
         opt_js.needs_clone = true;
-        opt_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        opt_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         tbl.insert(descriptor(
             OPT_PAIR,
             TypeKind::Adt {
@@ -6119,28 +6205,30 @@ mod unit {
                     local_hash: 90,
                 },
                 args: vec![PAIR],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(1),
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: PAIR,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             opt_js,
         ));
@@ -6283,13 +6371,15 @@ mod unit {
                     local_hash: 100,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![guard_field.clone()],
+                    fields: IndexVec::from(vec![guard_field]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
-            js(GUARD, vec![guard_field], true),
+            js(GUARD, Vec::new(), true),
         );
         guard_d.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
             .with_drop(mires_object::jir::types::DropKind::Own);
@@ -6300,15 +6390,15 @@ mod unit {
                               err_ty: TypeId,
                               drop: mires_object::jir::types::DropKind,
                               boundary: mires_object::jir::types::PinnedBoundary,
-                              bk: mires_object::jir::types::BoundaryKind,
+                              bk: mires_object::jir::types::EnumBoundaryKind,
                               is_indirect: bool| {
-            let meta = mires_object::jir::types::AdtMeta {
-                boundary,
+            let meta = EnumMeta {
                 boundary_kind: bk,
-                ..mires_object::jir::types::AdtMeta::default()
+                ..EnumMeta::default()
             };
             let mut j = js(id, Vec::new(), is_indirect);
-            j.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+            j.shape =
+                JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
             let mut d = descriptor(
                 id,
                 TypeKind::Adt {
@@ -6317,32 +6407,34 @@ mod unit {
                         local_hash: id.0 as u64,
                     },
                     args: vec![ok_ty, err_ty],
+                    abi: NominalAbi::Rust,
+                    boundary,
                     kind: mires_object::jir::types::AdtKind::Enum {
-                        variants: vec![
+                        variants: IndexVec::from(vec![
                             VariantDescriptor {
                                 name: StrId(0),
-                                fields: vec![FieldDescriptor {
+                                fields: IndexVec::from(vec![FieldDescriptor {
                                     key: FieldKey::Index(0),
                                     ty: ok_ty,
                                     offset: 0,
-                                }],
+                                }]),
                                 logical_discr: 0,
                             },
                             VariantDescriptor {
                                 name: StrId(1),
-                                fields: vec![FieldDescriptor {
+                                fields: IndexVec::from(vec![FieldDescriptor {
                                     key: FieldKey::Index(0),
                                     ty: err_ty,
                                     offset: 0,
-                                }],
+                                }]),
                                 logical_discr: 1,
                             },
-                        ],
+                        ]),
                         tag_layout: mires_object::jir::types::EnumTagLayout::None,
-                        result_ok_variant: Some(0),
+                        result_ok_variant: Some(VariantIdx(0)),
                         tag_key: None,
+                        meta,
                     },
-                    meta,
                 },
                 j,
             );
@@ -6350,14 +6442,14 @@ mod unit {
             d
         };
 
-        // 1. `LockResult<Guard>` (`BoundaryKind::Result`, `FieldDrop`, `IntTag { fieldless: false }`).
+        // 1. `LockResult<Guard>` (`EnumBoundaryKind::Result`, `FieldDrop`, `IntTag { fieldless: false }`).
         tbl.insert(mk_result_enum(
             LOCK_RES,
             GUARD,
             GUARD,
             mires_object::jir::types::DropKind::Structural,
             mires_object::jir::types::PinnedBoundary::None,
-            mires_object::jir::types::BoundaryKind::Result,
+            mires_object::jir::types::EnumBoundaryKind::Result,
             true,
         ));
         tbl.set_specialized_enum_repr(
@@ -6365,41 +6457,41 @@ mod unit {
             mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
         );
 
-        // 2. `Result<i32, i32>` (`BoundaryKind::Result`, `ErrBox`).
+        // 2. `Result<i32, i32>` (`EnumBoundaryKind::Result`, `ErrBox`).
         tbl.insert(mk_result_enum(
             ERRBOX_RES,
             I32,
             I32,
             mires_object::jir::types::DropKind::None,
             mires_object::jir::types::PinnedBoundary::None,
-            mires_object::jir::types::BoundaryKind::Result,
+            mires_object::jir::types::EnumBoundaryKind::Result,
             false,
         ));
         tbl.set_specialized_enum_repr(
             ERRBOX_RES,
             mires_object::jir::types::SpecializedEnumRepr::ErrBox {
-                ok_variant: 0,
-                ok_field: 0,
-                err_variant: 1,
-                err_field: 0,
+                ok_variant: VariantIdx(0),
+                ok_field: FieldIdx(0),
+                err_variant: VariantIdx(1),
+                err_field: FieldIdx(0),
             },
         );
 
-        // 3. `Result<i32, ()>` (`BoundaryKind::Result`, `NullNiche`).
+        // 3. `Result<i32, ()>` (`EnumBoundaryKind::Result`, `NullNiche`).
         tbl.insert(mk_result_enum(
             NICHE_RES,
             I32,
             UNIT_TY,
             mires_object::jir::types::DropKind::None,
             mires_object::jir::types::PinnedBoundary::None,
-            mires_object::jir::types::BoundaryKind::Result,
+            mires_object::jir::types::EnumBoundaryKind::Result,
             false,
         ));
         tbl.set_specialized_enum_repr(
             NICHE_RES,
             mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-                none_variant: 1,
-                some_variant: 0,
+                none_variant: VariantIdx(1),
+                some_variant: VariantIdx(0),
             },
         );
 
@@ -6410,18 +6502,18 @@ mod unit {
             I32,
             mires_object::jir::types::DropKind::None,
             mires_object::jir::types::PinnedBoundary::Host,
-            mires_object::jir::types::BoundaryKind::Result,
+            mires_object::jir::types::EnumBoundaryKind::Result,
             true,
         ));
 
-        // 5. Non-Result `BoundaryKind::HostAny` enum (must NOT be scalarized).
+        // 5. Non-Result `EnumBoundaryKind::Opaque` enum (must NOT be scalarized).
         tbl.insert(mk_result_enum(
             HOST_ENUM,
             I32,
             I32,
             mires_object::jir::types::DropKind::None,
             mires_object::jir::types::PinnedBoundary::None,
-            mires_object::jir::types::BoundaryKind::HostAny,
+            mires_object::jir::types::EnumBoundaryKind::Opaque,
             true,
         ));
 

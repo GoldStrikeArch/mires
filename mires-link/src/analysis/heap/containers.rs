@@ -15,11 +15,12 @@ use mires_object::jir::types::{
 };
 
 use crate::analysis::byte_views::reachable_blocks;
-use crate::analysis::type_escape::TypeTableKey;
+use crate::analysis::type_escape::TypeTableKey as LegacyTypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
+use crate::ptr_key::TypeTableKey;
 
-use super::{peel_ptr_pointee, walk_place_fields, HeapPlan};
+use super::{peel_ptr_pointee, walk_place_fields, HeapPlan, TrackedSet};
 
 /// Resolves the `(peeled_struct_ty, field_idx)` targeted by the final `Proj::Field` of a
 /// `BorrowView`/`RawView`, if any (and not preceded by a `Proj::Downcast` on the same struct).
@@ -93,7 +94,7 @@ pub fn filter_ptr_world_escaped_fields(
         let Some(types) = item.jir.interns().map(|i| &i.types) else {
             continue;
         };
-        if !seen_tables.insert(crate::analysis::type_escape::TypeTableKey::of(types)) {
+        if !seen_tables.insert(TypeTableKey::of(types)) {
             continue;
         }
         for &ty in &candidate_tys {
@@ -539,7 +540,7 @@ fn const_has_nonempty_container(
                 kind: AdtKind::Enum { variants, .. },
                 ..
             }),
-        ) => variants.get(*variant as usize).is_some_and(|v| {
+        ) => variants.get(*variant).is_some_and(|v| {
             fields
                 .iter()
                 .zip(&v.fields)
@@ -757,7 +758,7 @@ pub(super) fn describe_vec_internals_use(
 /// `Some(T)` so callers can follow only `DropGlue(T)` instead of the dead `RawVec::deallocate`
 /// fallback body.
 pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<TypeId> {
-    if !heap.native_vec_enabled || !is_global_vec_drop_glue(Some(item)) {
+    if !heap.native_vec_enabled() || !is_global_vec_drop_glue(Some(item)) {
         return None;
     }
     let BodySemantic::DropGlue { ty, .. } = item.jir.semantic()? else {
@@ -874,7 +875,7 @@ pub fn is_unsafe_cell_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bo
     }
     match &desc.kind {
         TypeKind::Adt {
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         } => {
             if fields.is_empty() && desc.js.transparent.is_some() {
@@ -1001,7 +1002,7 @@ pub fn peeled_typed_array_kind(
                 kind: AdtKind::Enum { .. },
                 ..
             },
-            Some(EnumRepr::Number { width, signed }),
+            Some(EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Number { width, signed })),
         ) => match (width, signed) {
             (IntWidth::W8, false) => (0u8, 1u64),
             (IntWidth::W8, true) => (1u8, 1u64),
@@ -1016,7 +1017,9 @@ pub fn peeled_typed_array_kind(
                 kind: AdtKind::Enum { variants, .. },
                 ..
             },
-            Some(EnumRepr::IntTag { fieldless: true }),
+            Some(EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                fieldless: true,
+            })),
         ) => match desc.layout.size() {
             Some(1) if variants.len() <= u8::MAX as usize + 1 => (0u8, 1u64),
             Some(2) if variants.len() <= u16::MAX as usize + 1 => (2u8, 2u64),
@@ -1261,7 +1264,7 @@ pub fn ty_effectively_needs_drop_for_heap(
             return true;
         }
         let res = if desc.candidate() == RepresentationCandidate::String {
-            !heap.native_string_enabled
+            !heap.native_string_enabled()
         } else if desc.candidate() == RepresentationCandidate::Vec {
             if desc.allocator() == AllocatorIdentity::Global && heap.is_native_vec_ty(table, ty) {
                 match &desc.kind {
@@ -1401,7 +1404,7 @@ pub(crate) fn is_raw_vec_drop_glue(item: Option<&LinkItem>) -> bool {
 
 pub fn is_vec_len_field(table: &TypeTable, interns: &Interns, ty: TypeId, field: u32) -> bool {
     table
-        .field(ty, None, field)
+        .field(ty, None, mires_object::jir::types::FieldIdx(field))
         .is_some_and(|f| matches!(f.key, FieldKey::Name(id) if interns.str(id) == Some("len")))
 }
 
@@ -1471,7 +1474,7 @@ pub fn drop_targets_noop_native_vec_for_heap(
     path: &[Proj],
     heap: &super::HeapPlan,
 ) -> bool {
-    if !heap.native_vec_enabled || heap.non_rc_raw_alloc_reachable {
+    if !heap.native_vec_enabled() || heap.non_rc_raw_alloc_reachable() {
         return false;
     }
     let (ty, crosses_vec_buf) =
@@ -1495,33 +1498,41 @@ pub(super) fn collect_vec_internals_uses(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
-    out_types: &mut BTreeSet<TypeId>,
-    out_all: &mut bool,
+    out: &mut TrackedSet<TypeId>,
 ) {
-    let collect_by_val = |ty: TypeId, out: &mut BTreeSet<TypeId>| {
+    let collect_by_val = |ty: TypeId, out: &mut TrackedSet<TypeId>| -> bool {
+        let mut found = false;
         table.visit_types(
             ty,
             mires_object::jir::types::TypeWalk::ByValue,
             &mut |cur| {
                 let p = table.peeled(cur);
                 if is_global_vec_ty(table, p) {
+                    found = true;
                     out.insert(p);
                 }
             },
         );
+        found
     };
     for b_id in reachable_blocks(func, table) {
+        if out.is_all() {
+            return;
+        }
         let Some(block) = func.blocks.get(b_id) else {
             continue;
         };
         for op in block.all_ops() {
+            if out.is_all() {
+                return;
+            }
             match &op.kind {
                 OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
                     if let Some(ty) = func.ty(*base) {
                         if is_direct_global_vec_ty(table, ty)
                             && !is_vec_len_field(table, interns, ty, *field)
                         {
-                            out_types.insert(table.peeled(ty));
+                            out.insert(table.peeled(ty));
                         }
                     }
                 }
@@ -1542,7 +1553,7 @@ pub(super) fn collect_vec_internals_uses(
                                 if is_direct_global_vec_ty(table, cur_ty)
                                     && !is_vec_len_field(table, interns, cur_ty, *field)
                                 {
-                                    out_types.insert(table.peeled(cur_ty));
+                                    out.insert(table.peeled(cur_ty));
                                 }
                                 cur_ty = *ty;
                             }
@@ -1560,7 +1571,7 @@ pub(super) fn collect_vec_internals_uses(
                 }
                 OpKind::Aggregate { ty, .. } => {
                     if is_direct_global_vec_ty(table, *ty) {
-                        out_types.insert(table.peeled(*ty));
+                        out.insert(table.peeled(*ty));
                     }
                 }
                 OpKind::Cast {
@@ -1570,11 +1581,10 @@ pub(super) fn collect_vec_internals_uses(
                     ..
                 } => {
                     if transmute_exposes_layout(table, *from, *to, is_global_vec_ty) {
-                        let before = out_types.len();
-                        collect_by_val(*from, out_types);
-                        collect_by_val(*to, out_types);
-                        if out_types.len() == before {
-                            *out_all = true;
+                        let found_from = collect_by_val(*from, out);
+                        let found_to = collect_by_val(*to, out);
+                        if !found_from && !found_to {
+                            out.mark_all();
                         }
                     }
                 }
@@ -1585,23 +1595,22 @@ pub(super) fn collect_vec_internals_uses(
                     ) {
                         if let [from, to] = types.as_slice() {
                             if transmute_exposes_layout(table, *from, *to, is_global_vec_ty) {
-                                let before = out_types.len();
-                                collect_by_val(*from, out_types);
-                                collect_by_val(*to, out_types);
-                                if out_types.len() == before {
-                                    *out_all = true;
+                                let found_from = collect_by_val(*from, out);
+                                let found_to = collect_by_val(*to, out);
+                                if !found_from && !found_to {
+                                    out.mark_all();
                                 }
                             }
                         } else if types
                             .iter()
                             .any(|&t| ty_contains_by_value(table, t, is_global_vec_ty))
                         {
-                            let before = out_types.len();
+                            let mut found_any = false;
                             for &t in types {
-                                collect_by_val(t, out_types);
+                                found_any |= collect_by_val(t, out);
                             }
-                            if out_types.len() == before {
-                                *out_all = true;
+                            if !found_any {
+                                out.mark_all();
                             }
                         }
                     }
@@ -1609,7 +1618,7 @@ pub(super) fn collect_vec_internals_uses(
                 OpKind::Const(tree) => {
                     if let Some(ty) = op.result.and_then(|res| func.ty(res)) {
                         if const_has_nonempty_container(table, tree, ty, is_global_vec_ty) {
-                            collect_by_val(ty, out_types);
+                            let _ = collect_by_val(ty, out);
                         }
                     }
                 }
@@ -1766,7 +1775,7 @@ fn peel_simple_wrapper_to_leaf(table: &TypeTable, mut ty: TypeId) -> Option<Type
 /// single immutable scan.
 #[derive(Default)]
 pub(super) struct EmbeddedArrVecCache {
-    entries: HashMap<(TypeTableKey, TypeId), Vec<TypeId>>,
+    entries: HashMap<(LegacyTypeTableKey, TypeId), Vec<TypeId>>,
 }
 
 pub(super) fn collect_embedded_arr_vecs(
@@ -1799,7 +1808,7 @@ pub(super) fn collect_embedded_arr_vecs_cached(
     let Some(root) = peel_simple_wrapper_to_leaf(table, ty) else {
         return;
     };
-    let key = (TypeTableKey::of(table), root);
+    let key = (LegacyTypeTableKey::of(table), root);
     let found = cache.entries.entry(key).or_insert_with(|| {
         let mut local = BTreeSet::new();
         table.visit_types(
@@ -1903,7 +1912,10 @@ fn collect_const_arr_vecs(
                 .first()
                 .is_some_and(|v| v.fields.len() == fields.len()) =>
             {
-                for (f, fd) in fields.iter().zip(&variants[0].fields) {
+                for (f, fd) in fields
+                    .iter()
+                    .zip(&variants[mires_object::jir::types::VariantIdx(0)].fields)
+                {
                     collect_const_arr_vecs(table, interns, f, fd.ty, cache, out, depth + 1);
                 }
             }
@@ -1924,10 +1936,10 @@ fn collect_const_arr_vecs(
                 kind: AdtKind::Enum { variants, .. },
                 ..
             }) if variants
-                .get(*variant as usize)
+                .get(*variant)
                 .is_some_and(|v| v.fields.len() == fields.len()) =>
             {
-                for (f, fd) in fields.iter().zip(&variants[*variant as usize].fields) {
+                for (f, fd) in fields.iter().zip(&variants[*variant].fields) {
                     collect_const_arr_vecs(table, interns, f, fd.ty, cache, out, depth + 1);
                 }
             }

@@ -463,7 +463,7 @@ impl SlotClobberFinder<'_> {
     fn closure_expr_clobbers_prop_or_call(&self, expr: &Expr) -> bool {
         jsast::any_expr(expr, |e| match e {
             Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
-                AssignTarget::Member(_, prop) => self.is_dep_prop(prop),
+                AssignTarget::Member { prop, .. } => self.is_dep_prop(prop.as_str()),
                 AssignTarget::Index(_, key) => self.index_key_clobbers_prop(key),
                 AssignTarget::Ident(_) => false,
             },
@@ -572,8 +572,8 @@ impl TryVisit for SlotClobberFinder<'_> {
                             return ControlFlow::Break(());
                         }
                     }
-                    AssignTarget::Member(obj, prop) => {
-                        if self.is_dep_prop(prop) {
+                    AssignTarget::Member { object: obj, prop } => {
+                        if self.is_dep_prop(prop.as_str()) {
                             return ControlFlow::Break(());
                         }
                         self.visit_expr(obj)?;
@@ -803,7 +803,7 @@ fn match_slot_prop_read(expr: &Expr) -> Option<(&str, SlotProp)> {
 
 fn match_slot_prop_target(target: &AssignTarget) -> Option<(&str, SlotProp)> {
     match target {
-        AssignTarget::Member(obj, prop) => match obj.as_ref() {
+        AssignTarget::Member { object: obj, prop } => match obj.as_ref() {
             Expr::Ident(name) if prop == ptr::BUF => Some((name.as_str(), SlotProp::Buf)),
             Expr::Ident(name) if prop == ptr::OFF => Some((name.as_str(), SlotProp::Off)),
             Expr::Ident(name) if prop == ptr::LEN => Some((name.as_str(), SlotProp::Len)),

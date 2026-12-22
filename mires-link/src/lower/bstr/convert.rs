@@ -10,8 +10,9 @@ use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
 use crate::jir::types::{
-    AdtKind, EnumRepr, FieldDescriptor, FieldKey, PointerForm, RepresentationCandidate,
-    TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
+    AdtKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, PointerForm, RepresentationCandidate,
+    SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
+    WireEnumRepr,
 };
 use crate::jsast::{self, Expr, Stmt};
 use crate::opts::Opts;
@@ -285,7 +286,7 @@ fn is_raw_vec(
 ) -> Option<(TypeId, TypeId)> {
     let TypeKind::Adt {
         args,
-        kind: AdtKind::Struct { name, fields },
+        kind: AdtKind::Struct { name, fields, .. },
         ..
     } = &desc.kind
     else {
@@ -432,12 +433,13 @@ fn single_struct_fields(table: &TypeTable, ty: TypeId) -> Result<&[FieldDescript
     else {
         return Err(ConvError::StructNotSingleVariant);
     };
-    Ok(fields)
+    Ok(fields.as_slice())
 }
 
 fn tuple_or_closure_fields(desc: &TypeDescriptor, elems: &[TypeId]) -> Vec<FieldDescriptor> {
-    if desc.js.fields.len() == elems.len() {
-        desc.js.fields.clone()
+    let agg_fields = desc.aggregate_fields();
+    if agg_fields.len() == elems.len() {
+        agg_fields.to_vec()
     } else {
         elems
             .iter()
@@ -454,7 +456,7 @@ fn tuple_or_closure_fields(desc: &TypeDescriptor, elems: &[TypeId]) -> Vec<Field
 fn header_convertible_fields<'a>(
     table: &TypeTable,
     desc: &'a TypeDescriptor,
-    tail_field_idx: u32,
+    tail_field_idx: FieldIdx,
 ) -> Result<Vec<(usize, &'a FieldDescriptor)>, ConvError> {
     let TypeKind::Adt {
         kind: AdtKind::Struct { fields, .. },
@@ -467,7 +469,7 @@ fn header_convertible_fields<'a>(
         .iter()
         .enumerate()
         .filter(|(idx, f)| {
-            *idx != tail_field_idx as usize && !table.is_zst(f.ty) && reaches_str(table, f.ty)
+            *idx != tail_field_idx.as_usize() && !table.is_zst(f.ty) && reaches_str(table, f.ty)
         })
         .collect())
 }
@@ -481,7 +483,7 @@ fn fat_tail_header_fields(
         .ok_or(ConvError::UnsizedTailPointeeNoLayout)?;
     let tail_idx = pt_desc
         .js
-        .unsized_tail
+        .unsized_tail()
         .ok_or(ConvError::FatTailWithoutUnsizedTail)?
         .field;
     header_convertible_fields(table, pt_desc, tail_idx)
@@ -497,7 +499,7 @@ fn fat_tail_parts(
         .ok_or(ConvError::UnsizedTailPointeeNoLayout)?;
     let tail_field = pt_desc
         .js
-        .unsized_tail
+        .unsized_tail()
         .ok_or(ConvError::FatTailWithoutUnsizedTail)?;
     let header_needed = !header_convertible_fields(table, pt_desc, tail_field.field)?.is_empty();
     let header = header_needed.then_some(peeled_pt);
@@ -584,7 +586,7 @@ fn classify_type<'a>(
             shape: TypeShape::RawVec {
                 inner_ty,
                 elem_ty,
-                fields,
+                fields: fields.as_slice(),
             },
         });
     }
@@ -606,19 +608,20 @@ fn classify_type<'a>(
             ..
         } => TypeShape::Struct {
             cur: info.cur,
-            fields,
+            fields: fields.as_slice(),
         },
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
         } => match table.enum_repr(info.cur) {
-            Some(EnumRepr::Number { .. })
-            | Some(EnumRepr::Tag { fieldless: true })
-            | Some(EnumRepr::IntTag { fieldless: true }) => TypeShape::Enum(EnumShape::Fieldless),
-            Some(EnumRepr::Tag { fieldless: false })
-            | Some(EnumRepr::IntTag { fieldless: false }) => {
-                TypeShape::Enum(EnumShape::Tagged(variants))
-            }
+            Some(
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+            ) => TypeShape::Enum(EnumShape::Fieldless),
+            Some(
+                EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
+            ) => TypeShape::Enum(EnumShape::Tagged(variants.as_slice())),
             _ => return Err(ConvError::EnumNotTaggedObject),
         },
         TypeKind::Adt {
@@ -736,7 +739,7 @@ fn type_is_identity(
         TypeShape::Enum(EnumShape::Fieldless) => Ok(true),
         TypeShape::Enum(EnumShape::Tagged(variants)) => {
             for variant in variants {
-                if !fields_are_identity(table, interns, &variant.fields, mode, seen)? {
+                if !fields_are_identity(table, interns, variant.fields.as_slice(), mode, seen)? {
                     return Ok(false);
                 }
             }
@@ -920,7 +923,7 @@ impl<'a> TargetHasher<'a> {
                 self.hasher.u32(variants.len() as u32);
                 for variant in variants {
                     self.hasher.str(value::variant_name(self.interns, variant));
-                    self.hash_fields(&variant.fields, mode, depth)?;
+                    self.hash_fields(variant.fields.as_slice(), mode, depth)?;
                 }
                 Ok(())
             }
@@ -1659,14 +1662,14 @@ fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
     });
     let debug_path = name.as_str().to_owned();
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify());
     let (js, mappings) = jsast::render_item_mapped(
         &decl,
         ItemKind::Fn,
         &debug_path,
         None,
         &names,
-        opts.comments,
+        opts.comments(),
         opts,
     );
     LinkItem {

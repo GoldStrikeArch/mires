@@ -30,12 +30,16 @@ use mires_marker_abi::host::HostIntrinsic;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{OriginId, OriginTable};
 use crate::jir::repr::{
-    Carrier, CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Dominators, Func, FuncStage, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root,
+    ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, HostPayload, TypeId, UnaryOp,
 };
-use crate::jir::types::{EnumRepr, FieldKey, IntWidth, PointerForm, TypeKind, TypeTable};
+use crate::jir::types::{
+    EnumRepr, FieldIdx, FieldKey, IntWidth, PointerForm, SpecializedEnumRepr, TypeKind, TypeTable,
+    VariantIdx, WireEnumRepr,
+};
 use crate::jsast;
 use crate::opts::Opts;
 
@@ -180,11 +184,11 @@ fn is_zero_offset_transparent_deref_path(
         let Some(tf) = table.get(cur_ty).and_then(|d| d.js.transparent) else {
             return false;
         };
-        if tf.field != *field {
+        if tf.field.as_u32() != *field {
             return false;
         }
         if !table
-            .field(cur_ty, None, *field)
+            .field(cur_ty, None, FieldIdx(*field))
             .is_some_and(|f| f.key == FieldKey::Transparent && f.offset == 0)
         {
             return false;
@@ -549,33 +553,68 @@ fn compute_rpo(func: &Func) -> Vec<RBlockId> {
     rpo
 }
 
-/// Computes the plan of `func`.
+/// Computes the plan of a verified function with default [`FusePolicy`].
 ///
 /// `origins` names the values after the MIR locals they came from (`None`: numbered names);
 /// `opts.link.names` picks readable or mangled names.
-pub fn plan(
-    func: &Func,
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "stage-bound default-policy entrypoint used by tests and probes"
+    )
+)]
+pub fn plan<S: FuncStage>(
+    func: &VerifiedFunc<S>,
     origins: Option<&OriginTable>,
     table: &TypeTable,
     interns: &Interns,
     opts: &Opts,
 ) -> Plan {
-    plan_with_utf16_str(func, origins, table, interns, opts, false)
+    plan_inner(
+        func.as_func(),
+        origins,
+        table,
+        interns,
+        opts,
+        FusePolicy::default(),
+    )
 }
 
-/// Like [`plan`], also honoring whole-program `Utf16StrPlan` so `&[u16]` / `Box<[u16]>` /
-/// `Rc<[u16]>` bare JS string carriers are never split into 3-lane `(buf, off, len)` slices.
-pub fn plan_with_utf16_str(
+/// Like [`plan`], honoring an explicit [`FusePolicy`] (`StrWireRepr` + `Utf16StrPlan` bare slice
+/// carrier policy).
+pub fn plan_with_policy<S: FuncStage>(
+    func: &VerifiedFunc<S>,
+    origins: Option<&OriginTable>,
+    table: &TypeTable,
+    interns: &Interns,
+    opts: &Opts,
+    policy: FusePolicy,
+) -> Plan {
+    plan_inner(func.as_func(), origins, table, interns, opts, policy)
+}
+
+/// Computes the plan of an unverified raw [`Func`] (scratch/test fixtures only).
+pub fn plan_raw(
     func: &Func,
     origins: Option<&OriginTable>,
     table: &TypeTable,
     interns: &Interns,
     opts: &Opts,
-    utf16_str_enabled: bool,
+) -> Plan {
+    plan_inner(func, origins, table, interns, opts, FusePolicy::default())
+}
+
+fn plan_inner(
+    func: &Func,
+    origins: Option<&OriginTable>,
+    table: &TypeTable,
+    interns: &Interns,
+    opts: &Opts,
+    policy: FusePolicy,
 ) -> Plan {
     let scan = FuncScan::scan(func);
-    let slice_policy = SliceCarrierPolicy::from_utf16_str(utf16_str_enabled);
-    let inline = Inliner::run(&scan, table, interns, opts, slice_policy);
+    let inline = Inliner::run(&scan, table, interns, opts, policy);
     let mut namer = NameAllocator::new(&scan, origins, table, interns, inline);
     namer.assign_value_and_cell_names();
     if scan.features.has_edge_args() {
@@ -951,18 +990,37 @@ fn scan_block_term(
 
 /// Whether whole-program `Utf16StrPlan` keeps `&[u16]` / `Box<[u16]>` / `Rc<[u16]>` as bare JS
 /// strings instead of splitting them into 3-lane physical slices.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SliceCarrierPolicy {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SliceCarrierPolicy {
+    #[default]
     Standard,
     Utf16StrBare,
 }
 
 impl SliceCarrierPolicy {
-    const fn from_utf16_str(enabled: bool) -> Self {
+    #[must_use]
+    pub const fn from_utf16_str(enabled: bool) -> Self {
         if enabled {
             Self::Utf16StrBare
         } else {
             Self::Standard
+        }
+    }
+}
+
+/// String and slice carrier policy controlling expression fusion and slice physicalization.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FusePolicy {
+    pub str_repr: super::StrWireRepr,
+    pub slice_policy: SliceCarrierPolicy,
+}
+
+impl FusePolicy {
+    #[must_use]
+    pub fn from_input(input: &super::LowerInput<'_>) -> Self {
+        Self {
+            str_repr: input.str_repr,
+            slice_policy: SliceCarrierPolicy::from_utf16_str(input.plans.utf16_str_enabled()),
         }
     }
 }
@@ -1007,7 +1065,7 @@ struct Inliner<'a> {
     scan: &'a FuncScan<'a>,
     table: &'a TypeTable,
     interns: &'a Interns,
-    slice_policy: SliceCarrierPolicy,
+    policy: FusePolicy,
     /// The effective purity of each op result (own class joined with its inline operands').
     purity: Vec<Option<Purity>>,
     /// O(1) mirror of `Plan::inline` indexed by `ValueId`.
@@ -1025,14 +1083,14 @@ impl<'a> Inliner<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         opts: &Opts,
-        slice_policy: SliceCarrierPolicy,
+        policy: FusePolicy,
     ) -> InlineResult {
         let n = scan.func.values.len();
         let mut inliner = Self {
             scan,
             table,
             interns,
-            slice_policy,
+            policy,
             purity: vec![None; n],
             inline_bits: vec![false; n],
             bound_memo: BoundMemo::default(),
@@ -1075,7 +1133,12 @@ impl<'a> Inliner<'a> {
     #[inline]
     fn is_slice_value(&self, v: ValueId) -> bool {
         self.scan.func.ty(v).is_some_and(|ty| {
-            if self.slice_policy == SliceCarrierPolicy::Utf16StrBare
+            if self.policy.str_repr.is_js_string()
+                && super::js::value::is_const_str_ptr(self.table, ty)
+            {
+                return false;
+            }
+            if self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
                 && (crate::analysis::utf16_str::is_utf16_str_slice_carrier(self.table, ty)
                     || crate::analysis::utf16_str::is_u16_mut_slice_ref(self.table, ty)
                     || crate::analysis::utf16_str::is_u16_slice_ty(self.table, ty))
@@ -2939,11 +3002,13 @@ impl<'a> NameAllocator<'a> {
             if !matches!(
                 self.table.enum_repr(base_ty),
                 Some(
-                    EnumRepr::Tag { .. }
-                        | EnumRepr::IntTag { .. }
-                        | EnumRepr::NullNiche { .. }
-                        | EnumRepr::SentinelNiche { .. }
-                        | EnumRepr::ErrBox { .. }
+                    EnumRepr::Wire(WireEnumRepr::Tag { .. })
+                        | EnumRepr::Specialized(
+                            SpecializedEnumRepr::IntTag { .. }
+                                | SpecializedEnumRepr::NullNiche { .. }
+                                | SpecializedEnumRepr::SentinelNiche { .. }
+                                | SpecializedEnumRepr::ErrBox { .. }
+                        )
                 )
             ) {
                 continue;
@@ -3025,15 +3090,15 @@ impl<'a> NameAllocator<'a> {
                 {
                     continue;
                 }
-                let Some(EnumRepr::ErrBox {
+                let Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
                     err_variant,
-                    err_field: 0,
+                    err_field: FieldIdx(0),
                     ..
-                }) = self.table.enum_repr(*ty)
+                })) = self.table.enum_repr(*ty)
                 else {
                     continue;
                 };
-                if *variant != err_variant {
+                if *variant != err_variant.as_u32() {
                     continue;
                 }
                 let payload = fields[0];
@@ -3062,15 +3127,15 @@ impl<'a> NameAllocator<'a> {
                                 .enum_repr(agg_peeled)
                                 .and_then(EnumRepr::niche_variants)
                             {
-                                if *agg_v == some_v {
-                                    if let Some(&inner) = agg_fields.get(some_f as usize) {
+                                if *agg_v == some_v.as_u32() {
+                                    if let Some(&inner) = agg_fields.get(some_f.as_usize()) {
                                         cur = inner;
                                         continue;
                                     }
                                 }
                             }
                             if let Some(tf) = self.table.transparent_field(*agg_ty) {
-                                if let Some(&inner) = agg_fields.get(tf.field as usize) {
+                                if let Some(&inner) = agg_fields.get(tf.field.as_usize()) {
                                     cur = inner;
                                     continue;
                                 }
@@ -3085,7 +3150,7 @@ impl<'a> NameAllocator<'a> {
                             let base_ty = func.values[*base].ty;
                             if self
                                 .table
-                                .field(base_ty, *fv, *ff)
+                                .field(base_ty, fv.map(VariantIdx), FieldIdx(*ff))
                                 .is_some_and(|fd| fd.key == FieldKey::Transparent)
                             {
                                 cur = *base;
@@ -3115,16 +3180,16 @@ impl<'a> NameAllocator<'a> {
                     continue;
                 }
                 let src_peeled = self.table.peeled(func.values[src].ty);
-                let Some(EnumRepr::ErrBox {
+                let Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
                     ok_variant: src_ok_v,
                     err_variant: src_err_v,
                     err_field: src_err_f,
                     ..
-                }) = self.table.enum_repr(src_peeled)
+                })) = self.table.enum_repr(src_peeled)
                 else {
                     continue;
                 };
-                if *src_v != src_err_v || *src_f != src_err_f {
+                if *src_v != src_err_v.as_u32() || *src_f != src_err_f.as_u32() {
                     continue;
                 }
                 if self.table.peeled(func.values[extracted].ty)
@@ -3162,7 +3227,7 @@ impl<'a> NameAllocator<'a> {
                                 base: b,
                                 variant: Some(v),
                                 ..
-                            }) if *b == src && *v == src_ok_v => true,
+                            }) if *b == src && *v == src_ok_v.as_u32() => true,
                             Some(OpKind::Drop {
                                 root: Root::Value(b),
                                 glue: crate::jir::semantic::DropGlue::None,
@@ -3769,7 +3834,7 @@ mod tests {
         }
         // Through the public entry point.
         assert_eq!(
-            catch_names(&plan(&func, None, &table, &indexed, &opts)),
+            catch_names(&plan_raw(&func, None, &table, &indexed, &opts)),
             Some(InvokePlan {
                 blocks: BTreeMap::from([
                     (RBlockId(0), "$invoke0$2".to_owned()),
@@ -3783,7 +3848,7 @@ mod tests {
         straight.blocks.truncate(1);
         straight.blocks[RBlockId(0)].term = RTerm::Return(None);
         assert_eq!(
-            catch_names(&plan(&straight, None, &table, &indexed, &opts)),
+            catch_names(&plan_raw(&straight, None, &table, &indexed, &opts)),
             None
         );
     }
@@ -3799,38 +3864,30 @@ mod tests {
     #[test]
     fn scoped_fusion_fuses_inside_invoke_function_without_crossing_boundary() {
         use crate::jir::origin::OriginId;
-        use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, ThrowingOpKind};
+        use crate::jir::repr::{BlockTarget, CallLikeThrowingOpKind, FuncBuilder, RCallee};
         use crate::jir::semantic::{
             AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
         };
-        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+        use crate::jir::types::{
+            IntFacts, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+        };
 
         let mut table = TypeTable::default();
         let u32_ty = TypeId(0);
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
         table.insert(TypeDescriptor {
             id: u32_ty,
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::unknown(true),
-            js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
-                }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: u32_js,
         });
         let mut interns = Interns::new();
         let target_str = interns.intern_str("helper_fn");
@@ -3861,7 +3918,10 @@ mod tests {
 
         let v_before = b.op(
             b0,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W32,
+            }),
             u32_ty,
             o,
         );
@@ -3877,13 +3937,16 @@ mod tests {
         );
         let v_live_across = b.op(
             b0,
-            OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 10,
+                width: IntWidth::W32,
+            }),
             u32_ty,
             o,
         );
         let v_call_res = b.invoke_op(
             b0,
-            ThrowingOpKind::Call {
+            CallLikeThrowingOpKind::Call {
                 callee: RCallee::Direct {
                     item: item_2,
                     link_name: target_str,
@@ -3899,7 +3962,10 @@ mod tests {
         );
         let v_after = b.op(
             b_norm,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             u32_ty,
             o,
         );
@@ -3929,17 +3995,15 @@ mod tests {
         b.terminate(b_unw, RTerm::Throw(None));
 
         let func = b.finish();
-        let off_plan = plan(&func, None, &table, &interns, &Opts::default());
+        let off_plan = plan_raw(&func, None, &table, &interns, &Opts::default());
         assert!(
             off_plan.inline.is_empty(),
             "OptimizerMode::Off must leave Invoke functions un-fused (except adjacent place views)"
         );
 
-        let on_opts = mires_object::opts::Opts {
-            optimizer: mires_object::opts::OptimizerConfig::on(),
-            ..mires_object::opts::Opts::default()
-        };
-        let p = plan(&func, None, &table, &interns, &on_opts);
+        let on_opts = mires_object::opts::Opts::default()
+            .with_optimizer(mires_object::opts::OptimizerConfig::on());
+        let p = plan_raw(&func, None, &table, &interns, &on_opts);
         assert!(
             p.inline.contains(&v_before),
             "pure expression before protected op should fuse"
@@ -3969,56 +4033,38 @@ mod tests {
         use crate::jir::semantic::{
             AbiSignature, CallSemantic, DefinitionId, DropGlue, ItemId, Signature, TypeId,
         };
-        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+        use crate::jir::types::{
+            IntFacts, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+        };
 
         let mut interns = Interns::new();
         let unit_ty = TypeId(0);
         let u32_ty = TypeId(1);
         let callee_name = interns.intern_str("vec_remove");
         let mut table = TypeTable::default();
+        let mut unit_js = JsFacts::plain(unit_ty);
+        unit_js.is_indirect = true;
         table.insert(TypeDescriptor {
             id: unit_ty,
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: true,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: unit_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: unit_js,
+        });
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
         });
         table.insert(TypeDescriptor {
             id: u32_ty,
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::unknown(true),
-            js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
-                }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: u32_js,
         });
 
         let mut b = FuncBuilder::new(
@@ -4069,11 +4115,9 @@ mod tests {
         b.terminate(b0, RTerm::Return(None));
 
         let func = b.finish();
-        let on_opts = mires_object::opts::Opts {
-            optimizer: mires_object::opts::OptimizerConfig::on(),
-            ..mires_object::opts::Opts::default()
-        };
-        let p = plan(&func, None, &table, &interns, &on_opts);
+        let on_opts = mires_object::opts::Opts::default()
+            .with_optimizer(mires_object::opts::OptimizerConfig::on());
+        let p = plan_raw(&func, None, &table, &interns, &on_opts);
         assert!(
             !p.inline.contains(&v_removed),
             "effectful call feeding DropGlue::None must stay materialized so its side effect is never dropped"
@@ -4083,12 +4127,13 @@ mod tests {
     #[test]
     fn direct_drop_with_field_path_keeps_aggregate_root_declared() {
         use crate::jir::repr::FuncBuilder;
+        use mires_object::index_vec::IndexVec;
         use mires_object::jir::semantic::{
             AbiSignature, DefinitionId, DirectItemRef, DropGlue, ItemId, Signature,
         };
         use mires_object::jir::types::{
-            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-            TypeDescriptor, TypeKind,
+            AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor, TypeKind,
         };
 
         let mut interns = Interns::new();
@@ -4105,19 +4150,12 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: unit_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(unit_ty),
+        });
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
         });
         table.insert(TypeDescriptor {
             id: u32_ty,
@@ -4127,24 +4165,9 @@ mod tests {
                 width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: IntWidth::W32,
-                }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: u32_js,
         });
-        let fields = vec![
+        let fields = IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Name(g_field),
                 ty: u32_ty,
@@ -4155,7 +4178,10 @@ mod tests {
                 ty: u32_ty,
                 offset: 4,
             },
-        ];
+        ]);
+        let mut holds_js = JsFacts::plain(holds_ty);
+        holds_js.is_indirect = true;
+        holds_js.needs_clone = true;
         table.insert(TypeDescriptor {
             id: holds_ty,
             name: None,
@@ -4165,26 +4191,16 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: struct_name,
-                    fields: fields.clone(),
+                    fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: true,
-                needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: holds_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields,
-            },
+            js: holds_js,
         });
 
         let mut b = FuncBuilder::new(
@@ -4240,11 +4256,9 @@ mod tests {
         b.terminate(b0, RTerm::Return(None));
 
         let func = b.finish();
-        let on_opts = mires_object::opts::Opts {
-            optimizer: mires_object::opts::OptimizerConfig::on(),
-            ..mires_object::opts::Opts::default()
-        };
-        let p = plan(&func, None, &table, &interns, &on_opts);
+        let on_opts = mires_object::opts::Opts::default()
+            .with_optimizer(mires_object::opts::OptimizerConfig::on());
+        let p = plan_raw(&func, None, &table, &interns, &on_opts);
         assert!(
             !p.inline.contains(&agg),
             "Aggregate dropped via field path must stay declared so step_field forms a real slot instead of folding to the direct field operand"
@@ -4267,19 +4281,7 @@ mod tests {
             name: None,
             kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
             layout: LayoutFacts::unknown(true),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: f64_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(f64_ty),
         });
 
         let mut interns = Interns::new();
@@ -4368,7 +4370,7 @@ mod tests {
         b.terminate(b0, RTerm::Return(Some(v_sum)));
 
         let func = b.finish();
-        let p = plan(&func, None, &table, &interns, &Opts::default());
+        let p = plan_raw(&func, None, &table, &interns, &Opts::default());
         assert!(
             p.inline.contains(&v_pure),
             "pure sysroot __mires_math_tan should have Purity::Const and fuse across effects"
@@ -4383,7 +4385,9 @@ mod tests {
     fn physicalize_slices_excludes_entry_param_and_non_slice_deref_source() {
         use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase};
         use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
-        use mires_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor,
+        };
 
         let u8_ty = TypeId(1);
         let u32_ty = TypeId(2);
@@ -4391,18 +4395,10 @@ mod tests {
         let ref_slice_ty = TypeId(4);
         let mut_ref_ref_slice_ty = TypeId(5);
         let mut table = TypeTable::new();
-        let make_js = |int, peeled, pointer_form| JsFacts {
-            int,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form,
-            byte_element: false,
-            fields: Vec::new(),
+        let make_js = |shape, peeled| {
+            let mut js = JsFacts::plain(peeled);
+            js.shape = shape;
+            js
         };
         table.insert(TypeDescriptor {
             id: u8_ty,
@@ -4413,12 +4409,11 @@ mod tests {
             },
             layout: LayoutFacts::unknown(true),
             js: make_js(
-                Some(IntFacts {
+                JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W8,
                 }),
                 u8_ty,
-                None,
             ),
         });
         table.insert(TypeDescriptor {
@@ -4430,12 +4425,11 @@ mod tests {
             },
             layout: LayoutFacts::unknown(true),
             js: make_js(
-                Some(IntFacts {
+                JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
                 u32_ty,
-                None,
             ),
         });
         table.insert(TypeDescriptor {
@@ -4443,7 +4437,7 @@ mod tests {
             name: None,
             kind: TypeKind::Slice(u8_ty),
             layout: LayoutFacts::default(),
-            js: make_js(None, slice_ty, None),
+            js: make_js(JsShape::Plain, slice_ty),
         });
         table.insert(TypeDescriptor {
             id: ref_slice_ty,
@@ -4453,7 +4447,7 @@ mod tests {
                 mutable: false,
             },
             layout: LayoutFacts::unknown(true),
-            js: make_js(None, ref_slice_ty, Some(PointerForm::FatSlice)),
+            js: make_js(JsShape::Pointer(PointerForm::FatSlice), ref_slice_ty),
         });
         table.insert(TypeDescriptor {
             id: mut_ref_ref_slice_ty,
@@ -4463,7 +4457,7 @@ mod tests {
                 mutable: true,
             },
             layout: LayoutFacts::unknown(true),
-            js: make_js(None, mut_ref_ref_slice_ty, Some(PointerForm::Slot)),
+            js: make_js(JsShape::Pointer(PointerForm::Slot), mut_ref_ref_slice_ty),
         });
 
         let interns = Interns::new();
@@ -4506,7 +4500,10 @@ mod tests {
         );
         let zero = b.op(
             hdr,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             u32_ty,
             o,
         );
@@ -4525,7 +4522,7 @@ mod tests {
         b.terminate(exit, RTerm::Return(Some(zero)));
 
         let func = b.finish();
-        let p = plan(&func, None, &table, &interns, &Opts::default());
+        let p = plan_raw(&func, None, &table, &interns, &Opts::default());
         assert!(
             !p.physical_slices.contains(&slot_param),
             "non-slice entry parameter dereferenced to a slice must never become a physical slice"

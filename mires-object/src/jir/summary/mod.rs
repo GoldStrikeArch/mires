@@ -18,7 +18,10 @@ pub use physical::{
     PhysicalSummary, PhysicalSummaryValidation, PhysicalValueFacts, SequenceShape,
     ValidatedPhysicalSummary, PHYSICAL_SUMMARY_FORMAT,
 };
-pub use thin::{ThinCallEdge, ThinFlags, ThinSummary, ThinVtableFact, THIN_SUMMARY_FORMAT};
+pub use thin::{
+    ThinCallEdge, ThinFlags, ThinFnSummary, ThinSummary, ThinSummaryKind, ThinVtableFact,
+    THIN_SUMMARY_FORMAT,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -223,18 +226,37 @@ impl ItemSummary {
         }
     }
 
-    /// The eager thin summary, when available.
+    /// The eager thin summary, when available and matching [`THIN_SUMMARY_FORMAT`].
+    ///
+    /// Returns `None` if no thin summary is stored or if its wire format version is stale.
     pub const fn thin(&self) -> Option<&ThinSummary> {
         match &self.payload {
-            SummaryPayload::Available { thin, .. } => thin.as_ref(),
-            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Available {
+                thin: Some(thin), ..
+            } if thin.is_current_format() => Some(thin),
+            SummaryPayload::Available { .. }
+            | SummaryPayload::Synthesized(_)
+            | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
-    /// Mutably borrows the eager thin summary, when available.
+    /// Mutably borrows the eager thin summary when available and matching [`THIN_SUMMARY_FORMAT`].
     pub fn thin_mut(&mut self) -> Option<&mut ThinSummary> {
         match &mut self.payload {
-            SummaryPayload::Available { thin, .. } => thin.as_mut(),
+            SummaryPayload::Available {
+                thin: Some(thin), ..
+            } if thin.is_current_format() => Some(thin),
+            SummaryPayload::Available { .. }
+            | SummaryPayload::Synthesized(_)
+            | SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Borrows the raw stored thin summary regardless of its format version (for diagnostics and
+    /// stale-format tests).
+    pub const fn raw_thin(&self) -> Option<&ThinSummary> {
+        match &self.payload {
+            SummaryPayload::Available { thin, .. } => thin.as_ref(),
             SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }

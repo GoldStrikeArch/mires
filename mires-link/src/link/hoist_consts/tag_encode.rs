@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::interns::SigId;
 use crate::jir::semantic::{CallSemantic, Callee, Terminator};
@@ -11,14 +10,15 @@ use crate::jir::types::{
 };
 use crate::jir::{DefinitionId, Interns, ItemId};
 use crate::jsast::{self, BinOp, Expr, Stmt, Visit, VisitMut};
+use crate::ptr_key::{InternsKey, TypeTableKey};
 
 use super::exclusions::ProgramExclusions;
-use super::{par_chunks, par_for_each_lowered_mut, LoweredEntry, LoweredRow};
+use super::{par_chunks, par_for_each_lowered_mut, HoistRow};
 
 struct BoundaryWalkCtx<'a> {
     items_by_id: BTreeMap<ItemId, &'a LinkItem>,
     items_by_def: BTreeMap<DefinitionId, Vec<&'a LinkItem>>,
-    visited_types: BTreeSet<(TypeTableKey, TypeId)>,
+    visited_types: BTreeSet<(TypeTableKey<'a>, TypeId)>,
     visited_items: BTreeSet<JsName>,
     fields: BTreeSet<String>,
     variants: BTreeSet<String>,
@@ -111,14 +111,14 @@ impl<'a> BoundaryWalkCtx<'a> {
                     match &desc.kind {
                         TypeKind::Adt { kind, .. } => match kind {
                             AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                                self.record_field_names(fields, interns);
+                                self.record_field_names(fields.as_slice(), interns);
                             }
                             AdtKind::Enum { variants, .. } => {
                                 for v in variants {
                                     if let Some(name) = interns.str(v.name) {
                                         self.variants.insert(name.to_owned());
                                     }
-                                    self.record_field_names(&v.fields, interns);
+                                    self.record_field_names(v.fields.as_slice(), interns);
                                 }
                             }
                             AdtKind::Opaque => {}
@@ -186,7 +186,7 @@ pub(super) fn collect_boundary_exclusions(
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut ctx = BoundaryWalkCtx::new(table);
     let lowered_ok_str: BTreeSet<&str> = lowered_ok.iter().map(|n| n.as_str()).collect();
-    let mut seen_interns: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_interns: BTreeSet<InternsKey<'_>> = BTreeSet::new();
 
     for item in table.values() {
         if !live.contains(&item.name) {
@@ -195,7 +195,7 @@ pub(super) fn collect_boundary_exclusions(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        if seen_interns.insert(interns as *const Interns as usize) {
+        if seen_interns.insert(InternsKey::of(interns)) {
             for desc in interns.types.iter() {
                 if desc.boundary() != PinnedBoundary::None || desc.abi() == NominalAbi::C {
                     ctx.walk_type(desc.id, interns);
@@ -311,7 +311,14 @@ impl Visit for TagScanner {
                 }
             }
             Expr::Assign(lhs, rhs) => {
-                if let (jsast::AssignTarget::Member(obj, k), Expr::Str(s)) = (lhs, rhs.as_ref()) {
+                if let (
+                    jsast::AssignTarget::Member {
+                        object: obj,
+                        prop: k,
+                    },
+                    Expr::Str(s),
+                ) = (lhs, rhs.as_ref())
+                {
                     if k == "TAG" {
                         self.candidates.insert(s.clone());
                         self.visit_expr(obj);
@@ -384,7 +391,11 @@ impl VisitMut for TagRewriter<'_> {
                 }
             }
             Expr::Assign(lhs, rhs) => {
-                if let jsast::AssignTarget::Member(obj, k) = lhs {
+                if let jsast::AssignTarget::Member {
+                    object: obj,
+                    prop: k,
+                } = lhs
+                {
                     if k == "TAG" && matches!(rhs.as_ref(), Expr::Str(_)) {
                         self.rewrite_str_if_mapped(rhs);
                         self.visit_expr_mut(obj);
@@ -433,7 +444,7 @@ fn match_tag_eq_mut<'a>(l: &'a mut Expr, r: &'a mut Expr) -> Option<(&'a mut Exp
     None
 }
 
-pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &ProgramExclusions) {
+pub(super) fn encode_internal_tags<R: HoistRow>(lowered: &mut [R], exclusions: &ProgramExclusions) {
     let mut candidates: BTreeSet<String> = BTreeSet::new();
     let mut bad: BTreeSet<String> = BTreeSet::new();
     for s in ["Ok", "Err", "Ready", "Pending", ""] {
@@ -450,8 +461,8 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
             bad: BTreeSet::new(),
         };
         for row in &lowered[range.clone()] {
-            if let Some(item) = LoweredEntry::from_row(row).item() {
-                scanner.visit_stmt(&item.decl);
+            if let Some(item) = row.entry().item() {
+                scanner.visit_stmt(item.decl);
             }
         }
         scanner
@@ -471,14 +482,17 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
         return;
     }
 
-    par_for_each_lowered_mut(lowered, |item_name, item| {
-        let mut rewriter = TagRewriter {
-            tag_map: &tag_map,
-            changed: false,
-        };
-        rewriter.visit_stmt_mut(&mut item.decl);
-        if rewriter.changed {
-            item.refs = super::super::compile::refs_of(&item.decl, item_name);
+    par_for_each_lowered_mut(lowered, |item_name, mut item| {
+        let changed = item.decl.edit_if_changed(|decl| {
+            let mut rewriter = TagRewriter {
+                tag_map: &tag_map,
+                changed: false,
+            };
+            rewriter.visit_stmt_mut(decl);
+            rewriter.changed
+        });
+        if changed {
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
         }
     });
 }

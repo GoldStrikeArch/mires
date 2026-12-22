@@ -413,442 +413,65 @@ pub fn ty_contains_u16_container(table: &TypeTable, root: TypeId) -> bool {
             | TypeKind::Dynamic { .. }
             | TypeKind::Foreign(_) => {}
         }
-        for f in &desc.js.fields {
+        for f in desc.aggregate_fields() {
             stack.push(f.ty);
         }
     }
     false
 }
 
-/// Whether a direct call with `(op, args, result)` is unconditionally intercepted at the call site
-/// when `Utf16StrPlan` is active (so its Rust fallback body is never entered).
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive StandardOperation match required by wildcard_enum_match_arm"
-)]
-pub fn is_utf16_str_intercepted_call(
-    op: StandardOperation,
-    args: &[ValueId],
-    result: Option<ValueId>,
-    func: &Func,
-    table: &TypeTable,
-) -> bool {
-    use StandardOperation as S;
-    let first_arg_ty = args.first().map(|&a| func.values[a].ty);
-    let res_ty = result.map(|r| func.values[r].ty);
-    match op {
-        S::SliceStartsWithU16 | S::SliceEndsWithU16 | S::SliceEqU16 | S::SliceCmpU16 => true,
-        S::StrFromUtf16
-        | S::StrFromUtf16Lossy
-        | S::VecFromEncodeUtf16
-        | S::VecExtendEncodeUtf16 => true,
-        S::SliceReverse => first_arg_ty.is_some_and(|ty| is_u16_mut_slice_ref(table, ty)),
-        S::SliceToVec => first_arg_ty.is_some_and(|ty| is_u16_shared_slice_ref(table, ty)),
-        S::VecTruncate | S::VecClear | S::VecExtendFromSlice | S::VecClone | S::VecResize => {
-            first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty))
-        }
-        S::VecExtendFromVec => {
-            first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty))
-                && args
-                    .get(1)
-                    .is_some_and(|&a| is_u16_vec_ty(table, func.values[a].ty))
-        }
-        S::RcFromVec | S::RcFromSliceCopy | S::RcFromBox => {
-            res_ty.is_some_and(|ty| is_u16_rc_slice_ty(table, ty))
-        }
-        S::RcClone | S::RcDeref | S::RcDrop | S::RcSameAlloc => first_arg_ty
-            .and_then(|ty| table.pointee(ty))
-            .is_some_and(|p| is_u16_rc_slice_ty(table, p)),
-        S::NativeVecNew
-        | S::NativeVecWithCapacity
-        | S::NativeVecFromElemZeroed
-        | S::NativeVecFromArray => res_ty.is_some_and(|ty| is_u16_vec_ty(table, ty)),
-        S::NativeVecIntoBoxedSlice => first_arg_ty.is_some_and(|ty| is_u16_vec_ty(table, ty)),
-        S::NativeVecAsSlice
-        | S::NativeVecAsMutSlice
-        | S::NativeVecReserve
-        | S::NativeVecReserveExact
-        | S::NativeVecTryReserve
-        | S::NativeVecTryReserveExact
-        | S::NativeVecShrinkTo
-        | S::NativeVecTryShrinkTo
-        | S::NativeVecGrowOne
-        | S::NativeVecPush
-        | S::NativeVecPop
-        | S::VecAsSlice
-        | S::VecLen
-        | S::VecIsEmpty => first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty)),
-        // All other standard operations are not intercepted by `Utf16StrPlan` (their bodies are
-        // audited or handled by their own plans/forbidden checks).
-        S::VecNew
-        | S::VecWithCapacity
-        | S::VecCapacity
-        | S::VecPush
-        | S::VecReserve
-        | S::VecAsMutSlice
-        | S::VecPop
-        | S::VecRemove
-        | S::VecIndex
-        | S::VecIndexMut
-        | S::VecDrop
-        | S::StringNew
-        | S::StringWithCapacity
-        | S::StringLen
-        | S::StringCapacity
-        | S::StringPush
-        | S::StringPushStr
-        | S::StringClear
-        | S::StringAsStr
-        | S::StringDrop
-        | S::SliceSwap
-        | S::StringFmtWriteStr
-        | S::StringFmtWriteChar
-        | S::StringFmtWriteFmt
-        | S::F64SpecToString
-        | S::IntToString
-        | S::BoolToString
-        | S::CharToString
-        | S::FormatArgumentNewDisplay
-        | S::FormatArgsNew
-        | S::FormatArgsToString
-        | S::BoxDrop
-        | S::StrLen
-        | S::StrIsCharBoundary
-        | S::StrStartsWith
-        | S::StrEndsWith
-        | S::StrFind
-        | S::StrRFind
-        | S::StrContains
-        | S::StrIndex
-        | S::StrEq
-        | S::StrCmp
-        | S::StrStripPrefix
-        | S::StrStripSuffix
-        | S::StrTrim
-        | S::StrTrimStart
-        | S::StrTrimEnd
-        | S::StrGet
-        | S::StrPartialCmp
-        | S::StrIsAscii
-        | S::SliceIsAscii
-        | S::FormatArgumentNewLowerHex
-        | S::FormatArgumentNewUpperHex
-        | S::F64FromStr
-        | S::F32FromStr
-        | S::SliceSort
-        | S::SliceSortCmp
-        | S::StrToLowercase
-        | S::StrToUppercase
-        | S::StrByteAt
-        | S::StrSliceUnchecked
-        | S::VecPushMut
-        | S::VecReserveExact
-        | S::VecShrinkToFit
-        | S::VecSwapRemove
-        | S::VecFromElem
-        | S::VecRangeIndex
-        | S::VecRangeIndexMut
-        | S::VecFromBoxArray
-        | S::VecIter
-        | S::VecIterMut
-        | S::VecReplace
-        | S::VecMemSwap
-        | S::BTreeMapNew
-        | S::BTreeMapLen
-        | S::BTreeMapIsEmpty
-        | S::BTreeMapClear
-        | S::BTreeMapContainsKey
-        | S::BTreeMapGet
-        | S::BTreeMapGetMut
-        | S::BTreeMapInsert
-        | S::BTreeMapRemove
-        | S::BTreeMapDrop
-        | S::TypedAlloc
-        | S::TypedRealloc
-        | S::TypedDealloc
-        | S::BoxNew
-        | S::TypedDeallocRaw
-        | S::NativeStrNew
-        | S::NativeStrWithCapacity
-        | S::NativeStrFromStr
-        | S::NativeStrAsStr
-        | S::NativeStrLen
-        | S::NativeStrCapacity
-        | S::NativeStrPushStr
-        | S::NativeStrPush
-        | S::NativeStrClear
-        | S::NativeStrTruncate
-        | S::NativeStrReserve
-        | S::NativeStrShrinkTo
-        | S::NativeStrFromVec
-        | S::NativeStrIntoBytes
-        | S::NativeStrReplaceSlice
-        | S::NativeStrExtendWithin
-        | S::NativeStrCloneFrom
-        | S::NativeStrToAsciiLowercase
-        | S::NativeStrToAsciiUppercase
-        | S::NativeStrRepeat
-        | S::BstrEq
-        | S::BstrCmp
-        | S::BstrStartsWith
-        | S::BstrEndsWith
-        | S::BstrContains
-        | S::BstrFindChar
-        | S::BstrRfindChar
-        | S::BstrFindStr
-        | S::BstrRfindStr
-        | S::RcAllocSlice
-        | S::ArcAllocSlice
-        | S::NativeVecFromRawParts
-        | S::NativeVecCapacity
-        | S::NativeVecAsPtr
-        | S::NativeVecAsMutPtr
-        | S::NativeVecPushMut
-        | S::BTreeMapIter
-        | S::BTreeMapIterNext
-        | S::BTreeMapIterNextBack
-        | S::BTreeMapIterSizeHint
-        | S::BTreeMapIterLen
-        | S::BTreeMapIterClone
-        | S::BTreeMapIterDefault
-        | S::BTreeMapKeys
-        | S::BTreeMapKeysNext
-        | S::BTreeMapKeysNextBack
-        | S::BTreeMapKeysSizeHint
-        | S::BTreeMapKeysLen
-        | S::BTreeMapKeysClone
-        | S::BTreeMapKeysDefault
-        | S::BTreeMapValues
-        | S::BTreeMapValuesNext
-        | S::BTreeMapValuesNextBack
-        | S::BTreeMapValuesSizeHint
-        | S::BTreeMapValuesLen
-        | S::BTreeMapValuesClone
-        | S::BTreeMapValuesDefault
-        | S::BTreeMapIntoIter
-        | S::BTreeMapIntoIterNext
-        | S::BTreeMapIntoIterNextBack
-        | S::BTreeMapIntoIterSizeHint
-        | S::BTreeMapIntoIterLen
-        | S::BTreeMapIntoIterDrop
-        | S::BTreeMapIntoIterDefault
-        | S::BTreeMapClone
-        | S::TypeIdEq
-        | S::TypeIdPartialEq
-        | S::TypeIdPartialNe
-        | S::RcNew
-        | S::RefCellNew
-        | S::RefCellBorrow
-        | S::RefCellBorrowMut
-        | S::RefCellIntoInner
-        | S::RefCellGetMut
-        | S::RefCellReplace
-        | S::RefCellRefDeref
-        | S::RefCellRefMutDeref
-        | S::RefCellRefMutDerefMut
-        | S::StrEncodeUtf16
-        | S::EncodeUtf16Next
-        | S::EncodeUtf16SizeHint
-        | S::EncodeUtf16Count
-        | S::MutexNew
-        | S::MutexLock
-        | S::MutexTryLock
-        | S::MutexIntoInner
-        | S::MutexGetMut
-        | S::MutexIsPoisoned
-        | S::MutexClearPoison
-        | S::MutexGuardDeref
-        | S::MutexGuardDerefMut
-        | S::RwLockNew
-        | S::RwLockRead
-        | S::RwLockTryRead
-        | S::RwLockWrite
-        | S::RwLockTryWrite
-        | S::RwLockIntoInner
-        | S::RwLockGetMut
-        | S::RwLockIsPoisoned
-        | S::RwLockClearPoison
-        | S::RwLockReadGuardDeref
-        | S::RwLockWriteGuardDeref
-        | S::RwLockWriteGuardDerefMut
-        | S::StrEqIgnoreAsciiCase
-        | S::StrTrimAscii
-        | S::StrTrimAsciiStart
-        | S::StrTrimAsciiEnd
-        | S::StrReplace
-        | S::StrReplacen
-        | S::StrSplitOnce
-        | S::StrRsplitOnce
-        | S::StrChars
-        | S::CharsNext
-        | S::CharsNextBack
-        | S::CharsCount
-        | S::CharsAsStr
-        | S::CharsSizeHint
-        | S::SliceContainsU8
-        | S::SliceStartsWithU8
-        | S::SliceEndsWithU8
-        | S::RcFromStr
-        | S::RcFromString
-        | S::NativeStrPop => false,
-    }
+/// Classification of every [`StandardOperation`] with respect to `Utf16StrPlan`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Utf16StdOpClass {
+    /// Unconditionally intercepted at the call site under `Utf16StrPlan`.
+    InterceptAlways,
+    /// Intercepted when arg 0 is `&mut [u16]`.
+    InterceptArg0MutSlice,
+    /// Intercepted when arg 0 is `&[u16]`.
+    InterceptArg0SharedSlice,
+    /// Intercepted when arg 0 is `&Vec<u16, Global>` or `&mut Vec<u16, Global>`.
+    InterceptArg0VecRef,
+    /// Intercepted when arg 0 is `&mut Vec<u16, Global>` and arg 1 is `Vec<u16, Global>`.
+    InterceptVecExtendFromVec,
+    /// Intercepted when result is `Rc<[u16], Global>` or `Arc<[u16], Global>`.
+    InterceptResRcSlice,
+    /// Intercepted when arg 0's pointee is `Rc<[u16], Global>` or `Arc<[u16], Global>`.
+    InterceptArg0PointeeRcSlice,
+    /// Intercepted when result is `Vec<u16, Global>`.
+    InterceptResVec,
+    /// Intercepted when arg 0 is `Vec<u16, Global>`.
+    InterceptArg0Vec,
+    /// Forbidden when arg 0 is `&Vec<u16, Global>` or `&mut Vec<u16, Global>`.
+    ForbidArg0VecRef,
+    /// Forbidden when result is `Vec<u16, Global>`.
+    ForbidResVec,
+    /// Forbidden when arg 0 is `&mut [u16]`.
+    ForbidArg0MutSlice,
+    /// Forbidden when result mentions any `[u16]` container.
+    ForbidResContainer,
+    /// Neither intercepted nor forbidden by `Utf16StrPlan`.
+    Other,
 }
 
-/// Whether `op` is a `NativeVec` / `Vec` / `Slice` standard operation that is forbidden on `[u16]`
-/// under `Utf16StrPlan` (e.g. capacity observation, raw pointer extraction, in-place mutation).
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive StandardOperation match required by wildcard_enum_match_arm"
-)]
-fn is_forbidden_u16_std_op(
-    op: StandardOperation,
-    args: &[ValueId],
-    result: Option<ValueId>,
-    func: &Func,
-    table: &TypeTable,
-) -> bool {
+fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
     use StandardOperation as S;
-    let first_arg_ty = args.first().map(|&a| func.values[a].ty);
-    let res_ty = result.map(|r| func.values[r].ty);
+    use Utf16StdOpClass as C;
     match op {
-        S::NativeVecCapacity
-        | S::VecCapacity
-        | S::NativeVecAsPtr
-        | S::NativeVecAsMutPtr
-        | S::NativeVecPushMut
-        | S::VecPushMut
-        | S::VecRemove
-        | S::VecSwapRemove
-        | S::VecIterMut
-        | S::VecIndexMut
-        | S::VecRangeIndexMut
-        | S::VecAsMutSlice => first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty)),
-        S::NativeVecFromRawParts => res_ty.is_some_and(|ty| is_u16_vec_ty(table, ty)),
-        S::SliceSwap | S::SliceSort | S::SliceSortCmp => {
-            first_arg_ty.is_some_and(|ty| is_u16_mut_slice_ref(table, ty))
-        }
-        S::TypedAlloc | S::TypedRealloc | S::RcAllocSlice | S::ArcAllocSlice => {
-            res_ty.is_some_and(|ty| ty_contains_u16_container(table, ty))
-        }
-        // Supported/intercepted `[u16]` operations, unrelated string/map/sync/format ops, or ops
-        // whose MIR bodies remain reachable and audited in the BFS.
-        S::VecNew
-        | S::VecWithCapacity
-        | S::VecLen
-        | S::VecPush
+        S::SliceStartsWithU16
+        | S::SliceEndsWithU16
+        | S::SliceEqU16
+        | S::SliceCmpU16
+        | S::StrFromUtf16
+        | S::StrFromUtf16Lossy
+        | S::VecFromEncodeUtf16
+        | S::VecExtendEncodeUtf16 => C::InterceptAlways,
+        S::SliceReverse => C::InterceptArg0MutSlice,
+        S::SliceToVec => C::InterceptArg0SharedSlice,
+        S::VecTruncate
         | S::VecClear
-        | S::VecReserve
-        | S::VecAsSlice
-        | S::VecPop
-        | S::VecIsEmpty
-        | S::VecIndex
-        | S::VecDrop
-        | S::StringNew
-        | S::StringWithCapacity
-        | S::StringLen
-        | S::StringCapacity
-        | S::StringPush
-        | S::StringPushStr
-        | S::StringClear
-        | S::StringAsStr
-        | S::StringDrop
-        | S::StringFmtWriteStr
-        | S::StringFmtWriteChar
-        | S::StringFmtWriteFmt
-        | S::F64SpecToString
-        | S::IntToString
-        | S::BoolToString
-        | S::CharToString
-        | S::FormatArgumentNewDisplay
-        | S::FormatArgsNew
-        | S::FormatArgsToString
-        | S::BoxDrop
-        | S::StrLen
-        | S::StrIsCharBoundary
-        | S::StrStartsWith
-        | S::StrEndsWith
-        | S::StrFind
-        | S::StrRFind
-        | S::StrContains
-        | S::StrIndex
-        | S::StrEq
-        | S::StrCmp
-        | S::StrStripPrefix
-        | S::StrStripSuffix
-        | S::StrTrim
-        | S::StrTrimStart
-        | S::StrTrimEnd
-        | S::StrGet
-        | S::StrPartialCmp
-        | S::StrIsAscii
-        | S::SliceIsAscii
-        | S::FormatArgumentNewLowerHex
-        | S::FormatArgumentNewUpperHex
-        | S::F64FromStr
-        | S::F32FromStr
-        | S::StrToLowercase
-        | S::StrToUppercase
-        | S::StrByteAt
-        | S::StrSliceUnchecked
-        | S::VecReserveExact
-        | S::VecShrinkToFit
-        | S::VecTruncate
-        | S::VecResize
-        | S::VecFromElem
         | S::VecExtendFromSlice
         | S::VecClone
-        | S::SliceToVec
-        | S::VecRangeIndex
-        | S::VecFromBoxArray
-        | S::VecIter
-        | S::VecReplace
-        | S::VecMemSwap
-        | S::BTreeMapNew
-        | S::BTreeMapLen
-        | S::BTreeMapIsEmpty
-        | S::BTreeMapClear
-        | S::BTreeMapContainsKey
-        | S::BTreeMapGet
-        | S::BTreeMapGetMut
-        | S::BTreeMapInsert
-        | S::BTreeMapRemove
-        | S::BTreeMapDrop
-        | S::TypedDealloc
-        | S::BoxNew
-        | S::TypedDeallocRaw
-        | S::NativeStrNew
-        | S::NativeStrWithCapacity
-        | S::NativeStrFromStr
-        | S::NativeStrAsStr
-        | S::NativeStrLen
-        | S::NativeStrCapacity
-        | S::NativeStrPushStr
-        | S::NativeStrPush
-        | S::NativeStrClear
-        | S::NativeStrTruncate
-        | S::NativeStrReserve
-        | S::NativeStrShrinkTo
-        | S::NativeStrFromVec
-        | S::NativeStrIntoBytes
-        | S::NativeStrReplaceSlice
-        | S::NativeStrExtendWithin
-        | S::NativeStrCloneFrom
-        | S::NativeStrToAsciiLowercase
-        | S::NativeStrToAsciiUppercase
-        | S::NativeStrRepeat
-        | S::BstrEq
-        | S::BstrCmp
-        | S::BstrStartsWith
-        | S::BstrEndsWith
-        | S::BstrContains
-        | S::BstrFindChar
-        | S::BstrRfindChar
-        | S::BstrFindStr
-        | S::BstrRfindStr
-        | S::NativeVecNew
-        | S::NativeVecWithCapacity
-        | S::NativeVecFromElemZeroed
-        | S::NativeVecFromArray
+        | S::VecResize
         | S::NativeVecAsSlice
         | S::NativeVecAsMutSlice
         | S::NativeVecReserve
@@ -860,164 +483,255 @@ fn is_forbidden_u16_std_op(
         | S::NativeVecGrowOne
         | S::NativeVecPush
         | S::NativeVecPop
-        | S::NativeVecIntoBoxedSlice
-        | S::BTreeMapIter
-        | S::BTreeMapIterNext
-        | S::BTreeMapIterNextBack
-        | S::BTreeMapIterSizeHint
-        | S::BTreeMapIterLen
-        | S::BTreeMapIterClone
-        | S::BTreeMapIterDefault
-        | S::BTreeMapKeys
-        | S::BTreeMapKeysNext
-        | S::BTreeMapKeysNextBack
-        | S::BTreeMapKeysSizeHint
-        | S::BTreeMapKeysLen
-        | S::BTreeMapKeysClone
-        | S::BTreeMapKeysDefault
-        | S::BTreeMapValues
-        | S::BTreeMapValuesNext
-        | S::BTreeMapValuesNextBack
-        | S::BTreeMapValuesSizeHint
-        | S::BTreeMapValuesLen
-        | S::BTreeMapValuesClone
-        | S::BTreeMapValuesDefault
-        | S::BTreeMapIntoIter
-        | S::BTreeMapIntoIterNext
-        | S::BTreeMapIntoIterNextBack
-        | S::BTreeMapIntoIterSizeHint
-        | S::BTreeMapIntoIterLen
-        | S::BTreeMapIntoIterDrop
-        | S::BTreeMapIntoIterDefault
-        | S::BTreeMapClone
-        | S::TypeIdEq
-        | S::TypeIdPartialEq
-        | S::TypeIdPartialNe
-        | S::RcNew
-        | S::RcClone
-        | S::RcDeref
-        | S::RcDrop
-        | S::RefCellNew
-        | S::RefCellBorrow
-        | S::RefCellBorrowMut
-        | S::RefCellIntoInner
-        | S::RefCellGetMut
-        | S::RefCellReplace
-        | S::RefCellRefDeref
-        | S::RefCellRefMutDeref
-        | S::RefCellRefMutDerefMut
-        | S::StrFromUtf16
-        | S::StrEncodeUtf16
-        | S::EncodeUtf16Next
-        | S::EncodeUtf16SizeHint
-        | S::EncodeUtf16Count
-        | S::VecFromEncodeUtf16
-        | S::VecExtendEncodeUtf16
-        | S::MutexNew
-        | S::MutexLock
-        | S::MutexTryLock
-        | S::MutexIntoInner
-        | S::MutexGetMut
-        | S::MutexIsPoisoned
-        | S::MutexClearPoison
-        | S::MutexGuardDeref
-        | S::MutexGuardDerefMut
-        | S::RwLockNew
-        | S::RwLockRead
-        | S::RwLockTryRead
-        | S::RwLockWrite
-        | S::RwLockTryWrite
-        | S::RwLockIntoInner
-        | S::RwLockGetMut
-        | S::RwLockIsPoisoned
-        | S::RwLockClearPoison
-        | S::RwLockReadGuardDeref
-        | S::RwLockWriteGuardDeref
-        | S::RwLockWriteGuardDerefMut
-        | S::StrFromUtf16Lossy
-        | S::StrEqIgnoreAsciiCase
-        | S::StrTrimAscii
-        | S::StrTrimAsciiStart
-        | S::StrTrimAsciiEnd
-        | S::StrReplace
-        | S::StrReplacen
-        | S::StrSplitOnce
-        | S::StrRsplitOnce
-        | S::StrChars
-        | S::CharsNext
-        | S::CharsNextBack
-        | S::CharsCount
-        | S::CharsAsStr
-        | S::CharsSizeHint
-        | S::SliceContainsU8
-        | S::SliceStartsWithU8
-        | S::SliceEndsWithU8
-        | S::RcFromVec
-        | S::RcFromSliceCopy
-        | S::RcFromBox
-        | S::RcFromStr
-        | S::RcFromString
-        | S::RcSameAlloc
-        | S::NativeStrPop
-        | S::SliceReverse
-        | S::SliceStartsWithU16
-        | S::SliceEndsWithU16
-        | S::SliceEqU16
-        | S::SliceCmpU16
-        | S::VecExtendFromVec => false,
+        | S::VecAsSlice
+        | S::VecLen
+        | S::VecIsEmpty => C::InterceptArg0VecRef,
+        S::VecExtendFromVec => C::InterceptVecExtendFromVec,
+        S::RcFromVec | S::RcFromSliceCopy | S::RcFromBox => C::InterceptResRcSlice,
+        S::RcClone | S::RcDeref | S::RcDrop | S::RcSameAlloc => C::InterceptArg0PointeeRcSlice,
+        S::NativeVecNew
+        | S::NativeVecWithCapacity
+        | S::NativeVecFromElemZeroed
+        | S::NativeVecFromArray => C::InterceptResVec,
+        S::NativeVecIntoBoxedSlice => C::InterceptArg0Vec,
+        S::NativeVecCapacity
+        | S::VecCapacity
+        | S::NativeVecAsPtr
+        | S::NativeVecAsMutPtr
+        | S::NativeVecPushMut
+        | S::VecPushMut
+        | S::VecRemove
+        | S::VecSwapRemove
+        | S::VecIterMut
+        | S::VecIndexMut
+        | S::VecRangeIndexMut
+        | S::VecAsMutSlice => C::ForbidArg0VecRef,
+        S::NativeVecFromRawParts => C::ForbidResVec,
+        S::SliceSwap | S::SliceSort | S::SliceSortCmp => C::ForbidArg0MutSlice,
+        S::TypedAlloc | S::TypedRealloc | S::RcAllocSlice | S::ArcAllocSlice => {
+            C::ForbidResContainer
+        }
+        // Unrelated string/map/sync/format ops or ops whose MIR bodies remain reachable and audited.
+        S::VecNew | S::VecWithCapacity | S::VecPush | S::VecReserve | S::VecPop => C::Other,
+        S::VecIndex | S::VecDrop | S::VecReserveExact | S::VecShrinkToFit => C::Other,
+        S::VecFromElem | S::VecRangeIndex | S::VecFromBoxArray | S::VecIter => C::Other,
+        S::VecReplace | S::VecMemSwap | S::BoxNew | S::BoxDrop => C::Other,
+        S::TypedDealloc | S::TypedDeallocRaw | S::TypeIdEq => C::Other,
+        S::TypeIdPartialEq | S::TypeIdPartialNe => C::Other,
+        S::StringNew | S::StringWithCapacity | S::StringLen | S::StringCapacity => C::Other,
+        S::StringPush | S::StringPushStr | S::StringClear | S::StringAsStr => C::Other,
+        S::StringDrop | S::StringFmtWriteStr | S::StringFmtWriteChar => C::Other,
+        S::StringFmtWriteFmt | S::F64SpecToString | S::IntToString => C::Other,
+        S::BoolToString | S::CharToString | S::FormatArgumentNewDisplay => C::Other,
+        S::FormatArgumentNewLowerHex | S::FormatArgumentNewUpperHex => C::Other,
+        S::FormatArgsNew | S::FormatArgsToString | S::F64FromStr | S::F32FromStr => C::Other,
+        S::StrLen | S::StrIsCharBoundary | S::StrStartsWith | S::StrEndsWith => C::Other,
+        S::StrFind | S::StrRFind | S::StrContains | S::StrIndex | S::StrEq => C::Other,
+        S::StrCmp | S::StrStripPrefix | S::StrStripSuffix | S::StrTrim => C::Other,
+        S::StrTrimStart | S::StrTrimEnd | S::StrGet | S::StrPartialCmp => C::Other,
+        S::StrIsAscii | S::StrToLowercase | S::StrToUppercase | S::StrByteAt => C::Other,
+        S::StrSliceUnchecked | S::StrEqIgnoreAsciiCase | S::StrTrimAscii => C::Other,
+        S::StrTrimAsciiStart | S::StrTrimAsciiEnd | S::StrReplace => C::Other,
+        S::StrReplacen | S::StrSplitOnce | S::StrRsplitOnce | S::StrChars => C::Other,
+        S::CharsNext | S::CharsNextBack | S::CharsCount | S::CharsAsStr => C::Other,
+        S::CharsSizeHint | S::SliceIsAscii | S::SliceContainsU8 => C::Other,
+        S::SliceStartsWithU8 | S::SliceEndsWithU8 => C::Other,
+        S::StrEncodeUtf16 | S::EncodeUtf16Next | S::EncodeUtf16SizeHint => C::Other,
+        S::EncodeUtf16Count => C::Other,
+        S::NativeStrNew | S::NativeStrWithCapacity | S::NativeStrFromStr => C::Other,
+        S::NativeStrAsStr | S::NativeStrLen | S::NativeStrCapacity => C::Other,
+        S::NativeStrPushStr | S::NativeStrPush | S::NativeStrClear => C::Other,
+        S::NativeStrTruncate | S::NativeStrReserve | S::NativeStrShrinkTo => C::Other,
+        S::NativeStrFromVec | S::NativeStrIntoBytes | S::NativeStrReplaceSlice => C::Other,
+        S::NativeStrExtendWithin | S::NativeStrCloneFrom | S::NativeStrPop => C::Other,
+        S::NativeStrToAsciiLowercase | S::NativeStrToAsciiUppercase => C::Other,
+        S::NativeStrRepeat => C::Other,
+        S::BstrEq | S::BstrCmp | S::BstrStartsWith | S::BstrEndsWith => C::Other,
+        S::BstrContains | S::BstrFindChar | S::BstrRfindChar | S::BstrFindStr => C::Other,
+        S::BstrRfindStr => C::Other,
+        S::BTreeMapNew | S::BTreeMapLen | S::BTreeMapIsEmpty | S::BTreeMapClear => C::Other,
+        S::BTreeMapContainsKey | S::BTreeMapGet | S::BTreeMapGetMut => C::Other,
+        S::BTreeMapInsert | S::BTreeMapRemove | S::BTreeMapDrop | S::BTreeMapClone => C::Other,
+        S::BTreeMapIter | S::BTreeMapIterNext | S::BTreeMapIterNextBack => C::Other,
+        S::BTreeMapIterSizeHint | S::BTreeMapIterLen | S::BTreeMapIterClone => C::Other,
+        S::BTreeMapIterDefault | S::BTreeMapKeys | S::BTreeMapKeysNext => C::Other,
+        S::BTreeMapKeysNextBack | S::BTreeMapKeysSizeHint | S::BTreeMapKeysLen => C::Other,
+        S::BTreeMapKeysClone | S::BTreeMapKeysDefault | S::BTreeMapValues => C::Other,
+        S::BTreeMapValuesNext | S::BTreeMapValuesNextBack => C::Other,
+        S::BTreeMapValuesSizeHint | S::BTreeMapValuesLen | S::BTreeMapValuesClone => C::Other,
+        S::BTreeMapValuesDefault | S::BTreeMapIntoIter | S::BTreeMapIntoIterNext => C::Other,
+        S::BTreeMapIntoIterNextBack | S::BTreeMapIntoIterSizeHint => C::Other,
+        S::BTreeMapIntoIterLen | S::BTreeMapIntoIterDrop => C::Other,
+        S::BTreeMapIntoIterDefault => C::Other,
+        S::RcNew | S::RcFromStr | S::RcFromString | S::RefCellNew => C::Other,
+        S::RefCellBorrow | S::RefCellBorrowMut | S::RefCellIntoInner => C::Other,
+        S::RefCellGetMut | S::RefCellReplace | S::RefCellRefDeref => C::Other,
+        S::RefCellRefMutDeref | S::RefCellRefMutDerefMut => C::Other,
+        S::MutexNew | S::MutexLock | S::MutexTryLock | S::MutexIntoInner => C::Other,
+        S::MutexGetMut | S::MutexIsPoisoned | S::MutexClearPoison => C::Other,
+        S::MutexGuardDeref | S::MutexGuardDerefMut => C::Other,
+        S::RwLockNew | S::RwLockRead | S::RwLockTryRead | S::RwLockWrite => C::Other,
+        S::RwLockTryWrite | S::RwLockIntoInner | S::RwLockGetMut => C::Other,
+        S::RwLockIsPoisoned | S::RwLockClearPoison | S::RwLockReadGuardDeref => C::Other,
+        S::RwLockWriteGuardDeref | S::RwLockWriteGuardDerefMut => C::Other,
+        S::PanicHasCustomHook
+        | S::PanicHookInstall
+        | S::SliceRevSwap
+        | S::SliceAlignTo
+        | S::SliceCmp
+        | S::PtrSwapNonOverlapping
+        | S::PartialOrdLt
+        | S::ZipNew => C::Other,
     }
 }
 
-/// Analyzes one SSA [`Func`] for `Utf16StrPlan` chains and fail-closed legality violations.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass chain recognizer and fail-closed legality audit over all SSA ops"
-)]
-pub fn analyze_func_utf16_chains(
+/// Whether a direct call with `(op, args, result)` is unconditionally intercepted at the call site
+/// when `Utf16StrPlan` is active (so its Rust fallback body is never entered).
+pub fn is_utf16_str_intercepted_call(
+    op: StandardOperation,
+    args: &[ValueId],
+    result: Option<ValueId>,
     func: &Func,
     table: &TypeTable,
-    interns: &Interns,
-) -> Utf16FuncChains {
-    let mut out = Utf16FuncChains::default();
-
-    // Index defining site and all uses of every SSA value.
-    let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
-    let mut uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.values.len()];
-    let mut term_used: BTreeSet<ValueId> = BTreeSet::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for (oi, op) in block.all_ops().enumerate() {
-            if let Some(res) = op.result {
-                def_site[res.0 as usize] = Some((blk, oi));
-            }
-            op.kind.for_each_use(|v| uses[v.0 as usize].push((blk, oi)));
+) -> bool {
+    use Utf16StdOpClass as C;
+    let first_arg_ty = args.first().map(|&a| func.values[a].ty);
+    let res_ty = result.map(|r| func.values[r].ty);
+    match classify_utf16_std_op(op) {
+        C::InterceptAlways => true,
+        C::InterceptArg0MutSlice => first_arg_ty.is_some_and(|ty| is_u16_mut_slice_ref(table, ty)),
+        C::InterceptArg0SharedSlice => {
+            first_arg_ty.is_some_and(|ty| is_u16_shared_slice_ref(table, ty))
         }
-        block.term.for_each_use(|v| {
-            term_used.insert(v);
-        });
+        C::InterceptArg0VecRef => first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty)),
+        C::InterceptVecExtendFromVec => {
+            first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty))
+                && args
+                    .get(1)
+                    .is_some_and(|&a| is_u16_vec_ty(table, func.values[a].ty))
+        }
+        C::InterceptResRcSlice => res_ty.is_some_and(|ty| is_u16_rc_slice_ty(table, ty)),
+        C::InterceptArg0PointeeRcSlice => first_arg_ty
+            .and_then(|ty| table.pointee(ty))
+            .is_some_and(|p| is_u16_rc_slice_ty(table, p)),
+        C::InterceptResVec => res_ty.is_some_and(|ty| is_u16_vec_ty(table, ty)),
+        C::InterceptArg0Vec => first_arg_ty.is_some_and(|ty| is_u16_vec_ty(table, ty)),
+        C::ForbidArg0VecRef
+        | C::ForbidResVec
+        | C::ForbidArg0MutSlice
+        | C::ForbidResContainer
+        | C::Other => false,
+    }
+}
+
+/// Whether `op` is a `NativeVec` / `Vec` / `Slice` standard operation that is forbidden on `[u16]`
+/// under `Utf16StrPlan` (e.g. capacity observation, raw pointer extraction, in-place mutation).
+fn is_forbidden_u16_std_op(
+    op: StandardOperation,
+    args: &[ValueId],
+    result: Option<ValueId>,
+    func: &Func,
+    table: &TypeTable,
+) -> bool {
+    use Utf16StdOpClass as C;
+    let first_arg_ty = args.first().map(|&a| func.values[a].ty);
+    let res_ty = result.map(|r| func.values[r].ty);
+    match classify_utf16_std_op(op) {
+        C::ForbidArg0VecRef => first_arg_ty.is_some_and(|ty| is_u16_vec_ref_ty(table, ty)),
+        C::ForbidResVec => res_ty.is_some_and(|ty| is_u16_vec_ty(table, ty)),
+        C::ForbidArg0MutSlice => first_arg_ty.is_some_and(|ty| is_u16_mut_slice_ref(table, ty)),
+        C::ForbidResContainer => res_ty.is_some_and(|ty| ty_contains_u16_container(table, ty)),
+        C::InterceptAlways
+        | C::InterceptArg0MutSlice
+        | C::InterceptArg0SharedSlice
+        | C::InterceptArg0VecRef
+        | C::InterceptVecExtendFromVec
+        | C::InterceptResRcSlice
+        | C::InterceptArg0PointeeRcSlice
+        | C::InterceptResVec
+        | C::InterceptArg0Vec
+        | C::Other => false,
+    }
+}
+
+/// Stateful per-function chain recognizer and fail-closed legality auditor for [`Utf16StrPlan`].
+struct Utf16FuncChainAnalyzer<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    def_site: Vec<Option<(RBlockId, usize)>>,
+    uses: Vec<Vec<(RBlockId, usize)>>,
+    term_used: BTreeSet<ValueId>,
+    mut_slice_to_vec: BTreeMap<ValueId, (ValueId, RBlockId, usize)>,
+    candidate_skips: BTreeSet<ValueId>,
+    reverse_chain_skips: BTreeSet<ValueId>,
+    accounted_uses: BTreeSet<(ValueId, RBlockId, usize)>,
+    out: Utf16FuncChains,
+    debug: bool,
+}
+
+impl<'a> Utf16FuncChainAnalyzer<'a> {
+    fn new(func: &'a Func, table: &'a TypeTable, interns: &'a Interns) -> Self {
+        let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
+        let mut uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); func.values.len()];
+        let mut term_used: BTreeSet<ValueId> = BTreeSet::new();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for (oi, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    def_site[res.0 as usize] = Some((blk, oi));
+                }
+                op.kind.for_each_use(|v| uses[v.0 as usize].push((blk, oi)));
+            }
+            block.term.for_each_use(|v| {
+                term_used.insert(v);
+            });
+        }
+        Self {
+            func,
+            table,
+            interns,
+            def_site,
+            uses,
+            term_used,
+            mut_slice_to_vec: BTreeMap::new(),
+            candidate_skips: BTreeSet::new(),
+            reverse_chain_skips: BTreeSet::new(),
+            accounted_uses: BTreeSet::new(),
+            out: Utf16FuncChains::default(),
+            debug: debug_enabled(),
+        }
     }
 
-    let op_at = |blk: RBlockId, oi: usize| -> Option<&mires_jir_ssa::repr::Op> {
-        func.blocks[blk].all_ops().nth(oi)
-    };
-    let def_of = |v: ValueId| -> Option<&mires_jir_ssa::repr::Op> {
-        let (blk, oi) = def_site.get(v.0 as usize).copied().flatten()?;
-        op_at(blk, oi)
-    };
+    fn op_at(&self, blk: RBlockId, oi: usize) -> Option<&'a mires_jir_ssa::repr::Op> {
+        self.func.blocks[blk].all_ops().nth(oi)
+    }
 
-    // Helper: trace pointer `p` back through `Copy`/`Move`, optional single `Offset(start)`,
-    // `Cast::PtrToPtr`/`Subtype`, and `RawView([Deref])`/`BorrowView([Deref])` to a root satisfying
-    // `is_root`. Returns `(root, optional_start, intermediate_vals_to_skip)`.
-    let trace_slice_ptr = |mut cur: ValueId,
-                           is_root: &dyn Fn(ValueId) -> bool|
-     -> Option<(ValueId, Option<ValueId>, Vec<ValueId>)> {
+    fn def_of(&self, v: ValueId) -> Option<&'a mires_jir_ssa::repr::Op> {
+        let (blk, oi) = self.def_site.get(v.0 as usize).copied().flatten()?;
+        self.op_at(blk, oi)
+    }
+
+    fn fail(&mut self, reason: &'static str) -> bool {
+        self.out.illegal_reason = Some(reason);
+        false
+    }
+
+    /// Traces pointer `cur` back through `Copy`/`Move`, optional single `Offset(start)`,
+    /// `Cast::PtrToPtr`/`Subtype`, and `RawView([Deref])`/`BorrowView([Deref])` to a root
+    /// satisfying `is_root`. Returns `(root, optional_start, intermediate_vals_to_skip)`.
+    fn trace_slice_ptr(
+        &self,
+        mut cur: ValueId,
+        is_root: &dyn Fn(ValueId) -> bool,
+    ) -> Option<(ValueId, Option<ValueId>, Vec<ValueId>)> {
         let mut start: Option<ValueId> = None;
         let mut intermediates: Vec<ValueId> = Vec::new();
         for _ in 0..12 {
             if is_root(cur) {
                 return Some((cur, start, intermediates));
             }
-            let op = def_of(cur)?;
+            let op = self.def_of(cur)?;
             intermediates.push(cur);
             match &op.kind {
                 OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
@@ -1050,7 +764,7 @@ pub fn analyze_func_utf16_chains(
                 OpKind::Intrinsic { name, args, .. } => {
                     if start.is_none()
                         && args.len() == 2
-                        && matches!(interns.str(*name), Some("offset" | "arith_offset"))
+                        && matches!(self.interns.str(*name), Some("offset" | "arith_offset"))
                     {
                         start = Some(args[1]);
                         cur = args[0];
@@ -1084,200 +798,45 @@ pub fn analyze_func_utf16_chains(
             }
         }
         None
-    };
+    }
 
-    // Pass 1: Identify `NativeVecAsMutSlice(&mut Vec<u16>)` producers.
-    let mut mut_slice_to_vec: BTreeMap<ValueId, (ValueId, RBlockId, usize)> = BTreeMap::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for (oi, op) in block.all_ops().enumerate() {
-            if let (
-                Some(res),
-                OpKind::Call {
-                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
-                    args,
-                    ..
-                },
-            ) = (op.result, &op.kind)
-            {
-                if let [vec_ref] = args.as_slice() {
-                    if is_u16_mut_vec_ref_ty(table, func.values[*vec_ref].ty) {
-                        mut_slice_to_vec.insert(res, (*vec_ref, blk, oi));
-                    }
+    fn record_chain_intermediates(&mut self, intermediates: Vec<ValueId>, is_reverse: bool) {
+        for iv in intermediates {
+            self.candidate_skips.insert(iv);
+            if is_reverse {
+                self.reverse_chain_skips.insert(iv);
+            }
+            if let Some((ib, io)) = self.def_site[iv.0 as usize] {
+                if let Some(iop) = self.op_at(ib, io) {
+                    iop.kind.for_each_use(|child| {
+                        if is_u16_raw_ptr_ty(self.table, self.func.values[child].ty)
+                            || is_u16_mut_slice_ref(self.table, self.func.values[child].ty)
+                        {
+                            self.accounted_uses.insert((child, ib, io));
+                        }
+                    });
                 }
             }
         }
     }
 
-    // Track all chain-internal intermediate values and which uses are accounted for by chains.
-    let mut candidate_skips: BTreeSet<ValueId> = BTreeSet::new();
-    let mut reverse_chain_skips: BTreeSet<ValueId> = BTreeSet::new();
-    let mut accounted_uses: BTreeSet<(ValueId, RBlockId, usize)> = BTreeSet::new();
-
-    // Pass 2: Recognize immutable `&[u16]` `SliceView` subslice chains and `&mut [u16]` `SliceReverse` chains.
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for (oi, op) in block.all_ops().enumerate() {
-            if let (Some(res), OpKind::SliceView { ptr, len }) = (op.result, &op.kind) {
-                if is_u16_shared_slice_ref(table, func.values[res].ty)
-                    || is_u16_raw_slice_ptr_ty(table, func.values[res].ty)
+    /// Pass 1: Identify `NativeVecAsMutSlice(&mut Vec<u16>)` producers.
+    fn collect_mut_slice_producers(&mut self) {
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for (oi, op) in block.all_ops().enumerate() {
+                if let (
+                    Some(res),
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+                        args,
+                        ..
+                    },
+                ) = (op.result, &op.kind)
                 {
-                    let is_root = |v: ValueId| {
-                        is_u16_shared_slice_ref(table, func.values[v].ty)
-                            || is_u16_box_slice_ty(table, func.values[v].ty)
-                            || is_u16_rc_slice_ty(table, func.values[v].ty)
-                    };
-                    if let Some((root, start, intermediates)) = trace_slice_ptr(*ptr, &is_root) {
-                        out.subslice_chains.insert(
-                            res,
-                            Utf16SubsliceChain {
-                                root,
-                                start,
-                                len: *len,
-                            },
-                        );
-                        accounted_uses.insert((*ptr, blk, oi));
-                        for iv in intermediates {
-                            candidate_skips.insert(iv);
-                            if let Some((ib, io)) = def_site[iv.0 as usize] {
-                                if let Some(iop) = op_at(ib, io) {
-                                    iop.kind.for_each_use(|child| {
-                                        if is_u16_raw_ptr_ty(table, func.values[child].ty)
-                                            || is_u16_mut_slice_ref(table, func.values[child].ty)
-                                        {
-                                            accounted_uses.insert((child, ib, io));
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let OpKind::Call {
-                semantic: CallSemantic::Standard(StandardOperation::SliceReverse),
-                args,
-                ..
-            } = &op.kind
-            {
-                if let [ms_arg] = args.as_slice() {
-                    if is_u16_mut_slice_ref(table, func.values[*ms_arg].ty) {
-                        // Peel Copy/Move/reborrow on `ms_arg` to either `ms0` directly, `SliceView`,
-                        // or `BorrowView([Deref, Subslice])`.
-                        let mut cur = *ms_arg;
-                        let mut local_skips: Vec<ValueId> = Vec::new();
-                        let mut found: Option<(ValueId, ValueId, Utf16ReverseRange)> = None;
-                        for _ in 0..8 {
-                            if let Some(&(vec_ref, _, _)) = mut_slice_to_vec.get(&cur) {
-                                found = Some((cur, vec_ref, Utf16ReverseRange::Whole));
-                                break;
-                            }
-                            let Some(cop) = def_of(cur) else { break };
-                            local_skips.push(cur);
-                            match &cop.kind {
-                                OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
-                                OpKind::BorrowView {
-                                    root,
-                                    path,
-                                    mutable,
-                                } => {
-                                    if !*mutable {
-                                        break;
-                                    }
-                                    let Root::Value(src) = root else {
-                                        break;
-                                    };
-                                    if matches!(path.as_slice(), [Proj::Deref]) {
-                                        cur = *src;
-                                    } else {
-                                        if let [Proj::Deref, Proj::Subslice { from, to, from_end }] =
-                                            path.as_slice()
-                                        {
-                                            if let Some(&(vec_ref, _, _)) =
-                                                mut_slice_to_vec.get(src)
-                                            {
-                                                found = Some((
-                                                    *src,
-                                                    vec_ref,
-                                                    Utf16ReverseRange::ConstSubslice {
-                                                        from: *from,
-                                                        to: *to,
-                                                        from_end: *from_end,
-                                                    },
-                                                ));
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-                                OpKind::SliceView { ptr, len } => {
-                                    let is_ms0 = |v: ValueId| mut_slice_to_vec.contains_key(&v);
-                                    if let Some((ms0, start, ptr_skips)) =
-                                        trace_slice_ptr(*ptr, &is_ms0)
-                                    {
-                                        let &(vec_ref, _, _) = &mut_slice_to_vec[&ms0];
-                                        local_skips.extend(ptr_skips);
-                                        found = Some((
-                                            ms0,
-                                            vec_ref,
-                                            Utf16ReverseRange::Dynamic { start, len: *len },
-                                        ));
-                                    }
-                                    break;
-                                }
-                                // Any other defining op stops reverse-target chain recognition.
-                                OpKind::Const(_)
-                                | OpKind::Aggregate { .. }
-                                | OpKind::Repeat { .. }
-                                | OpKind::Field { .. }
-                                | OpKind::SetField { .. }
-                                | OpKind::Discriminant(_)
-                                | OpKind::SetDiscriminant { .. }
-                                | OpKind::CellAlloc(_)
-                                | OpKind::CellLoad(_)
-                                | OpKind::CellStore { .. }
-                                | OpKind::RawView { .. }
-                                | OpKind::Deref(_)
-                                | OpKind::StoreThrough { .. }
-                                | OpKind::Binary { .. }
-                                | OpKind::Unary { .. }
-                                | OpKind::Cast { .. }
-                                | OpKind::Call { .. }
-                                | OpKind::Intrinsic { .. }
-                                | OpKind::Host { .. }
-                                | OpKind::Drop { .. }
-                                | OpKind::Assert { .. }
-                                | OpKind::SpillRead(_)
-                                | OpKind::SpillWrite { .. }
-                                | OpKind::NativeMap(_)
-                                | OpKind::VtableEq { .. } => break,
-                            }
-                        }
-                        let Some((ms0, vec_ref, range)) = found else {
-                            out.illegal_reason = Some("unrecognized &[u16] SliceReverse target");
-                            return out;
-                        };
-                        out.reverse_chains
-                            .insert(*ms_arg, Utf16ReverseChain { vec_ref, range });
-                        out.as_mut_slice_len_roots.insert(ms0, vec_ref);
-                        accounted_uses.insert((*ms_arg, blk, oi));
-                        candidate_skips.insert(ms0);
-                        reverse_chain_skips.insert(ms0);
-                        for iv in local_skips {
-                            candidate_skips.insert(iv);
-                            reverse_chain_skips.insert(iv);
-                            if let Some((ib, io)) = def_site[iv.0 as usize] {
-                                if let Some(iop) = op_at(ib, io) {
-                                    iop.kind.for_each_use(|child| {
-                                        if is_u16_raw_ptr_ty(table, func.values[child].ty)
-                                            || is_u16_mut_slice_ref(table, func.values[child].ty)
-                                        {
-                                            accounted_uses.insert((child, ib, io));
-                                        }
-                                    });
-                                }
-                            }
+                    if let [vec_ref] = args.as_slice() {
+                        if is_u16_mut_vec_ref_ty(self.table, self.func.values[*vec_ref].ty) {
+                            self.mut_slice_to_vec.insert(res, (*vec_ref, blk, oi));
                         }
                     }
                 }
@@ -1285,515 +844,739 @@ pub fn analyze_func_utf16_chains(
         }
     }
 
-    // Account for `PtrMetadata(ms0)` uses of `as_mut_slice_len_roots`.
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for (oi, op) in block.all_ops().enumerate() {
-            if let OpKind::Unary {
-                op: UnaryOp::PtrMetadata,
-                v,
-                ..
-            } = &op.kind
-            {
-                if out.as_mut_slice_len_roots.contains_key(v) {
-                    accounted_uses.insert((*v, blk, oi));
-                }
-            }
+    fn try_recognize_subslice_chain(
+        &mut self,
+        blk: RBlockId,
+        oi: usize,
+        res: ValueId,
+        ptr: ValueId,
+        len: ValueId,
+    ) {
+        let rty = self.func.values[res].ty;
+        if !(is_u16_shared_slice_ref(self.table, rty) || is_u16_raw_slice_ptr_ty(self.table, rty)) {
+            return;
+        }
+        let table = self.table;
+        let func = self.func;
+        let is_root = |v: ValueId| {
+            let ty = func.values[v].ty;
+            is_u16_shared_slice_ref(table, ty)
+                || is_u16_box_slice_ty(table, ty)
+                || is_u16_rc_slice_ty(table, ty)
+        };
+        if let Some((root, start, intermediates)) = self.trace_slice_ptr(ptr, &is_root) {
+            self.out
+                .subslice_chains
+                .insert(res, Utf16SubsliceChain { root, start, len });
+            self.accounted_uses.insert((ptr, blk, oi));
+            self.record_chain_intermediates(intermediates, false);
         }
     }
 
-    // Only skip candidate values whose EVERY use is accounted for and never crosses a terminator.
-    // Values derived from a mutable `NativeVecAsMutSlice` (`reverse_chain_skips`) MUST be fully
-    // consumed inside their reverse chain (never escaping); read-only subslice intermediates with
-    // extra uses simply remain unskipped and lower cleanly as JS strings/slots.
-    for &v in &candidate_skips {
-        let is_rev = reverse_chain_skips.contains(&v);
-        if term_used.contains(&v) {
-            if is_rev {
-                out.illegal_reason =
-                    Some("mut u16 slice/raw chain value escapes through terminator");
-                return out;
-            }
-            continue;
+    fn try_recognize_reverse_chain(&mut self, blk: RBlockId, oi: usize, ms_arg: ValueId) -> bool {
+        if !is_u16_mut_slice_ref(self.table, self.func.values[ms_arg].ty) {
+            return true;
         }
-        let all_ok = uses[v.0 as usize]
-            .iter()
-            .all(|&(ub, uo)| accounted_uses.contains(&(v, ub, uo)));
-        if all_ok {
-            out.skipped_values.insert(v);
-        } else if is_rev {
-            out.illegal_reason = Some("mut u16 slice/raw chain value has unaccounted use");
-            return out;
-        }
-    }
-
-    // Pass 3: Fail-closed legality audit over all cells, parameters, values, and ops.
-    let debug = debug_enabled();
-    for (ci, cell) in func.cells.iter().enumerate() {
-        if is_u16_mut_slice_ref(table, cell.ty) || is_u16_mut_elem_ref(table, cell.ty) {
-            out.illegal_reason = Some("cell holds mut u16 slice or elem ref");
-            if debug {
-                out.illegal_detail = Some(format!(
-                    "cell c{ci} ty={:?}",
-                    table.get(table.peeled(cell.ty)).map(|d| &d.kind)
-                ));
+        // Peel Copy/Move/reborrow on `ms_arg` to either `ms0` directly, `SliceView`,
+        // or `BorrowView([Deref, Subslice])`.
+        let mut cur = ms_arg;
+        let mut local_skips: Vec<ValueId> = Vec::new();
+        let mut found: Option<(ValueId, ValueId, Utf16ReverseRange)> = None;
+        for _ in 0..8 {
+            if let Some(&(vec_ref, _, _)) = self.mut_slice_to_vec.get(&cur) {
+                found = Some((cur, vec_ref, Utf16ReverseRange::Whole));
+                break;
             }
-            return out;
-        }
-    }
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for &p in &block.params {
-            let pty = func.values[p].ty;
-            if is_u16_mut_slice_ref(table, pty) || is_u16_mut_elem_ref(table, pty) {
-                out.illegal_reason = Some(if bi == 0 {
-                    "param carries mut u16 slice or elem ref"
-                } else {
-                    "block param carries mut u16 slice or elem ref"
-                });
-                if debug {
-                    let mut incoming = Vec::new();
-                    for (pbi, pblk) in func.blocks.iter().enumerate() {
-                        pblk.term.for_each_target(|t| {
-                            if t.block == RBlockId(bi as u32) {
-                                if let Some(pos) = block.params.iter().position(|&q| q == p) {
-                                    if let Some(&arg) = t.args.get(pos) {
-                                        incoming.push(format!(
-                                            "bb{pbi}->v{}={:?}",
-                                            arg.0,
-                                            def_of(arg).map(|o| &o.kind)
-                                        ));
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    out.illegal_detail = Some(format!(
-                        "bb{bi} param v{} ty={:?} in=[{}]",
-                        p.0,
-                        table.get(table.peeled(pty)).map(|d| &d.kind),
-                        incoming.join(", ")
-                    ));
-                }
-                return out;
-            }
-        }
-    }
-
-    for block in &func.blocks {
-        for (oi, op) in block.all_ops().enumerate() {
-            if let Some(res) = op.result {
-                if out.skipped_values.contains(&res) {
-                    continue;
-                }
-                let rty = func.values[res].ty;
-                if is_u16_mut_slice_ref(table, rty) || is_u16_mut_elem_ref(table, rty) {
-                    out.illegal_reason = Some("unskipped mut u16 slice or elem ref op");
-                    if debug {
-                        out.illegal_detail = Some(format!(
-                            "v{} = {:?} (ty={:?})",
-                            res.0,
-                            op.kind,
-                            table.get(table.peeled(rty)).map(|d| &d.kind)
-                        ));
-                    }
-                    return out;
-                }
-            }
-            match &op.kind {
-                OpKind::StoreThrough { ptr, .. } => {
-                    let pty = func.values[*ptr].ty;
-                    if is_u16_raw_ptr_ty(table, pty)
-                        || is_u16_mut_slice_ref(table, pty)
-                        || is_u16_mut_elem_ref(table, pty)
-                    {
-                        out.illegal_reason = Some("StoreThrough into u16 slice/element");
-                        return out;
-                    }
-                }
-                OpKind::SetField { base, field, .. } => {
-                    let bty = func.values[*base].ty;
-                    if (is_direct_u16_vec_ty(table, bty)
-                        && !crate::analysis::heap::is_vec_len_field(table, interns, bty, *field))
-                        || is_u16_slice_ty(table, bty)
-                    {
-                        out.illegal_reason = Some("SetField on Vec<u16> buffer or [u16]");
-                        return out;
-                    }
-                }
+            let Some(cop) = self.def_of(cur) else { break };
+            local_skips.push(cur);
+            match &cop.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
                 OpKind::BorrowView {
                     root,
                     path,
                     mutable,
                 } => {
-                    let root_ty = match root {
-                        Root::Value(v) => func.values[*v].ty,
-                        Root::Cell(c) => func.cells[*c].ty,
+                    if !*mutable {
+                        break;
+                    }
+                    let Root::Value(src) = root else {
+                        break;
                     };
-                    let root_is_u16_carrier = is_utf16_str_slice_carrier(table, root_ty)
-                        || is_u16_mut_slice_ref(table, root_ty)
-                        || is_u16_raw_elem_ptr_ty(table, root_ty);
-                    if root_is_u16_carrier && *mutable {
-                        out.illegal_reason = Some("mutable BorrowView of [u16] carrier");
-                        return out;
-                    }
-                    if is_direct_u16_vec_ty(table, root_ty) && !path.is_empty() {
-                        // Only `len` field projection on `Vec<u16>` is legal (never `.buf`).
-                        let only_len_field = matches!(
-                            path.as_slice(),
-                            [Proj::Field { field, .. }]
-                                if crate::analysis::heap::is_vec_len_field(table, interns, root_ty, *field)
-                        );
-                        if !only_len_field {
-                            out.illegal_reason = Some("non-len BorrowView into Vec<u16>");
-                            return out;
-                        }
-                    }
-                    // Also reject if any deeper projection step projects a non-len field of `Vec<u16>`
-                    // (e.g. `&(*vec_ref).buf`).
-                    let mut cur_ty = root_ty;
-                    for step in path {
-                        match step {
-                            Proj::Deref => {
-                                if let Some(p) = table.pointee(cur_ty) {
-                                    cur_ty = p;
-                                } else {
-                                    break;
-                                }
-                            }
-                            Proj::Field { field, ty } => {
-                                if is_direct_u16_vec_ty(table, cur_ty)
-                                    && !crate::analysis::heap::is_vec_len_field(
-                                        table, interns, cur_ty, *field,
-                                    )
-                                {
-                                    out.illegal_reason =
-                                        Some("non-len nested BorrowView into Vec<u16>");
-                                    return out;
-                                }
-                                cur_ty = *ty;
-                            }
-                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                                if let Some(
-                                    TypeKind::Slice(e) | TypeKind::Array { element: e, .. },
-                                ) = table.get(table.peeled(cur_ty)).map(|d| &d.kind)
-                                {
-                                    cur_ty = *e;
-                                } else {
-                                    break;
-                                }
-                            }
-                            Proj::Subslice { .. } | Proj::Downcast { .. } => {}
-                        }
-                    }
-                }
-                OpKind::RawView {
-                    root,
-                    path,
-                    mutable,
-                } => {
-                    let root_ty = match root {
-                        Root::Value(v) => func.values[*v].ty,
-                        Root::Cell(c) => func.cells[*c].ty,
-                    };
-                    if is_u16_mut_slice_ref(table, root_ty)
-                        || is_direct_u16_vec_ty(table, root_ty)
-                        || is_u16_vec_ref_ty(table, root_ty)
-                    {
-                        out.illegal_reason = Some("unskipped RawView of mut/[u16] vec");
-                        return out;
-                    }
-                    if is_utf16_str_slice_carrier(table, root_ty) {
-                        let allowed_immut = !*mutable
-                            && (path.is_empty() || matches!(path.as_slice(), [Proj::Deref]));
-                        if !allowed_immut {
-                            out.illegal_reason = Some("unsupported RawView of [u16] carrier");
-                            return out;
-                        }
-                    }
-                }
-                OpKind::Field { base, field, .. } => {
-                    let bty = func.values[*base].ty;
-                    if is_direct_u16_vec_ty(table, bty)
-                        && !crate::analysis::heap::is_vec_len_field(table, interns, bty, *field)
-                    {
-                        out.illegal_reason = Some("non-len Field access on Vec<u16>");
-                        return out;
-                    }
-                }
-                OpKind::Aggregate { .. } => {
-                    if let Some(res) = op.result {
-                        let rty = func.values[res].ty;
-                        if is_direct_u16_vec_ty(table, rty)
-                            || is_u16_box_slice_ty(table, rty)
-                            || is_u16_rc_slice_ty(table, rty)
+                    if matches!(path.as_slice(), [Proj::Deref]) {
+                        cur = *src;
+                    } else {
+                        if let [Proj::Deref, Proj::Subslice { from, to, from_end }] =
+                            path.as_slice()
                         {
-                            out.illegal_reason =
-                                Some("raw Aggregate construction of u16 container");
-                            return out;
-                        }
-                    }
-                }
-                OpKind::Const(tree) => {
-                    if let Some(res) = op.result {
-                        let rty = func.values[res].ty;
-                        if is_direct_u16_vec_ty(table, rty) {
-                            // `Vec::<u16>::new()` is const-constructible (empty `ConstTree::Aggregate`).
-                            if !matches!(tree, ConstTree::Aggregate(_)) {
-                                out.illegal_reason = Some("non-aggregate const Vec<u16>");
-                                return out;
-                            }
-                        } else if is_u16_box_slice_ty(table, rty) || is_u16_rc_slice_ty(table, rty)
-                        {
-                            out.illegal_reason = Some("const Box/Rc of [u16]");
-                            return out;
-                        }
-                        if is_u16_shared_slice_ref(table, rty)
-                            && !is_supported_const_u16_slice(tree)
-                        {
-                            out.illegal_reason = Some("unsupported const &[u16] tree");
-                            return out;
-                        }
-                    }
-                }
-                OpKind::Cast { kind, v, from, to } => {
-                    let is_ro_u16_ptr = |ty: TypeId| {
-                        is_utf16_str_slice_carrier(table, ty)
-                            || is_u16_raw_elem_ptr_ty(table, ty)
-                            || matches!(
-                                table.get(table.peeled(ty)).map(|d| &d.kind),
-                                Some(TypeKind::Reference {
-                                    mutable: false,
-                                    pointee,
-                                }) if is_u16_ty(table, *pointee)
-                            )
-                    };
-                    let touches = is_utf16_str_slice_carrier(table, *from)
-                        || is_utf16_str_slice_carrier(table, *to)
-                        || is_direct_u16_vec_ty(table, *from)
-                        || is_direct_u16_vec_ty(table, *to)
-                        || is_u16_raw_ptr_ty(table, *from)
-                        || is_u16_raw_ptr_ty(table, *to)
-                        || is_u16_mut_slice_ref(table, *from)
-                        || is_u16_mut_slice_ref(table, *to)
-                        || is_u16_mut_elem_ref(table, *from)
-                        || is_u16_mut_elem_ref(table, *to);
-                    if touches {
-                        let allowed = match kind {
-                            CastKind::Subtype | CastKind::PtrToPtr => {
-                                is_ro_u16_ptr(*from) && is_ro_u16_ptr(*to)
-                            }
-                            CastKind::Transmute => {
-                                is_ro_u16_ptr(*to)
-                                    && (is_ro_u16_ptr(*from) || is_usize_or_u32_ty(table, *from))
-                            }
-                            CastKind::PointerWithExposedProvenance => {
-                                is_u16_raw_elem_ptr_ty(table, *to)
-                                    && is_usize_or_u32_ty(table, *from)
-                            }
-                            // Fail closed on provenance exposure, pointer coercion (e.g. unsizing),
-                            // numeric/fn-ptr casts, and trait-object upcasts touching `[u16]`.
-                            CastKind::PointerExposeProvenance
-                            | CastKind::PointerCoercion
-                            | CastKind::IntToInt
-                            | CastKind::FloatToInt
-                            | CastKind::FloatToFloat
-                            | CastKind::IntToFloat
-                            | CastKind::FnPtrToPtr
-                            | CastKind::DynUpcast { .. } => false,
-                        };
-                        if !allowed {
-                            let _ = v;
-                            out.illegal_reason = Some("unsupported Cast on u16 container");
-                            if debug {
-                                out.illegal_detail = Some(format!(
-                                    "Cast({kind:?}, from={:?}, to={:?})",
-                                    table.get(table.peeled(*from)).map(|d| &d.kind),
-                                    table.get(table.peeled(*to)).map(|d| &d.kind),
+                            if let Some(&(vec_ref, _, _)) = self.mut_slice_to_vec.get(src) {
+                                found = Some((
+                                    *src,
+                                    vec_ref,
+                                    Utf16ReverseRange::ConstSubslice {
+                                        from: *from,
+                                        to: *to,
+                                        from_end: *from_end,
+                                    },
                                 ));
                             }
-                            return out;
                         }
+                        break;
                     }
                 }
-                OpKind::Binary {
-                    op: bin_op,
-                    l,
-                    r,
-                    ty,
-                } => {
-                    if matches!(
-                        bin_op,
-                        BinaryOp::Offset
-                            | BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                    ) {
-                        let touches_slice = is_utf16_str_slice_carrier(table, *ty)
-                            || is_utf16_str_slice_carrier(table, func.values[*l].ty)
-                            || is_utf16_str_slice_carrier(table, func.values[*r].ty)
-                            || is_u16_mut_slice_ref(table, *ty)
-                            || is_u16_mut_slice_ref(table, func.values[*l].ty)
-                            || is_u16_mut_slice_ref(table, func.values[*r].ty);
-                        let touches_elem_ref = matches!(
-                            table.get(table.peeled(*ty)).map(|d| &d.kind),
-                            Some(TypeKind::Reference { pointee, .. }) if is_u16_ty(table, *pointee)
-                        );
-                        if touches_slice || touches_elem_ref {
-                            out.illegal_reason =
-                                Some("pointer arithmetic/comparison on u16 slice/ref");
-                            return out;
-                        }
-                        let touches_raw_elem = is_u16_raw_elem_ptr_ty(table, *ty)
-                            || is_u16_raw_elem_ptr_ty(table, func.values[*l].ty)
-                            || is_u16_raw_elem_ptr_ty(table, func.values[*r].ty);
-                        if touches_raw_elem {
-                            if *bin_op == BinaryOp::Offset {
-                                // Allowed: pointer arithmetic within a string-backed slice.
-                            } else if matches!(bin_op, BinaryOp::Eq | BinaryOp::Ne) {
-                                if !is_proven_same_slice_u16_ptr_cmp(
-                                    func, table, interns, &def_site, *l, *r,
-                                ) {
-                                    out.illegal_reason = Some("cross-slice u16 pointer equality");
-                                    return out;
-                                }
-                            } else {
-                                out.illegal_reason = Some("ordered comparison on u16 raw pointer");
-                                return out;
-                            }
-                        }
+                OpKind::SliceView { ptr, len } => {
+                    let is_ms0 = |v: ValueId| self.mut_slice_to_vec.contains_key(&v);
+                    if let Some((ms0, start, ptr_skips)) = self.trace_slice_ptr(*ptr, &is_ms0) {
+                        let &(vec_ref, _, _) = &self.mut_slice_to_vec[&ms0];
+                        local_skips.extend(ptr_skips);
+                        found = Some((
+                            ms0,
+                            vec_ref,
+                            Utf16ReverseRange::Dynamic { start, len: *len },
+                        ));
                     }
+                    break;
                 }
-                OpKind::Intrinsic { name, args, .. } => {
-                    let iname = interns.str(*name).unwrap_or("");
-                    let touches_ro = args.iter().any(|&a| {
-                        let aty = func.values[a].ty;
-                        is_utf16_str_slice_carrier(table, aty) || is_u16_raw_elem_ptr_ty(table, aty)
-                    }) || op.result.is_some_and(|r| {
-                        let rty = func.values[r].ty;
-                        is_utf16_str_slice_carrier(table, rty) || is_u16_raw_elem_ptr_ty(table, rty)
-                    });
-                    let touches_mut_or_vec = args.iter().any(|&a| {
-                        let aty = func.values[a].ty;
-                        is_u16_mut_slice_ref(table, aty)
-                            || is_u16_mut_elem_ref(table, aty)
-                            || is_u16_vec_ty(table, aty)
-                            || is_u16_vec_ref_ty(table, aty)
-                    }) || op.result.is_some_and(|r| {
-                        let rty = func.values[r].ty;
-                        is_u16_mut_slice_ref(table, rty)
-                            || is_u16_mut_elem_ref(table, rty)
-                            || is_u16_vec_ty(table, rty)
-                    });
-                    if touches_mut_or_vec {
-                        out.illegal_reason = Some("intrinsic on mut/vec u16 container");
-                        if debug {
-                            out.illegal_detail = Some(format!("intrinsic {iname}"));
-                        }
-                        return out;
-                    }
-                    if touches_ro
-                        && !matches!(
-                            iname,
-                            "ptr_metadata"
-                                | "offset"
-                                | "arith_offset"
-                                | "ptr_offset_from"
-                                | "ptr_offset_from_unsigned"
-                                | "read_via_copy"
-                        )
-                    {
-                        out.illegal_reason = Some("unsupported intrinsic on u16 ptr/slice");
-                        if debug {
-                            out.illegal_detail = Some(format!("intrinsic {iname}"));
-                        }
-                        return out;
-                    }
-                }
-                OpKind::Host { args, .. } => {
-                    if args
-                        .iter()
-                        .any(|&a| ty_contains_u16_container(table, func.values[a].ty))
-                        || op
-                            .result
-                            .is_some_and(|r| ty_contains_u16_container(table, func.values[r].ty))
-                    {
-                        out.illegal_reason = Some("Host call crosses u16 container");
-                        return out;
-                    }
-                }
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if matches!(callee, RCallee::Foreign { .. })
-                        && (args
-                            .iter()
-                            .any(|&a| ty_contains_u16_container(table, func.values[a].ty))
-                            || op.result.is_some_and(|r| {
-                                ty_contains_u16_container(table, func.values[r].ty)
-                            }))
-                    {
-                        out.illegal_reason = Some("foreign call with u16 container");
-                        return out;
-                    }
-                    if let CallSemantic::Standard(std_op) = semantic {
-                        if *std_op == StandardOperation::SliceReverse
-                            && args
-                                .first()
-                                .is_some_and(|&a| is_u16_mut_slice_ref(table, func.values[a].ty))
-                        {
-                            if block.is_invoke_op(oi)
-                                || !args
-                                    .first()
-                                    .is_some_and(|a| out.reverse_chains.contains_key(a))
-                            {
-                                out.illegal_reason = Some("unmatched u16 SliceReverse");
-                                return out;
-                            }
-                        } else if is_forbidden_u16_std_op(*std_op, args, op.result, func, table) {
-                            out.illegal_reason = Some("forbidden std op on u16 container");
-                            return out;
-                        }
-                    }
-                }
-                // Value forwarding, cells (types audited above), read-only `SliceView` (handled by
-                // `emit_slice_view_op`), reads, unary/discriminant/drop/assert/spill/vtable ops,
-                // and `NativeMap` (whose lowering handles `utf16_str_enabled`) are compatible with
-                // JS-string `[u16]` representation.
-                OpKind::Copy(_)
-                | OpKind::Move(_)
+                // Any other defining op stops reverse-target chain recognition.
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
                 | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
                 | OpKind::Discriminant(_)
                 | OpKind::SetDiscriminant { .. }
                 | OpKind::CellAlloc(_)
                 | OpKind::CellLoad(_)
                 | OpKind::CellStore { .. }
-                | OpKind::SliceView { .. }
+                | OpKind::RawView { .. }
                 | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
                 | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
                 | OpKind::Drop { .. }
                 | OpKind::Assert { .. }
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::NativeMap(_)
-                | OpKind::VtableEq { .. } => {}
+                | OpKind::VtableEq { .. } => break,
             }
         }
+        let Some((ms0, vec_ref, range)) = found else {
+            return self.fail("unrecognized &[u16] SliceReverse target");
+        };
+        self.out
+            .reverse_chains
+            .insert(ms_arg, Utf16ReverseChain { vec_ref, range });
+        self.out.as_mut_slice_len_roots.insert(ms0, vec_ref);
+        self.accounted_uses.insert((ms_arg, blk, oi));
+        self.candidate_skips.insert(ms0);
+        self.reverse_chain_skips.insert(ms0);
+        self.record_chain_intermediates(local_skips, true);
+        true
     }
 
-    out
+    /// Pass 2: Recognize immutable `&[u16]` `SliceView` subslice chains, `&mut [u16]`
+    /// `SliceReverse` chains, and `PtrMetadata(ms0)` uses of `as_mut_slice_len_roots`.
+    fn recognize_chains(&mut self) -> bool {
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for (oi, op) in block.all_ops().enumerate() {
+                if let (Some(res), OpKind::SliceView { ptr, len }) = (op.result, &op.kind) {
+                    self.try_recognize_subslice_chain(blk, oi, res, *ptr, *len);
+                }
+                if let OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::SliceReverse),
+                    args,
+                    ..
+                } = &op.kind
+                {
+                    if let [ms_arg] = args.as_slice() {
+                        if !self.try_recognize_reverse_chain(blk, oi, *ms_arg) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for (oi, op) in block.all_ops().enumerate() {
+                if let OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } = &op.kind
+                {
+                    if self.out.as_mut_slice_len_roots.contains_key(v) {
+                        self.accounted_uses.insert((*v, blk, oi));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Finalizes `skipped_values`: only skips values whose every use is accounted for and never
+    /// crosses a terminator, failing closed if any mutable reverse-chain value escapes.
+    fn finalize_skipped_values(&mut self) -> bool {
+        let candidates: Vec<ValueId> = self.candidate_skips.iter().copied().collect();
+        for v in candidates {
+            let is_rev = self.reverse_chain_skips.contains(&v);
+            if self.term_used.contains(&v) {
+                if is_rev {
+                    return self.fail("mut u16 slice/raw chain value escapes through terminator");
+                }
+                continue;
+            }
+            let all_ok = self.uses[v.0 as usize]
+                .iter()
+                .all(|&(ub, uo)| self.accounted_uses.contains(&(v, ub, uo)));
+            if all_ok {
+                self.out.skipped_values.insert(v);
+            } else if is_rev {
+                return self.fail("mut u16 slice/raw chain value has unaccounted use");
+            }
+        }
+        true
+    }
+
+    /// Pass 3a: Fail-closed legality audit over all cells and block parameters.
+    fn audit_cells_and_params(&mut self) -> bool {
+        for (ci, cell) in self.func.cells.iter().enumerate() {
+            if is_u16_mut_slice_ref(self.table, cell.ty) || is_u16_mut_elem_ref(self.table, cell.ty)
+            {
+                self.out.illegal_reason = Some("cell holds mut u16 slice or elem ref");
+                if self.debug {
+                    self.out.illegal_detail = Some(format!(
+                        "cell c{ci} ty={:?}",
+                        self.table.get(self.table.peeled(cell.ty)).map(|d| &d.kind)
+                    ));
+                }
+                return false;
+            }
+        }
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            for &p in &block.params {
+                let pty = self.func.values[p].ty;
+                if is_u16_mut_slice_ref(self.table, pty) || is_u16_mut_elem_ref(self.table, pty) {
+                    self.out.illegal_reason = Some(if bi == 0 {
+                        "param carries mut u16 slice or elem ref"
+                    } else {
+                        "block param carries mut u16 slice or elem ref"
+                    });
+                    if self.debug {
+                        let mut incoming = Vec::new();
+                        for (pbi, pblk) in self.func.blocks.iter().enumerate() {
+                            pblk.term.for_each_target(|t| {
+                                if t.block == RBlockId(bi as u32) {
+                                    if let Some(pos) = block.params.iter().position(|&q| q == p) {
+                                        if let Some(&arg) = t.args.get(pos) {
+                                            incoming.push(format!(
+                                                "bb{pbi}->v{}={:?}",
+                                                arg.0,
+                                                self.def_of(arg).map(|o| &o.kind)
+                                            ));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        self.out.illegal_detail = Some(format!(
+                            "bb{bi} param v{} ty={:?} in=[{}]",
+                            p.0,
+                            self.table.get(self.table.peeled(pty)).map(|d| &d.kind),
+                            incoming.join(", ")
+                        ));
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn audit_borrow_view(&mut self, root: Root, path: &[Proj], mutable: bool) -> bool {
+        let root_ty = match root {
+            Root::Value(v) => self.func.values[v].ty,
+            Root::Cell(c) => self.func.cells[c].ty,
+        };
+        let root_is_u16_carrier = is_utf16_str_slice_carrier(self.table, root_ty)
+            || is_u16_mut_slice_ref(self.table, root_ty)
+            || is_u16_raw_elem_ptr_ty(self.table, root_ty);
+        if root_is_u16_carrier && mutable {
+            return self.fail("mutable BorrowView of [u16] carrier");
+        }
+        if is_direct_u16_vec_ty(self.table, root_ty) && !path.is_empty() {
+            // Only `len` field projection on `Vec<u16>` is legal (never `.buf`).
+            let only_len_field = matches!(
+                path,
+                [Proj::Field { field, .. }]
+                    if crate::analysis::heap::is_vec_len_field(self.table, self.interns, root_ty, *field)
+            );
+            if !only_len_field {
+                return self.fail("non-len BorrowView into Vec<u16>");
+            }
+        }
+        // Also reject if any deeper projection step projects a non-len field of `Vec<u16>`
+        // (e.g. `&(*vec_ref).buf`).
+        let mut cur_ty = root_ty;
+        for step in path {
+            match step {
+                Proj::Deref => {
+                    if let Some(p) = self.table.pointee(cur_ty) {
+                        cur_ty = p;
+                    } else {
+                        break;
+                    }
+                }
+                Proj::Field { field, ty } => {
+                    if is_direct_u16_vec_ty(self.table, cur_ty)
+                        && !crate::analysis::heap::is_vec_len_field(
+                            self.table,
+                            self.interns,
+                            cur_ty,
+                            *field,
+                        )
+                    {
+                        return self.fail("non-len nested BorrowView into Vec<u16>");
+                    }
+                    cur_ty = *ty;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    if let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+                        self.table.get(self.table.peeled(cur_ty)).map(|d| &d.kind)
+                    {
+                        cur_ty = *e;
+                    } else {
+                        break;
+                    }
+                }
+                Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+            }
+        }
+        true
+    }
+
+    fn audit_raw_view(&mut self, root: Root, path: &[Proj], mutable: bool) -> bool {
+        let root_ty = match root {
+            Root::Value(v) => self.func.values[v].ty,
+            Root::Cell(c) => self.func.cells[c].ty,
+        };
+        if is_u16_mut_slice_ref(self.table, root_ty)
+            || is_direct_u16_vec_ty(self.table, root_ty)
+            || is_u16_vec_ref_ty(self.table, root_ty)
+        {
+            return self.fail("unskipped RawView of mut/[u16] vec");
+        }
+        if is_utf16_str_slice_carrier(self.table, root_ty) {
+            let allowed_immut = !mutable && (path.is_empty() || matches!(path, [Proj::Deref]));
+            if !allowed_immut {
+                return self.fail("unsupported RawView of [u16] carrier");
+            }
+        }
+        true
+    }
+
+    fn audit_cast(&mut self, kind: CastKind, from: TypeId, to: TypeId) -> bool {
+        let table = self.table;
+        let is_ro_u16_ptr = |ty: TypeId| {
+            is_utf16_str_slice_carrier(table, ty)
+                || is_u16_raw_elem_ptr_ty(table, ty)
+                || matches!(
+                    table.get(table.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        mutable: false,
+                        pointee,
+                    }) if is_u16_ty(table, *pointee)
+                )
+        };
+        let touches = is_utf16_str_slice_carrier(table, from)
+            || is_utf16_str_slice_carrier(table, to)
+            || is_direct_u16_vec_ty(table, from)
+            || is_direct_u16_vec_ty(table, to)
+            || is_u16_raw_ptr_ty(table, from)
+            || is_u16_raw_ptr_ty(table, to)
+            || is_u16_mut_slice_ref(table, from)
+            || is_u16_mut_slice_ref(table, to)
+            || is_u16_mut_elem_ref(table, from)
+            || is_u16_mut_elem_ref(table, to);
+        if !touches {
+            return true;
+        }
+        let allowed = match kind {
+            CastKind::Subtype | CastKind::PtrToPtr => is_ro_u16_ptr(from) && is_ro_u16_ptr(to),
+            CastKind::Transmute => {
+                is_ro_u16_ptr(to) && (is_ro_u16_ptr(from) || is_usize_or_u32_ty(table, from))
+            }
+            CastKind::PointerWithExposedProvenance => {
+                is_u16_raw_elem_ptr_ty(table, to) && is_usize_or_u32_ty(table, from)
+            }
+            // Fail closed on provenance exposure, pointer coercion (e.g. unsizing),
+            // numeric/fn-ptr casts, and trait-object upcasts touching `[u16]`.
+            CastKind::PointerExposeProvenance
+            | CastKind::PointerCoercion
+            | CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat
+            | CastKind::FnPtrToPtr
+            | CastKind::DynUpcast { .. } => false,
+        };
+        if !allowed {
+            self.out.illegal_reason = Some("unsupported Cast on u16 container");
+            if self.debug {
+                self.out.illegal_detail = Some(format!(
+                    "Cast({kind:?}, from={:?}, to={:?})",
+                    table.get(table.peeled(from)).map(|d| &d.kind),
+                    table.get(table.peeled(to)).map(|d| &d.kind),
+                ));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn audit_binary(&mut self, bin_op: BinaryOp, l: ValueId, r: ValueId, ty: TypeId) -> bool {
+        if !matches!(
+            bin_op,
+            BinaryOp::Offset
+                | BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+        ) {
+            return true;
+        }
+        let table = self.table;
+        let touches_slice = is_utf16_str_slice_carrier(table, ty)
+            || is_utf16_str_slice_carrier(table, self.func.values[l].ty)
+            || is_utf16_str_slice_carrier(table, self.func.values[r].ty)
+            || is_u16_mut_slice_ref(table, ty)
+            || is_u16_mut_slice_ref(table, self.func.values[l].ty)
+            || is_u16_mut_slice_ref(table, self.func.values[r].ty);
+        let touches_elem_ref = matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. }) if is_u16_ty(table, *pointee)
+        );
+        if touches_slice || touches_elem_ref {
+            return self.fail("pointer arithmetic/comparison on u16 slice/ref");
+        }
+        let touches_raw_elem = is_u16_raw_elem_ptr_ty(table, ty)
+            || is_u16_raw_elem_ptr_ty(table, self.func.values[l].ty)
+            || is_u16_raw_elem_ptr_ty(table, self.func.values[r].ty);
+        if touches_raw_elem {
+            if bin_op == BinaryOp::Offset {
+                // Allowed: pointer arithmetic within a string-backed slice.
+            } else if matches!(bin_op, BinaryOp::Eq | BinaryOp::Ne) {
+                if !is_proven_same_slice_u16_ptr_cmp(
+                    self.func,
+                    table,
+                    self.interns,
+                    &self.def_site,
+                    l,
+                    r,
+                ) {
+                    return self.fail("cross-slice u16 pointer equality");
+                }
+            } else {
+                return self.fail("ordered comparison on u16 raw pointer");
+            }
+        }
+        true
+    }
+
+    fn audit_intrinsic(
+        &mut self,
+        op: &mires_jir_ssa::repr::Op,
+        name: mires_object::jir::interns::StrId,
+        args: &[ValueId],
+    ) -> bool {
+        let iname = self.interns.str(name).unwrap_or("");
+        let touches_ro = args.iter().any(|&a| {
+            let aty = self.func.values[a].ty;
+            is_utf16_str_slice_carrier(self.table, aty) || is_u16_raw_elem_ptr_ty(self.table, aty)
+        }) || op.result.is_some_and(|r| {
+            let rty = self.func.values[r].ty;
+            is_utf16_str_slice_carrier(self.table, rty) || is_u16_raw_elem_ptr_ty(self.table, rty)
+        });
+        let touches_mut_or_vec = args.iter().any(|&a| {
+            let aty = self.func.values[a].ty;
+            is_u16_mut_slice_ref(self.table, aty)
+                || is_u16_mut_elem_ref(self.table, aty)
+                || is_u16_vec_ty(self.table, aty)
+                || is_u16_vec_ref_ty(self.table, aty)
+        }) || op.result.is_some_and(|r| {
+            let rty = self.func.values[r].ty;
+            is_u16_mut_slice_ref(self.table, rty)
+                || is_u16_mut_elem_ref(self.table, rty)
+                || is_u16_vec_ty(self.table, rty)
+        });
+        if touches_mut_or_vec {
+            self.out.illegal_reason = Some("intrinsic on mut/vec u16 container");
+            if self.debug {
+                self.out.illegal_detail = Some(format!("intrinsic {iname}"));
+            }
+            return false;
+        }
+        if touches_ro
+            && !matches!(
+                iname,
+                "ptr_metadata"
+                    | "offset"
+                    | "arith_offset"
+                    | "ptr_offset_from"
+                    | "ptr_offset_from_unsigned"
+                    | "read_via_copy"
+            )
+        {
+            self.out.illegal_reason = Some("unsupported intrinsic on u16 ptr/slice");
+            if self.debug {
+                self.out.illegal_detail = Some(format!("intrinsic {iname}"));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn audit_call(
+        &mut self,
+        is_invoke: bool,
+        op: &mires_jir_ssa::repr::Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+    ) -> bool {
+        if matches!(callee, RCallee::Foreign { .. })
+            && (args
+                .iter()
+                .any(|&a| ty_contains_u16_container(self.table, self.func.values[a].ty))
+                || op
+                    .result
+                    .is_some_and(|r| ty_contains_u16_container(self.table, self.func.values[r].ty)))
+        {
+            return self.fail("foreign call with u16 container");
+        }
+        if let CallSemantic::Standard(std_op) = semantic {
+            if *std_op == StandardOperation::SliceReverse
+                && args
+                    .first()
+                    .is_some_and(|&a| is_u16_mut_slice_ref(self.table, self.func.values[a].ty))
+            {
+                if is_invoke
+                    || !args
+                        .first()
+                        .is_some_and(|a| self.out.reverse_chains.contains_key(a))
+                {
+                    return self.fail("unmatched u16 SliceReverse");
+                }
+            } else if is_forbidden_u16_std_op(*std_op, args, op.result, self.func, self.table) {
+                return self.fail("forbidden std op on u16 container");
+            }
+        }
+        true
+    }
+
+    fn audit_op(&mut self, is_invoke: bool, op: &mires_jir_ssa::repr::Op) -> bool {
+        if let Some(res) = op.result {
+            if self.out.skipped_values.contains(&res) {
+                return true;
+            }
+            let rty = self.func.values[res].ty;
+            if is_u16_mut_slice_ref(self.table, rty) || is_u16_mut_elem_ref(self.table, rty) {
+                self.out.illegal_reason = Some("unskipped mut u16 slice or elem ref op");
+                if self.debug {
+                    self.out.illegal_detail = Some(format!(
+                        "v{} = {:?} (ty={:?})",
+                        res.0,
+                        op.kind,
+                        self.table.get(self.table.peeled(rty)).map(|d| &d.kind)
+                    ));
+                }
+                return false;
+            }
+        }
+        match &op.kind {
+            OpKind::StoreThrough { ptr, .. } => {
+                let pty = self.func.values[*ptr].ty;
+                if is_u16_raw_ptr_ty(self.table, pty)
+                    || is_u16_mut_slice_ref(self.table, pty)
+                    || is_u16_mut_elem_ref(self.table, pty)
+                {
+                    return self.fail("StoreThrough into u16 slice/element");
+                }
+            }
+            OpKind::SetField { base, field, .. } => {
+                let bty = self.func.values[*base].ty;
+                if (is_direct_u16_vec_ty(self.table, bty)
+                    && !crate::analysis::heap::is_vec_len_field(
+                        self.table,
+                        self.interns,
+                        bty,
+                        *field,
+                    ))
+                    || is_u16_slice_ty(self.table, bty)
+                {
+                    return self.fail("SetField on Vec<u16> buffer or [u16]");
+                }
+            }
+            OpKind::BorrowView {
+                root,
+                path,
+                mutable,
+            } => return self.audit_borrow_view(*root, path, *mutable),
+            OpKind::RawView {
+                root,
+                path,
+                mutable,
+            } => return self.audit_raw_view(*root, path, *mutable),
+            OpKind::Field { base, field, .. } => {
+                let bty = self.func.values[*base].ty;
+                if is_direct_u16_vec_ty(self.table, bty)
+                    && !crate::analysis::heap::is_vec_len_field(
+                        self.table,
+                        self.interns,
+                        bty,
+                        *field,
+                    )
+                {
+                    return self.fail("non-len Field access on Vec<u16>");
+                }
+            }
+            OpKind::Aggregate { .. } => {
+                if let Some(res) = op.result {
+                    let rty = self.func.values[res].ty;
+                    if is_direct_u16_vec_ty(self.table, rty)
+                        || is_u16_box_slice_ty(self.table, rty)
+                        || is_u16_rc_slice_ty(self.table, rty)
+                    {
+                        return self.fail("raw Aggregate construction of u16 container");
+                    }
+                }
+            }
+            OpKind::Const(tree) => {
+                if let Some(res) = op.result {
+                    let rty = self.func.values[res].ty;
+                    if is_direct_u16_vec_ty(self.table, rty) {
+                        // `Vec::<u16>::new()` is const-constructible (empty `ConstTree::Aggregate`).
+                        if !matches!(tree, ConstTree::Aggregate(_)) {
+                            return self.fail("non-aggregate const Vec<u16>");
+                        }
+                    } else if is_u16_box_slice_ty(self.table, rty)
+                        || is_u16_rc_slice_ty(self.table, rty)
+                    {
+                        return self.fail("const Box/Rc of [u16]");
+                    }
+                    if is_u16_shared_slice_ref(self.table, rty)
+                        && !is_supported_const_u16_slice(tree)
+                    {
+                        return self.fail("unsupported const &[u16] tree");
+                    }
+                }
+            }
+            OpKind::Cast {
+                kind,
+                v: _,
+                from,
+                to,
+            } => return self.audit_cast(*kind, *from, *to),
+            OpKind::Binary {
+                op: bin_op,
+                l,
+                r,
+                ty,
+            } => return self.audit_binary(*bin_op, *l, *r, *ty),
+            OpKind::Intrinsic { name, args, .. } => return self.audit_intrinsic(op, *name, args),
+            OpKind::Host { args, .. } => {
+                if args
+                    .iter()
+                    .any(|&a| ty_contains_u16_container(self.table, self.func.values[a].ty))
+                    || op.result.is_some_and(|r| {
+                        ty_contains_u16_container(self.table, self.func.values[r].ty)
+                    })
+                {
+                    return self.fail("Host call crosses u16 container");
+                }
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => return self.audit_call(is_invoke, op, callee, args, semantic),
+            // Value forwarding, cells (types audited above), read-only `SliceView` (handled by
+            // `emit_slice_view_op`), reads, unary/discriminant/drop/assert/spill/vtable ops,
+            // and `NativeMap` (whose lowering handles `utf16_str_enabled`) are compatible with
+            // JS-string `[u16]` representation.
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Repeat { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::Unary { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
+        }
+        true
+    }
+
+    fn audit_ops(&mut self) -> bool {
+        for block in &self.func.blocks {
+            for (oi, op) in block.all_ops().enumerate() {
+                if !self.audit_op(block.is_invoke_op(oi), op) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn analyze(mut self) -> Utf16FuncChains {
+        self.collect_mut_slice_producers();
+        if !self.recognize_chains()
+            || !self.finalize_skipped_values()
+            || !self.audit_cells_and_params()
+            || !self.audit_ops()
+        {
+            return self.out;
+        }
+        self.out
+    }
+}
+
+/// Analyzes one SSA [`Func`] for `Utf16StrPlan` chains and fail-closed legality violations.
+pub fn analyze_func_utf16_chains(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> Utf16FuncChains {
+    Utf16FuncChainAnalyzer::new(func, table, interns).analyze()
 }
 
 fn is_supported_const_u16_slice(tree: &ConstTree) -> bool {
     match tree {
-        ConstTree::Slice(elems) => elems
-            .iter()
-            .all(|e| matches!(e, ConstTree::Scalar { bytes: 2, .. })),
+        ConstTree::Slice(elems) => elems.iter().all(|e| {
+            matches!(
+                e,
+                ConstTree::Scalar {
+                    width: IntWidth::W16,
+                    ..
+                }
+            )
+        }),
         ConstTree::Reference(inner) => is_supported_const_u16_slice(inner),
         ConstTree::SliceAddress { length, .. } => *length == 0,
         ConstTree::Unit
@@ -1960,7 +1743,11 @@ fn trace_u16_ptr_origin(
                     return trace_iter_container(*base, func, def_site);
                 }
                 if table
-                    .field(bty, *variant, *field)
+                    .field(
+                        bty,
+                        variant.map(mires_object::jir::types::VariantIdx),
+                        mires_object::jir::types::FieldIdx(*field),
+                    )
                     .is_some_and(|f| matches!(f.key, FieldKey::Transparent))
                 {
                     cur = *base;
@@ -2130,7 +1917,11 @@ fn steps_from_param(
                 field,
             } => {
                 if table
-                    .field(func.values[*base].ty, *variant, *field)
+                    .field(
+                        func.values[*base].ty,
+                        variant.map(mires_object::jir::types::VariantIdx),
+                        mires_object::jir::types::FieldIdx(*field),
+                    )
                     .is_some_and(|f| matches!(f.key, FieldKey::Transparent))
                 {
                     v = *base;
@@ -2183,341 +1974,228 @@ fn is_proven_same_slice_u16_ptr_cmp(
         || (ol.is_some() && ol == or)
 }
 
-/// Computes the whole-program [`Utf16StrPlan`] right before `host_str_region`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "whole-program reachability walk and legality/profitability check"
-)]
-pub fn compute_utf16_str_plan<F: Borrow<Func>>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    repr: &ReprOutcome,
-    live: &BTreeSet<JsName>,
-    heap: &HeapPlan,
+/// Stateful whole-program reachability walker and legality/profitability planner for
+/// [`Utf16StrPlan`].
+struct Utf16StrPlanner<'a, F> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    repr: &'a ReprOutcome,
+    live: &'a BTreeSet<JsName>,
+    heap: &'a HeapPlan,
     fat_str: bool,
-    opts: &Opts,
-) -> Utf16StrPlan {
-    let reject = |reason: &str| {
+    opts: &'a Opts,
+    vtable_map: BTreeMap<(TypeId, Option<mires_object::jir::semantic::DefinitionId>), &'a JsName>,
+    item_id_to_name: BTreeMap<ItemId, JsName>,
+    drop_glue_by_ty: BTreeMap<TypeId, JsName>,
+    visited: BTreeSet<JsName>,
+    queue: VecDeque<JsName>,
+    has_utf16_str_win: bool,
+    rejected_any: bool,
+    noop_u16_drops: BTreeSet<JsName>,
+}
+
+impl<'a, F: Borrow<Func>> Utf16StrPlanner<'a, F> {
+    fn reject(reason: &str) -> Utf16StrPlan {
         if debug_enabled() {
             eprintln!("[utf16_str] disabled: {reason}");
         }
         Utf16StrPlan::default()
-    };
-
-    let u16_world_ok = heap.ptr_world().map_or(
-        !heap.non_rc_raw_alloc_reachable && heap.world2_mode == World2Mode::Off,
-        |pw| pw.u16_component_is_pure_world1(),
-    );
-    if !env_enabled()
-        || !opts.is_optimized()
-        || fat_str
-        || !heap.native_vec_enabled
-        || !u16_world_ok
-    {
-        return reject("preconditions (env/opt/fat_str/native_vec/u16_world)");
-    }
-    if heap.has_disqualified_vecs() {
-        for name in live {
-            if let Some(interns) = table.get(name).and_then(|i| i.jir.interns()) {
-                for desc in interns.types.iter() {
-                    if is_u16_vec_ty(&interns.types, desc.id)
-                        && !heap.is_native_vec_ty(&interns.types, desc.id)
-                    {
-                        return reject("Vec<u16> disqualified from native_vec");
-                    }
-                }
-            }
-        }
     }
 
-    // 1. Reject if any export/root signature exposes a `[u16]` container directly.
-    let seeds: Vec<JsName> = root_seeds(table, &opts.roots, true)
-        .into_iter()
-        .filter(|n| live.contains(n))
-        .collect();
-    if seeds.is_empty() {
-        return reject("no live roots");
-    }
-    for seed in &seeds {
-        let Some(item) = table.get(seed) else {
-            continue;
-        };
-        if item.linkage.is_exported() {
-            if let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
-                if sig
-                    .arguments
-                    .iter()
-                    .copied()
-                    .chain(std::iter::once(sig.result))
-                    .any(|ty| ty_contains_u16_container(&interns.types, ty))
-                {
-                    return reject("exported signature exposes [u16] container");
-                }
-            }
-        }
-    }
-
-    // 2. Reject if any live static holds a `[u16]` container (except simple `&[u16]` consts).
-    for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if let Some(Body::Static(s)) = item.jir.body() {
-            if let Some(interns) = item.jir.interns() {
-                if ty_contains_u16_container(&interns.types, s.ty) {
-                    return reject("static holds [u16] container");
-                }
-            }
-        }
-    }
-
-    // Build vtable map, ItemId -> JsName index (for host closure targets), TypeId -> DropGlue
-    // index (for host markers taking ownership of droppable closures/values/futures), and BFS.
-    let vtable_map = build_vtable_ref_map(table);
-    let mut item_id_to_name: BTreeMap<ItemId, JsName> = BTreeMap::new();
-    let mut drop_glue_by_ty: BTreeMap<TypeId, JsName> = BTreeMap::new();
-    for name in live {
-        if let Some(item) = table.get(name) {
-            if let Some(id) = item.jir.body_item_id() {
-                item_id_to_name.insert(id, name.clone());
-            }
-            if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
-                drop_glue_by_ty.entry(ty).or_insert_with(|| name.clone());
-                if let Some(interns) = item.jir.interns() {
-                    let peeled = interns.types.peeled(ty);
-                    drop_glue_by_ty
-                        .entry(peeled)
-                        .or_insert_with(|| name.clone());
-                }
-            }
-        }
-    }
-    let mut visited: BTreeSet<JsName> = BTreeSet::new();
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    for seed in &seeds {
-        if visited.insert(seed.clone()) {
-            queue.push_back(seed.clone());
-        }
-    }
-
-    let mut has_utf16_str_win = false;
-    let mut rejected_any = false;
-    let mut noop_u16_drops: BTreeSet<JsName> = BTreeSet::new();
-
-    // Walk reachable functions, skipping `repr.bodies` (while following their JS refs) and
-    // unconditionally intercepted call edges.
-    while let Some(name) = queue.pop_front() {
-        let Some(item) = table.get(&name) else {
-            continue;
-        };
-        if let Some(body) = repr.bodies.get(&name) {
-            for ident in crate::analysis::reach::native_body_idents(body) {
-                if let Some(ln) = live.get(ident.as_str()) {
-                    if visited.insert(ln.clone()) {
-                        queue.push_back(ln.clone());
-                    }
-                }
-            }
-            continue;
-        }
-        if let (Some(BodySemantic::DropGlue { ty, .. }), Some(interns)) =
-            (item.jir.semantic(), item.jir.interns())
+    fn check_preconditions(&self) -> Result<Vec<JsName>, &'static str> {
+        let u16_world_ok = self.heap.ptr_world().map_or(
+            !self.heap.non_rc_raw_alloc_reachable() && self.heap.world2_mode() == World2Mode::Off,
+            |pw| pw.u16_component_is_pure_world1(),
+        );
+        if !env_enabled()
+            || !self.opts.is_optimized()
+            || self.fat_str
+            || !self.heap.native_vec_enabled()
+            || !u16_world_ok
         {
-            if is_u16_box_slice_ty(&interns.types, ty)
-                || is_u16_vec_ty(&interns.types, ty)
-                || is_u16_rc_slice_ty(&interns.types, ty)
-            {
-                noop_u16_drops.insert(name);
+            return Err("preconditions (env/opt/fat_str/native_vec/u16_world)");
+        }
+        if self.heap.has_disqualified_vecs() {
+            for name in self.live {
+                if let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) {
+                    for desc in interns.types.iter() {
+                        if is_u16_vec_ty(&interns.types, desc.id)
+                            && !self.heap.is_native_vec_ty(&interns.types, desc.id)
+                        {
+                            return Err("Vec<u16> disqualified from native_vec");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Reject if any export/root signature exposes a `[u16]` container directly.
+        let seeds: Vec<JsName> = root_seeds(self.table, self.opts.roots(), true)
+            .into_iter()
+            .filter(|n| self.live.contains(n))
+            .collect();
+        if seeds.is_empty() {
+            return Err("no live roots");
+        }
+        for seed in &seeds {
+            let Some(item) = self.table.get(seed) else {
                 continue;
-            }
-        }
-        if let Some(Body::Static(s)) = item.jir.body() {
-            if let Some(interns) = item.jir.interns() {
-                let mut enqueue_static = |sym: &str| {
-                    if let Some(ln) = live.get(sym) {
-                        if visited.insert(ln.clone()) {
-                            queue.push_back(ln.clone());
-                        }
-                    }
-                };
-                visit_const_globals(&s.init, interns, &mut enqueue_static);
-            }
-            continue;
-        }
-        if let Some(Body::Vtable(vt)) = item.jir.body() {
-            if let Some(interns) = item.jir.interns() {
-                if ty_contains_u16_container(&interns.types, vt.concrete) {
-                    return reject("vtable concrete type contains [u16] container");
-                }
-                if let Some(dg) = &vt.drop_in_place {
-                    if let Some(s) = interns.str(dg.link_name) {
-                        if let Some(ln) = live.get(s) {
-                            if visited.insert(ln.clone()) {
-                                queue.push_back(ln.clone());
-                            }
-                        }
-                    }
-                }
-                for m in &vt.methods {
-                    match m {
-                        VtableMethod::Method(target) => {
-                            if let Some(s) = interns.str(target.link_name) {
-                                if let Some(ln) = live.get(s) {
-                                    if visited.insert(ln.clone()) {
-                                        queue.push_back(ln.clone());
-                                    }
-                                }
-                            }
-                        }
-                        VtableMethod::TraitVPtr(vptr) => {
-                            if let Some(s) = interns.str(*vptr) {
-                                if let Some(ln) = live.get(s) {
-                                    if visited.insert(ln.clone()) {
-                                        queue.push_back(ln.clone());
-                                    }
-                                }
-                            }
-                        }
-                        VtableMethod::Vacant => {}
+            };
+            if item.linkage.is_exported() {
+                if let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+                    if sig
+                        .arguments
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(sig.result))
+                        .any(|ty| ty_contains_u16_container(&interns.types, ty))
+                    {
+                        return Err("exported signature exposes [u16] container");
                     }
                 }
             }
-            continue;
         }
-        let Some(res) = funcs.get(&name) else {
-            continue;
-        };
-        let Ok(func_ref) = res else {
-            // Declined function: fail closed if its signature mentions a [u16] container.
-            if let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
-                if sig
-                    .arguments
-                    .iter()
-                    .copied()
-                    .chain(std::iter::once(sig.result))
-                    .any(|ty| ty_contains_u16_container(&interns.types, ty))
-                {
-                    return reject("declined function touches [u16] container");
-                }
-            }
-            continue;
-        };
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        let func = func_ref.borrow();
-        let types = &interns.types;
 
-        // Every reachable `Rc<[u16]>` / `Arc<[u16]>` MUST be committed to `rcfree`.
-        for val in &func.values {
-            if is_u16_rc_slice_ty(types, val.ty) && !repr.committed_rcfree_types.contains(&val.ty) {
-                return reject("Rc<[u16]>/Arc<[u16]> not committed to rcfree");
+        // 2. Reject if any live static holds a `[u16]` container (except simple `&[u16]` consts).
+        for name in self.live {
+            let Some(item) = self.table.get(name) else {
+                continue;
+            };
+            if let Some(Body::Static(s)) = item.jir.body() {
+                if let Some(interns) = item.jir.interns() {
+                    if ty_contains_u16_container(&interns.types, s.ty) {
+                        return Err("static holds [u16] container");
+                    }
+                }
             }
         }
-        for cell in &func.cells {
-            if is_u16_rc_slice_ty(types, cell.ty) && !repr.committed_rcfree_types.contains(&cell.ty)
+        Ok(seeds)
+    }
+
+    fn init_indices(&mut self) {
+        self.vtable_map = build_vtable_ref_map(self.table);
+        for name in self.live {
+            if let Some(item) = self.table.get(name) {
+                if let Some(id) = item.jir.body_item_id() {
+                    self.item_id_to_name.insert(id, name.clone());
+                }
+                if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+                    self.drop_glue_by_ty
+                        .entry(ty)
+                        .or_insert_with(|| name.clone());
+                    if let Some(interns) = item.jir.interns() {
+                        let peeled = interns.types.peeled(ty);
+                        self.drop_glue_by_ty
+                            .entry(peeled)
+                            .or_insert_with(|| name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue_str(&mut self, sym: &str) {
+        if let Some(ln) = self.live.get(sym) {
+            if self.visited.insert(ln.clone()) {
+                self.queue.push_back(ln.clone());
+            }
+        }
+    }
+
+    fn enqueue_host_callables(
+        &mut self,
+        func: &Func,
+        types: &TypeTable,
+        interns: &Interns,
+        args: &[ValueId],
+    ) {
+        for &a in args {
+            let raw_ty = func.values[a].ty;
+            let peeled_raw = types.peeled(raw_ty);
+            let mut ty = peeled_raw;
+            if let Some(p) = types.pointee(ty) {
+                ty = types.peeled(p);
+            }
+            for cand in [raw_ty, peeled_raw, ty] {
+                if let Some(dg) = self.drop_glue_by_ty.get(&cand).cloned() {
+                    self.enqueue_str(dg.as_str());
+                }
+            }
+            if let Some(TypeKind::Closure {
+                def,
+                fn_pointer_shim,
+                ..
+            }) = types.get(ty).map(|d| &d.kind)
             {
-                return reject("Rc<[u16]>/Arc<[u16]> cell not committed to rcfree");
-            }
-        }
-
-        // Run per-function chain and legality check.
-        let chains = analyze_func_utf16_chains(func, types, interns);
-        if let Some(reason) = chains.illegal_reason {
-            if debug_enabled() {
-                if let Some(detail) = &chains.illegal_detail {
-                    eprintln!(
-                        "[utf16_str] rejected in {}: {reason} ({detail})",
-                        name.as_str()
-                    );
-                } else {
-                    eprintln!("[utf16_str] rejected in {}: {reason}", name.as_str());
+                let id = ItemId {
+                    definition: *def,
+                    instantiation: ty.0,
+                };
+                if let Some(ln) = self.item_id_to_name.get(&id).cloned() {
+                    self.enqueue_str(ln.as_str());
                 }
-                rejected_any = true;
-            } else {
-                return Utf16StrPlan::default();
-            }
-        }
-
-        // Boundary marshal/codec stubs are replaced wholesale in Phase C using `item.refs`.
-        if matches!(
-            item.jir.semantic(),
-            Some(
-                BodySemantic::JsExportOut
-                    | BodySemantic::JsMarshalToJs
-                    | BodySemantic::JsMarshalFromJs
-                    | BodySemantic::JsCodecToJs
-                    | BodySemantic::JsCodecFromJs
-            )
-        ) {
-            for r in &item.refs {
-                if let Some(ln) = live.get(r.as_str()) {
-                    if visited.insert(ln.clone()) {
-                        queue.push_back(ln.clone());
+                if let Some(shim) = fn_pointer_shim {
+                    if let Some(s) = interns.str(shim.link_name) {
+                        self.enqueue_str(s);
+                    }
+                }
+            } else if let Some(TypeKind::FnDef { def, instance, .. }) =
+                types.get(ty).map(|d| &d.kind)
+            {
+                let id = ItemId {
+                    definition: *def,
+                    instantiation: ty.0,
+                };
+                if let Some(ln) = self.item_id_to_name.get(&id).cloned() {
+                    self.enqueue_str(ln.as_str());
+                }
+                if let Some(inst) = instance {
+                    if let Some(s) = interns.str(inst.link_name) {
+                        self.enqueue_str(s);
                     }
                 }
             }
         }
+    }
 
-        // Enqueue non-intercepted direct/foreign call targets, host helpers & closure bodies,
-        // assert panic lang fns, global const refs, and drop glues; also detect profitability wins.
+    fn visit_vtable(
+        &mut self,
+        vt: &mires_object::jir::semantic::VtableBody,
+        interns: &Interns,
+    ) -> Result<(), &'static str> {
+        if ty_contains_u16_container(&interns.types, vt.concrete) {
+            return Err("vtable concrete type contains [u16] container");
+        }
+        if let Some(dg) = &vt.drop_in_place {
+            if let Some(s) = interns.str(dg.link_name) {
+                self.enqueue_str(s);
+            }
+        }
+        for m in &vt.methods {
+            match m {
+                VtableMethod::Method(target) => {
+                    if let Some(s) = interns.str(target.link_name) {
+                        self.enqueue_str(s);
+                    }
+                }
+                VtableMethod::TraitVPtr(vptr) => {
+                    if let Some(s) = interns.str(*vptr) {
+                        self.enqueue_str(s);
+                    }
+                }
+                VtableMethod::Vacant => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_func_ops(
+        &mut self,
+        func: &Func,
+        types: &TypeTable,
+        interns: &Interns,
+    ) -> Result<(), &'static str> {
         let mut assert_lang_fns: BTreeSet<&'static str> = BTreeSet::new();
-        let mut enqueue_str = |sym: &str| {
-            if let Some(ln) = live.get(sym) {
-                if visited.insert(ln.clone()) {
-                    queue.push_back(ln.clone());
-                }
-            }
-        };
-        let enqueue_host_callables = |args: &[ValueId], enqueue: &mut dyn FnMut(&str)| {
-            for &a in args {
-                let raw_ty = func.values[a].ty;
-                let peeled_raw = types.peeled(raw_ty);
-                let mut ty = peeled_raw;
-                if let Some(p) = types.pointee(ty) {
-                    ty = types.peeled(p);
-                }
-                for cand in [raw_ty, peeled_raw, ty] {
-                    if let Some(dg) = drop_glue_by_ty.get(&cand) {
-                        enqueue(dg.as_str());
-                    }
-                }
-                if let Some(TypeKind::Closure {
-                    def,
-                    fn_pointer_shim,
-                    ..
-                }) = types.get(ty).map(|d| &d.kind)
-                {
-                    let id = ItemId {
-                        definition: *def,
-                        instantiation: ty.0,
-                    };
-                    if let Some(ln) = item_id_to_name.get(&id) {
-                        enqueue(ln.as_str());
-                    }
-                    if let Some(shim) = fn_pointer_shim {
-                        if let Some(s) = interns.str(shim.link_name) {
-                            enqueue(s);
-                        }
-                    }
-                } else if let Some(TypeKind::FnDef { def, instance, .. }) =
-                    types.get(ty).map(|d| &d.kind)
-                {
-                    let id = ItemId {
-                        definition: *def,
-                        instantiation: ty.0,
-                    };
-                    if let Some(ln) = item_id_to_name.get(&id) {
-                        enqueue(ln.as_str());
-                    }
-                    if let Some(inst) = instance {
-                        if let Some(s) = interns.str(inst.link_name) {
-                            enqueue(s);
-                        }
-                    }
-                }
-            }
-        };
         for block in &func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
@@ -2530,10 +2208,10 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                         if let CallSemantic::Host(payload) = semantic {
                             for (_, helper) in payload.helpers() {
                                 if let Some(s) = interns.str(helper.link_name) {
-                                    enqueue_str(s);
+                                    self.enqueue_str(s);
                                 }
                             }
-                            enqueue_host_callables(args, &mut enqueue_str);
+                            self.enqueue_host_callables(func, types, interns, args);
                         }
                         if let CallSemantic::Standard(std_op) = semantic {
                             if matches!(
@@ -2543,7 +2221,7 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                                     | StandardOperation::VecFromEncodeUtf16
                                     | StandardOperation::VecExtendEncodeUtf16
                             ) {
-                                has_utf16_str_win = true;
+                                self.has_utf16_str_win = true;
                             }
                             let vec_call_native = if std_op.is_native_vec()
                                 || *std_op == StandardOperation::VecAsSlice
@@ -2557,16 +2235,16 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                                             value::pointee_of(types, types.peeled(t)).unwrap_or(t)
                                         })
                                     });
-                                vty.map_or(heap.native_vec_enabled, |vt| {
-                                    heap.is_native_vec_ty(types, vt)
+                                vty.map_or(self.heap.native_vec_enabled(), |vt| {
+                                    self.heap.is_native_vec_ty(types, vt)
                                 })
                             } else {
                                 false
                             };
                             if is_utf16_str_intercepted_call(*std_op, args, op.result, func, types)
                                 || vec_call_native
-                                || (heap.native_string_enabled && std_op.is_native_string())
-                                || (heap.has_typed_heap() && std_op.is_typed_heap())
+                                || (self.heap.native_string_enabled() && std_op.is_native_string())
+                                || (self.heap.has_typed_heap() && std_op.is_typed_heap())
                             {
                                 continue;
                             }
@@ -2574,12 +2252,12 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                         match callee {
                             RCallee::Direct { link_name, .. } => {
                                 if let Some(s) = interns.str(*link_name) {
-                                    enqueue_str(s);
+                                    self.enqueue_str(s);
                                 }
                             }
                             RCallee::Foreign { symbol, .. } => {
                                 if let Some(s) = interns.str(*symbol) {
-                                    enqueue_str(s);
+                                    self.enqueue_str(s);
                                 }
                             }
                             RCallee::Indirect { .. }
@@ -2592,13 +2270,13 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                         if is_u16_shared_slice_ref(types, m.meta.key_ty)
                             || is_u16_vec_ty(types, m.meta.key_ty)
                         {
-                            has_utf16_str_win = true;
+                            self.has_utf16_str_win = true;
                         }
                     }
                     OpKind::Drop { glue, .. } => {
                         if let DropGlue::Direct(target) = glue {
                             if let Some(s) = interns.str(target.link_name) {
-                                enqueue_str(s);
+                                self.enqueue_str(s);
                             }
                         }
                     }
@@ -2620,7 +2298,7 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                                 }) = types.get(types.peeled(ty)).map(|d| &d.kind)
                                 {
                                     if let Some(s) = interns.str(d.link_name) {
-                                        enqueue_str(s);
+                                        self.enqueue_str(s);
                                     }
                                 }
                             }
@@ -2628,7 +2306,7 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                         if !intr_name.is_some_and(intrinsic_never_uses_fallback) {
                             if let Some(d) = fallback {
                                 if let Some(s) = interns.str(d.link_name) {
-                                    enqueue_str(s);
+                                    self.enqueue_str(s);
                                 }
                             }
                         }
@@ -2639,7 +2317,7 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                         }) = types.get(types.peeled(*from)).map(|d| &d.kind)
                         {
                             if let Some(s) = interns.str(d.link_name) {
-                                enqueue_str(s);
+                                self.enqueue_str(s);
                             }
                         } else if let Some(TypeKind::Closure {
                             fn_pointer_shim, ..
@@ -2647,13 +2325,13 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                         {
                             if let Some(shim) = fn_pointer_shim {
                                 if let Some(s) = interns.str(shim.link_name) {
-                                    enqueue_str(s);
+                                    self.enqueue_str(s);
                                 }
                             } else if matches!(
                                 types.get(types.peeled(*to)).map(|d| &d.kind),
                                 Some(TypeKind::FnPtr { .. })
                             ) {
-                                return reject("closure-to-fnptr coercion without fn_pointer_shim");
+                                return Err("closure-to-fnptr coercion without fn_pointer_shim");
                             }
                         }
                         if *kind == CastKind::PointerCoercion {
@@ -2663,31 +2341,37 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                                 *from,
                                 *to,
                                 &mut |concrete, principal| {
-                                    vtable_map.get(&(concrete, principal)).map(|n| n.as_str())
+                                    self.vtable_map
+                                        .get(&(concrete, principal))
+                                        .map(|n| n.as_str())
                                 },
                                 &mut vt_refs,
                                 0,
                             );
                             for vt_name in vt_refs {
-                                enqueue_str(vt_name);
+                                self.enqueue_str(vt_name);
                             }
                         }
                     }
                     OpKind::Const(tree) => {
-                        visit_const_globals(tree, interns, &mut enqueue_str);
+                        let mut syms = Vec::new();
+                        visit_const_globals(tree, interns, &mut |s| syms.push(s.to_owned()));
+                        for s in syms {
+                            self.enqueue_str(&s);
+                        }
                     }
                     OpKind::VtableEq { vtable, .. } => {
                         if let Some(s) = interns.str(*vtable) {
-                            enqueue_str(s);
+                            self.enqueue_str(s);
                         }
                     }
                     OpKind::Host { payload, args } => {
                         for (_, helper) in payload.helpers() {
                             if let Some(s) = interns.str(helper.link_name) {
-                                enqueue_str(s);
+                                self.enqueue_str(s);
                             }
                         }
-                        enqueue_host_callables(args, &mut enqueue_str);
+                        self.enqueue_host_callables(func, types, interns, args);
                     }
                     // Pure value, place, cell, memory, arithmetic, and spill ops carry no symbol,
                     // vtable, or item references.
@@ -2715,36 +2399,211 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
             }
         }
         if !assert_lang_fns.is_empty() {
-            for ln in live {
+            for ln in self.live {
                 if assert_lang_fns
                     .iter()
                     .any(|&lang_fn| crate::lower::js::emit::names_lang_fn(ln.as_str(), lang_fn))
-                    && visited.insert(ln.clone())
+                    && self.visited.insert(ln.clone())
                 {
-                    queue.push_back(ln.clone());
+                    self.queue.push_back(ln.clone());
                 }
             }
         }
+        Ok(())
     }
 
-    if rejected_any {
-        return Utf16StrPlan::default();
+    fn visit_func(
+        &mut self,
+        name: &JsName,
+        item: &LinkItem,
+        func: &Func,
+        interns: &Interns,
+    ) -> Result<bool, &'static str> {
+        let types = &interns.types;
+        // Every reachable `Rc<[u16]>` / `Arc<[u16]>` MUST be committed to `rcfree`.
+        for val in &func.values {
+            if is_u16_rc_slice_ty(types, val.ty)
+                && !self.repr.committed_rcfree_types.contains(&val.ty)
+            {
+                return Err("Rc<[u16]>/Arc<[u16]> not committed to rcfree");
+            }
+        }
+        for cell in &func.cells {
+            if is_u16_rc_slice_ty(types, cell.ty)
+                && !self.repr.committed_rcfree_types.contains(&cell.ty)
+            {
+                return Err("Rc<[u16]>/Arc<[u16]> cell not committed to rcfree");
+            }
+        }
+
+        // Run per-function chain and legality check.
+        let chains = analyze_func_utf16_chains(func, types, interns);
+        if let Some(reason) = chains.illegal_reason {
+            if debug_enabled() {
+                if let Some(detail) = &chains.illegal_detail {
+                    eprintln!(
+                        "[utf16_str] rejected in {}: {reason} ({detail})",
+                        name.as_str()
+                    );
+                } else {
+                    eprintln!("[utf16_str] rejected in {}: {reason}", name.as_str());
+                }
+                self.rejected_any = true;
+            } else {
+                return Ok(false);
+            }
+        }
+
+        // Boundary marshal/codec stubs are replaced wholesale in Phase C using `item.refs`.
+        if matches!(
+            item.jir.semantic(),
+            Some(
+                BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+                    | BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs
+            )
+        ) {
+            for r in &item.refs {
+                self.enqueue_str(r.as_str());
+            }
+        }
+
+        self.scan_func_ops(func, types, interns)?;
+        Ok(true)
     }
-    if !has_utf16_str_win {
-        return reject("no UTF-16 text bridge or U16 map key profitability signal");
+
+    fn run(mut self) -> Utf16StrPlan {
+        let seeds = match self.check_preconditions() {
+            Ok(seeds) => seeds,
+            Err(reason) => return Self::reject(reason),
+        };
+        self.init_indices();
+        for seed in seeds {
+            if self.visited.insert(seed.clone()) {
+                self.queue.push_back(seed);
+            }
+        }
+
+        // Walk reachable functions, skipping `repr.bodies` (while following their JS refs) and
+        // unconditionally intercepted call edges.
+        while let Some(name) = self.queue.pop_front() {
+            let Some(item) = self.table.get(&name) else {
+                continue;
+            };
+            if let Some(body) = self.repr.bodies.get(&name) {
+                for ident in crate::analysis::reach::native_body_idents(body) {
+                    self.enqueue_str(ident.as_str());
+                }
+                continue;
+            }
+            if let (Some(BodySemantic::DropGlue { ty, .. }), Some(interns)) =
+                (item.jir.semantic(), item.jir.interns())
+            {
+                if is_u16_box_slice_ty(&interns.types, ty)
+                    || is_u16_vec_ty(&interns.types, ty)
+                    || is_u16_rc_slice_ty(&interns.types, ty)
+                {
+                    self.noop_u16_drops.insert(name);
+                    continue;
+                }
+            }
+            if let Some(Body::Static(s)) = item.jir.body() {
+                if let Some(interns) = item.jir.interns() {
+                    let mut syms = Vec::new();
+                    visit_const_globals(&s.init, interns, &mut |sym| syms.push(sym.to_owned()));
+                    for sym in syms {
+                        self.enqueue_str(&sym);
+                    }
+                }
+                continue;
+            }
+            if let Some(Body::Vtable(vt)) = item.jir.body() {
+                if let Some(interns) = item.jir.interns() {
+                    if let Err(reason) = self.visit_vtable(vt, interns) {
+                        return Self::reject(reason);
+                    }
+                }
+                continue;
+            }
+            let Some(res) = self.funcs.get(&name) else {
+                continue;
+            };
+            let Ok(func_ref) = res else {
+                // Declined function: fail closed if its signature mentions a [u16] container.
+                if let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+                    if sig
+                        .arguments
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(sig.result))
+                        .any(|ty| ty_contains_u16_container(&interns.types, ty))
+                    {
+                        return Self::reject("declined function touches [u16] container");
+                    }
+                }
+                continue;
+            };
+            let Some(interns) = item.jir.interns() else {
+                continue;
+            };
+            match self.visit_func(&name, item, func_ref.borrow(), interns) {
+                Ok(true) => {}
+                Ok(false) => return Utf16StrPlan::default(),
+                Err(reason) => return Self::reject(reason),
+            }
+        }
+
+        if self.rejected_any {
+            return Utf16StrPlan::default();
+        }
+        if !self.has_utf16_str_win {
+            return Self::reject("no UTF-16 text bridge or U16 map key profitability signal");
+        }
+        if debug_enabled() {
+            eprintln!(
+                "[utf16_str] ENABLED! (reachable={} items, noop_u16_drops={})",
+                self.visited.len(),
+                self.noop_u16_drops.len()
+            );
+        }
+        Utf16StrPlan {
+            enabled: true,
+            reachable: self.visited,
+            noop_u16_drops: self.noop_u16_drops,
+        }
     }
-    if debug_enabled() {
-        eprintln!(
-            "[utf16_str] ENABLED! (reachable={} items, noop_u16_drops={})",
-            visited.len(),
-            noop_u16_drops.len()
-        );
+}
+
+/// Computes the whole-program [`Utf16StrPlan`] right before `host_str_region`.
+pub fn compute_utf16_str_plan<F: Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr: &ReprOutcome,
+    live: &BTreeSet<JsName>,
+    heap: &HeapPlan,
+    fat_str: bool,
+    opts: &Opts,
+) -> Utf16StrPlan {
+    Utf16StrPlanner {
+        table,
+        funcs,
+        repr,
+        live,
+        heap,
+        fat_str,
+        opts,
+        vtable_map: BTreeMap::new(),
+        item_id_to_name: BTreeMap::new(),
+        drop_glue_by_ty: BTreeMap::new(),
+        visited: BTreeSet::new(),
+        queue: VecDeque::new(),
+        has_utf16_str_win: false,
+        rejected_any: false,
+        noop_u16_drops: BTreeSet::new(),
     }
-    Utf16StrPlan {
-        enabled: true,
-        reachable: visited,
-        noop_u16_drops,
-    }
+    .run()
 }
 
 /// Collects all `[u16]` slice carrier `TypeId`s (`&[u16]`, `&mut [u16]`, `Box<[u16]>`, `Rc<[u16]>`,
@@ -2810,113 +2669,178 @@ fn visit_const_globals(tree: &ConstTree, interns: &Interns, emit: &mut impl FnMu
     }
 }
 
-/// Checks whether `func` is a pure single-parameter `fn(JsValue) -> Vec<u16, Global>` loop that
-/// reads `0..text.length` via `#[js(get = "length")]` and `#[js(method = "charCodeAt")]` on the
-/// exact same parameter and pushes every code unit in order into a fresh `Vec<u16, Global>`.
-///
-/// Under active `Utf16StrPlan`, for any JS `string` `s` with `s.length <= 1_073_741_823` (the
-/// `isize::MAX / 2` capacity cap for `Vec<u16>` on 32-bit targets), `{ buf: s, len: s.length }`
-/// is bit-for-bit identical (including lone surrogates) to pushing `s.charCodeAt(i)` for
-/// `i = 0..s.length`. Non-string host values fall through to the unmodified Rust loop.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fail-closed SSA verification of host-string code-unit collection loops"
-)]
-pub fn is_host_string_code_units_collect(
-    func: &Func,
-    table: &TypeTable,
-    interns: &Interns,
-) -> bool {
-    use crate::descriptor::{Descriptor, JsOp, ReturnKind};
-    use mires_jir_ssa::repr::RTerm;
-    use mires_object::jir::semantic::HostPayload;
-    use mires_object::jir::types::BoundaryKind;
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum LocalSlotRoot {
+    Cell(CellId),
+    Value(ValueId),
+}
 
-    if func.blocks.is_empty()
-        || func.blocks[RBlockId(0)].params.len() != 1
-        || func.sig.arguments.len() != 1
-        || !is_u16_vec_ty(table, func.sig.result)
-    {
-        return false;
-    }
-    let p0 = func.blocks[RBlockId(0)].params[0];
-    let p0_ty = func.values[p0].ty;
-    let is_host_kind =
-        |k: BoundaryKind| matches!(k, BoundaryKind::HostAny | BoundaryKind::JsString);
-    let is_host_param = table
-        .get(p0_ty)
-        .is_some_and(|d| is_host_kind(d.boundary_kind()))
-        || table
-            .get(table.peeled(p0_ty))
-            .is_some_and(|d| is_host_kind(d.boundary_kind()));
-    if !is_host_param {
-        return false;
-    }
+struct LocalStore {
+    blk: RBlockId,
+    val: ValueId,
+    root: LocalSlotRoot,
+    path: Vec<u32>,
+}
 
-    // Index defining sites for SSA values.
-    let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for (oi, op) in block.all_ops().enumerate() {
-            if let Some(res) = op.result {
-                def_site[res.0 as usize] = Some((blk, oi));
-            }
+#[derive(Default)]
+struct CollectSites {
+    len_call: Option<(RBlockId, ValueId)>,
+    char_call: Option<(RBlockId, ValueId, ValueId)>,
+    vec_init: Option<(RBlockId, ValueId)>,
+    push_call: Option<(RBlockId, ValueId, ValueId)>,
+}
+
+struct ResolvedCollectSites {
+    len_bb: RBlockId,
+    len_val: ValueId,
+    char_bb: RBlockId,
+    idx_arg: ValueId,
+    ch_val: ValueId,
+    vec_bb: RBlockId,
+    vec_init_val: ValueId,
+    push_bb: RBlockId,
+    push_vec_ref: ValueId,
+    push_elem: ValueId,
+}
+
+struct InductionInfo {
+    idx_val: ValueId,
+    hdr_bb: RBlockId,
+    back_edge_check_param: Option<usize>,
+    slot_init_root: Option<LocalSlotRoot>,
+}
+
+/// Stateful fail-closed verifier for pure `fn(JsValue) -> Vec<u16, Global>` loops collecting
+/// `0..text.length` via `#[js(get = "length")]` and `#[js(method = "charCodeAt")]`.
+struct HostCodeUnitsCollectorAudit<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    p0: ValueId,
+    def_site: Vec<Option<(RBlockId, usize)>>,
+    param_incoming: BTreeMap<ValueId, Vec<(RBlockId, ValueId)>>,
+    cell_stores: BTreeMap<CellId, Vec<ValueId>>,
+    mut_borrowed_cells: BTreeSet<CellId>,
+    local_stores: Vec<LocalStore>,
+    mutated_slots: BTreeSet<(LocalSlotRoot, Vec<u32>)>,
+}
+
+impl<'a> HostCodeUnitsCollectorAudit<'a> {
+    fn new(func: &'a Func, table: &'a TypeTable, interns: &'a Interns) -> Option<Self> {
+        use mires_object::jir::types::BoundaryKind;
+
+        if func.blocks.is_empty()
+            || func.blocks[RBlockId(0)].params.len() != 1
+            || func.sig.arguments.len() != 1
+            || !is_u16_vec_ty(table, func.sig.result)
+        {
+            return None;
         }
-    }
+        let p0 = func.blocks[RBlockId(0)].params[0];
+        let p0_ty = func.values[p0].ty;
+        let is_host_kind =
+            |k: BoundaryKind| matches!(k, BoundaryKind::HostAny | BoundaryKind::JsString);
+        let is_host_param = table
+            .get(p0_ty)
+            .is_some_and(|d| is_host_kind(d.boundary_kind()))
+            || table
+                .get(table.peeled(p0_ty))
+                .is_some_and(|d| is_host_kind(d.boundary_kind()));
+        if !is_host_param {
+            return None;
+        }
 
-    // Build incoming-edge maps for every block parameter.
-    let mut param_incoming: BTreeMap<ValueId, Vec<(RBlockId, ValueId)>> = BTreeMap::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let src_bb = RBlockId(bi as u32);
-        block.term.for_each_target(|t| {
-            let Some(dst_blk) = func.blocks.get(t.block) else {
-                return;
-            };
-            for (&param, &arg) in dst_blk.params.iter().zip(t.args.iter()) {
-                param_incoming.entry(param).or_default().push((src_bb, arg));
-            }
-        });
-    }
-
-    // Collect all `CellStore`s per `CellId` and note cells mutably borrowed (excluding `Vec<u16>`).
-    let mut cell_stores: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
-    let mut mut_borrowed_cells: BTreeSet<CellId> = BTreeSet::new();
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            if let OpKind::CellStore { cell, v } = &op.kind {
-                cell_stores.entry(*cell).or_default().push(*v);
-            } else if let OpKind::BorrowView {
-                root: Root::Cell(c),
-                mutable: true,
-                ..
-            } = &op.kind
-            {
-                if !is_u16_vec_ty(table, func.cells[*c].ty) {
-                    mut_borrowed_cells.insert(*c);
+        // Index defining sites for SSA values.
+        let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for (oi, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    def_site[res.0 as usize] = Some((blk, oi));
                 }
             }
         }
+
+        // Build incoming-edge maps for every block parameter.
+        let mut param_incoming: BTreeMap<ValueId, Vec<(RBlockId, ValueId)>> = BTreeMap::new();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let src_bb = RBlockId(bi as u32);
+            block.term.for_each_target(|t| {
+                let Some(dst_blk) = func.blocks.get(t.block) else {
+                    return;
+                };
+                for (&param, &arg) in dst_blk.params.iter().zip(t.args.iter()) {
+                    param_incoming.entry(param).or_default().push((src_bb, arg));
+                }
+            });
+        }
+
+        // Collect all `CellStore`s per `CellId` and note cells mutably borrowed (excluding `Vec<u16>`).
+        let mut cell_stores: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
+        let mut mut_borrowed_cells: BTreeSet<CellId> = BTreeSet::new();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::CellStore { cell, v } = &op.kind {
+                    cell_stores.entry(*cell).or_default().push(*v);
+                } else if let OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    mutable: true,
+                    ..
+                } = &op.kind
+                {
+                    if !is_u16_vec_ty(table, func.cells[*c].ty) {
+                        mut_borrowed_cells.insert(*c);
+                    }
+                }
+            }
+        }
+
+        let mut audit = Self {
+            func,
+            table,
+            interns,
+            p0,
+            def_site,
+            param_incoming,
+            cell_stores,
+            mut_borrowed_cells,
+            local_stores: Vec::new(),
+            mutated_slots: BTreeSet::new(),
+        };
+
+        // Pass 1: Collect all `StoreThrough` ops first so `mutated_slots` is known for alias tracing.
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for op in block.all_ops() {
+                if let OpKind::StoreThrough { ptr, v } = &op.kind {
+                    let (root, path) = audit.resolve_local_slot(*ptr)?;
+                    audit.mutated_slots.insert((root, path.clone()));
+                    audit.local_stores.push(LocalStore {
+                        blk,
+                        val: *v,
+                        root,
+                        path,
+                    });
+                }
+            }
+        }
+
+        Some(audit)
     }
 
-    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-    enum LocalSlotRoot {
-        Cell(CellId),
-        Value(ValueId),
-    }
-
-    // Resolves a pointer to `(LocalSlotRoot, field_path)` when it borrows a local cell or local
-    // SSA value (never `p0`). Stops at the outermost mutated container (`ValueId` or `CellId`).
-    let resolve_local_slot = |mut ptr: ValueId| -> Option<(LocalSlotRoot, Vec<u32>)> {
+    /// Resolves a pointer to `(LocalSlotRoot, field_path)` when it borrows a local cell or local
+    /// SSA value (never `p0`). Stops at the outermost mutated container (`ValueId` or `CellId`).
+    fn resolve_local_slot(&self, mut ptr: ValueId) -> Option<(LocalSlotRoot, Vec<u32>)> {
         let mut fields_rev = Vec::new();
         for _ in 0..12 {
-            let Some((b, o)) = def_site.get(ptr.0 as usize).copied().flatten() else {
-                if ptr == p0 {
+            let Some((b, o)) = self.def_site.get(ptr.0 as usize).copied().flatten() else {
+                if ptr == self.p0 {
                     return None;
                 }
                 fields_rev.reverse();
                 return Some((LocalSlotRoot::Value(ptr), fields_rev));
             };
-            let op = func.blocks[b].all_ops().nth(o)?;
+            let op = self.func.blocks[b].all_ops().nth(o)?;
             if let OpKind::Copy(s) | OpKind::Move(s) = &op.kind {
                 ptr = *s;
             } else if let OpKind::BorrowView { root, path, .. }
@@ -2945,25 +2869,17 @@ pub fn is_host_string_code_units_collect(
             }
         }
         None
-    };
+    }
 
-    // Unified backward path-sensitive value tracer: checks whether `v` (followed by optional
-    // nested field projections `fields_rev`, deepest last) unconditionally evaluates to a value
-    // matching `pred` (never crossing any slot in `mutated_slots`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "path-sensitive backward alias tracer over SSA graphs"
-    )]
+    /// Unified backward path-sensitive value tracer: checks whether `v` (followed by optional
+    /// nested field projections `fields_rev`, deepest last) unconditionally evaluates to a value
+    /// matching `pred` (never crossing any slot in `mutated_slots` when `respect_mutated` is true).
     fn traces_to(
+        &self,
         v: ValueId,
         fields_rev: &[u32],
         pred: &dyn Fn(ValueId) -> bool,
-        func: &Func,
-        def_site: &[Option<(RBlockId, usize)>],
-        param_incoming: &BTreeMap<ValueId, Vec<(RBlockId, ValueId)>>,
-        cell_stores: &BTreeMap<CellId, Vec<ValueId>>,
-        mut_borrowed_cells: &BTreeSet<CellId>,
-        mutated_slots: &BTreeSet<(LocalSlotRoot, Vec<u32>)>,
+        respect_mutated: bool,
         visiting: &mut BTreeSet<(ValueId, Vec<u32>)>,
         depth: u32,
     ) -> bool {
@@ -2973,35 +2889,31 @@ pub fn is_host_string_code_units_collect(
         if fields_rev.is_empty() && pred(v) {
             return true;
         }
-        // Reject if this `(Value(v), fields)` is overwritten inside a loop.
-        let mut fwd_path = fields_rev.to_vec();
-        fwd_path.reverse();
-        if mutated_slots.iter().any(|(sr, sp)| {
-            *sr == LocalSlotRoot::Value(v) && (sp == &fwd_path || fwd_path.starts_with(sp))
-        }) {
-            return false;
+        if respect_mutated {
+            let mut fwd_path = fields_rev.to_vec();
+            fwd_path.reverse();
+            if self.mutated_slots.iter().any(|(sr, sp)| {
+                *sr == LocalSlotRoot::Value(v) && (sp == &fwd_path || fwd_path.starts_with(sp))
+            }) {
+                return false;
+            }
         }
         let key = (v, fields_rev.to_vec());
         if !visiting.insert(key.clone()) {
             return false;
         }
-        let ok = match def_site.get(v.0 as usize).copied().flatten() {
+        let ok = match self.def_site.get(v.0 as usize).copied().flatten() {
             None => {
-                if let Some(edges) = param_incoming.get(&v) {
+                if let Some(edges) = self.param_incoming.get(&v) {
                     !edges.is_empty()
                         && edges.iter().any(|&(_, a)| a != v)
                         && edges.iter().all(|&(_, a)| {
                             a == v
-                                || traces_to(
+                                || self.traces_to(
                                     a,
                                     fields_rev,
                                     pred,
-                                    func,
-                                    def_site,
-                                    param_incoming,
-                                    cell_stores,
-                                    mut_borrowed_cells,
-                                    mutated_slots,
+                                    respect_mutated,
                                     visiting,
                                     depth + 1,
                                 )
@@ -3011,34 +2923,14 @@ pub fn is_host_string_code_units_collect(
                 }
             }
             Some((blk, oi)) => {
-                let op = func.blocks[blk].all_ops().nth(oi).unwrap();
+                let op = self.func.blocks[blk].all_ops().nth(oi).unwrap();
                 match &op.kind {
-                    OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => traces_to(
-                        *s,
-                        fields_rev,
-                        pred,
-                        func,
-                        def_site,
-                        param_incoming,
-                        cell_stores,
-                        mut_borrowed_cells,
-                        mutated_slots,
-                        visiting,
-                        depth + 1,
-                    ),
-                    OpKind::Deref(ptr) => traces_to(
-                        *ptr,
-                        fields_rev,
-                        pred,
-                        func,
-                        def_site,
-                        param_incoming,
-                        cell_stores,
-                        mut_borrowed_cells,
-                        mutated_slots,
-                        visiting,
-                        depth + 1,
-                    ),
+                    OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => {
+                        self.traces_to(*s, fields_rev, pred, respect_mutated, visiting, depth + 1)
+                    }
+                    OpKind::Deref(ptr) => {
+                        self.traces_to(*ptr, fields_rev, pred, respect_mutated, visiting, depth + 1)
+                    }
                     OpKind::Field {
                         base,
                         variant,
@@ -3049,19 +2941,7 @@ pub fn is_host_string_code_units_collect(
                         } else {
                             let mut next = fields_rev.to_vec();
                             next.push(*field);
-                            traces_to(
-                                *base,
-                                &next,
-                                pred,
-                                func,
-                                def_site,
-                                param_incoming,
-                                cell_stores,
-                                mut_borrowed_cells,
-                                mutated_slots,
-                                visiting,
-                                depth + 1,
-                            )
+                            self.traces_to(*base, &next, pred, respect_mutated, visiting, depth + 1)
                         }
                     }
                     OpKind::Aggregate {
@@ -3074,39 +2954,22 @@ pub fn is_host_string_code_units_collect(
                             false
                         } else if let Some((&fidx, rest)) = fields_rev.split_last() {
                             fields.get(fidx as usize).is_some_and(|&fv| {
-                                traces_to(
-                                    fv,
-                                    rest,
-                                    pred,
-                                    func,
-                                    def_site,
-                                    param_incoming,
-                                    cell_stores,
-                                    mut_borrowed_cells,
-                                    mutated_slots,
-                                    visiting,
-                                    depth + 1,
-                                )
+                                self.traces_to(fv, rest, pred, respect_mutated, visiting, depth + 1)
                             })
                         } else {
                             false
                         }
                     }
                     OpKind::CellLoad(c) => {
-                        !mut_borrowed_cells.contains(c)
-                            && cell_stores.get(c).is_some_and(|vals| {
+                        !self.mut_borrowed_cells.contains(c)
+                            && self.cell_stores.get(c).is_some_and(|vals| {
                                 !vals.is_empty()
                                     && vals.iter().all(|&sv| {
-                                        traces_to(
+                                        self.traces_to(
                                             sv,
                                             fields_rev,
                                             pred,
-                                            func,
-                                            def_site,
-                                            param_incoming,
-                                            cell_stores,
-                                            mut_borrowed_cells,
-                                            mutated_slots,
+                                            respect_mutated,
                                             visiting,
                                             depth + 1,
                                         )
@@ -3133,34 +2996,24 @@ pub fn is_host_string_code_units_collect(
                             false
                         } else {
                             match root {
-                                Root::Value(s) => traces_to(
+                                Root::Value(s) => self.traces_to(
                                     *s,
                                     &next,
                                     pred,
-                                    func,
-                                    def_site,
-                                    param_incoming,
-                                    cell_stores,
-                                    mut_borrowed_cells,
-                                    mutated_slots,
+                                    respect_mutated,
                                     visiting,
                                     depth + 1,
                                 ),
                                 Root::Cell(c) => {
-                                    !mut_borrowed_cells.contains(c)
-                                        && cell_stores.get(c).is_some_and(|vals| {
+                                    !self.mut_borrowed_cells.contains(c)
+                                        && self.cell_stores.get(c).is_some_and(|vals| {
                                             !vals.is_empty()
                                                 && vals.iter().all(|&sv| {
-                                                    traces_to(
+                                                    self.traces_to(
                                                         sv,
                                                         &next,
                                                         pred,
-                                                        func,
-                                                        def_site,
-                                                        param_incoming,
-                                                        cell_stores,
-                                                        mut_borrowed_cells,
-                                                        mutated_slots,
+                                                        respect_mutated,
                                                         visiting,
                                                         depth + 1,
                                                     )
@@ -3198,264 +3051,35 @@ pub fn is_host_string_code_units_collect(
         ok
     }
 
-    let decode_extern = |payload: &HostPayload| -> Option<Descriptor> {
-        let HostPayload::Extern(bytes_id) = payload else {
+    fn value_traces_to(&self, v: ValueId, pred: &dyn Fn(ValueId) -> bool) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.traces_to(v, &[], pred, true, &mut visiting, 0)
+    }
+
+    fn is_p0(&self, v: ValueId) -> bool {
+        let p0 = self.p0;
+        self.value_traces_to(v, &|x| x == p0)
+    }
+
+    fn decode_extern(
+        &self,
+        payload: &mires_object::jir::semantic::HostPayload,
+    ) -> Option<crate::descriptor::Descriptor> {
+        let mires_object::jir::semantic::HostPayload::Extern(bytes_id) = payload else {
             return None;
         };
-        let bytes = interns.bytes(*bytes_id)?;
+        let bytes = self.interns.bytes(*bytes_id)?;
         let text = std::str::from_utf8(bytes).ok()?;
-        Descriptor::decode(text).ok()
-    };
-
-    // Pass 1: Collect all `StoreThrough` ops first so `mutated_slots` is known for alias tracing.
-    let mut local_stores: Vec<(RBlockId, ValueId, ValueId, LocalSlotRoot, Vec<u32>)> = Vec::new();
-    let mut mutated_slots: BTreeSet<(LocalSlotRoot, Vec<u32>)> = BTreeSet::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for op in block.all_ops() {
-            if let OpKind::StoreThrough { ptr, v } = &op.kind {
-                let Some((root, path)) = resolve_local_slot(*ptr) else {
-                    return false;
-                };
-                mutated_slots.insert((root, path.clone()));
-                local_stores.push((blk, *ptr, *v, root, path));
-            }
-        }
+        crate::descriptor::Descriptor::decode(text).ok()
     }
 
-    let value_traces_to = |v: ValueId, pred: &dyn Fn(ValueId) -> bool| -> bool {
-        let mut visiting = BTreeSet::new();
-        traces_to(
-            v,
-            &[],
-            pred,
-            func,
-            &def_site,
-            &param_incoming,
-            &cell_stores,
-            &mut_borrowed_cells,
-            &mutated_slots,
-            &mut visiting,
-            0,
-        )
-    };
-    let is_p0 = |v: ValueId| value_traces_to(v, &|x| x == p0);
-
-    // Pass 2: Audit every op in `func`, locating the single `length`, `charCodeAt`, `Vec` init,
-    // and `NativeVecPush`.
-    let mut len_call: Option<(RBlockId, ValueId)> = None;
-    let mut char_call: Option<(RBlockId, ValueId, ValueId)> = None; // (bb, idx_arg, res)
-    let mut vec_init: Option<(RBlockId, ValueId)> = None;
-    let mut push_call: Option<(RBlockId, ValueId, ValueId)> = None; // (bb, vec_ref, val_arg)
-
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let blk = RBlockId(bi as u32);
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::Host { payload, args } => {
-                    let Some(desc) = decode_extern(payload) else {
-                        return false;
-                    };
-                    if matches!(desc.op, JsOp::Get { .. })
-                        && desc.return_kind() == ReturnKind::Plain
-                        && !desc.is_variadic()
-                        && desc.acts_on_argument()
-                        && desc.segments() == ["length"]
-                        && args.len() == 1
-                        && is_p0(args[0])
-                    {
-                        let Some(res) = op.result else {
-                            return false;
-                        };
-                        if len_call.is_some() {
-                            return false;
-                        }
-                        len_call = Some((blk, res));
-                    } else if matches!(desc.op, JsOp::Method { .. })
-                        && desc.return_kind() == ReturnKind::Plain
-                        && !desc.is_variadic()
-                        && desc.acts_on_argument()
-                        && desc.segments() == ["charCodeAt"]
-                        && args.len() == 2
-                        && is_p0(args[0])
-                    {
-                        let Some(res) = op.result else {
-                            return false;
-                        };
-                        if !is_u16_ty(table, func.values[res].ty) || char_call.is_some() {
-                            return false;
-                        }
-                        char_call = Some((blk, args[1], res));
-                    } else {
-                        return false;
-                    }
-                }
-                OpKind::Call { semantic, args, .. } => match semantic {
-                    CallSemantic::Host(payload) => {
-                        let Some(desc) = decode_extern(payload) else {
-                            return false;
-                        };
-                        if matches!(desc.op, JsOp::Get { .. })
-                            && desc.return_kind() == ReturnKind::Plain
-                            && !desc.is_variadic()
-                            && desc.acts_on_argument()
-                            && desc.segments() == ["length"]
-                            && args.len() == 1
-                            && is_p0(args[0])
-                        {
-                            let Some(res) = op.result else {
-                                return false;
-                            };
-                            if len_call.is_some() {
-                                return false;
-                            }
-                            len_call = Some((blk, res));
-                        } else if matches!(desc.op, JsOp::Method { .. })
-                            && desc.return_kind() == ReturnKind::Plain
-                            && !desc.is_variadic()
-                            && desc.acts_on_argument()
-                            && desc.segments() == ["charCodeAt"]
-                            && args.len() == 2
-                            && is_p0(args[0])
-                        {
-                            let Some(res) = op.result else {
-                                return false;
-                            };
-                            if !is_u16_ty(table, func.values[res].ty) || char_call.is_some() {
-                                return false;
-                            }
-                            char_call = Some((blk, args[1], res));
-                        } else {
-                            return false;
-                        }
-                    }
-                    CallSemantic::Standard(std_op) => {
-                        if matches!(
-                            std_op,
-                            StandardOperation::NativeVecNew
-                                | StandardOperation::NativeVecWithCapacity
-                        ) {
-                            let Some(res) = op.result else {
-                                return false;
-                            };
-                            if !is_u16_vec_ty(table, func.values[res].ty) || vec_init.is_some() {
-                                return false;
-                            }
-                            vec_init = Some((blk, res));
-                        } else if matches!(
-                            std_op,
-                            StandardOperation::NativeVecReserve
-                                | StandardOperation::NativeVecReserveExact
-                                | StandardOperation::NativeVecTryReserve
-                                | StandardOperation::NativeVecTryReserveExact
-                                | StandardOperation::VecLen
-                                | StandardOperation::VecIsEmpty
-                        ) {
-                            if !args
-                                .first()
-                                .is_some_and(|&a| is_u16_vec_ref_ty(table, func.values[a].ty))
-                            {
-                                return false;
-                            }
-                        } else if *std_op == StandardOperation::NativeVecPush {
-                            let [v_ref, elem] = args.as_slice() else {
-                                return false;
-                            };
-                            if !is_u16_mut_vec_ref_ty(table, func.values[*v_ref].ty)
-                                || push_call.is_some()
-                            {
-                                return false;
-                            }
-                            push_call = Some((blk, *v_ref, *elem));
-                        } else {
-                            return false;
-                        }
-                    }
-                    CallSemantic::Ordinary
-                    | CallSemantic::GlobalAllocator
-                    | CallSemantic::RawParts => return false,
-                },
-                OpKind::Intrinsic { name, .. } => {
-                    if !matches!(
-                        interns.str(*name),
-                        Some(
-                            "unchecked_add"
-                                | "unchecked_sub"
-                                | "assume"
-                                | "likely"
-                                | "unlikely"
-                                | "black_box"
-                        )
-                    ) {
-                        return false;
-                    }
-                }
-                OpKind::StoreThrough { .. } => {}
-                // Fail closed on in-place aggregate mutations (`SetField`/`SetDiscriminant` are
-                // not tracked by `mutated_slots`), spills, assertions, and native map ops.
-                OpKind::SetField { .. }
-                | OpKind::SetDiscriminant { .. }
-                | OpKind::SpillRead(_)
-                | OpKind::SpillWrite { .. }
-                | OpKind::Assert { .. }
-                | OpKind::NativeMap(_) => return false,
-                OpKind::Drop { glue, .. } => {
-                    if !matches!(glue, DropGlue::None) {
-                        return false;
-                    }
-                }
-                OpKind::Const(tree) => {
-                    if matches!(tree, ConstTree::Aggregate(_)) {
-                        if let Some(res) = op.result {
-                            if is_direct_u16_vec_ty(table, func.values[res].ty) {
-                                if vec_init.is_some() {
-                                    return false;
-                                }
-                                vec_init = Some((blk, res));
-                            }
-                        }
-                    }
-                }
-                // Pure value, local cell, place-view, read, arithmetic, cast, and vtable-eq ops
-                // have no external side effects.
-                OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Aggregate { .. }
-                | OpKind::Repeat { .. }
-                | OpKind::Field { .. }
-                | OpKind::Discriminant(_)
-                | OpKind::CellAlloc(_)
-                | OpKind::CellLoad(_)
-                | OpKind::CellStore { .. }
-                | OpKind::BorrowView { .. }
-                | OpKind::RawView { .. }
-                | OpKind::SliceView { .. }
-                | OpKind::Deref(_)
-                | OpKind::Binary { .. }
-                | OpKind::Unary { .. }
-                | OpKind::Cast { .. }
-                | OpKind::VtableEq { .. } => {}
-            }
-        }
-    }
-
-    let (
-        Some((len_bb, len_val)),
-        Some((char_bb, idx_arg, ch_val)),
-        Some((vec_bb, vec_init_val)),
-        Some((push_bb, push_vec_ref, push_elem)),
-    ) = (len_call, char_call, vec_init, push_call)
-    else {
-        return false;
-    };
-
-    let peel_cm = |mut v: ValueId| -> ValueId {
+    fn peel_cm(&self, mut v: ValueId) -> ValueId {
         for _ in 0..8 {
-            let Some((b, o)) = def_site[v.0 as usize] else {
+            let Some((b, o)) = self.def_site[v.0 as usize] else {
                 break;
             };
             if let OpKind::Copy(s) | OpKind::Move(s) =
-                &func.blocks[b].all_ops().nth(o).unwrap().kind
+                &self.func.blocks[b].all_ops().nth(o).unwrap().kind
             {
                 v = *s;
             } else {
@@ -3463,59 +3087,80 @@ pub fn is_host_string_code_units_collect(
             }
         }
         v
-    };
-
-    // Pushed element must be the exact `charCodeAt` result, and receiver must alias `vec_init_val`.
-    if peel_cm(push_elem) != ch_val || !value_traces_to(push_vec_ref, &|x| x == vec_init_val) {
-        return false;
     }
 
-    // No `StoreThrough` may overwrite `vec_init_val` directly.
-    for &(_, _, _, root, _) in &local_stores {
-        if root == LocalSlotRoot::Value(vec_init_val) {
-            return false;
-        }
-    }
-
-    let is_const_u = |v: ValueId, expected: u128| -> bool {
-        let v = peel_cm(v);
-        let Some((b, o)) = def_site[v.0 as usize] else {
+    fn is_const_u(&self, v: ValueId, expected: u128) -> bool {
+        let v = self.peel_cm(v);
+        let Some((b, o)) = self.def_site[v.0 as usize] else {
             return false;
         };
         matches!(
-            &func.blocks[b].all_ops().nth(o).unwrap().kind,
+            &self.func.blocks[b].all_ops().nth(o).unwrap().kind,
             OpKind::Const(ConstTree::Scalar { bits, .. }) if *bits == expected
         )
-    };
-    let is_val_plus_one = |v: ValueId, base_idx: ValueId| -> bool {
-        let v = peel_cm(v);
-        let Some((b, o)) = def_site[v.0 as usize] else {
+    }
+
+    fn is_val_plus_one(&self, v: ValueId, base_idx: ValueId) -> bool {
+        let v = self.peel_cm(v);
+        let Some((b, o)) = self.def_site[v.0 as usize] else {
             return false;
         };
-        if let OpKind::Binary {
-            op: BinaryOp::Add | BinaryOp::AddUnchecked,
-            l,
-            r,
-            ..
-        } = &func.blocks[b].all_ops().nth(o).unwrap().kind
-        {
-            (peel_cm(*l) == base_idx && is_const_u(*r, 1))
-                || (peel_cm(*r) == base_idx && is_const_u(*l, 1))
-        } else if let OpKind::Intrinsic { name, args, .. } =
-            &func.blocks[b].all_ops().nth(o).unwrap().kind
-        {
-            interns.str(*name) == Some("unchecked_add")
-                && args.len() == 2
-                && ((peel_cm(args[0]) == base_idx && is_const_u(args[1], 1))
-                    || (peel_cm(args[1]) == base_idx && is_const_u(args[0], 1)))
-        } else {
-            false
+        match &self.func.blocks[b].all_ops().nth(o).unwrap().kind {
+            OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ..
+            } => {
+                (self.peel_cm(*l) == base_idx && self.is_const_u(*r, 1))
+                    || (self.peel_cm(*r) == base_idx && self.is_const_u(*l, 1))
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                self.interns.str(*name) == Some("unchecked_add")
+                    && args.len() == 2
+                    && ((self.peel_cm(args[0]) == base_idx && self.is_const_u(args[1], 1))
+                        || (self.peel_cm(args[1]) == base_idx && self.is_const_u(args[0], 1)))
+            }
+            OpKind::Binary { .. }
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
         }
-    };
+    }
 
-    // Follow a straight-line chain of unconditional `Goto`s from `start` until reaching a
-    // non-`Goto` block or `stop_at`, returning all blocks visited in order.
-    let follow_goto_chain = |start: RBlockId, stop_at: Option<RBlockId>| -> Option<Vec<RBlockId>> {
+    /// Follows a straight-line chain of unconditional `Goto`s from `start` until reaching a
+    /// non-`Goto` block or `stop_at`, returning all blocks visited in order.
+    fn follow_goto_chain(
+        &self,
+        start: RBlockId,
+        stop_at: Option<RBlockId>,
+    ) -> Option<Vec<RBlockId>> {
+        use mires_jir_ssa::repr::RTerm;
+
         let mut chain = Vec::new();
         let mut cur = start;
         for _ in 0..24 {
@@ -3523,7 +3168,7 @@ pub fn is_host_string_code_units_collect(
                 return None;
             }
             chain.push(cur);
-            match &func.blocks[cur].term {
+            match &self.func.blocks[cur].term {
                 RTerm::Goto(t) => {
                     if stop_at == Some(t.block) {
                         return Some(chain);
@@ -3540,308 +3185,607 @@ pub fn is_host_string_code_units_collect(
             }
         }
         None
-    };
+    }
 
-    // Determine loop header `hdr_bb` and verify `0..len` induction:
-    // - Case A: SSA block parameter `idx_val` on `hdr_bb`, entering at `0` and looping back at `idx + 1`.
-    // - Case B: Local slot (`Range.start`) read in `hdr_bb` via `Deref(ptr)` / `CellLoad`,
-    //   initialized to `0`, and incremented `+ 1` by the unique `StoreThrough` on the body chain.
-    let idx_val = peel_cm(idx_arg);
-    let (hdr_bb, back_edge_check_param, slot_init_root): (
-        RBlockId,
-        Option<usize>,
-        Option<LocalSlotRoot>,
-    ) = if let Some((hdr_bb, idx_pos)) = func.blocks.iter().enumerate().find_map(|(bi, b)| {
-        b.params
-            .iter()
-            .position(|&p| p == idx_val)
-            .map(|pos| (RBlockId(bi as u32), pos))
-    }) {
-        if !local_stores.is_empty() || hdr_bb == RBlockId(0) || len_bb == hdr_bb {
-            return false;
-        }
-        let Some(edges) = param_incoming.get(&idx_val) else {
+    fn audit_host_call(
+        &self,
+        blk: RBlockId,
+        result: Option<ValueId>,
+        payload: &mires_object::jir::semantic::HostPayload,
+        args: &[ValueId],
+        sites: &mut CollectSites,
+    ) -> bool {
+        use crate::descriptor::{JsOp, ReturnKind};
+
+        let Some(desc) = self.decode_extern(payload) else {
             return false;
         };
-        let mut saw_zero = false;
-        let mut saw_step = false;
-        for &(_, arg) in edges {
-            if is_const_u(arg, 0) {
-                saw_zero = true;
-            } else if is_val_plus_one(arg, idx_val) {
-                saw_step = true;
-            } else {
+        if matches!(desc.op, JsOp::Get { .. })
+            && desc.return_kind() == ReturnKind::Plain
+            && !desc.is_variadic()
+            && desc.acts_on_argument()
+            && desc.segments() == ["length"]
+            && args.len() == 1
+            && self.is_p0(args[0])
+        {
+            let Some(res) = result else {
+                return false;
+            };
+            if sites.len_call.is_some() {
                 return false;
             }
-        }
-        if !saw_zero || !saw_step {
-            return false;
-        }
-        (hdr_bb, Some(idx_pos), None)
-    } else {
-        let Some((idx_bb, idx_oi)) = def_site[idx_val.0 as usize] else {
-            return false;
-        };
-        let idx_slot = if let OpKind::Deref(p) =
-            &func.blocks[idx_bb].all_ops().nth(idx_oi).unwrap().kind
+            sites.len_call = Some((blk, res));
+            true
+        } else if matches!(desc.op, JsOp::Method { .. })
+            && desc.return_kind() == ReturnKind::Plain
+            && !desc.is_variadic()
+            && desc.acts_on_argument()
+            && desc.segments() == ["charCodeAt"]
+            && args.len() == 2
+            && self.is_p0(args[0])
         {
-            resolve_local_slot(*p)
-        } else if let OpKind::CellLoad(c) = &func.blocks[idx_bb].all_ops().nth(idx_oi).unwrap().kind
-        {
-            Some((LocalSlotRoot::Cell(*c), Vec::new()))
+            let Some(res) = result else {
+                return false;
+            };
+            if !is_u16_ty(self.table, self.func.values[res].ty) || sites.char_call.is_some() {
+                return false;
+            }
+            sites.char_call = Some((blk, args[1], res));
+            true
         } else {
-            None
+            false
+        }
+    }
+
+    /// Pass 2: Audits every op in `func`, locating the single `length`, `charCodeAt`, `Vec` init,
+    /// and `NativeVecPush`.
+    fn audit_ops_and_locate_sites(&self) -> Option<ResolvedCollectSites> {
+        let mut sites = CollectSites::default();
+        for (bi, block) in self.func.blocks.iter().enumerate() {
+            let blk = RBlockId(bi as u32);
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Host { payload, args } => {
+                        if !self.audit_host_call(blk, op.result, payload, args, &mut sites) {
+                            return None;
+                        }
+                    }
+                    OpKind::Call { semantic, args, .. } => match semantic {
+                        CallSemantic::Host(payload) => {
+                            if !self.audit_host_call(blk, op.result, payload, args, &mut sites) {
+                                return None;
+                            }
+                        }
+                        CallSemantic::Standard(std_op) => {
+                            if matches!(
+                                std_op,
+                                StandardOperation::NativeVecNew
+                                    | StandardOperation::NativeVecWithCapacity
+                            ) {
+                                let res = op.result?;
+                                if !is_u16_vec_ty(self.table, self.func.values[res].ty)
+                                    || sites.vec_init.is_some()
+                                {
+                                    return None;
+                                }
+                                sites.vec_init = Some((blk, res));
+                            } else if matches!(
+                                std_op,
+                                StandardOperation::NativeVecReserve
+                                    | StandardOperation::NativeVecReserveExact
+                                    | StandardOperation::NativeVecTryReserve
+                                    | StandardOperation::NativeVecTryReserveExact
+                                    | StandardOperation::VecLen
+                                    | StandardOperation::VecIsEmpty
+                            ) {
+                                if !args.first().is_some_and(|&a| {
+                                    is_u16_vec_ref_ty(self.table, self.func.values[a].ty)
+                                }) {
+                                    return None;
+                                }
+                            } else if *std_op == StandardOperation::NativeVecPush {
+                                let [v_ref, elem] = args.as_slice() else {
+                                    return None;
+                                };
+                                if !is_u16_mut_vec_ref_ty(self.table, self.func.values[*v_ref].ty)
+                                    || sites.push_call.is_some()
+                                {
+                                    return None;
+                                }
+                                sites.push_call = Some((blk, *v_ref, *elem));
+                            } else {
+                                return None;
+                            }
+                        }
+                        CallSemantic::Ordinary
+                        | CallSemantic::GlobalAllocator
+                        | CallSemantic::RawParts => return None,
+                    },
+                    OpKind::Intrinsic { name, .. } => {
+                        if !matches!(
+                            self.interns.str(*name),
+                            Some(
+                                "unchecked_add"
+                                    | "unchecked_sub"
+                                    | "assume"
+                                    | "likely"
+                                    | "unlikely"
+                                    | "black_box"
+                            )
+                        ) {
+                            return None;
+                        }
+                    }
+                    OpKind::StoreThrough { .. } => {}
+                    // Fail closed on in-place aggregate mutations (`SetField`/`SetDiscriminant` are
+                    // not tracked by `mutated_slots`), spills, assertions, and native map ops.
+                    OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::NativeMap(_) => return None,
+                    OpKind::Drop { glue, .. } => {
+                        if !matches!(glue, DropGlue::None) {
+                            return None;
+                        }
+                    }
+                    OpKind::Const(tree) => {
+                        if matches!(tree, ConstTree::Aggregate(_)) {
+                            if let Some(res) = op.result {
+                                if is_direct_u16_vec_ty(self.table, self.func.values[res].ty) {
+                                    if sites.vec_init.is_some() {
+                                        return None;
+                                    }
+                                    sites.vec_init = Some((blk, res));
+                                }
+                            }
+                        }
+                    }
+                    // Pure value, local cell, place-view, read, arithmetic, cast, and vtable-eq ops
+                    // have no external side effects.
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::VtableEq { .. } => {}
+                }
+            }
+        }
+
+        let (
+            Some((len_bb, len_val)),
+            Some((char_bb, idx_arg, ch_val)),
+            Some((vec_bb, vec_init_val)),
+            Some((push_bb, push_vec_ref, push_elem)),
+        ) = (
+            sites.len_call,
+            sites.char_call,
+            sites.vec_init,
+            sites.push_call,
+        )
+        else {
+            return None;
         };
-        let Some((idx_root, idx_path)) = idx_slot else {
-            return false;
+
+        // Pushed element must be the exact `charCodeAt` result, and receiver must alias `vec_init_val`.
+        if self.peel_cm(push_elem) != ch_val
+            || !self.value_traces_to(push_vec_ref, &|x| x == vec_init_val)
+        {
+            return None;
+        }
+        // No `StoreThrough` may overwrite `vec_init_val` directly.
+        if self
+            .local_stores
+            .iter()
+            .any(|s| s.root == LocalSlotRoot::Value(vec_init_val))
+        {
+            return None;
+        }
+
+        Some(ResolvedCollectSites {
+            len_bb,
+            len_val,
+            char_bb,
+            idx_arg,
+            ch_val,
+            vec_bb,
+            vec_init_val,
+            push_bb,
+            push_vec_ref,
+            push_elem,
+        })
+    }
+
+    /// Determines loop header `hdr_bb` and verifies `0..len` induction:
+    /// - Case A: SSA block parameter `idx_val` on `hdr_bb`, entering at `0` and looping back at `idx + 1`.
+    /// - Case B: Local slot (`Range.start`) read in `hdr_bb` via `Deref(ptr)` / `CellLoad`,
+    ///   initialized to `0`, and incremented `+ 1` by the unique `StoreThrough` on the body chain.
+    fn verify_induction(&self, sites: &ResolvedCollectSites) -> Option<InductionInfo> {
+        let idx_val = self.peel_cm(sites.idx_arg);
+        if let Some((hdr_bb, idx_pos)) = self.func.blocks.iter().enumerate().find_map(|(bi, b)| {
+            b.params
+                .iter()
+                .position(|&p| p == idx_val)
+                .map(|pos| (RBlockId(bi as u32), pos))
+        }) {
+            if !self.local_stores.is_empty() || hdr_bb == RBlockId(0) || sites.len_bb == hdr_bb {
+                return None;
+            }
+            let edges = self.param_incoming.get(&idx_val)?;
+            let mut saw_zero = false;
+            let mut saw_step = false;
+            for &(_, arg) in edges {
+                if self.is_const_u(arg, 0) {
+                    saw_zero = true;
+                } else if self.is_val_plus_one(arg, idx_val) {
+                    saw_step = true;
+                } else {
+                    return None;
+                }
+            }
+            if !saw_zero || !saw_step {
+                return None;
+            }
+            return Some(InductionInfo {
+                idx_val,
+                hdr_bb,
+                back_edge_check_param: Some(idx_pos),
+                slot_init_root: None,
+            });
+        }
+
+        let (idx_bb, idx_oi) = self.def_site[idx_val.0 as usize]?;
+        let idx_slot = match &self.func.blocks[idx_bb].all_ops().nth(idx_oi).unwrap().kind {
+            OpKind::Deref(p) => self.resolve_local_slot(*p),
+            OpKind::CellLoad(c) => Some((LocalSlotRoot::Cell(*c), Vec::new())),
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => None,
         };
+        let (idx_root, idx_path) = idx_slot?;
+
         // Initial value at `(idx_root, idx_path)` (ignoring the loop's own self-mutation) must be `0`.
         let mut fields_rev = idx_path.clone();
         fields_rev.reverse();
-        let empty_mut = BTreeSet::new();
         let mut visiting = BTreeSet::new();
         let init_is_zero = match idx_root {
-            LocalSlotRoot::Value(rv) => traces_to(
+            LocalSlotRoot::Value(rv) => self.traces_to(
                 rv,
                 &fields_rev,
-                &|x| is_const_u(x, 0),
-                func,
-                &def_site,
-                &param_incoming,
-                &cell_stores,
-                &mut_borrowed_cells,
-                &empty_mut,
+                &|x| self.is_const_u(x, 0),
+                false,
                 &mut visiting,
                 0,
             ),
-            LocalSlotRoot::Cell(c) => cell_stores.get(&c).is_some_and(|vals| {
+            LocalSlotRoot::Cell(c) => self.cell_stores.get(&c).is_some_and(|vals| {
                 vals.len() == 1
-                    && traces_to(
+                    && self.traces_to(
                         vals[0],
                         &fields_rev,
-                        &|x| is_const_u(x, 0),
-                        func,
-                        &def_site,
-                        &param_incoming,
-                        &cell_stores,
-                        &mut_borrowed_cells,
-                        &empty_mut,
+                        &|x| self.is_const_u(x, 0),
+                        false,
                         &mut visiting,
                         0,
                     )
             }),
         };
-        if !init_is_zero || idx_bb == RBlockId(0) || len_bb == idx_bb {
-            return false;
+        if !init_is_zero || idx_bb == RBlockId(0) || sites.len_bb == idx_bb {
+            return None;
         }
         // There must be EXACTLY ONE `StoreThrough` in the whole function, writing `idx_val + 1`
         // back to `(idx_root, idx_path)`.
-        if local_stores.len() != 1 {
-            return false;
+        if self.local_stores.len() != 1 {
+            return None;
         }
-        let &(_, _, sval, sroot, ref spath) = &local_stores[0];
-        if sroot != idx_root || spath != &idx_path || !is_val_plus_one(sval, idx_val) {
-            return false;
-        }
-        (idx_bb, None, Some(idx_root))
-    };
-
-    // Entry block `RBlockId(0)` must reach `hdr_bb` via a single straight-line `Goto` chain
-    // containing both `len_bb` and `vec_bb` (and any loop-counter initialization) with no early
-    // branches or returns.
-    let Some(entry_chain) = follow_goto_chain(RBlockId(0), Some(hdr_bb)) else {
-        return false;
-    };
-    if !entry_chain.contains(&len_bb) || !entry_chain.contains(&vec_bb) {
-        return false;
-    }
-    if let Some(idx_pos) = back_edge_check_param {
-        let entry_tail = *entry_chain.last().unwrap();
-        let RTerm::Goto(t) = &func.blocks[entry_tail].term else {
-            return false;
-        };
-        if t.block != hdr_bb || !t.args.get(idx_pos).is_some_and(|&a| is_const_u(a, 0)) {
-            return false;
-        }
-    }
-    if let Some(idx_root) = slot_init_root {
-        let init_in_entry = match idx_root {
-            LocalSlotRoot::Value(rv) => {
-                def_site[rv.0 as usize].is_some_and(|(def_bb, _)| entry_chain.contains(&def_bb))
-            }
-            LocalSlotRoot::Cell(c) => entry_chain.iter().any(|&bb| {
-                func.blocks[bb]
-                    .all_ops()
-                    .any(|op| matches!(op.kind, OpKind::CellStore { cell, .. } if cell == c))
-            }),
-        };
-        if !init_in_entry {
-            return false;
-        }
-    }
-
-    // Follow straight-line `Goto`s from `hdr_bb` to its `Switch` block.
-    let Some(hdr_chain) = follow_goto_chain(hdr_bb, None) else {
-        return false;
-    };
-    let switch_bb = *hdr_chain.last().unwrap();
-    let RTerm::Switch {
-        scrut,
-        cases,
-        default,
-        ..
-    } = &func.blocks[switch_bb].term
-    else {
-        return false;
-    };
-    let scrut_v = peel_cm(*scrut);
-    let Some((sb, so)) = def_site[scrut_v.0 as usize] else {
-        return false;
-    };
-    if !hdr_chain.contains(&sb) {
-        return false;
-    }
-    let is_len = |v: ValueId| value_traces_to(v, &|x| x == len_val);
-    let is_lt_len = if let OpKind::Binary {
-        op: BinaryOp::Lt,
-        l,
-        r,
-        ..
-    } = &func.blocks[sb].all_ops().nth(so).unwrap().kind
-    {
-        peel_cm(*l) == idx_val && is_len(*r)
-    } else if let OpKind::Binary {
-        op: BinaryOp::Gt,
-        l,
-        r,
-        ..
-    } = &func.blocks[sb].all_ops().nth(so).unwrap().kind
-    {
-        is_len(*l) && peel_cm(*r) == idx_val
-    } else {
-        false
-    };
-    if !is_lt_len || cases.len() != 1 {
-        return false;
-    }
-    let (true_bb, false_bb) = match cases[0].value {
-        0 => (default.block, cases[0].target.block),
-        1 => (cases[0].target.block, default.block),
-        _ => return false,
-    };
-
-    // True branch must form a single straight-line `Goto` chain back to `hdr_bb` containing
-    // `char_bb`, `push_bb` (in order `char_bb <= push_bb`), and any single `idx_val + 1` store.
-    let Some(body_chain) = follow_goto_chain(true_bb, Some(hdr_bb)) else {
-        return false;
-    };
-    let Some(char_pos) = body_chain.iter().position(|&b| b == char_bb) else {
-        return false;
-    };
-    let Some(push_pos) = body_chain.iter().position(|&b| b == push_bb) else {
-        return false;
-    };
-    if char_pos > push_pos || body_chain.contains(&len_bb) {
-        return false;
-    }
-    if let Some(&(_, _, _, _, _)) = local_stores.first() {
-        let store_bb = local_stores[0].0;
-        if !body_chain.contains(&store_bb) {
-            return false;
-        }
-    }
-    if let Some(idx_pos) = back_edge_check_param {
-        let latch_bb = *body_chain.last().unwrap();
-        let RTerm::Goto(t) = &func.blocks[latch_bb].term else {
-            return false;
-        };
-        if t.block != hdr_bb
-            || !t
-                .args
-                .get(idx_pos)
-                .is_some_and(|&a| is_val_plus_one(a, idx_val))
+        let store = &self.local_stores[0];
+        if store.root != idx_root
+            || store.path != idx_path
+            || !self.is_val_plus_one(store.val, idx_val)
         {
-            return false;
+            return None;
         }
+        Some(InductionInfo {
+            idx_val,
+            hdr_bb: idx_bb,
+            back_edge_check_param: None,
+            slot_init_root: Some(idx_root),
+        })
     }
 
-    // False branch must form a straight-line chain to `Return(vec_init_val)` with zero side effects.
-    let Some(exit_chain) = follow_goto_chain(false_bb, None) else {
-        return false;
-    };
-    for &ebb in &exit_chain {
-        if func.blocks[ebb].all_ops().any(|op| {
-            matches!(
-                op.kind,
-                OpKind::Call { .. }
-                    | OpKind::Host { .. }
-                    | OpKind::Intrinsic { .. }
-                    | OpKind::StoreThrough { .. }
-            )
-        }) {
-            return false;
-        }
-    }
-    let exit_bb = *exit_chain.last().unwrap();
-    if !matches!(
-        &func.blocks[exit_bb].term,
-        RTerm::Return(Some(v)) if value_traces_to(*v, &|x| x == vec_init_val)
-    ) {
-        return false;
-    }
+    /// Verifies the four straight-line CFG chains (entry, header, body, exit) and proves they are
+    /// pairwise disjoint and cover EVERY block and terminator reachable from `RBlockId(0)`.
+    fn verify_cfg_and_chains(&self, sites: &ResolvedCollectSites, ind: &InductionInfo) -> bool {
+        use mires_jir_ssa::repr::RTerm;
 
-    // Verify all four CFG regions are pairwise disjoint and account for EVERY block and
-    // terminator reachable from `RBlockId(0)` (fail closed on any extra switch/invoke/throw/return).
-    let mut allowed_blocks = BTreeSet::new();
-    for &bb in entry_chain
-        .iter()
-        .chain(hdr_chain.iter())
-        .chain(body_chain.iter())
-        .chain(exit_chain.iter())
-    {
-        if !allowed_blocks.insert(bb) {
-            return false;
-        }
-    }
-    let mut reachable = BTreeSet::new();
-    let mut worklist = vec![RBlockId(0)];
-    while let Some(bb) = worklist.pop() {
-        if !reachable.insert(bb) {
-            continue;
-        }
-        if !allowed_blocks.contains(&bb) {
-            return false;
-        }
-        let Some(block) = func.blocks.get(bb) else {
+        let _ = (sites.ch_val, sites.push_vec_ref, sites.push_elem);
+
+        // Entry block `RBlockId(0)` must reach `hdr_bb` via a single straight-line `Goto` chain
+        // containing both `len_bb` and `vec_bb` (and any loop-counter initialization) with no early
+        // branches or returns.
+        let Some(entry_chain) = self.follow_goto_chain(RBlockId(0), Some(ind.hdr_bb)) else {
             return false;
         };
-        match &block.term {
-            RTerm::Goto(t) => {
-                if bb == switch_bb || bb == exit_bb {
-                    return false;
-                }
-                worklist.push(t.block);
-            }
-            RTerm::Switch { cases, default, .. } => {
-                if bb != switch_bb {
-                    return false;
-                }
-                for case in cases {
-                    worklist.push(case.target.block);
-                }
-                worklist.push(default.block);
-            }
-            RTerm::Return(Some(v)) => {
-                if bb != exit_bb || !value_traces_to(*v, &|x| x == vec_init_val) {
-                    return false;
-                }
-            }
-            RTerm::Return(None) | RTerm::Unreachable | RTerm::Throw(_) | RTerm::Invoke { .. } => {
-                return false
+        if !entry_chain.contains(&sites.len_bb) || !entry_chain.contains(&sites.vec_bb) {
+            return false;
+        }
+        if let Some(idx_pos) = ind.back_edge_check_param {
+            let entry_tail = *entry_chain.last().unwrap();
+            let RTerm::Goto(t) = &self.func.blocks[entry_tail].term else {
+                return false;
+            };
+            if t.block != ind.hdr_bb || !t.args.get(idx_pos).is_some_and(|&a| self.is_const_u(a, 0))
+            {
+                return false;
             }
         }
+        if let Some(idx_root) = ind.slot_init_root {
+            let init_in_entry = match idx_root {
+                LocalSlotRoot::Value(rv) => self.def_site[rv.0 as usize]
+                    .is_some_and(|(def_bb, _)| entry_chain.contains(&def_bb)),
+                LocalSlotRoot::Cell(c) => entry_chain.iter().any(|&bb| {
+                    self.func.blocks[bb]
+                        .all_ops()
+                        .any(|op| matches!(op.kind, OpKind::CellStore { cell, .. } if cell == c))
+                }),
+            };
+            if !init_in_entry {
+                return false;
+            }
+        }
+
+        // Follow straight-line `Goto`s from `hdr_bb` to its `Switch` block.
+        let Some(hdr_chain) = self.follow_goto_chain(ind.hdr_bb, None) else {
+            return false;
+        };
+        let switch_bb = *hdr_chain.last().unwrap();
+        let RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } = &self.func.blocks[switch_bb].term
+        else {
+            return false;
+        };
+        let scrut_v = self.peel_cm(*scrut);
+        let Some((sb, so)) = self.def_site[scrut_v.0 as usize] else {
+            return false;
+        };
+        if !hdr_chain.contains(&sb) {
+            return false;
+        }
+        let is_len = |v: ValueId| self.value_traces_to(v, &|x| x == sites.len_val);
+        let is_lt_len = match &self.func.blocks[sb].all_ops().nth(so).unwrap().kind {
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l,
+                r,
+                ..
+            } => self.peel_cm(*l) == ind.idx_val && is_len(*r),
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l,
+                r,
+                ..
+            } => is_len(*l) && self.peel_cm(*r) == ind.idx_val,
+            OpKind::Binary { .. }
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        };
+        if !is_lt_len || cases.len() != 1 {
+            return false;
+        }
+        let (true_bb, false_bb) = match cases[0].value {
+            0 => (default.block, cases[0].target.block),
+            1 => (cases[0].target.block, default.block),
+            _ => return false,
+        };
+
+        // True branch must form a single straight-line `Goto` chain back to `hdr_bb` containing
+        // `char_bb`, `push_bb` (in order `char_bb <= push_bb`), and any single `idx_val + 1` store.
+        let Some(body_chain) = self.follow_goto_chain(true_bb, Some(ind.hdr_bb)) else {
+            return false;
+        };
+        let Some(char_pos) = body_chain.iter().position(|&b| b == sites.char_bb) else {
+            return false;
+        };
+        let Some(push_pos) = body_chain.iter().position(|&b| b == sites.push_bb) else {
+            return false;
+        };
+        if char_pos > push_pos || body_chain.contains(&sites.len_bb) {
+            return false;
+        }
+        if let Some(store) = self.local_stores.first() {
+            if !body_chain.contains(&store.blk) {
+                return false;
+            }
+        }
+        if let Some(idx_pos) = ind.back_edge_check_param {
+            let latch_bb = *body_chain.last().unwrap();
+            let RTerm::Goto(t) = &self.func.blocks[latch_bb].term else {
+                return false;
+            };
+            if t.block != ind.hdr_bb
+                || !t
+                    .args
+                    .get(idx_pos)
+                    .is_some_and(|&a| self.is_val_plus_one(a, ind.idx_val))
+            {
+                return false;
+            }
+        }
+
+        // False branch must form a straight-line chain to `Return(vec_init_val)` with zero side effects.
+        let Some(exit_chain) = self.follow_goto_chain(false_bb, None) else {
+            return false;
+        };
+        for &ebb in &exit_chain {
+            if self.func.blocks[ebb].all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::StoreThrough { .. }
+                )
+            }) {
+                return false;
+            }
+        }
+        let exit_bb = *exit_chain.last().unwrap();
+        if !matches!(
+            &self.func.blocks[exit_bb].term,
+            RTerm::Return(Some(v)) if self.value_traces_to(*v, &|x| x == sites.vec_init_val)
+        ) {
+            return false;
+        }
+
+        // Verify all four CFG regions are pairwise disjoint and account for EVERY block and
+        // terminator reachable from `RBlockId(0)` (fail closed on any extra switch/invoke/throw/return).
+        let mut allowed_blocks = BTreeSet::new();
+        for &bb in entry_chain
+            .iter()
+            .chain(hdr_chain.iter())
+            .chain(body_chain.iter())
+            .chain(exit_chain.iter())
+        {
+            if !allowed_blocks.insert(bb) {
+                return false;
+            }
+        }
+        let mut reachable = BTreeSet::new();
+        let mut worklist = vec![RBlockId(0)];
+        while let Some(bb) = worklist.pop() {
+            if !reachable.insert(bb) {
+                continue;
+            }
+            if !allowed_blocks.contains(&bb) {
+                return false;
+            }
+            let Some(block) = self.func.blocks.get(bb) else {
+                return false;
+            };
+            match &block.term {
+                RTerm::Goto(t) => {
+                    if bb == switch_bb || bb == exit_bb {
+                        return false;
+                    }
+                    worklist.push(t.block);
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    if bb != switch_bb {
+                        return false;
+                    }
+                    for case in cases {
+                        worklist.push(case.target.block);
+                    }
+                    worklist.push(default.block);
+                }
+                RTerm::Return(Some(v)) => {
+                    if bb != exit_bb || !self.value_traces_to(*v, &|x| x == sites.vec_init_val) {
+                        return false;
+                    }
+                }
+                RTerm::Return(None)
+                | RTerm::Unreachable
+                | RTerm::Throw(_)
+                | RTerm::Invoke { .. } => {
+                    return false;
+                }
+            }
+        }
+        reachable == allowed_blocks
     }
-    reachable == allowed_blocks
+
+    fn check(self) -> bool {
+        let Some(sites) = self.audit_ops_and_locate_sites() else {
+            return false;
+        };
+        let Some(ind) = self.verify_induction(&sites) else {
+            return false;
+        };
+        self.verify_cfg_and_chains(&sites, &ind)
+    }
+}
+
+/// Checks whether `func` is a pure single-parameter `fn(JsValue) -> Vec<u16, Global>` loop that
+/// reads `0..text.length` via `#[js(get = "length")]` and `#[js(method = "charCodeAt")]` on the
+/// exact same parameter and pushes every code unit in order into a fresh `Vec<u16, Global>`.
+///
+/// Under active `Utf16StrPlan`, for any JS `string` `s` with `s.length <= 1_073_741_823` (the
+/// `isize::MAX / 2` capacity cap for `Vec<u16>` on 32-bit targets), `{ buf: s, len: s.length }`
+/// is bit-for-bit identical (including lone surrogates) to pushing `s.charCodeAt(i)` for
+/// `i = 0..s.length`. Non-string host values fall through to the unmodified Rust loop.
+pub fn is_host_string_code_units_collect(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> bool {
+    HostCodeUnitsCollectorAudit::new(func, table, interns)
+        .is_some_and(HostCodeUnitsCollectorAudit::check)
 }
 
 #[cfg(test)]
@@ -3849,12 +3793,14 @@ mod tests {
     use super::*;
     use crate::descriptor::{Descriptor, JsOp, MemberRoot, ReturnKind, PREFIX};
     use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::origin::{CallerLocation, OriginId};
     use mires_object::jir::semantic::{
         AbiSignature, DefinitionId, DirectItemRef, HostPayload, Signature,
     };
     use mires_object::jir::types::{
-        AdtMeta, BoundaryKind, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        HeapAllocator, IntFacts, JsFacts, JsShape, LayoutFacts, PinnedBoundary, PointerForm,
+        StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor,
     };
 
     fn test_item(hash: u64) -> ItemId {
@@ -3896,17 +3842,16 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect: indirect,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form,
-                byte_element: false,
-                fields: Vec::new(),
+                shape: match (int, pointer_form) {
+                    (Some(i), None) => JsShape::Int(i),
+                    (None, Some(p)) => JsShape::Pointer(p),
+                    (None, None) => JsShape::Plain,
+                    (Some(_), Some(_)) => {
+                        unreachable!("type cannot be both integer and pointer")
+                    }
+                },
+                ..JsFacts::plain(id)
             },
         }
     }
@@ -4023,7 +3968,10 @@ mod tests {
         );
         let one = fb.op(
             bb0,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             usize_ty,
             o0,
         );
@@ -4172,7 +4120,7 @@ mod tests {
         let vec_u16_ty = TypeId(21);
         let mut_ref_vec = TypeId(22);
 
-        let mut js_d = mk_desc(
+        let js_d = mk_desc(
             js_val_ty,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -4180,20 +4128,24 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_jsval,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
                 },
-                meta: AdtMeta::default(),
             },
             4,
             false,
             None,
         );
-        js_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostAny;
         interns.types.insert(js_d);
 
-        let mut vec_d = mk_desc(
+        let vec_d = mk_desc(
             vec_u16_ty,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -4201,20 +4153,21 @@ mod tests {
                     local_hash: 2,
                 },
                 args: vec![u16_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_vec,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
             None,
         );
-        let vm = vec_d.adt_meta_mut().unwrap();
-        vm.candidate = RepresentationCandidate::Vec;
-        vm.abi = NominalAbi::Rust;
-        vm.allocator = AllocatorIdentity::Global;
         interns.types.insert(vec_d);
 
         interns.types.insert(mk_desc(
@@ -4286,7 +4239,10 @@ mod tests {
         );
         let zero = fb.op(
             bb0,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             usize_ty,
             o0,
         );
@@ -4320,7 +4276,10 @@ mod tests {
 
         let one = fb.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             usize_ty,
             o0,
         );
@@ -4395,6 +4354,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic CFG fixture testing early-return rejection in host_string_code_units_collect"
+    )]
     fn host_string_code_units_collect_rejects_early_return_before_loop() {
         let mut interns = Interns::new();
         let (u16_ty, usize_ty, bool_ty, _slice_u16, _ref_slice_u16, _ptr_u16) =
@@ -4406,7 +4369,7 @@ mod tests {
         let vec_u16_ty = TypeId(21);
         let mut_ref_vec = TypeId(22);
 
-        let mut js_d = mk_desc(
+        let js_d = mk_desc(
             js_val_ty,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -4414,20 +4377,24 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_jsval,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostAny,
+                        ..StructMeta::default()
+                    },
                 },
-                meta: AdtMeta::default(),
             },
             4,
             false,
             None,
         );
-        js_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostAny;
         interns.types.insert(js_d);
 
-        let mut vec_d = mk_desc(
+        let vec_d = mk_desc(
             vec_u16_ty,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -4435,20 +4402,21 @@ mod tests {
                     local_hash: 2,
                 },
                 args: vec![u16_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_vec,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
             None,
         );
-        let vm = vec_d.adt_meta_mut().unwrap();
-        vm.candidate = RepresentationCandidate::Vec;
-        vm.abi = NominalAbi::Rust;
-        vm.allocator = AllocatorIdentity::Global;
         interns.types.insert(vec_d);
 
         interns.types.insert(mk_desc(
@@ -4524,13 +4492,19 @@ mod tests {
         );
         let zero = fb.op(
             bb0,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             usize_ty,
             o0,
         );
         let five = fb.op(
             bb0,
-            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 5,
+                width: IntWidth::W32,
+            }),
             usize_ty,
             o0,
         );
@@ -4587,7 +4561,10 @@ mod tests {
 
         let one = fb.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             usize_ty,
             o0,
         );
@@ -4648,10 +4625,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "synthetic whole-program fixture testing host-owned closure drop glue reachability"
-    )]
     fn compute_utf16_str_plan_enqueues_host_owned_closure_drop_glue() {
         use crate::analysis::heap::HeapPlan;
         use crate::item::{LinkItem, LinkJir};
@@ -4901,16 +4874,11 @@ mod tests {
         funcs.insert(dg_name.clone(), Ok(&dg_func));
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
 
-        let heap = HeapPlan {
-            native_vec_enabled: true,
-            native_string_enabled: true,
-            non_rc_raw_alloc_reachable: false,
-            ..HeapPlan::default()
-        };
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..Opts::default()
-        };
+        let heap = HeapPlan::default()
+            .with_native_vec(true)
+            .with_native_string(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let opts = Opts::default().with_optimized();
         let mut repr = ReprOutcome::default();
 
         let plan = compute_utf16_str_plan(&table, &funcs, &repr, &live, &heap, false, &opts);

@@ -412,10 +412,10 @@ fn null_niche_byte_payload_inner(
     ty: TypeId,
 ) -> Option<(u32, u32, u32, TypeId, bool)> {
     let descriptor = table.get(ty)?;
-    let EnumRepr::NullNiche {
+    let EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
         none_variant,
         some_variant,
-    } = table.enum_repr(ty)?
+    }) = table.enum_repr(ty)?
     else {
         return None;
     };
@@ -426,7 +426,7 @@ fn null_niche_byte_payload_inner(
     else {
         return None;
     };
-    let some = variants.get(some_variant as usize)?;
+    let some = variants.get(some_variant)?;
     let mut live = some
         .fields
         .iter()
@@ -443,7 +443,13 @@ fn null_niche_byte_payload_inner(
     } else {
         return None;
     };
-    Some((none_variant, some_variant, fidx as u32, field.ty, is_slice))
+    Some((
+        none_variant.as_u32(),
+        some_variant.as_u32(),
+        fidx as u32,
+        field.ty,
+        is_slice,
+    ))
 }
 
 /// Representation query: whether `ty` (after peeling transparent single-field wrappers) is a
@@ -487,9 +493,15 @@ fn is_const_u8_slice(tree: &ConstTree) -> bool {
     match tree {
         ConstTree::SliceAddress { length: 0, .. } => true,
         ConstTree::Reference(inner) => match inner.as_ref() {
-            ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => elems
-                .iter()
-                .all(|elem| matches!(elem, ConstTree::Scalar { bits, bytes: 1 } if *bits <= 255)),
+            ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => elems.iter().all(|elem| {
+                matches!(
+                    elem,
+                    ConstTree::Scalar {
+                        bits,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    } if *bits <= 255
+                )
+            }),
             ConstTree::SliceAddress { length: 0, .. } => true,
             _ => false,
         },
@@ -504,7 +516,11 @@ pub(super) fn const_u8_slice_str(tree: &ConstTree) -> Option<String> {
             ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => {
                 let mut out = String::with_capacity(elems.len());
                 for elem in elems {
-                    let ConstTree::Scalar { bits, bytes: 1 } = elem else {
+                    let ConstTree::Scalar {
+                        bits,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    } = elem
+                    else {
                         return None;
                     };
                     if *bits > 255 {
@@ -540,10 +556,10 @@ fn transparent_aggregate_field(
             ..
         }
     );
-    if is_union && active_field.is_some_and(|a| a != inner.field) {
+    if is_union && active_field.is_some_and(|a| a != inner.field.as_u32()) {
         return None;
     }
-    let idx = if is_union { 0 } else { inner.field as usize };
+    let idx = if is_union { 0 } else { inner.field.as_usize() };
     fields.get(idx).copied()
 }
 
@@ -1737,8 +1753,10 @@ impl<'a> ByteViewAnalyzer<'a> {
             name, types, args, ..
         } = &op.kind
         {
-            let name_s = self.interns.str(*name).unwrap_or("");
-            if matches!(name_s, "copy_nonoverlapping" | "copy")
+            if self
+                .interns
+                .str(*name)
+                .is_some_and(|name_s| matches!(name_s, "copy_nonoverlapping" | "copy"))
                 && args.len() == 3
                 && types.first().is_none_or(|t| value::is_u8(self.table, *t))
                 && self
@@ -1802,7 +1820,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             OpKind::Const(ConstTree::Variant { variant, .. })
                 if self.func.ty(res).is_some_and(|ty| {
                     direct_null_niche_byte_payload(self.table, ty)
-                        .is_some_and(|(none_v, _, _, _, _)| *variant == none_v)
+                        .is_some_and(|(none_v, _, _, _, _)| variant.as_u32() == none_v)
                 }) =>
             {
                 self.valid_op_def[r] = true;
@@ -2209,7 +2227,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                 self.table
                     .get(bty)
                     .and_then(|d| d.js.transparent)
-                    .is_some_and(|inner| inner.field == *field)
+                    .is_some_and(|inner| inner.field.as_u32() == *field)
                     && classify_ty(self.table, bty) == Some(rk)
             });
             if transparent_ok {
@@ -2268,7 +2286,9 @@ impl<'a> ByteViewAnalyzer<'a> {
             return false;
         };
         let r = res.0 as usize;
-        let name_s = self.interns.str(*name).unwrap_or("");
+        let Some(name_s) = self.interns.str(*name) else {
+            return false;
+        };
         match name_s {
             "transmute" | "transmute_unchecked" if types.len() == 2 && args.len() == 1 => {
                 let (from, to, src) = (types[0], types[1], args[0]);
@@ -2785,12 +2805,14 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
             OpKind::Intrinsic { name, args, .. }
                 if matches!(
-                    self.interns.str(*name).unwrap_or(""),
-                    "offset"
-                        | "arith_offset"
-                        | "slice_get_unchecked"
-                        | "transmute"
-                        | "transmute_unchecked"
+                    self.interns.str(*name),
+                    Some(
+                        "offset"
+                            | "arith_offset"
+                            | "slice_get_unchecked"
+                            | "transmute"
+                            | "transmute_unchecked"
+                    )
                 ) && !args.is_empty() =>
             {
                 let src = args[0];
@@ -2850,7 +2872,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                 let is_trans_ok = bty
                     .and_then(|t| self.table.get(t))
                     .and_then(|d| d.js.transparent)
-                    .is_some_and(|inner| inner.field == *field);
+                    .is_some_and(|inner| inner.field.as_u32() == *field);
                 if is_niche_ok || is_trans_ok {
                     let inc = bs_state[base.0 as usize];
                     return bs_state[r].join(inc);
@@ -3115,17 +3137,13 @@ mod tests {
             kind,
             layout,
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -3137,7 +3155,7 @@ mod tests {
             TypeKind::Integer { signed, width },
             u64::from(width.bytes()),
         );
-        d.js.int = Some(IntFacts { signed, width });
+        d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
         d.js.byte_element = width == mires_object::jir::types::IntWidth::W8;
         d
     }
@@ -3155,7 +3173,7 @@ mod tests {
             }
         };
         let mut d = desc(id, kind, 4);
-        d.js.pointer_form = Some(form);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(form);
         d
     }
 
@@ -3207,7 +3225,8 @@ mod tests {
     }
 
     fn run_analyze(interns: &Interns, func: &Func) -> BTreeMap<ValueId, ByteView> {
-        let plan = crate::lower::fuse::plan(func, None, &interns.types, interns, &Opts::default());
+        let plan =
+            crate::lower::fuse::plan_raw(func, None, &interns.types, interns, &Opts::default());
         analyze(func, &plan, &interns.types, interns)
     }
 
@@ -3413,7 +3432,10 @@ mod tests {
         let _val = b.op(step_blk, OpKind::Deref(cur), U8, NO_ORIGIN);
         let one = b.op(
             step_blk,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             ISIZE,
             NO_ORIGIN,
         );
@@ -3577,7 +3599,10 @@ mod tests {
             );
             let zero = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 USIZE,
                 NO_ORIGIN,
             );
@@ -3690,7 +3715,7 @@ mod tests {
         use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
         use mires_object::jir::summary::ItemSummary;
 
-        let structured = crate::lower::structure::structure(func, plan, &interns.types)
+        let structured = crate::lower::structure::structure_raw(func, plan, &interns.types)
             .expect("structure test func");
         let opts = Opts::default();
         let js_name = JsName::new(name.to_owned());
@@ -3702,6 +3727,14 @@ mod tests {
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
         });
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: super::super::host::EMPTY_ITEMS,
+            drop_glue: super::super::host::EMPTY_DROP_GLUE,
+            vtables: &super::super::unsize::EMPTY_VTABLES,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = crate::lower::LowerInput {
             name: &js_name,
             summary: &summary,
@@ -3710,19 +3743,20 @@ mod tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: super::super::host::EMPTY_ITEMS,
-            drop_glue: super::super::host::EMPTY_DROP_GLUE,
-            vtables: &super::super::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
-        let lowered = super::super::function::lower(&input, func, plan, structured.region)
-            .expect("lower test func");
+        let lowered = super::super::function::lower_raw(
+            &input,
+            func,
+            plan,
+            structured.region,
+            crate::lower::LoweringPhase::SizeProbe,
+        )
+        .expect("lower test func");
         mires_jsast::jsast::stmt_to_string(&lowered.decl)
     }
 
@@ -3739,7 +3773,7 @@ mod tests {
             },
             4,
         );
-        ptr_mut_u8.js.pointer_form = Some(PointerForm::Slot);
+        ptr_mut_u8.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(ptr_mut_u8);
         let offset_sym = interns.intern_str("offset");
         let arith_offset_sym = interns.intern_str("arith_offset");
@@ -3787,7 +3821,7 @@ mod tests {
             e,
             OpKind::Const(ConstTree::Scalar {
                 bits: u32::MAX as u128,
-                bytes: 4,
+                width: mires_object::jir::types::IntWidth::W32,
             }),
             ISIZE,
             NO_ORIGIN,
@@ -3809,7 +3843,7 @@ mod tests {
         let func = b.finish();
 
         let plan =
-            crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
         let map = analyze(&func, &plan, &interns.types, &interns);
         for v in [bytes, start, fwd, back] {
             assert_eq!(map[&v].base_str(), Some(s), "missing base_str for {v:?}");
@@ -3973,7 +4007,10 @@ mod tests {
             );
             let zero = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
                 U8,
                 NO_ORIGIN,
             );
@@ -4014,7 +4051,10 @@ mod tests {
             );
             let one = b.op(
                 step,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 USIZE,
                 NO_ORIGIN,
             );
@@ -4037,8 +4077,13 @@ mod tests {
             b.terminate(exit, RTerm::Return(Some(acc)));
             let func = b.finish();
 
-            let plan =
-                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
             assert!(
                 plan.inline.contains(&probe),
                 "expected probe Deref to be inlined"
@@ -4111,8 +4156,13 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(ch)));
             let func = b.finish();
 
-            let plan =
-                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
             assert!(plan.inline.contains(&probe), "probe should be inlined");
             assert!(plan.inline.contains(&f), "1-use `f` should be inlined");
             assert!(
@@ -4200,7 +4250,10 @@ mod tests {
         );
         let zero = b.op(
             join,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             NO_ORIGIN,
         );
@@ -4219,7 +4272,7 @@ mod tests {
         let func = b.finish();
 
         let plan =
-            crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
         assert!(plan.inline.contains(&probe), "probe should be inlined");
         assert!(
             !plan.inline.contains(&f),
@@ -4255,7 +4308,7 @@ mod tests {
         reason = "end-to-end nested Zip<Iter, Iter> byte-view fixture testing positive lowering, Node execution, and fail-closed escape"
     )]
     fn nested_zip_byte_iter_aggregates_stay_in_byte_view() {
-        use mires_object::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey};
+        use mires_object::jir::types::{FieldDescriptor, FieldKey};
 
         const ITER_U8: TypeId = TypeId(20);
         const ZIP_ITER: TypeId = TypeId(21);
@@ -4291,16 +4344,17 @@ mod tests {
                     local_hash: 20,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_iter,
-                    fields: iter_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(iter_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
         iter_desc.js.is_indirect = true;
-        iter_desc.js.fields = iter_fields;
         interns.intern_type(iter_desc);
 
         let zip_fields = vec![
@@ -4333,16 +4387,17 @@ mod tests {
                     local_hash: 21,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_zip,
-                    fields: zip_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(zip_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             24,
         );
         zip_desc.js.is_indirect = true;
-        zip_desc.js.fields = zip_fields;
         interns.intern_type(zip_desc);
 
         // 1. Positive: two `&str`s -> `ByteIter` aggregates -> outer `ZipByteIter` aggregate ->
@@ -4478,7 +4533,10 @@ mod tests {
             );
             let zero_u = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 USIZE,
                 NO_ORIGIN,
             );
@@ -4573,7 +4631,10 @@ mod tests {
             );
             let zero_b = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                }),
                 U8,
                 NO_ORIGIN,
             );
@@ -4657,7 +4718,10 @@ mod tests {
             );
             let one = b.op(
                 step,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 USIZE,
                 NO_ORIGIN,
             );
@@ -4692,8 +4756,13 @@ mod tests {
             b.terminate(exit, RTerm::Return(Some(acc)));
             let func = b.finish();
 
-            let plan =
-                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
             let map = analyze(&func, &plan, &interns.types, &interns);
             for v in [b1_raw, b1, p1, e1, pa0, ea0, cur_a, next_a] {
                 assert_eq!(
@@ -4811,7 +4880,10 @@ mod tests {
             );
             let zero_u = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
                 USIZE,
                 NO_ORIGIN,
             );
@@ -4842,8 +4914,7 @@ mod tests {
         use mires_object::jir::origin::CallerLocation;
         use mires_object::jir::semantic::StandardOperation;
         use mires_object::jir::types::{
-            AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, VariantDescriptor,
-            WireEnumRepr,
+            EnumTagLayout, FieldDescriptor, FieldKey, VariantDescriptor, WireEnumRepr,
         };
 
         const PTR_MUT_U8: TypeId = TypeId(40);
@@ -4858,7 +4929,7 @@ mod tests {
             },
             4,
         );
-        ptr_mut_u8.js.pointer_form = Some(PointerForm::Slot);
+        ptr_mut_u8.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(ptr_mut_u8);
         let none_sym = interns.intern_str("None");
         let some_sym = interns.intern_str("Some");
@@ -4871,32 +4942,37 @@ mod tests {
                     local_hash: 44,
                 },
                 args: Vec::new(),
-                meta: AdtMeta::default(),
-                kind: AdtKind::Enum {
-                    variants: vec![
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: none_sym,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: some_sym,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(f0_sym),
-                                ty: USIZE,
-                                offset: 4,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0_sym),
+                                    ty: USIZE,
+                                    offset: 4,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
             },
             8,
         );
-        opt_usize.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        opt_usize.js.shape =
+            mires_object::jir::types::JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(opt_usize);
 
         let copy_sym = interns.intern_str("copy_nonoverlapping");
@@ -5018,8 +5094,13 @@ mod tests {
             );
             b.terminate(e, RTerm::Return(Some(pos)));
             let func = b.finish();
-            let plan =
-                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
             let map = analyze(&func, &plan, &interns.types, &interns);
             assert!(
                 map.contains_key(&bytes) && map.contains_key(&first_ref),
@@ -5096,19 +5177,19 @@ mod tests {
                 OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(vec![
                     ConstTree::Scalar {
                         bits: u128::from(b'<'),
-                        bytes: 1,
+                        width: mires_object::jir::types::IntWidth::W8,
                     },
                     ConstTree::Scalar {
                         bits: u128::from(b'!'),
-                        bytes: 1,
+                        width: mires_object::jir::types::IntWidth::W8,
                     },
                     ConstTree::Scalar {
                         bits: u128::from(b'-'),
-                        bytes: 1,
+                        width: mires_object::jir::types::IntWidth::W8,
                     },
                     ConstTree::Scalar {
                         bits: u128::from(b'-'),
-                        bytes: 1,
+                        width: mires_object::jir::types::IntWidth::W8,
                     },
                 ])))),
                 REF_ARR4_U8,
@@ -5134,8 +5215,13 @@ mod tests {
             );
             b.terminate(e, RTerm::Return(Some(eq)));
             let func = b.finish();
-            let plan =
-                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
             let map = analyze(&func, &plan, &interns.types, &interns);
             if escape {
                 assert!(

@@ -424,7 +424,7 @@ impl SoaFuncAuditor<'_> {
                     }
                 }
             }
-            if let Some(tail) = desc.js.unsized_tail {
+            if let Some(tail) = desc.js.unsized_tail() {
                 if let Some(t) = is_soa_slice(self.types, tail.ty, self.candidates) {
                     bad_types.insert(t);
                 }
@@ -594,7 +594,7 @@ impl SoaFuncAuditor<'_> {
                         if !self.types.is_zst(*field_ty) {
                             if self
                                 .types
-                                .field(cur_ty, None, *field)
+                                .field(cur_ty, None, mires_object::jir::types::FieldIdx(*field))
                                 .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
                             {
                                 from_soa_elem = Some((elem_t, sub_path));
@@ -729,7 +729,7 @@ impl SoaFuncAuditor<'_> {
                         if !self.types.is_zst(*field_ty) {
                             if self
                                 .types
-                                .field(cur_ty, None, *field)
+                                .field(cur_ty, None, mires_object::jir::types::FieldIdx(*field))
                                 .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
                             {
                                 from_soa_elem = Some((elem_t, sub_path));
@@ -1030,7 +1030,7 @@ impl SoaFuncAuditor<'_> {
                     // without touching `T`'s SoA layout. Only `Box<T>` / `Box<[T]>` (or any
                     // fallback when `typed_heap_enabled` is off / unsized) conflicts with SoA.
                     let direct_target_bad = args.len() != 1
-                        || !self.op_policy.typed_heap
+                        || !self.op_policy.typed_heap()
                         || op
                             .result
                             .and_then(|r| self.func.values.get(r))
@@ -1336,7 +1336,7 @@ fn is_safe_outer_unsize_to_dyn(
     let dst_peeled = types.peeled(dst_pt);
     let dst_is_dyn = match types.get(dst_peeled) {
         Some(desc) if matches!(desc.kind, TypeKind::Dynamic { .. }) => true,
-        Some(desc) => desc.js.unsized_tail.is_some_and(|tail| {
+        Some(desc) => desc.js.unsized_tail().is_some_and(|tail| {
             matches!(
                 value::kind(types, types.peeled(tail.ty)),
                 Some(TypeKind::Dynamic { .. })
@@ -1350,10 +1350,10 @@ fn is_safe_outer_unsize_to_dyn(
     // When unsizing through a smart-pointer inner struct (e.g. `ArcInner<Outer>` ->
     // `ArcInner<dyn Trait>`), also verify the inner tail field itself is not a direct SoA type.
     if let Some(desc) = types.get(types.peeled(src_pt)) {
-        if let Some(last_field) = desc.js.fields.last() {
+        if let Some(last_field) = desc.aggregate_fields().last() {
             if types
                 .get(dst_peeled)
-                .is_some_and(|d| d.js.unsized_tail.is_some())
+                .is_some_and(|d| d.js.unsized_tail().is_some())
                 && is_direct_soa_ty(last_field.ty)
             {
                 return false;
@@ -1499,7 +1499,7 @@ pub(super) fn audit_const_tree_with(
             }
         }
         ConstTree::Variant { variant, fields } => {
-            if let Some(vdesc) = types.variants(peeled).get(*variant as usize) {
+            if let Some(vdesc) = types.variant(peeled, *variant) {
                 for (field, sub) in vdesc.fields.iter().zip(fields) {
                     audit_const_tree_with(cx, sub, field.ty, depth + 1, to_disqualify);
                 }

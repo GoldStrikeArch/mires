@@ -23,7 +23,10 @@ use super::key_layout::{
     map_kv, map_kv_full, none_expr, option_layout, owned_key_lowering, size_hint_layout, some_expr,
     some_expr_for, zst_ref_expr, ExpectedOptionPayload,
 };
-use super::{receiver, MapLowerConfig, MapOp, MapRewriteOpts, NativeCollectionKind};
+use super::{
+    receiver, JsMapIterMode, JsMapValueMode, MapLowerConfig, MapOp, MapStorage,
+    NativeCollectionKind,
+};
 
 // -- Legality checks (BTreeMap semantic_ops registry entry points) ---------------------------
 
@@ -111,7 +114,9 @@ fn legality_clone(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<(), SemanticD
     if cx.table.peeled(cx.sig.result) != kv.owner_desc.id {
         return Err(SemanticDecline::WrongReturnType);
     }
-    if cfg.preserve_key && !(cx.native_string_enabled && cfg.bstr && !cx.fat_str) {
+    if cfg.preserve_key
+        && !(cx.native_string_enabled && cfg.str_repr.is_bytes() && cx.str_repr.is_bytes())
+    {
         return Err(SemanticDecline::WrongArgumentType(0));
     }
     if classify_clone_val(cx, kv.v_desc, cfg).is_none() {
@@ -253,7 +258,14 @@ pub(in super::super) fn legality_default(cx: &LowerCx<'_>) -> Result<(), Semanti
     let BodySemantic::Standard(op) = cx.semantic else {
         return Err(SemanticDecline::NotAStandardOperation);
     };
-    legality_with_config(cx, op, MapLowerConfig::default())
+    legality_with_config(
+        cx,
+        op,
+        MapLowerConfig {
+            str_repr: cx.str_repr,
+            preserve_key: false,
+        },
+    )
 }
 
 // -- Emitters (BTreeMap semantic_ops registry entry points) ----------------------------------
@@ -262,7 +274,7 @@ fn emit_btree_registry_op(
     cx: &LowerCx<'_>,
     op: MapOp,
     cfg: MapLowerConfig,
-    unboxed_values: bool,
+    values: JsMapValueMode,
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
@@ -272,9 +284,9 @@ fn emit_btree_registry_op(
         cx,
         NativeCollectionKind::BTreeMap,
         op,
-        MapRewriteOpts {
-            unboxed_values,
-            ..MapRewriteOpts::default()
+        MapStorage::JsMap {
+            values,
+            iter: JsMapIterMode::Live,
         },
         cfg,
         &validated,
@@ -293,7 +305,7 @@ pub(in super::super) fn btree_map_new(
         cx,
         MapOp::New,
         MapLowerConfig::default(),
-        false,
+        JsMapValueMode::BoxedSlot,
         helpers,
         refs,
     )
@@ -309,7 +321,7 @@ pub(in super::super) fn btree_map_len(
         cx,
         MapOp::Len,
         MapLowerConfig::default(),
-        false,
+        JsMapValueMode::BoxedSlot,
         helpers,
         refs,
     )
@@ -325,7 +337,7 @@ pub(in super::super) fn btree_map_is_empty(
         cx,
         MapOp::IsEmpty,
         MapLowerConfig::default(),
-        false,
+        JsMapValueMode::BoxedSlot,
         helpers,
         refs,
     )
@@ -345,7 +357,14 @@ pub(in super::super) fn btree_map_clear(
     } else {
         MapOp::Clear
     };
-    emit_btree_registry_op(cx, op, MapLowerConfig::default(), false, helpers, refs)
+    emit_btree_registry_op(
+        cx,
+        op,
+        MapLowerConfig::default(),
+        JsMapValueMode::BoxedSlot,
+        helpers,
+        refs,
+    )
 }
 
 pub(in super::super) fn btree_map_contains_key(
@@ -358,7 +377,7 @@ pub(in super::super) fn btree_map_contains_key(
         cx,
         MapOp::ContainsKey,
         MapLowerConfig::default(),
-        false,
+        JsMapValueMode::BoxedSlot,
         helpers,
         refs,
     )
@@ -378,7 +397,14 @@ pub(in super::super) fn btree_map_get(
     } else {
         MapOp::Get
     };
-    emit_btree_registry_op(cx, op, MapLowerConfig::default(), false, helpers, refs)
+    emit_btree_registry_op(
+        cx,
+        op,
+        MapLowerConfig::default(),
+        JsMapValueMode::BoxedSlot,
+        helpers,
+        refs,
+    )
 }
 
 pub(in super::super) fn btree_map_insert(
@@ -391,7 +417,7 @@ pub(in super::super) fn btree_map_insert(
         cx,
         MapOp::Insert,
         MapLowerConfig::default(),
-        false,
+        JsMapValueMode::BoxedSlot,
         helpers,
         refs,
     )
@@ -407,7 +433,7 @@ pub(in super::super) fn btree_map_remove(
         cx,
         MapOp::Remove,
         MapLowerConfig::default(),
-        false,
+        JsMapValueMode::BoxedSlot,
         helpers,
         refs,
     )
@@ -421,14 +447,15 @@ fn clone_native_str_expr(expr: Expr) -> Expr {
 fn emit_btree_map_clone(
     cx: &LowerCx<'_>,
     cfg: MapLowerConfig,
-    unboxed_values: bool,
+    values: JsMapValueMode,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     legality_clone(cx, cfg)?;
     let kv = map_kv_full(cx)?;
+    let unboxed_values = values.is_unboxed();
     if unboxed_values
         && (cfg.preserve_key
             || (!kv.v_desc.js.is_indirect
-                && !value_is_provably_non_undefined(cx.table, kv.raw_v_ty, cx.fat_str)))
+                && !value_is_provably_non_undefined(cx.table, kv.raw_v_ty, cx.str_repr)))
     {
         return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
     }
@@ -473,12 +500,12 @@ fn emit_sorted_snapshot(
     cx: &LowerCx<'_>,
     family: IterFamily,
     cfg: MapLowerConfig,
-    unboxed_values: bool,
+    values: JsMapValueMode,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let kv = map_kv_full(cx)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
     check_iter_struct_return(cx, kv.k_desc.id, kv.v_desc.id)?;
-    if unboxed_values
+    if values.is_unboxed()
         && (cfg.preserve_key || matches!(family, IterFamily::Iter | IterFamily::Values))
     {
         return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
@@ -542,15 +569,16 @@ fn emit_iter_step(
     family: IterFamily,
     reverse: bool,
     cfg: MapLowerConfig,
-    unboxed_values: bool,
+    values: JsMapValueMode,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let kv = iter_kv(cx, IterReceiver::Mutable)?;
     check_ordered_config(cx, kv.k_kind, family, cfg)?;
+    let unboxed_values = values.is_unboxed();
     if unboxed_values
         && (cfg.preserve_key
             || matches!(family, IterFamily::Iter | IterFamily::Values)
             || (!kv.v_desc.js.is_indirect
-                && !value_is_provably_non_undefined(cx.table, kv.raw_v_ty, cx.fat_str)))
+                && !value_is_provably_non_undefined(cx.table, kv.raw_v_ty, cx.str_repr)))
     {
         return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
     }
@@ -791,66 +819,66 @@ fn emit_into_iter_drop(
     Ok(vec![jsast::ret_void()])
 }
 
-pub(in super::super) fn lower_with_opts(
+pub(in super::super) fn lower_with_value_mode(
     cx: &LowerCx<'_>,
     op: StandardOperation,
     cfg: MapLowerConfig,
-    unboxed_values: bool,
+    values: JsMapValueMode,
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     match op {
         StandardOperation::BTreeMapNew => {
-            emit_btree_registry_op(cx, MapOp::New, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::New, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapLen => {
-            emit_btree_registry_op(cx, MapOp::Len, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::Len, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapIsEmpty => {
-            emit_btree_registry_op(cx, MapOp::IsEmpty, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::IsEmpty, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapClear => {
-            emit_btree_registry_op(cx, MapOp::Clear, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::Clear, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapDrop => {
-            emit_btree_registry_op(cx, MapOp::Drop, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::Drop, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapContainsKey => {
-            emit_btree_registry_op(cx, MapOp::ContainsKey, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::ContainsKey, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapGet => {
-            emit_btree_registry_op(cx, MapOp::Get, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::Get, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapGetMut => {
-            emit_btree_registry_op(cx, MapOp::GetMut, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::GetMut, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapInsert => {
-            emit_btree_registry_op(cx, MapOp::Insert, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::Insert, cfg, values, helpers, refs)
         }
         StandardOperation::BTreeMapRemove => {
-            emit_btree_registry_op(cx, MapOp::Remove, cfg, unboxed_values, helpers, refs)
+            emit_btree_registry_op(cx, MapOp::Remove, cfg, values, helpers, refs)
         }
-        StandardOperation::BTreeMapClone => emit_btree_map_clone(cx, cfg, unboxed_values),
+        StandardOperation::BTreeMapClone => emit_btree_map_clone(cx, cfg, values),
         StandardOperation::BTreeMapIter
         | StandardOperation::BTreeMapKeys
         | StandardOperation::BTreeMapValues
         | StandardOperation::BTreeMapIntoIter => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_sorted_snapshot(cx, family, cfg, unboxed_values)
+            emit_sorted_snapshot(cx, family, cfg, values)
         }
         StandardOperation::BTreeMapIterNext
         | StandardOperation::BTreeMapKeysNext
         | StandardOperation::BTreeMapValuesNext
         | StandardOperation::BTreeMapIntoIterNext => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_step(cx, family, false, cfg, unboxed_values)
+            emit_iter_step(cx, family, false, cfg, values)
         }
         StandardOperation::BTreeMapIterNextBack
         | StandardOperation::BTreeMapKeysNextBack
         | StandardOperation::BTreeMapValuesNextBack
         | StandardOperation::BTreeMapIntoIterNextBack => {
             let family = iter_family_of(op).ok_or(SemanticDecline::UnsupportedOperation(op))?;
-            emit_iter_step(cx, family, true, cfg, unboxed_values)
+            emit_iter_step(cx, family, true, cfg, values)
         }
         StandardOperation::BTreeMapIterSizeHint
         | StandardOperation::BTreeMapKeysSizeHint
@@ -893,5 +921,15 @@ pub(in super::super) fn lower_default(
     let BodySemantic::Standard(op) = cx.semantic else {
         return Err(SemanticDecline::NotAStandardOperation);
     };
-    lower_with_opts(cx, op, MapLowerConfig::default(), false, helpers, refs)
+    lower_with_value_mode(
+        cx,
+        op,
+        MapLowerConfig {
+            str_repr: cx.str_repr,
+            preserve_key: false,
+        },
+        JsMapValueMode::BoxedSlot,
+        helpers,
+        refs,
+    )
 }

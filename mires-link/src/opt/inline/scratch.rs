@@ -267,7 +267,8 @@ impl Drop for CheckedOutUniverse<'_, '_> {
 mod tests {
     use super::*;
     use crate::jir::types::{
-        ExportSchema, JsFacts, LayoutFacts, SpecializedEnumRepr, TypeDescriptor, TypeKind,
+        ExportSchema, FieldIdx, JsFacts, LayoutFacts, SpecializedEnumRepr, TypeDescriptor,
+        TypeKind, VariantIdx,
     };
 
     fn scalar_ty(id: u128, kind: TypeKind) -> TypeDescriptor {
@@ -276,19 +277,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(TypeId(id)),
         }
     }
 
@@ -316,9 +305,9 @@ mod tests {
             co.interns_mut().types.set_specialized_enum_repr(
                 TypeId(99),
                 SpecializedEnumRepr::SentinelNiche {
-                    none_variant: 0,
-                    some_variant: 1,
-                    some_field: 0,
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                    some_field: FieldIdx(0),
                 },
             );
             co.interns_mut()
@@ -326,10 +315,7 @@ mod tests {
                 .set_sentinel_none(Some("$sn".to_owned()));
             co.interns_mut().intern_export_schema(
                 TypeId(1),
-                ExportSchema {
-                    variant_names: vec![(0, s)],
-                    fields: Vec::new(),
-                },
+                ExportSchema::try_new(vec![(VariantIdx(0), s)], Vec::new()).unwrap(),
             );
             co.record_added_export_schema(TypeId(1));
             let delta = co.extract_delta();
@@ -386,10 +372,7 @@ mod tests {
         });
         wave1_base.intern_export_schema(
             TypeId(1),
-            ExportSchema {
-                variant_names: vec![(0, f0)],
-                fields: Vec::new(),
-            },
+            ExportSchema::try_new(vec![(VariantIdx(0), f0)], Vec::new()).unwrap(),
         );
 
         let uk = InternsKey::of(&wave1_base);
@@ -413,9 +396,9 @@ mod tests {
         wave2_base.types.set_specialized_enum_repr(
             TypeId(3),
             SpecializedEnumRepr::SentinelNiche {
-                none_variant: 0,
-                some_variant: 1,
-                some_field: 0,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
             },
         );
         wave2_base.types.set_sentinel_none(Some("$sn".to_owned()));
@@ -435,17 +418,11 @@ mod tests {
         wave2_base.intern_type(scalar_ty(4, TypeKind::Bool));
         wave2_base.intern_export_schema(
             TypeId(2),
-            ExportSchema {
-                variant_names: vec![(0, f1)],
-                fields: Vec::new(),
-            },
+            ExportSchema::try_new(vec![(VariantIdx(0), f1)], Vec::new()).unwrap(),
         );
         wave2_base.intern_export_schema(
             TypeId(4),
-            ExportSchema {
-                variant_names: vec![(1, abi_str)],
-                fields: Vec::new(),
-            },
+            ExportSchema::try_new(vec![(VariantIdx(1), abi_str)], Vec::new()).unwrap(),
         );
 
         // Checkout in Wave 2 must reuse the pooled scratch, sync all 6 tables + overlays,

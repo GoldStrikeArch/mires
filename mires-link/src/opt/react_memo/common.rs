@@ -18,8 +18,9 @@ use crate::jir::semantic::{
     CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload, ItemId, TypeId,
 };
 use crate::jir::types::{
-    AdtKind, AdtMeta, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
-    LayoutFacts, RepresentationCandidate, TransparentField, TypeDescriptor, TypeKind, TypeTable,
+    AdtKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape,
+    LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr,
+    StructMeta, TransparentField, TypeDescriptor, TypeKind, TypeTable, WireEnumRepr,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::is_memo_cache_alloc;
@@ -97,7 +98,7 @@ pub(super) fn is_plain_primitive_scalar(table: &TypeTable, ty: TypeId) -> bool {
         || desc.layout.needs_drop()
         || desc.js.needs_clone
         || desc.js.is_indirect
-        || desc.js.pointer_form.is_some()
+        || desc.js.pointer_form().is_some()
     {
         return false;
     }
@@ -127,9 +128,8 @@ pub(super) fn is_fieldless_comparable_enum(table: &TypeTable, ty: TypeId) -> boo
     matches!(
         table.enum_repr(ty),
         Some(
-            EnumRepr::Number { .. }
-                | EnumRepr::IntTag { fieldless: true }
-                | EnumRepr::Tag { fieldless: true }
+            EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })
         )
     )
 }
@@ -146,7 +146,7 @@ pub(super) fn is_host_handle_like(table: &TypeTable, ty: TypeId) -> bool {
         || desc.layout.needs_drop()
         || desc.js.needs_clone
         || desc.js.is_indirect
-        || desc.js.pointer_form.is_some()
+        || desc.js.pointer_form().is_some()
     {
         return false;
     }
@@ -421,7 +421,7 @@ pub(super) fn is_single_field_proj_path(
 pub(super) fn single_non_zst_field(table: &TypeTable, ty: TypeId) -> Option<(u32, TypeId)> {
     if let Some(tf) = table.transparent_field(ty) {
         if tf.ty != ty {
-            return Some((tf.field, tf.ty));
+            return Some((tf.field.0, tf.ty));
         }
         return None;
     }
@@ -534,14 +534,12 @@ pub(super) fn contains_reference(table: &TypeTable, ty: TypeId, depth: u8) -> bo
         TypeKind::Closure { upvars, .. } => upvars
             .iter()
             .any(|&u| !table.is_zst(u) && contains_reference(table, u, depth - 1)),
-        TypeKind::Adt {
-            args, kind, meta, ..
-        } => {
-            if meta.candidate == RepresentationCandidate::String {
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String {
                 return false;
             }
             if matches!(
-                meta.candidate,
+                desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
             ) && !args.is_empty()
             {
@@ -598,14 +596,12 @@ pub(super) fn is_deeply_freeze_gc_ty(table: &TypeTable, ty: TypeId, depth: u8) -
         TypeKind::Tuple(elems) => elems
             .iter()
             .all(|&e| table.is_zst(e) || is_deeply_freeze_gc_ty(table, e, depth - 1)),
-        TypeKind::Adt {
-            args, kind, meta, ..
-        } => {
-            if meta.candidate == RepresentationCandidate::String {
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String {
                 return true;
             }
             if matches!(
-                meta.candidate,
+                desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
             ) {
                 if !args.is_empty() {
@@ -682,14 +678,12 @@ pub(super) fn is_deeply_freeze_for_memo_elision(table: &TypeTable, ty: TypeId, d
         TypeKind::Tuple(elems) => elems
             .iter()
             .all(|&e| table.is_zst(e) || is_deeply_freeze_for_memo_elision(table, e, depth - 1)),
-        TypeKind::Adt {
-            args, kind, meta, ..
-        } => {
-            if meta.candidate == RepresentationCandidate::String {
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String {
                 return true;
             }
             if matches!(
-                meta.candidate,
+                desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
             ) {
                 if !args.is_empty() {
@@ -1077,17 +1071,8 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
         }
     }
     let plain_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(id)
     };
     let bool_ty = bool_ty.unwrap_or_else(|| {
         max_ty_id += 1;
@@ -1134,20 +1119,22 @@ pub(super) fn ensure_memo_interns(interns: &mut Interns) -> MemoInternIds {
                     local_hash: 0x5245_4143_544d_454d,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_memo_synth,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: u32_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: FieldIdx(0),
                     ty: u32_ty,
                 }),
                 peeled: u32_ty,

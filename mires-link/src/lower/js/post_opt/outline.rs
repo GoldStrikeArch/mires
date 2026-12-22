@@ -964,8 +964,8 @@ fn add_assign_target_bytes_capped(target: &AssignTarget, limit: usize, acc: &mut
             *acc += n.len();
             *acc >= limit
         }
-        AssignTarget::Member(o, p) => {
-            *acc += 1 + p.len();
+        AssignTarget::Member { object: o, prop: p } => {
+            *acc += 1 + p.as_str().len();
             add_expr_bytes_capped(o, limit, acc)
         }
         AssignTarget::Index(o, i) => {
@@ -1053,7 +1053,7 @@ fn add_expr_bytes_capped(expr: &Expr, limit: usize, acc: &mut usize) -> bool {
         Expr::Object(entries) => {
             *acc += 2;
             for (k, v) in entries {
-                *acc += k.len() + 2;
+                *acc += k.as_str().len() + 2;
                 if add_expr_bytes_capped(v, limit, acc) {
                     return true;
                 }
@@ -1419,7 +1419,9 @@ fn walk_assign_target_live_backward(
 ) {
     match target {
         AssignTarget::Ident(_) => {}
-        AssignTarget::Member(o, _) => walk_expr_live_backward(o, live, tracked, track_i64_calls),
+        AssignTarget::Member { object: o, .. } => {
+            walk_expr_live_backward(o, live, tracked, track_i64_calls)
+        }
         AssignTarget::Index(o, i) => {
             walk_expr_live_backward(i, live, tracked, track_i64_calls);
             walk_expr_live_backward(o, live, tracked, track_i64_calls);
@@ -1568,22 +1570,36 @@ fn compute_loop_live_in(
     head
 }
 
-#[derive(Clone, Copy)]
-struct BuiltinShadowing {
-    math: bool,
-    bigint: bool,
-    number: bool,
-    int32_array: bool,
-}
+/// Compact bitset tracking whether JS global builtins are shadowed by local bindings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BuiltinShadowing(u8);
 
 impl BuiltinShadowing {
+    const MATH: u8 = 1 << 0;
+    const BIGINT: u8 = 1 << 1;
+    const NUMBER: u8 = 1 << 2;
+    const INT32_ARRAY: u8 = 1 << 3;
+
     fn from_locals(local_names: &HashSet<String>) -> Self {
-        Self {
-            math: local_names.contains("Math"),
-            bigint: local_names.contains("BigInt"),
-            number: local_names.contains("Number"),
-            int32_array: local_names.contains("Int32Array"),
+        let mut bits = 0;
+        if local_names.contains("Math") {
+            bits |= Self::MATH;
         }
+        if local_names.contains("BigInt") {
+            bits |= Self::BIGINT;
+        }
+        if local_names.contains("Number") {
+            bits |= Self::NUMBER;
+        }
+        if local_names.contains("Int32Array") {
+            bits |= Self::INT32_ARRAY;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
     }
 }
 
@@ -1684,8 +1700,9 @@ fn is_guaranteed_non_bigint_expr(expr: &Expr, shadow: BuiltinShadowing) -> bool 
             .last()
             .is_some_and(|last| is_guaranteed_non_bigint_expr(last, shadow)),
         Expr::Call(callee, args) => {
-            (!shadow.number && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number"))
-                || (!shadow.math && is_pure_math_builtin_call(callee, args))
+            (!shadow.has(BuiltinShadowing::NUMBER)
+                && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number"))
+                || (!shadow.has(BuiltinShadowing::MATH) && is_pure_math_builtin_call(callee, args))
         }
         _ => false,
     }
@@ -1721,11 +1738,11 @@ fn is_proven_integer_or_bigint_arg(
             .last()
             .is_some_and(|last| is_proven_integer_or_bigint_arg(last, shadow, strict_i32_vars)),
         Expr::Call(callee, args) => {
-            (!shadow.bigint && match_bigint_as_n(expr).is_some())
-                || (!shadow.number
-                    && !shadow.bigint
+            (!shadow.has(BuiltinShadowing::BIGINT) && match_bigint_as_n(expr).is_some())
+                || (!shadow.has(BuiltinShadowing::NUMBER)
+                    && !shadow.has(BuiltinShadowing::BIGINT)
                     && match_number_bigint_as_n(expr).is_some_and(|(_, bits, _)| bits <= 53))
-                || (!shadow.math
+                || (!shadow.has(BuiltinShadowing::MATH)
                     && matches!(
                         callee.as_ref(),
                         Expr::Member(obj, prop)
@@ -1779,20 +1796,21 @@ fn is_proven_primitive_num_or_bigint(
             .last()
             .is_some_and(|last| is_proven_primitive_num_or_bigint(last, shadow, strict_i32_vars)),
         Expr::Call(callee, args) => {
-            (!shadow.math && is_pure_math_builtin_call(callee, args))
-                || (!shadow.bigint
+            (!shadow.has(BuiltinShadowing::MATH) && is_pure_math_builtin_call(callee, args))
+                || (!shadow.has(BuiltinShadowing::BIGINT)
                     && matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt")
                     && matches!(
                         args.as_slice(),
                         [ArgOrElem::Value(arg)]
                             if is_proven_integer_or_bigint_arg(arg, shadow, strict_i32_vars)
                     ))
-                || (!shadow.number
+                || (!shadow.has(BuiltinShadowing::NUMBER)
                     && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number")
                     && matches!(
                         args.as_slice(),
                         [ArgOrElem::Value(arg)]
-                            if (!shadow.bigint && match_bigint_as_n(arg).is_some())
+                            if (!shadow.has(BuiltinShadowing::BIGINT)
+                                && match_bigint_as_n(arg).is_some())
                                 || is_proven_primitive_num_or_bigint(arg, shadow, strict_i32_vars)
                     ))
         }
@@ -1834,7 +1852,7 @@ fn collect_int32_array_vars(
     live_at_entry: &LiveBitSet,
     shadow: BuiltinShadowing,
 ) -> HashSet<String> {
-    if shadow.int32_array {
+    if shadow.has(BuiltinShadowing::INT32_ARRAY) {
         return HashSet::new();
     }
     let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
@@ -1962,15 +1980,15 @@ fn collect_strict_i32_deps(
             matches!(base.as_ref(), Expr::Ident(arr) if int32_array_vars.contains(arr))
         }
         Expr::Call(callee, args) => {
-            if !shadow.number
-                && !shadow.bigint
+            if !shadow.has(BuiltinShadowing::NUMBER)
+                && !shadow.has(BuiltinShadowing::BIGINT)
                 && match_number_bigint_as_n(expr).is_some_and(|(signed, bits, _)| {
                     (signed && (1..=32).contains(&bits)) || (!signed && (1..=31).contains(&bits))
                 })
             {
                 return true;
             }
-            if !shadow.math {
+            if !shadow.has(BuiltinShadowing::MATH) {
                 if let Expr::Member(obj, prop) = callee.as_ref() {
                     if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
                         return (prop == "imul"
@@ -2328,7 +2346,7 @@ fn run_may_call_or_throw(
             }
             match expr {
                 Expr::New(callee, args) => {
-                    let is_pure_i32_alloc = !self.shadow.int32_array
+                    let is_pure_i32_alloc = !self.shadow.has(BuiltinShadowing::INT32_ARRAY)
                         && matches!(callee.as_ref(), Expr::Ident(id) if id == "Int32Array")
                         && matches!(
                             args.as_slice(),
@@ -2343,23 +2361,25 @@ fn run_may_call_or_throw(
                     self.impure = true;
                 }
                 Expr::Call(callee, args) => {
-                    if !self.shadow.math && is_pure_math_builtin_call(callee, args) {
+                    if !self.shadow.has(BuiltinShadowing::MATH)
+                        && is_pure_math_builtin_call(callee, args)
+                    {
                         for a in args {
                             self.visit_expr(a.expr());
                         }
                         return;
                     }
-                    if !self.shadow.bigint {
+                    if !self.shadow.has(BuiltinShadowing::BIGINT) {
                         if let Some((_, _, val_arg)) = match_bigint_as_n(expr) {
                             self.visit_expr(val_arg);
                             return;
                         }
                     }
-                    if !self.shadow.number
+                    if !self.shadow.has(BuiltinShadowing::NUMBER)
                         && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number")
                     {
                         if let [ArgOrElem::Value(arg)] = args.as_slice() {
-                            let safe_arg = (!self.shadow.bigint
+                            let safe_arg = (!self.shadow.has(BuiltinShadowing::BIGINT)
                                 && match_bigint_as_n(arg).is_some())
                                 || is_proven_primitive_num_or_bigint(
                                     arg,
@@ -2372,7 +2392,7 @@ fn run_may_call_or_throw(
                             }
                         }
                     }
-                    if !self.shadow.bigint
+                    if !self.shadow.has(BuiltinShadowing::BIGINT)
                         && matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt")
                     {
                         if let [ArgOrElem::Value(arg)] = args.as_slice() {
@@ -2458,7 +2478,7 @@ fn compute_shortened_local_lengths(
 /// Computes the compact JS byte length of a straight-line statement after local-name shortening
 /// (and `$`-mangled module-global minification to ~2-char `$X` identifiers).
 fn shortened_compact_stmt_bytes(stmt: &Stmt, short_local_lens: &HashMap<String, usize>) -> usize {
-    let raw = jsast::stmt_to_string_styled(stmt, jsast::Style::Compact).len();
+    let raw = jsast::stmt_to_string_styled(stmt, jsast::Style::compact()).len();
     let mut delta: isize = 0;
     jsast::visit_idents(stmt, &mut |id| {
         if let Some(&short_len) = short_local_lens.get(id) {
@@ -3937,7 +3957,7 @@ mod tests {
         //    module-level `Int32Array` for strictly signed `i32` vars and direct params for
         //    non-i32 (`out_obj`), while keeping `u_val` (>>> 0) out of `Int32Array`.
         let mut large = mk_straight_line_fn(450, false, false);
-        let orig_bytes = jsast::stmt_to_string_styled(&large, jsast::Style::Compact).len();
+        let orig_bytes = jsast::stmt_to_string_styled(&large, jsast::Style::compact()).len();
         assert!(
             orig_bytes > STRAIGHT_LINE_TRIGGER_BYTES,
             "fixture must exceed 24 KB (got {orig_bytes} B)"
@@ -4074,7 +4094,7 @@ mod tests {
                 Stmt::Return(Some(jsast::array(vec![jsast::id("b"), jsast::id("e")]))),
             ],
         };
-        let orig_bytes = jsast::stmt_to_string_styled(&decl, jsast::Style::Compact).len();
+        let orig_bytes = jsast::stmt_to_string_styled(&decl, jsast::Style::compact()).len();
         assert!(
             orig_bytes > STRAIGHT_LINE_TRIGGER_BYTES,
             "fixture must exceed 24 KB (got {orig_bytes} B)"

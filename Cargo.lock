@@ -238,6 +238,7 @@ dependencies = [
  "mires-runtime",
  "object",
  "postcard",
+ "serde",
  "serde_json",
  "sha2",
  "structurizer",

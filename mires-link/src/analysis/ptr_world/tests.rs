@@ -16,21 +16,21 @@ use mires_object::jir::semantic::{
     FnBody, GlobalReference, ItemId, Signature, StaticRef,
 };
 use mires_object::jir::types::{
-    AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
-    LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
+    AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+    JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
+    TypeId, TypeKind, TypeTable, VariantDescriptor, VariantIdx,
 };
 use mires_object::object::{ItemKind, ItemMap, Linkage};
 use mires_object::opts::Opts;
 
-use crate::analysis::byte_views::{ByteViewMode, ByteViewPlan};
+use crate::analysis::byte_views::ByteViewMode;
 use crate::analysis::heap::{HeapPlan, World2Mode};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::lower::{
-    lower_func_with_plans, LowerInput, LoweringPhase, NestedClone, StrWireRepr,
-    EMPTY_CALL_RETARGETS,
+    lower_func_probe, LowerInput, StrWireRepr, WholeProgramPlans, EMPTY_CALL_RETARGETS,
 };
 
 use super::{
@@ -41,9 +41,9 @@ use super::{
 
 fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let id = TypeId(id);
-    let int = match kind {
-        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-        _ => None,
+    let shape = match kind {
+        TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+        _ => JsShape::Plain,
     };
     TypeDescriptor {
         id,
@@ -51,17 +51,10 @@ fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDesc
         kind,
         layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).expect("non-zero")),
         js: JsFacts {
-            int,
             is_indirect,
             needs_clone: is_indirect,
-            peeled: id,
-            transparent: None,
-            crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
-            byte_element: false,
-            pointer_form: None,
-            fields: Vec::new(),
+            shape,
+            ..JsFacts::plain(id)
         },
     }
 }
@@ -76,7 +69,7 @@ fn ptr_desc(id: u128, pointee: TypeId) -> TypeDescriptor {
         4,
         false,
     );
-    d.js.pointer_form = Some(PointerForm::Slot);
+    d.js.shape = JsShape::Pointer(PointerForm::Slot);
     d
 }
 
@@ -90,7 +83,7 @@ fn ref_desc(id: u128, pointee: TypeId) -> TypeDescriptor {
         4,
         false,
     );
-    d.js.pointer_form = Some(PointerForm::Slot);
+    d.js.shape = JsShape::Pointer(PointerForm::Slot);
     d
 }
 
@@ -103,7 +96,7 @@ fn make_struct_desc(
     size: u64,
 ) -> TypeDescriptor {
     let sname = interns.intern_str(name);
-    let mut fds = Vec::new();
+    let mut fds = IndexVec::new();
     for (fname, fty) in fields {
         let key = FieldKey::Name(interns.intern_str(fname));
         fds.push(FieldDescriptor {
@@ -117,11 +110,13 @@ fn make_struct_desc(
         TypeKind::Adt {
             def,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: sname,
                 fields: fds,
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         size,
         true,
@@ -380,7 +375,10 @@ fn component_isolation_keeps_world1_proxy_free_alongside_raw_alloc_and_int_to_pt
             params: vec![a0],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(a1),
                 ),
                 mk_op(
@@ -501,7 +499,10 @@ fn world2_linear_accepts_pure_scalar_raw_alloc_and_rejects_bare_js_object_pointe
             params: vec![sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(align),
                 ),
                 mk_op(
@@ -531,7 +532,7 @@ fn world2_linear_accepts_pure_scalar_raw_alloc_and_rejects_bare_js_object_pointe
                 mk_op(
                     OpKind::Const(ConstTree::Scalar {
                         bits: 0x1234_5678,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                     Some(c32),
                 ),
@@ -566,7 +567,10 @@ fn world2_linear_accepts_pure_scalar_raw_alloc_and_rejects_bare_js_object_pointe
             params: vec![o_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(o_align),
                 ),
                 mk_op(
@@ -701,11 +705,17 @@ fn mixed_straddling_and_corrupted_plan_rejection() {
                 plain_ops: vec![
                     mk_op(OpKind::CellAlloc(cell), None),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 16,
+                            width: IntWidth::W32,
+                        }),
                         Some(sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
                         Some(align),
                     ),
                 ],
@@ -865,7 +875,10 @@ fn thin_lto_partition_merge_matches_monolithic_solve_bit_for_bit() {
             params: vec![c_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(c_al),
                 ),
                 mk_op(
@@ -1180,7 +1193,10 @@ fn world2_linear_allows_binary_offset_and_core_intrinsics() {
             params: vec![sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(align),
                 ),
                 mk_op(
@@ -1205,7 +1221,10 @@ fn world2_linear_allows_binary_offset_and_core_intrinsics() {
                     Some(p32),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(one),
                 ),
                 mk_op(
@@ -1240,7 +1259,7 @@ fn world2_linear_allows_binary_offset_and_core_intrinsics() {
                 mk_op(
                     OpKind::Const(ConstTree::Scalar {
                         bits: 0xffff_fffc,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                     Some(mask),
                 ),
@@ -1255,7 +1274,10 @@ fn world2_linear_allows_binary_offset_and_core_intrinsics() {
                     Some(p_masked),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 77, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 77,
+                        width: IntWidth::W32,
+                    }),
                     Some(val_c),
                 ),
                 mk_op(
@@ -1373,11 +1395,17 @@ fn const_tree_scalar_null_and_dangling_do_not_force_w1_source() {
                 params: vec![cond],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 32,
+                            width: IntWidth::W32,
+                        }),
                         Some(sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                         Some(al),
                     ),
                 ],
@@ -1431,7 +1459,10 @@ fn const_tree_scalar_null_and_dangling_do_not_force_w1_source() {
             RBlock {
                 params: Vec::new(),
                 plain_ops: vec![mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
                     Some(p_null),
                 )],
                 term: RTerm::Goto(BlockTarget {
@@ -1487,11 +1518,17 @@ fn const_tree_scalar_null_and_dangling_do_not_force_w1_source() {
                 params: vec![s_cond],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 32,
+                            width: IntWidth::W32,
+                        }),
                         Some(s_sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                         Some(s_al),
                     ),
                 ],
@@ -1673,7 +1710,10 @@ fn resolve_func_ptr_world_retains_callee_world2_linear_param() {
             params: vec![c_sz, c_idx],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(c_al),
                 ),
                 mk_op(
@@ -1748,7 +1788,10 @@ fn resolve_func_ptr_world_retains_callee_world2_linear_param() {
                     Some(h_off),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 99,
+                        width: IntWidth::W32,
+                    }),
                     Some(h_c),
                 ),
                 mk_op(OpKind::StoreThrough { ptr: h_off, v: h_c }, None),
@@ -1808,6 +1851,10 @@ fn resolve_func_ptr_world_retains_callee_world2_linear_param() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "synthetic fixture covering World-1 fail-closed and World-2 thin pointer store paths"
+)]
 fn world2_thin_ptr_store_fails_closed_for_world1_and_allows_world2() {
     let mut tt = build_test_types();
     let ptr_ptr_u32 = TypeId(110);
@@ -1849,7 +1896,10 @@ fn world2_thin_ptr_store_fails_closed_for_world1_and_allows_world2() {
             plain_ops: vec![
                 mk_op(OpKind::CellAlloc(b_cell), None),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(b_al),
                 ),
                 mk_op(
@@ -1927,7 +1977,10 @@ fn world2_thin_ptr_store_fails_closed_for_world1_and_allows_world2() {
             params: vec![g_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(g_al),
                 ),
                 mk_op(
@@ -2175,11 +2228,17 @@ fn scalar_only_raw_alloc_qualifies_numeric_slice_and_fails_closed_on_bool_ptr_st
                 params: vec![o_cond],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                         Some(o_sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
                         Some(o_al),
                     ),
                 ],
@@ -2274,7 +2333,10 @@ fn scalar_only_raw_alloc_qualifies_numeric_slice_and_fails_closed_on_bool_ptr_st
                         Some(o_p32),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 7,
+                            width: IntWidth::W32,
+                        }),
                         Some(o_v32),
                     ),
                     mk_op(
@@ -2324,7 +2386,10 @@ fn scalar_only_raw_alloc_qualifies_numeric_slice_and_fails_closed_on_bool_ptr_st
                 params: vec![sz],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
                         Some(al),
                     ),
                     mk_op(
@@ -2388,7 +2453,10 @@ fn scalar_only_raw_alloc_qualifies_numeric_slice_and_fails_closed_on_bool_ptr_st
             params: vec![q_sz, q_fn],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(q_al),
                 ),
                 mk_op(
@@ -2586,7 +2654,10 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
             params: vec![sz, idx],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
                     Some(al),
                 ),
                 mk_op(
@@ -2621,7 +2692,10 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
                 ),
                 mk_op(OpKind::Deref(p64), Some(loaded)),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 8 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W64,
+                    }),
                     Some(one64),
                 ),
                 mk_op(
@@ -2643,7 +2717,7 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
                 mk_op(
                     OpKind::Const(ConstTree::Scalar {
                         bits: 0xffff_fff8,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                     Some(mask),
                 ),
@@ -2658,11 +2732,17 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
                     Some(masked),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W8,
+                    }),
                     Some(byte0),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
                     Some(cnt),
                 ),
                 mk_op(
@@ -2720,11 +2800,17 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
                 params: vec![m_cond],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                         Some(m_sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
                         Some(m_al),
                     ),
                 ],
@@ -2819,10 +2905,7 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
         &PtrSkipContext::baseline(),
         config,
     );
-    let mut heap = HeapPlan {
-        world2_mode: World2Mode::Active { all_raw: false },
-        ..HeapPlan::default()
-    };
+    let mut heap = HeapPlan::default().with_world2_mode(World2Mode::Active { all_raw: false });
     heap.set_ptr_world(plan);
 
     let opts = Opts::default();
@@ -2833,30 +2916,31 @@ fn world2_lowering_emits_direct_views_zero_bigint_i64_offset_uaf_guard_and_raw_u
     let lower_one = |name: &JsName, f: Func| -> String {
         let item = &items[name];
         let body = item.jir.body_ref().expect("body");
-        let carriers = crate::opt::observed_carriers(&f);
         let verified = f
-            .into_verified_carriers_with_interns::<PreAbi>(&interns, carriers)
+            .into_verified_with_interns::<PreAbi>(&interns)
             .expect("valid test SSA");
+        let plans = WholeProgramPlans {
+            items: &item_index,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            heap: &heap,
+            ..WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name,
             summary: item.jir.summary().expect("summary"),
             body,
             origins: None,
+            origin_object: None,
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &item_index,
-            drop_glue: &drop_glue,
-            vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
+            plans: &plans,
             call_retargets: EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::default(),
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            ascii: None,
         };
-        let lowered = lower_func_with_plans(&input, &verified, None, None).expect("lower ok");
+        let lowered = lower_func_probe(&input, &verified).expect("lower ok");
         jsast::stmt_to_string(&lowered.decl)
     };
 
@@ -2920,32 +3004,34 @@ fn make_result_enum_desc(
         TypeKind::Adt {
             def,
             args: vec![ok_ty, err_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: ok_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: f0_key,
                             ty: ok_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: err_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: f0_key,
                             ty: err_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(VariantIdx(0)),
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         true,
@@ -3018,15 +3104,24 @@ fn foreign_v0_mangled_raw_alloc_and_dealloc_classify_as_scalar_only_raw_alloc() 
                 params: vec![cond],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 32,
+                            width: IntWidth::W32,
+                        }),
                         Some(sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
                         Some(al),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                         Some(new_sz),
                     ),
                 ],
@@ -3142,7 +3237,10 @@ fn foreign_v0_mangled_raw_alloc_and_dealloc_classify_as_scalar_only_raw_alloc() 
             params: vec![z_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(z_al),
                 ),
                 mk_op(
@@ -3195,7 +3293,10 @@ fn foreign_v0_mangled_raw_alloc_and_dealloc_classify_as_scalar_only_raw_alloc() 
             params: vec![e_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(e_al),
                 ),
                 mk_op(
@@ -3323,30 +3424,31 @@ fn foreign_v0_mangled_raw_alloc_and_dealloc_classify_as_scalar_only_raw_alloc() 
     let lower_one = |name: &JsName, f: Func| -> String {
         let item = &items[name];
         let body = item.jir.body_ref().expect("body");
-        let carriers = crate::opt::observed_carriers(&f);
         let verified = f
-            .into_verified_carriers_with_interns::<PreAbi>(&interns, carriers)
+            .into_verified_with_interns::<PreAbi>(&interns)
             .expect("valid test SSA");
+        let plans = WholeProgramPlans {
+            items: &item_index,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            heap: &heap,
+            ..WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name,
             summary: item.jir.summary().expect("summary"),
             body,
             origins: None,
+            origin_object: None,
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &item_index,
-            drop_glue: &drop_glue,
-            vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
+            plans: &plans,
             call_retargets: EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::default(),
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            ascii: None,
         };
-        let lowered = lower_func_with_plans(&input, &verified, None, None).expect("lower ok");
+        let lowered = lower_func_probe(&input, &verified).expect("lower ok");
         jsast::stmt_to_string(&lowered.decl)
     };
 
@@ -3471,7 +3573,10 @@ fn adt_field_isolates_distinct_generic_instantiations_and_unifies_same_instantia
             params: vec![ar_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(ar_al),
                 ),
                 mk_op(
@@ -3600,7 +3705,10 @@ fn adt_field_isolates_distinct_generic_instantiations_and_unifies_same_instantia
             params: vec![ur_res, ur_sz],
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(ur_al),
                 ),
                 mk_op(
@@ -3973,11 +4081,17 @@ fn single_ptr_field_tuple_isolates_unrelated_call_sites_and_tracks_field_flow() 
                 params: vec![af_cond],
                 plain_ops: vec![
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                         Some(af_sz),
                     ),
                     mk_op(
-                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
                         Some(af_al),
                     ),
                 ],
@@ -4267,30 +4381,31 @@ fn single_ptr_field_tuple_isolates_unrelated_call_sites_and_tracks_field_flow() 
         .remove(&af_name)
         .expect("hashbrown_alloc_and_find")
         .expect("ok func");
-    let carriers = crate::opt::observed_carriers(&f_af);
     let verified = f_af
-        .into_verified_carriers_with_interns::<PreAbi>(&interns, carriers)
+        .into_verified_with_interns::<PreAbi>(&interns)
         .expect("valid test SSA");
+    let plans = WholeProgramPlans {
+        items: &item_index,
+        drop_glue: &drop_glue,
+        vtables: &vtables,
+        heap: &heap,
+        ..WholeProgramPlans::default()
+    };
     let input = LowerInput {
         name: &af_name,
         summary: af_item.jir.summary().expect("summary"),
         body: af_body,
         origins: None,
+        origin_object: None,
         interns: &interns,
         table: &interns.types,
         opts: &opts,
-        items: &item_index,
-        drop_glue: &drop_glue,
-        vtables: &vtables,
-        phase: LoweringPhase::BuildOnly,
+        plans: &plans,
         call_retargets: EMPTY_CALL_RETARGETS,
-        byte_views: ByteViewPlan::default(),
-        heap: Some(&heap),
-        nested_clone: NestedClone::default(),
         str_repr: StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        ascii: None,
     };
-    let lowered = lower_func_with_plans(&input, &verified, None, None)
+    let lowered = lower_func_probe(&input, &verified)
         .expect("hashbrown_alloc_and_find lowering must succeed");
     let js = jsast::stmt_to_string(&lowered.decl);
     assert!(
@@ -4403,11 +4518,17 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
             params: Vec::new(),
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -4473,11 +4594,17 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
             plain_ops: vec![
                 mk_op(OpKind::CellAlloc(cell2), None),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -4604,11 +4731,17 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
             plain_ops: vec![
                 mk_op(OpKind::CellAlloc(cell3), None),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -4701,11 +4834,17 @@ fn single_ptr_field_tuple_fails_closed_on_callee_borrow_and_copy_taint() {
                 mk_op(OpKind::CellAlloc(c4_src), None),
                 mk_op(OpKind::CellAlloc(c4_dst), None),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -4913,11 +5052,17 @@ fn raw_alloc_wrapper_fn_unifies_with_callers_and_fails_closed_on_struct_retype()
             params: Vec::new(),
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -5042,11 +5187,17 @@ fn unzeroed_retype_without_byte_access_stays_fresh_world1() {
             params: Vec::new(),
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -5074,7 +5225,10 @@ fn unzeroed_retype_without_byte_access_stays_fresh_world1() {
                     Some(ValueId::new(3)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 7,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(4)),
                 ),
                 mk_op(
@@ -5174,11 +5328,17 @@ fn raw_pointer_aggregate_and_intrinsic_taint_scalar_only_raw_alloc() {
             params: Vec::new(),
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -5223,11 +5383,17 @@ fn raw_pointer_aggregate_and_intrinsic_taint_scalar_only_raw_alloc() {
             params: Vec::new(),
             plain_ops: vec![
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -5372,11 +5538,17 @@ fn typed_swap_nonoverlapping_preserves_inner_ptr_field_scalar_only_raw_alloc() {
                 mk_op(OpKind::CellAlloc(c_a), None),
                 mk_op(OpKind::CellAlloc(c_b), None),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 32,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(0)),
                 ),
                 mk_op(
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                     Some(ValueId::new(1)),
                 ),
                 mk_op(
@@ -5397,7 +5569,7 @@ fn typed_swap_nonoverlapping_preserves_inner_ptr_field_scalar_only_raw_alloc() {
                 mk_op(
                     OpKind::Const(ConstTree::Scalar {
                         bits: 0xff,
-                        bytes: 1,
+                        width: IntWidth::W8,
                     }),
                     Some(ValueId::new(3)),
                 ),

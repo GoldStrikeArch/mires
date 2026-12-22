@@ -50,128 +50,7 @@ impl TypeTableKey {
     }
 }
 
-/// Identity key for a borrowed [`Interns`] allocation during a single immutable pass.
-///
-/// Used solely to deduplicate per-`Interns` traversals and caches across items sharing one
-/// `Arc<Interns>` without repeating raw pointer-to-`usize` casts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub(crate) struct InternsKey(usize);
-
-impl InternsKey {
-    /// Returns the identity key for `interns`.
-    #[inline]
-    pub(crate) fn of(interns: &Interns) -> Self {
-        Self(BrandedInternsKey::new(interns).as_usize())
-    }
-
-    /// Raw address value for bridging tables not yet migrated to [`InternsKey`].
-    #[inline]
-    pub(crate) const fn as_usize(self) -> usize {
-        self.0
-    }
-}
-
-/// Canonical finite-or-all set replacing correlated `(bool, BTreeSet<T>)` pairs where
-/// `All` absorbs every element and makes impossible states (saturated with stale items)
-/// unrepresentable.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TrackedSet<T> {
-    Specific(BTreeSet<T>),
-    All,
-}
-
-impl<T> Default for TrackedSet<T> {
-    #[inline]
-    fn default() -> Self {
-        Self::Specific(BTreeSet::new())
-    }
-}
-
-impl<T: Ord> TrackedSet<T> {
-    /// Builds a [`TrackedSet`] from a legacy `(all, specific)` pair.
-    #[inline]
-    pub(crate) fn from_parts(all: bool, specific: BTreeSet<T>) -> Self {
-        if all {
-            Self::All
-        } else {
-            Self::Specific(specific)
-        }
-    }
-
-    /// Splits this set into `(all, specific)` for compatibility seams.
-    #[inline]
-    pub(crate) fn into_parts(self) -> (bool, BTreeSet<T>) {
-        match self {
-            Self::All => (true, BTreeSet::new()),
-            Self::Specific(set) => (false, set),
-        }
-    }
-
-    /// Returns `true` iff `self` is [`Self::All`] or contains `value`.
-    #[inline]
-    pub(crate) fn contains(&self, value: &T) -> bool {
-        match self {
-            Self::All => true,
-            Self::Specific(set) => set.contains(value),
-        }
-    }
-
-    /// Returns `true` iff `self` is [`Self::Specific`] with zero elements.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::Specific(set) if set.is_empty())
-    }
-
-    /// Returns `true` iff `self` is saturated to [`Self::All`].
-    #[inline]
-    pub(crate) fn is_all(&self) -> bool {
-        matches!(self, Self::All)
-    }
-
-    /// Inserts `value` when still finite; no-op once saturated to [`Self::All`].
-    #[inline]
-    pub(crate) fn insert(&mut self, value: T) -> bool {
-        match self {
-            Self::All => false,
-            Self::Specific(set) => set.insert(value),
-        }
-    }
-
-    /// Saturates this set to [`Self::All`], releasing any finite backing storage.
-    #[inline]
-    pub(crate) fn saturate(&mut self) {
-        *self = Self::All;
-    }
-
-    /// Extends this set with an iterator of elements when still finite.
-    #[inline]
-    pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        if let Self::Specific(set) = self {
-            set.extend(iter);
-        }
-    }
-
-    /// Unions `other` into `self`, saturating to [`Self::All`] if either side is `All`.
-    #[inline]
-    pub(crate) fn merge(&mut self, other: Self) {
-        match (&mut *self, other) {
-            (Self::All, _) => {}
-            (_, Self::All) => *self = Self::All,
-            (Self::Specific(dst), Self::Specific(src)) => dst.extend(src),
-        }
-    }
-
-    /// Returns the finite element slice iterator when [`Self::Specific`], or `None` when [`Self::All`].
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn as_specific(&self) -> Option<&BTreeSet<T>> {
-        match self {
-            Self::Specific(set) => Some(set),
-            Self::All => None,
-        }
-    }
-}
+pub(crate) use crate::analysis::heap::TrackedSet;
 
 /// Compact `Copy` bitmask of whole-program escape, boundary, and pinning facts for a [`TypeId`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -676,7 +555,7 @@ pub(crate) fn is_js_boundary_item(item: &LinkItem) -> bool {
 /// Whether `item` is either a JS boundary item or an explicit linker root in `opts.roots`.
 #[inline]
 pub(crate) fn is_root_or_js_boundary_item(item: &LinkItem, opts: &Opts) -> bool {
-    is_js_boundary_item(item) || opts.roots.iter().any(|r| r == item.name.as_str())
+    is_js_boundary_item(item) || opts.roots().iter().any(|r| r == item.name.as_str())
 }
 
 /// Merges every unique [`Interns::types`] descriptor table across the given `interns` universes
@@ -829,10 +708,10 @@ pub(crate) fn for_each_child_type(
         f(inner.ty);
     }
     if full {
-        if let Some(tail) = desc.js.unsized_tail {
+        if let Some(tail) = desc.js.unsized_tail() {
             f(tail.ty);
         }
-        for field in &desc.js.fields {
+        for field in desc.aggregate_fields() {
             f(field.ty);
         }
     }
@@ -1100,26 +979,16 @@ pub(crate) fn func_referenced_types(func: &Func) -> BTreeSet<TypeId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::interns::StrId;
     use mires_object::jir::semantic::DefinitionId;
     use mires_object::jir::types::{
-        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, SigAbi, SigDescriptor, TransparentField,
+        AdtKind, FieldDescriptor, FieldIdx, FieldKey, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, SigAbi, SigDescriptor, StructBoundaryKind, StructMeta, TransparentField,
     };
 
     fn base_facts(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn u32_desc(id: TypeId) -> TypeDescriptor {
@@ -1141,7 +1010,7 @@ mod tests {
         args: Vec<TypeId>,
         fields: Vec<TypeId>,
     ) -> TypeDescriptor {
-        let fds: Vec<FieldDescriptor> = fields
+        let fds: IndexVec<FieldIdx, FieldDescriptor> = fields
             .into_iter()
             .enumerate()
             .map(|(i, ty)| FieldDescriptor {
@@ -1159,8 +1028,13 @@ mod tests {
                     local_hash: id.0 as u64,
                 },
                 args,
-                kind: mires_object::jir::types::AdtKind::Struct { name, fields: fds },
-                meta: mires_object::jir::types::AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: fds,
+                    meta: StructMeta::default(),
+                },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: base_facts(id),
@@ -1299,7 +1173,7 @@ mod tests {
             d.js.peeled = TypeId(if i < 25 { i + 1 } else { 25 });
             if i < 25 {
                 d.js.transparent = Some(TransparentField {
-                    field: 0,
+                    field: FieldIdx(0),
                     ty: TypeId(i + 1),
                 });
             }
@@ -1323,8 +1197,10 @@ mod tests {
         let mut interns = Interns::new();
         let s_uc = interns.intern_str("UnsafeCell");
         let mut desc = struct_desc(TypeId(1), s_uc, Vec::new(), Vec::new());
-        desc.adt_meta_mut().unwrap().abi = NominalAbi::C;
-        desc.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
+        if let TypeKind::Adt { abi, boundary, .. } = &mut desc.kind {
+            *abi = NominalAbi::C;
+            *boundary = PinnedBoundary::Host;
+        }
         let flags = descriptor_escape_flags(&desc, &interns);
         assert!(flags.contains(TypeEscapeFlags::REPR_C));
         assert!(flags.contains(TypeEscapeFlags::HOST_BOUNDARY));
@@ -1342,19 +1218,19 @@ mod tests {
         assert!(!set.insert(7));
         assert!(!set.is_empty());
         assert!(set.contains(&7));
-        set.extend([8, 9]);
+        set.extend_exact([8, 9]);
         assert!(set.contains(&9));
 
-        set.saturate();
+        set.mark_all();
         assert!(set.is_all());
         assert!(!set.is_empty());
         assert!(set.contains(&42));
         assert!(!set.insert(42));
-        assert_eq!(set.as_specific(), None);
+        assert_eq!(set.exact(), None);
 
         let mut other = TrackedSet::default();
         other.insert(1);
-        other.merge(TrackedSet::All);
+        other.union_with(&TrackedSet::all());
         assert!(other.is_all());
 
         let mut guard = TypeCycleGuard::default();
@@ -1386,13 +1262,22 @@ mod tests {
 
         let d_inner = struct_desc(t_inner, s_inner, Vec::new(), vec![t_u32]);
         let mut d_handle = struct_desc(t_handle, s_handle, Vec::new(), vec![t_u32]);
-        d_handle.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
+        if let TypeKind::Adt { boundary, .. } = &mut d_handle.kind {
+            *boundary = PinnedBoundary::Host;
+        }
         let d_phantom = struct_desc(t_phantom, s_phantom, vec![t_inner], Vec::new());
         let mut d_box = struct_desc(t_box, s_box, vec![t_inner], vec![t_handle, t_phantom]);
-        d_box.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
-        d_box.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostBox;
+        if let TypeKind::Adt {
+            boundary,
+            kind: AdtKind::Struct { meta, .. },
+            ..
+        } = &mut d_box.kind
+        {
+            *boundary = PinnedBoundary::Host;
+            meta.boundary_kind = StructBoundaryKind::HostBox;
+        }
         d_box.js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_handle,
         });
         d_box.js.peeled = t_handle;

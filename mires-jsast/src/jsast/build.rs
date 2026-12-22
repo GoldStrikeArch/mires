@@ -7,6 +7,7 @@ use super::ast::{
     ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Stmt,
     SwitchCase, UnOp,
 };
+use super::prop::{PropKey, PropName, PROTO_KEY};
 use super::visit::target_and_expr_names;
 
 pub use mires_object::ident::{is_plain_ident, is_reserved, sanitize_ident};
@@ -119,12 +120,12 @@ pub fn member(obj: Expr, name: impl Into<String>) -> Expr {
 /// The question [`member`] answers by folding, asked ahead of time: `queue.rs` moves an expression
 /// to where it is read only when doing so does not duplicate it, and a slot literal substituted
 /// into both halves of `p.buf[p.off]` duplicates nothing exactly when both reads fold.
-pub fn folds_property(entries: &[(String, Expr)], name: &str) -> bool {
+pub fn folds_property(entries: &[(PropKey, Expr)], name: &str) -> bool {
     fold_property(entries, name).is_some()
 }
 
 /// The value an object literal gives `name`, when reading it can drop the other entries.
-fn fold_property(entries: &[(String, Expr)], name: &str) -> Option<Expr> {
+fn fold_property(entries: &[(PropKey, Expr)], name: &str) -> Option<Expr> {
     let mut found: Option<&Expr> = None;
     for (key, value) in entries {
         if key == name {
@@ -250,6 +251,43 @@ pub fn assign(target: AssignTarget, value: Expr) -> Expr {
     Expr::Assign(target, Box::new(value))
 }
 
+/// `obj.prop = value` (or `obj["prop"] = value` for non-identifier keys) using a checked
+/// non-`"__proto__"` [`PropName`].
+pub fn assign_member(obj: Expr, prop: PropName, value: Expr) -> Expr {
+    assign(AssignTarget::member_prop(obj, prop), value)
+}
+
+/// `Object.defineProperty(obj, "__proto__", { value, writable: true, enumerable: true, configurable: true })`.
+///
+/// Defining `"__proto__"` as an own data property avoids invoking `Object.prototype.__proto__`'s
+/// prototype setter when storing an own `"__proto__"` field on a plain object.
+pub fn define_own_proto_prop(obj: Expr, value: Expr) -> Expr {
+    method_call(
+        id("Object"),
+        "defineProperty",
+        vec![
+            obj,
+            string(PROTO_KEY),
+            object_of(vec![
+                ("value", value),
+                ("writable", Expr::Bool(true)),
+                ("enumerable", Expr::Bool(true)),
+                ("configurable", Expr::Bool(true)),
+            ]),
+        ],
+    )
+}
+
+/// Stores `value` into own property `key` on `obj` as a statement, routing `"__proto__"` through
+/// [`define_own_proto_prop`] (`Object.defineProperty`) and all other keys through
+/// [`AssignTarget::member_prop`].
+pub fn assign_prop_stmt(obj: Expr, key: impl Into<String>, value: Expr) -> Stmt {
+    match PropName::try_new(key) {
+        Some(prop) => assign_stmt(AssignTarget::member_prop(obj, prop), value),
+        None => expr_stmt(define_own_proto_prop(obj, value)),
+    }
+}
+
 /// `target op= value`.
 pub fn compound_assign(op: CompoundOp, target: AssignTarget, value: Expr) -> Expr {
     Expr::CompoundAssign(op, target, Box::new(value))
@@ -272,11 +310,11 @@ pub fn nullish_assign(target: AssignTarget, value: Expr) -> Expr {
                 vec![id(name)],
             )
         }
-        AssignTarget::Member(object, property) => {
+        AssignTarget::Member { object, prop } => {
             let receiver = fresh_identifier(&mut used, "object");
             let current = fresh_identifier(&mut used, "value");
-            let read_slot = member(id(receiver.clone()), property.clone());
-            let write_slot = AssignTarget::member(id(receiver.clone()), property);
+            let read_slot = member(id(receiver.clone()), prop.as_str());
+            let write_slot = AssignTarget::member_prop(id(receiver.clone()), prop);
             let read_once = call(
                 arrow(
                     vec![current.clone()],
@@ -325,10 +363,10 @@ pub(super) fn lower_logical_assignment(op: BinOp, target: &AssignTarget, value: 
             id(name.clone()),
             assign(AssignTarget::ident(name.clone()), value.clone()),
         ),
-        AssignTarget::Member(object, property) => {
+        AssignTarget::Member { object, prop } => {
             let receiver = fresh_identifier(&mut used, "object");
-            let read_slot = member(id(receiver.clone()), property.clone());
-            let write_slot = AssignTarget::member(id(receiver.clone()), property.clone());
+            let read_slot = member(id(receiver.clone()), prop.as_str());
+            let write_slot = AssignTarget::member_prop(id(receiver.clone()), prop.clone());
             let body = binary(op, read_slot, assign(write_slot, value.clone()));
             call(arrow(vec![receiver], body), vec![(**object).clone()])
         }
@@ -361,17 +399,28 @@ pub fn cond(test: Expr, consequent: Expr, alternate: Expr) -> Expr {
     Expr::Cond(Box::new(test), Box::new(consequent), Box::new(alternate))
 }
 
-/// An object literal.
+/// An object literal, classifying each raw key via [`PropKey::from_raw`] so `"__proto__"` always
+/// emits as a computed own data property (`["__proto__"]: value`).
 pub fn object(entries: Vec<(String, Expr)>) -> Expr {
+    Expr::Object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (PropKey::from_raw(k), v))
+            .collect(),
+    )
+}
+
+/// An object literal from pre-classified [`PropKey`] entries.
+pub fn object_keyed(entries: Vec<(PropKey, Expr)>) -> Expr {
     Expr::Object(entries)
 }
 
-/// An object literal from string slices, to keep call sites short.
+/// An object literal from string slices, classifying each key via [`PropKey::from_raw`].
 pub fn object_of(entries: Vec<(&str, Expr)>) -> Expr {
     Expr::Object(
         entries
             .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
+            .map(|(k, v)| (PropKey::from_raw(k), v))
             .collect(),
     )
 }

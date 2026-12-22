@@ -90,7 +90,7 @@ fn byte_string_printer_escapes_latin1_bytes() {
         &stmts,
         BTreeMap::new(),
         None,
-        Style::Compact,
+        Style::compact(),
         EcmaTarget::Es2018,
     );
     assert_eq!(mapped_bytes, "let s=\"caf\\xe9 \u{1f600}\";\n");
@@ -99,16 +99,16 @@ fn byte_string_printer_escapes_latin1_bytes() {
 #[test]
 fn counting_sink_matches_string_printer_across_tricky_edge_cases() {
     let assert_exact_all_modes = |stmts: &[Stmt]| {
-        for style in [Style::Readable, Style::Compact] {
+        for style in [
+            Style::Readable,
+            Style::compact(),
+            Style::compact_no_noinline(),
+        ] {
             for target in [EcmaTarget::Es2018, EcmaTarget::Es2020, EcmaTarget::Latest] {
-                let opts = PrintOptions {
-                    style,
-                    target,
-                    emit_noinline: style == Style::Compact,
-                };
+                let opts = PrintOptions { style, target };
                 let printed = program_to_string_with_options(stmts, opts);
                 let mut counter = Printer::new_counting(opts.style, opts.target);
-                print_program(&mut counter, stmts, opts.emit_noinline);
+                print_program(&mut counter, stmts);
                 let counted = counter.out.len();
                 assert_eq!(
                     counted,
@@ -127,10 +127,10 @@ fn counting_sink_matches_string_printer_across_tricky_edge_cases() {
                         s_printed.len(),
                         "stmt len mismatch for {opts:?}:\n{s_printed}"
                     );
-                    if style == Style::Compact {
+                    if style == Style::compact() {
                         let d_printed = program_to_string_styled_for_target(
                             std::slice::from_ref(stmt),
-                            Style::Compact,
+                            Style::compact(),
                             target,
                         );
                         assert_eq!(
@@ -233,7 +233,7 @@ fn counting_sink_matches_string_printer_across_tricky_edge_cases() {
                 jsast::id("a"),
                 vec![jsast::expr_stmt(jsast::id("a"))],
                 Some(vec![jsast::expr_stmt(Expr::Object(vec![(
-                    "k".into(),
+                    jsast::PropKey::from_raw("k"),
                     jsast::num(1.0),
                 )]))]),
             ),
@@ -301,9 +301,9 @@ fn counting_sink_matches_string_printer_across_tricky_edge_cases() {
             jsast::let_(
                 "o",
                 Expr::Object(vec![
-                    ("__proto__".into(), Expr::Null),
-                    ("caf\u{e9}".into(), Expr::Undefined),
-                    ("plain".into(), Expr::Bool(false)),
+                    (jsast::PropKey::Proto, Expr::Null),
+                    (jsast::PropKey::from_raw("caf\u{e9}"), Expr::Undefined),
+                    (jsast::PropKey::from_raw("plain"), Expr::Bool(false)),
                 ]),
             ),
             jsast::expr_stmt(Expr::CompoundAssign(
@@ -479,7 +479,8 @@ fn compact_program_annotates_single_use_noinline_calls_and_preserves_lengths() {
         big_helper,
         main_fn,
     ];
-    let compact = program_to_string_styled_for_target(&module, Style::Compact, EcmaTarget::Es2018);
+    let compact =
+        program_to_string_styled_for_target(&module, Style::compact(), EcmaTarget::Es2018);
     assert!(
         compact.contains("/*#__NOINLINE__*/loop_helper("),
         "{compact}"
@@ -534,7 +535,7 @@ fn compact_program_annotates_single_use_noinline_calls_and_preserves_lengths() {
     );
     let single_compact = program_to_string_styled_for_target(
         std::slice::from_ref(&single_decl),
-        Style::Compact,
+        Style::compact(),
         EcmaTarget::Es2018,
     );
     assert!(
@@ -557,7 +558,7 @@ fn compact_program_annotates_single_use_noinline_calls_and_preserves_lengths() {
     crate::minify::shorten_locals_for_measurement(&mut shortened);
     let shortened_str = program_to_string_styled_for_target(
         std::slice::from_ref(&shortened),
-        Style::Compact,
+        Style::compact(),
         EcmaTarget::Es2018,
     );
     assert_eq!(
@@ -574,9 +575,10 @@ fn compact_program_annotates_single_use_noinline_calls_and_preserves_lengths() {
     let size_compact = program_to_string_with_options(
         &module,
         PrintOptions {
-            style: Style::Compact,
+            style: Style::Compact {
+                emit_noinline: false,
+            },
             target: EcmaTarget::Es2018,
-            emit_noinline: false,
         },
     );
     assert!(
@@ -606,9 +608,9 @@ fn printer_restores_noinline_tracker_after_print_program() {
             vec![jsast::id("x")],
         ))],
     );
-    let mut printer = Printer::new(Style::Compact, EcmaTarget::Latest);
+    let mut printer = Printer::new(Style::compact(), EcmaTarget::Latest);
     assert!(printer.noinline.is_none());
-    print_program(&mut printer, &[helper, caller], true);
+    print_program(&mut printer, &[helper, caller]);
     assert!(printer.noinline.is_none());
     assert!(printer.out.contains("/*#__NOINLINE__*/helper("));
 }

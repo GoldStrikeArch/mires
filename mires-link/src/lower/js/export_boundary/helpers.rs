@@ -522,7 +522,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     ) -> Option<Expr> {
         if let Some((none_variant, _some_variant, _)) = repr.niche_variants() {
             let none_expr = value::niche_none_expr(self.cx.table, repr)?;
-            let op = if variant == none_variant {
+            let op = if variant == none_variant.as_u32() {
                 BinOp::StrictEq
             } else {
                 BinOp::StrictNe
@@ -546,17 +546,12 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             return jsast::undefined();
         }
         if let Some((_, some_variant, _)) = repr.niche_variants() {
-            if variant == some_variant {
+            if variant == some_variant.as_u32() {
                 return val;
             }
             return jsast::undefined();
         }
-        if matches!(
-            repr,
-            EnumRepr::Number { .. }
-                | EnumRepr::Tag { fieldless: true }
-                | EnumRepr::IntTag { fieldless: true }
-        ) {
+        if repr.is_primitive() {
             return jsast::undefined();
         }
         value::field_expr(self.cx.interns, val, field_key)
@@ -756,8 +751,10 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         if let Some((none_v, some_v, _)) = repr.niche_variants() {
             if let Some(none_expr) = value::niche_none_expr(self.cx.table, repr) {
                 return self.iife_block("en", expr, |this, v_id| {
-                    let none_body = build_variant(this, none_v, &variants[none_v as usize], &v_id);
-                    let some_body = build_variant(this, some_v, &variants[some_v as usize], &v_id);
+                    let none_body =
+                        build_variant(this, none_v.as_u32(), &variants[none_v.as_usize()], &v_id);
+                    let some_body =
+                        build_variant(this, some_v.as_u32(), &variants[some_v.as_usize()], &v_id);
                     vec![jsast::if_else(
                         jsast::binary(BinOp::StrictEq, v_id, none_expr),
                         none_body,
@@ -1039,11 +1036,7 @@ pub(super) fn err_message_expr(e: Expr) -> Expr {
 
 /// Assigns property `key` on object `obj` safely, using `Object.defineProperty` when `key == "__proto__"`.
 pub(super) fn assign_obj_prop_stmt(obj: Expr, key: &str, val: Expr) -> Stmt {
-    if key == "__proto__" {
-        jsast::expr_stmt(value::define_proto_prop(obj, val))
-    } else {
-        jsast::assign_stmt(jsast::AssignTarget::member(obj, key), val)
-    }
+    jsast::assign_prop_stmt(obj, key, val)
 }
 
 /// Expression constructing a `#[js(skip)]` or `#[js(default)]` Rust field value via its resolved

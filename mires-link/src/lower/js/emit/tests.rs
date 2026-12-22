@@ -3,9 +3,7 @@
     reason = "unit tests build multi-block sentinel lowering fixtures inline"
 )]
 
-use mires_jir_ssa::repr::{
-    BlockTarget, Func, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase, ThrowingOpKind,
-};
+use mires_jir_ssa::repr::{BlockTarget, Func, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase};
 use mires_jsast::jsast;
 use mires_object::item::JsName;
 use mires_object::jir::interns::Interns;
@@ -31,28 +29,29 @@ fn render_func(
     abi: Option<&AbiPlan>,
     target_abi: Option<&FlatSig>,
 ) -> String {
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let plan = fuse::plan(func, None, &interns.types, interns, &opts);
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = fuse::plan_raw(func, None, &interns.types, interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from(name), None);
     let active_abi = abi.map(|plan| crate::lower::ActiveAbi::new(plan).with_target(target_abi));
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         func,
         &plan,
         &interns.types,
         interns,
         &opts,
         &summary,
-        crate::lower::js::ProgramPlans {
-            active_abi,
-            ..crate::lower::js::ProgramPlans::for_opts(&opts)
+        crate::lower::js::TestLowerConfig {
+            phase: crate::lower::LoweringPhase::Final {
+                abi: active_abi,
+                bigints: None,
+            },
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     let structured =
-        crate::lower::structure::structure(func, &plan, &interns.types).expect("structure");
+        crate::lower::structure::structure_raw(func, &plan, &interns.types).expect("structure");
     let (body, _tmps) = super::emit(&mut cx, structured.region).expect("emit");
     let params = func
         .params()
@@ -65,17 +64,13 @@ fn render_func(
 
 fn base_facts(id: TypeId) -> JsFacts {
     JsFacts {
-        int: None,
         is_indirect: false,
         needs_clone: false,
         crosses_transparent_union: false,
         transparent: None,
         peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
         byte_element: false,
-        fields: Vec::new(),
+        shape: mires_object::jir::types::JsShape::Plain,
     }
 }
 
@@ -100,7 +95,7 @@ fn sentinel_niche_lowers_switch_const_and_aggregate_without_tag_objects() {
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -114,11 +109,9 @@ fn sentinel_niche_lowers_switch_const_and_aggregate_without_tag_objects() {
                 local_hash: 1,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
             kind: mires_object::jir::types::AdtKind::Opaque,
-            meta: mires_object::jir::types::AdtMeta {
-                boundary: PinnedBoundary::Host,
-                ..Default::default()
-            },
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_js),
@@ -132,42 +125,47 @@ fn sentinel_niche_lowers_switch_const_and_aggregate_without_tag_objects() {
                 local_hash: 2,
             },
             args: vec![t_js],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_none,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_some,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_js,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_opt_js),
     };
-    opt_js.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    opt_js.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(opt_js);
     interns.types.set_specialized_enum_repr(
         t_opt_js,
         mires_object::jir::types::SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 0,
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
+            some_field: mires_object::jir::types::FieldIdx(0),
         },
     );
     interns.types.set_sentinel_none(Some("$sn".to_owned()));
@@ -210,7 +208,7 @@ fn sentinel_niche_lowers_switch_const_and_aggregate_without_tag_objects() {
     let none_v = b.op(
         b_none,
         OpKind::Const(ConstTree::Variant {
-            variant: 0,
+            variant: mires_object::jir::types::VariantIdx(0),
             fields: Vec::new(),
         }),
         t_opt_js,
@@ -273,7 +271,7 @@ fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -287,34 +285,36 @@ fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_
                 local_hash: 20,
             },
             args: vec![t_u32, t_u32],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_ok,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_u32,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_err,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_u32,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
             .with_drop(mires_object::jir::types::DropKind::Structural),
@@ -322,7 +322,10 @@ fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_
     };
     res_d.js.is_indirect = true;
     res_d.js.needs_clone = true;
-    res_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    res_d.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(res_d);
     interns.types.set_specialized_enum_repr(
         t_res,
@@ -410,7 +413,7 @@ fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_
 
     let sub = eb.invoke_op(
         b_rec,
-        ThrowingOpKind::Call {
+        mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
             callee: RCallee::Direct {
                 item: eval_id,
                 link_name: s_eval,
@@ -574,20 +577,16 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
-                signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
         },
     });
 
@@ -600,20 +599,22 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
                 local_hash: hash,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: v_names[0],
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_u32,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v_names[1],
-                        fields: vec![
+                        fields: mires_object::index_vec::IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: t_u32,
@@ -624,44 +625,42 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
                                 ty: t_u32,
                                 offset: 8,
                             },
-                        ],
+                        ]),
                         logical_discr: 1,
                     },
                     VariantDescriptor {
                         name: v_names[2],
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 2,
                     },
                     VariantDescriptor {
                         name: v_names[3],
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 3,
                     },
                     VariantDescriptor {
                         name: v_names[4],
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 4,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Enum(
+                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+            ),
         },
     };
     interns.intern_type(mk_enum(t_enum_immut, 40, false));
@@ -746,23 +745,25 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
             standard: None,
         },
     );
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let plan = fuse::plan(&immut_v2, None, &interns.types, &interns, &opts);
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = fuse::plan_raw(&immut_v2, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("immut_v2"), None);
-    let mut cx = JsCx::with_plans(
+    let _plans_2 = crate::lower::WholeProgramPlans {
+        items: &items,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
         &immut_v2,
         &plan,
         &interns.types,
         &interns,
         &opts,
         &summary,
-        crate::lower::js::ProgramPlans {
-            items: &items,
-            ..crate::lower::js::ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_2,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     let expr = cx
@@ -807,20 +808,16 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: Some(IntFacts {
-                signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
-            }),
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_u32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
         },
     });
     interns.intern_type(TypeDescriptor {
@@ -832,11 +829,13 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
                 local_hash: 60,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: v_some,
-                        fields: vec![
+                        fields: mires_object::index_vec::IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: t_u32,
@@ -847,34 +846,32 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
                                 ty: t_u32,
                                 offset: 8,
                             },
-                        ],
+                        ]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v_none,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_enum2,
-            unsized_tail: None,
-            enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Enum(
+                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+            ),
         },
     });
     interns.types.set_specialized_enum_repr(
@@ -890,17 +887,13 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
         },
         layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: t_arr2,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -923,14 +916,20 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
         FuncBuilder::ENTRY,
         OpKind::Const(ConstTree::Aggregate(vec![
             ConstTree::Variant {
-                variant: 0,
+                variant: mires_object::jir::types::VariantIdx(0),
                 fields: vec![
-                    ConstTree::Scalar { bits: 1, bytes: 4 },
-                    ConstTree::Scalar { bits: 2, bytes: 4 },
+                    ConstTree::Scalar {
+                        bits: 1,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    },
+                    ConstTree::Scalar {
+                        bits: 2,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    },
                 ],
             },
             ConstTree::Variant {
-                variant: 1,
+                variant: mires_object::jir::types::VariantIdx(1),
                 fields: Vec::new(),
             },
         ])),
@@ -989,23 +988,25 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
             standard: None,
         },
     );
-    let opt_opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let plan_h = fuse::plan(&f_hoist, None, &interns.types, &interns, &opt_opts);
+    let opt_opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan_h = fuse::plan_raw(&f_hoist, None, &interns.types, &interns, &opt_opts);
     let summary = ItemSummary::synthetic_available(JsName::from("hoist2"), None);
-    let mut cx = JsCx::with_plans(
+    let _plans_3 = crate::lower::WholeProgramPlans {
+        items: &items,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = JsCx::for_test(
         &f_hoist,
         &plan_h,
         &interns.types,
         &interns,
         &opt_opts,
         &summary,
-        crate::lower::js::ProgramPlans {
-            items: &items,
-            ..crate::lower::js::ProgramPlans::default()
+        crate::lower::js::TestLowerConfig {
+            plans: &_plans_3,
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     let expr = cx
@@ -1035,14 +1036,14 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
     );
 
     let unopt_opts = Opts::default();
-    let mut cx_unopt = JsCx::with_plans(
+    let mut cx_unopt = JsCx::for_test(
         &f_hoist,
         &plan_h,
         &interns.types,
         &interns,
         &unopt_opts,
         &summary,
-        crate::lower::js::ProgramPlans::default(),
+        crate::lower::js::TestLowerConfig::default(),
     );
     let (unopt_stmts, _) = super::emit(&mut cx_unopt, mk_dispatch()).expect("emit unopt");
     let unopt_js = jsast::program_to_string(&unopt_stmts);
@@ -1061,28 +1062,29 @@ fn render_and_verify_func(
 ) -> String {
     use std::collections::BTreeSet;
 
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let plan = fuse::plan(func, None, &interns.types, interns, &opts);
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = fuse::plan_raw(func, None, &interns.types, interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from(name), None);
     let active_abi = abi.map(|plan| crate::lower::ActiveAbi::new(plan).with_target(target_abi));
-    let mut cx = JsCx::with_plans(
+    let mut cx = JsCx::for_test(
         func,
         &plan,
         &interns.types,
         interns,
         &opts,
         &summary,
-        crate::lower::js::ProgramPlans {
-            active_abi,
-            ..crate::lower::js::ProgramPlans::for_opts(&opts)
+        crate::lower::js::TestLowerConfig {
+            phase: crate::lower::LoweringPhase::Final {
+                abi: active_abi,
+                bigints: None,
+            },
+            ..crate::lower::js::TestLowerConfig::default()
         },
     );
     let structured =
-        crate::lower::structure::structure(func, &plan, &interns.types).expect("structure");
+        crate::lower::structure::structure_raw(func, &plan, &interns.types).expect("structure");
     let (emitted, tmps) = super::emit(&mut cx, structured.region).expect("emit");
     let params: Vec<String> = func
         .params()
@@ -1173,7 +1175,7 @@ fn track_b_all_zst_sentinel_lowers_with_zero_spills_and_passes_verify_ast() {
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -1194,40 +1196,45 @@ fn track_b_all_zst_sentinel_lowers_with_zero_spills_and_passes_verify_ast() {
                 local_hash: 70,
             },
             args: vec![t_unit, t_unit],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_ok,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_unit,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_err,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_unit,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: base_facts(t_res),
     };
     res_d.js.is_indirect = true;
-    res_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    res_d.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(res_d);
 
     let shape = SentinelResultShape {
@@ -1397,7 +1404,7 @@ fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -1421,7 +1428,7 @@ fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_ref_slice),
     };
-    ref_sl_d.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_sl_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_sl_d);
     let mut opt_d = TypeDescriptor {
         id: t_opt_slice,
@@ -1432,40 +1439,45 @@ fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
                 local_hash: 80,
             },
             args: vec![t_ref_slice],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_none,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_some,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_ref_slice,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_opt_slice),
     };
     opt_d.js.is_indirect = true;
-    opt_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    opt_d.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(opt_d);
     interns.types.set_specialized_enum_repr(
         t_opt_slice,
         mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
         },
     );
 
@@ -1534,7 +1546,7 @@ fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
     let none_v = sb.op(
         b_none,
         OpKind::Const(ConstTree::Variant {
-            variant: 0,
+            variant: mires_object::jir::types::VariantIdx(0),
             fields: Vec::new(),
         }),
         t_opt_slice,
@@ -1544,7 +1556,7 @@ fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
 
     let sub = sb.invoke_op(
         b_rec,
-        ThrowingOpKind::Call {
+        mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
             callee: RCallee::Direct {
                 item: step_id,
                 link_name: s_step,
@@ -1705,7 +1717,7 @@ fn track_b_slice_result_lowers_unboxed_and_escaping_callers_and_passes_verify_as
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -1729,7 +1741,7 @@ fn track_b_slice_result_lowers_unboxed_and_escaping_callers_and_passes_verify_as
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_ref_slice),
     };
-    ref_sl_d.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_sl_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_sl_d);
 
     let get_id = ItemId {
@@ -1877,9 +1889,7 @@ fn track_b_slice_result_lowers_unboxed_and_escaping_callers_and_passes_verify_as
 #[test]
 fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
     use mires_object::jir::semantic::BinaryOp;
-    use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, TransparentField,
-    };
+    use mires_object::jir::types::{FieldDescriptor, IntFacts, IntWidth, TransparentField};
     use std::num::NonZeroU64;
 
     let mut interns = Interns::new();
@@ -1888,20 +1898,16 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
     let wrap_name = interns.intern_str("Group64");
 
     let mut u64_js = JsFacts {
-        int: Some(IntFacts {
-            signed: false,
-            width: IntWidth::W64,
-        }),
         is_indirect: false,
         needs_clone: false,
         crosses_transparent_union: false,
         transparent: None,
-        unsized_tail: None,
         peeled: t_u64,
-        enum_repr: None,
-        pointer_form: None,
         byte_element: false,
-        fields: Vec::new(),
+        shape: mires_object::jir::types::JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W64,
+        }),
     };
     interns.types.insert(TypeDescriptor {
         id: t_u64,
@@ -1914,7 +1920,7 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         js: u64_js.clone(),
     });
     u64_js.transparent = Some(TransparentField {
-        field: 0,
+        field: mires_object::jir::types::FieldIdx(0),
         ty: t_u64,
     });
     interns.types.insert(TypeDescriptor {
@@ -1926,15 +1932,17 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
                 local_hash: 505,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: wrap_name,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Transparent,
                     ty: t_u64,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
         js: u64_js,
@@ -1971,7 +1979,10 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
     );
     let v_one = fb.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 1, bytes: 8 }),
+        OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+            bits: 1,
+            width: mires_object::jir::types::IntWidth::W64,
+        }),
         t_u64,
         OriginId(0),
     );
@@ -1989,12 +2000,9 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
     fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v_sum)));
     let func = fb.finish();
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-    let region = crate::lower::structure::structure(&func, &plan, &interns.types)
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+    let region = crate::lower::structure::structure_raw(&func, &plan, &interns.types)
         .expect("structure must succeed")
         .region;
     let name = JsName::from("unwrap_and_add");
@@ -2006,6 +2014,14 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
         signature: func.sig.clone(),
     });
+    let _plans_1 = crate::lower::WholeProgramPlans {
+        items: super::super::host::EMPTY_ITEMS,
+        drop_glue: super::super::host::EMPTY_DROP_GLUE,
+        vtables: &super::super::unsize::EMPTY_VTABLES,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = crate::lower::LowerInput {
         name: &name,
         summary: &summary,
@@ -2014,19 +2030,20 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         interns: &interns,
         table: &interns.types,
         opts: &opts,
-        items: super::super::host::EMPTY_ITEMS,
-        drop_glue: super::super::host::EMPTY_DROP_GLUE,
-        vtables: &super::super::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-        heap: None,
-        nested_clone: crate::lower::NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_1,
+        ascii: None,
     };
-    let lowered = super::super::function::lower(&input, &func, &plan, region)
-        .expect("function::lower must succeed");
+    let lowered = super::super::function::lower_raw(
+        &input,
+        &func,
+        &plan,
+        region,
+        crate::lower::LoweringPhase::SizeProbe,
+    )
+    .expect("function::lower must succeed");
     let js = jsast::stmt_to_string(&lowered.decl);
     // Param unpacks once into `($v0$lo, $v0$hi)` and return repacks once; reading `g.0`
     // MUST NOT introduce an intermediate `BigInt(` pack/unpack roundtrip.
@@ -2066,20 +2083,16 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
     let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
 
     let mk_js = |id: TypeId| JsFacts {
-        int: None,
         is_indirect: false,
         needs_clone: false,
         crosses_transparent_union: false,
         transparent: None,
         peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
         byte_element: false,
-        fields: Vec::new(),
+        shape: mires_object::jir::types::JsShape::Plain,
     };
     let mut u32_js = mk_js(u32_ty);
-    u32_js.int = Some(IntFacts {
+    u32_js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: IntWidth::W32,
     });
@@ -2108,7 +2121,7 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
         js: mk_js(unit_ty),
     });
     let mut ref_js = mk_js(ref_u32);
-    ref_js.pointer_form = Some(PointerForm::Slot);
+    ref_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.intern_type(TypeDescriptor {
         id: ref_u32,
         name: None,
@@ -2120,7 +2133,7 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
         js: ref_js,
     });
     let mut raw_js = mk_js(raw_u32);
-    raw_js.pointer_form = Some(PointerForm::Slot);
+    raw_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.intern_type(TypeDescriptor {
         id: raw_u32,
         name: None,
@@ -2312,12 +2325,9 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
     fb.terminate(exit, RTerm::Return(Some(unit)));
 
     let func = fb.finish();
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-    let region = crate::lower::structure::structure(&func, &plan, &interns.types)
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+    let region = crate::lower::structure::structure_raw(&func, &plan, &interns.types)
         .expect("structure must succeed")
         .region;
     let name = JsName::from("boxed_cell_placement");
@@ -2330,6 +2340,14 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
             semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
             signature: func.sig.clone(),
         });
+    let _plans_2 = crate::lower::WholeProgramPlans {
+        items: super::super::host::EMPTY_ITEMS,
+        drop_glue: super::super::host::EMPTY_DROP_GLUE,
+        vtables: &super::super::unsize::EMPTY_VTABLES,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = crate::lower::LowerInput {
         name: &name,
         summary: &summary,
@@ -2338,19 +2356,20 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
         interns: &interns,
         table: &interns.types,
         opts: &opts,
-        items: super::super::host::EMPTY_ITEMS,
-        drop_glue: super::super::host::EMPTY_DROP_GLUE,
-        vtables: &super::super::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-        heap: None,
-        nested_clone: crate::lower::NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_2,
+        ascii: None,
     };
-    let lowered = super::super::function::lower(&input, &func, &plan, region)
-        .expect("function::lower must succeed");
+    let lowered = super::super::function::lower_raw(
+        &input,
+        &func,
+        &plan,
+        region,
+        crate::lower::LoweringPhase::SizeProbe,
+    )
+    .expect("function::lower must succeed");
     let js = jsast::stmt_to_string(&lowered.decl);
 
     // Only `hot_cell` remains `= []` in the prelude; `dead_cell` is dropped, and both `cold_cell`
@@ -2392,7 +2411,7 @@ fn sentinel_deferred_err_capture_and_passthrough_and_trivial_return_phi() {
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -2416,7 +2435,7 @@ fn sentinel_deferred_err_capture_and_passthrough_and_trivial_return_phi() {
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_ref_str),
     };
-    ref_str_d.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_str_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_str_d);
     interns.types.insert(TypeDescriptor {
         id: t_unit,
@@ -2435,40 +2454,45 @@ fn sentinel_deferred_err_capture_and_passthrough_and_trivial_return_phi() {
                 local_hash: 10,
             },
             args: vec![t_u32, t_ref_str],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_ok,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_u32,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_err,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_ref_str,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_res),
     };
     res_d.js.is_indirect = true;
-    res_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    res_d.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(res_d);
 
     let shape = SentinelResultShape {
@@ -2591,7 +2615,10 @@ fn sentinel_deferred_err_capture_and_passthrough_and_trivial_return_phi() {
     );
     let zero = mb.op(
         b_err,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         t_u32,
         OriginId(0),
     );
@@ -2670,7 +2697,10 @@ fn sentinel_deferred_err_capture_and_passthrough_and_trivial_return_phi() {
     ub.terminate(ub_ok, RTerm::Return(Some(uok)));
     let uzero = ub.op(
         ub_err,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         t_u32,
         OriginId(0),
     );
@@ -2832,7 +2862,7 @@ fn sentinel_multi_lane_tagged_ok_lowers_zero_alloc_shared_r1_and_escaping_and_di
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_u32),
     };
-    u32_d.js.int = Some(IntFacts {
+    u32_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -2875,40 +2905,45 @@ fn sentinel_multi_lane_tagged_ok_lowers_zero_alloc_shared_r1_and_escaping_and_di
                 local_hash: 20,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_js,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_ref_str,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_expref,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_ref_str,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_eval),
     };
     ev_d.js.is_indirect = true;
-    ev_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    ev_d.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(ev_d);
     interns.types.set_specialized_enum_repr(
         t_eval,
@@ -2925,40 +2960,45 @@ fn sentinel_multi_lane_tagged_ok_lowers_zero_alloc_shared_r1_and_escaping_and_di
                 local_hash: 21,
             },
             args: vec![t_eval, t_ref_str],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_ok,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_eval,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_err,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_f0),
                             ty: t_ref_str,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(t_res),
     };
     res_d.js.is_indirect = true;
-    res_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    res_d.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(res_d);
     interns.types.set_specialized_enum_repr(
         t_res,

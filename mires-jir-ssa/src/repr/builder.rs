@@ -5,8 +5,8 @@ use mires_object::jir::origin::OriginId;
 use mires_object::jir::semantic::{ItemId, Signature, TypeId};
 
 use super::{
-    BlockTarget, Carrier, CellDef, CellId, Func, InvokeOp, Op, OpKind, RBlock, RBlockId, RTerm,
-    ThrowingOpKind, ValueId,
+    BlockTarget, CallLikeThrowingOpKind, Carrier, CellDef, CellId, Func, InvokeOp, Op, OpKind,
+    RBlock, RBlockId, RTerm, ThrowingOpKind, ValueId,
 };
 
 /// Builds a [`Func`] without hand-rolled ids.
@@ -111,12 +111,39 @@ impl FuncBuilder {
         });
     }
 
-    /// Terminates `block` with an [`RTerm::Invoke`] whose protected op defines a value of type
-    /// `ty`.
+    /// Terminates `block` with an [`RTerm::Invoke`] whose protected call-like op defines a value
+    /// of type `ty`.
+    ///
+    /// Effect-only throwing ops (`Drop`, `Assert`) cannot be passed here; use
+    /// [`Self::invoke_effect`] instead:
+    ///
+    /// ```compile_fail,E0308
+    /// use mires_jir_ssa::repr::{
+    ///     BlockTarget, FuncBuilder, RAssertMessage, RBlockId, ThrowingOpKind, ValueId,
+    /// };
+    /// use mires_object::jir::origin::{CallerLocation, OriginId};
+    /// use mires_object::jir::semantic::TypeId;
+    ///
+    /// fn bad(b: &mut FuncBuilder) {
+    ///     let _ = b.invoke_op(
+    ///         FuncBuilder::ENTRY,
+    ///         ThrowingOpKind::Assert {
+    ///             cond: ValueId(0),
+    ///             expected: true,
+    ///             msg: RAssertMessage::NullPointer,
+    ///             track_caller: CallerLocation::None,
+    ///         },
+    ///         TypeId(1),
+    ///         OriginId(0),
+    ///         BlockTarget::bare(RBlockId(1)),
+    ///         BlockTarget::bare(RBlockId(2)),
+    ///     );
+    /// }
+    /// ```
     pub fn invoke_op(
         &mut self,
         block: RBlockId,
-        kind: ThrowingOpKind,
+        kind: CallLikeThrowingOpKind,
         ty: TypeId,
         origin: OriginId,
         normal: BlockTarget,
@@ -126,7 +153,7 @@ impl FuncBuilder {
         self.terminate(
             block,
             RTerm::Invoke {
-                op: Box::new(InvokeOp::new(Some(result), origin, kind)),
+                op: Box::new(InvokeOp::call_like(Some(result), origin, kind)),
                 normal,
                 unwind,
             },

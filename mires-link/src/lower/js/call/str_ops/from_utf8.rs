@@ -37,7 +37,7 @@ impl JsCx<'_> {
         link_name: StrId,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if !self.items.get(&item).is_some_and(|e| e.is_core) {
+        if !self.plans.items.get(&item).is_some_and(|e| e.is_core) {
             return Ok(None);
         }
         let Some(sym) = self.interns.str(link_name) else {
@@ -350,17 +350,23 @@ impl JsCx<'_> {
                 let (Some(b), Some(o), Some(l)) = (b_opt, o_opt, l_opt) else {
                     return Ok(None);
                 };
-                let buf = self.bind_atom(b, &mut prelude);
-                let off = self.bind_atom(o, &mut prelude);
-                let len = self.bind_atom(l, &mut prelude);
+                let buf = self.bind_atom(&mut prelude, b).into_expr();
+                let off = self.bind_atom(&mut prelude, o).into_expr();
+                let len = self.bind_atom(&mut prelude, l).into_expr();
                 let rebuilt = ptr::fat_slice(buf.clone(), off.clone(), len.clone());
                 (buf, off, len, rebuilt)
             }
             other => {
-                let s = self.bind_atom(other, &mut prelude);
-                let buf = self.bind_atom(ptr::slot_buf(s.clone()), &mut prelude);
-                let off = self.bind_atom(ptr::slot_off(s.clone()), &mut prelude);
-                let len = self.bind_atom(ptr::slot_len(s.clone()), &mut prelude);
+                let s = self.bind_atom(&mut prelude, other).into_expr();
+                let buf = self
+                    .bind_atom(&mut prelude, ptr::slot_buf(s.clone()))
+                    .into_expr();
+                let off = self
+                    .bind_atom(&mut prelude, ptr::slot_off(s.clone()))
+                    .into_expr();
+                let len = self
+                    .bind_atom(&mut prelude, ptr::slot_len(s.clone()))
+                    .into_expr();
                 (buf, off, len, s)
             }
         };

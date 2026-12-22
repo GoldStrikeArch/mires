@@ -89,7 +89,7 @@ npm pack ./target/mires
 
 Install the resulting tarball in the JavaScript app with `npm install /path/to/text-utils-0.1.0.tgz` and change the import to `import { wordCount } from "text-utils"`. The consuming project needs neither Cargo nor a Mires plugin. The same workflow works for exported React components. Install the package's peer dependencies in the app and set `use-client = true` under `[package.metadata.mires]` for a Next.js client entry.
 
-The [starter library](cargo-mires/src/scaffold.rs) shows how to return a struct, throw an error from `Result` and call a JavaScript callback. See the [interface contract](CONTRACT.md) for value conversions and error handling and the [Markdown library](examples/npm-markdown/src/lib.rs) for a working package.
+The [starter library](cargo-mires/src/scaffold/templates.rs) shows how to return a struct, throw an error from `Result` and call a JavaScript callback. See the [interface contract](CONTRACT.md) for value conversions and error handling and the [Markdown library](examples/npm-markdown/src/lib.rs) for a working package.
 
 ## Use Rust components in React
 
@@ -110,7 +110,7 @@ cargo mires add --react --vite
 npm install
 ```
 
-Mark a Rust component with `#[component(export)]` and import it with `import { HelloCard } from "virtual:mires"` in TSX. The [Vite template](cargo-mires/src/scaffold.rs) shows how props and children cross the boundary, including how `on_select` becomes `onSelect`. For custom build scripts run `cargo mires types` before `tsc` on clean checkouts. Use `--nextjs` in place of `--vite` for Next.js.
+Mark a Rust component with `#[component(export)]` and import it with `import { HelloCard } from "virtual:mires"` in TSX. The [Vite template](cargo-mires/src/scaffold/templates.rs) shows how props and children cross the boundary, including how `on_select` becomes `onSelect`. For custom build scripts run `cargo mires types` before `tsc` on clean checkouts. Use `--nextjs` in place of `--vite` for Next.js.
 
 To use npm components inside Rust, install the package and generate only the bindings you use. With TypeScript 7, install `npm install -D @typescript/typescript6` alongside it for the compiler API. Use `--ts-resolve` to require that API or `--no-ts-resolve` for the Rust parser.
 
@@ -130,7 +130,7 @@ Use `emit_rust_module` to embed the assets or [serve the bundle separately](exam
 
 Use `dev` for readable output, `--release` for runtime speed, `--profile release-size` for download size or `--profile release-fast` for faster optimized builds.
 
-Run `cargo mires build --help` for [command defaults and overrides](cargo-mires/src/cli.rs). The [profile definitions](mires-object/src/opts.rs) control optimization and minification. `--ecma-target` limits emitted syntax. Your JS engine still needs to provide the APIs the program uses, such as `BigInt` for 64-bit arithmetic.
+Run `cargo mires build --help` for [command defaults and overrides](cargo-mires/src/cli/mod.rs). The [profile definitions](mires-object/src/opts.rs) control optimization and minification. `--ecma-target` limits emitted syntax. Your JS engine still needs to provide the APIs the program uses, such as `BigInt` for 64-bit arithmetic.
 
 ## Supported Rust and known boundaries
 

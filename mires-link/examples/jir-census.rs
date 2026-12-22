@@ -82,7 +82,13 @@ fn type_info(interns: &Interns, id: TypeId) -> Result<Value, Box<dyn Error>> {
         "name": descriptor.name.and_then(|name| interns.str(name)),
         "kind": format!("{:?}", descriptor.kind),
         "layout": format!("{:?}", descriptor.layout),
-        "observations": format!("{:?}", descriptor.adt_meta()),
+        "observations": format!(
+            "abi={:?} boundary={:?} struct_meta={:?} enum_meta={:?}",
+            descriptor.abi(),
+            descriptor.boundary(),
+            descriptor.struct_meta(),
+            descriptor.enum_meta()
+        ),
         "jsFacts": format!("{:?}", descriptor.js),
         "encodedDescriptorSha256": format!("{:x}", Sha256::digest(postcard::to_allocvec(descriptor)?)),
     }))

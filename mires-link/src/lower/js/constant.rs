@@ -52,7 +52,7 @@ impl<'a> JsCx<'a> {
         let init = crate::lower::bstr::ByteStrExpr::literal(text)
             .into_fat_slice()
             .into_expr();
-        if self.items.is_empty() {
+        if self.plans.items.is_empty() {
             return init;
         }
         let name = hoisted_name("$fs", text);
@@ -101,7 +101,7 @@ impl<'a> JsCx<'a> {
                     } = &descriptor.kind
                     {
                         if fields.len() == sfields.len() {
-                            if let Some(sub) = fields.get(inner.field as usize) {
+                            if let Some(sub) = fields.get(inner.field.as_usize()) {
                                 cur_tree = sub;
                             }
                         }
@@ -179,7 +179,7 @@ impl<'a> JsCx<'a> {
                     } = &descriptor.kind
                     {
                         if fields.len() == sfields.len() {
-                            if let Some(sub) = fields.get(inner.field as usize) {
+                            if let Some(sub) = fields.get(inner.field.as_usize()) {
                                 return self.const_expr_at(sub, inner.ty, depth + 1);
                             }
                         }
@@ -223,7 +223,7 @@ impl<'a> JsCx<'a> {
             }
             ConstTree::Scalar { bits, .. } => self.scalar_expr(*bits, ty),
             ConstTree::Str(id) => {
-                let text = interns.str(*id).unwrap_or("");
+                let text = self.interned_str(*id, OpClass::Constant, "string constant")?;
                 if value::is_str(table, ty) {
                     // An unsized `str` tail field inside a struct constant is stored as its UTF-8
                     // byte array so `tail_slice` and `DerefCarry::Str(FatMut)` observe a buffer.
@@ -273,7 +273,7 @@ impl<'a> JsCx<'a> {
             ConstTree::Aggregate(fields) => self.aggregate_expr(fields, ty, depth),
             ConstTree::Variant { variant, fields } => {
                 let variants = table.variants(ty);
-                let Some(descriptor) = variants.get(*variant as usize) else {
+                let Some(descriptor) = variants.get(variant.as_usize()) else {
                     return Err(decline(
                         OpClass::Constant,
                         format!(
@@ -290,8 +290,8 @@ impl<'a> JsCx<'a> {
                     let key = self.field_key_name(field.key)?;
                     entries.push((key, self.const_expr_at(tree, field.ty, depth + 1)?));
                 }
-                let expr =
-                    value::enum_value(table, interns, ty, *variant, entries).ok_or_else(|| {
+                let expr = value::enum_value(table, interns, ty, variant.as_u32(), entries)
+                    .ok_or_else(|| {
                         decline(
                             OpClass::Constant,
                             "a variant constant at a type that is not an enum",
@@ -364,10 +364,10 @@ impl<'a> JsCx<'a> {
 
     /// The JS key of a field descriptor, for a struct or variant object.
     fn field_key_name(&self, key: FieldKey) -> Res<String> {
-        match key {
-            FieldKey::Name(id) => Ok(self.interns.str(id).unwrap_or("").to_owned()),
-            FieldKey::Index(index) => Ok(format!("_{index}")),
-            FieldKey::Transparent => Err(decline(
+        match self.field_key(key, OpClass::Constant)? {
+            super::ResolvedFieldKey::Name(name) => Ok(name.to_owned()),
+            super::ResolvedFieldKey::Index(index) => Ok(format!("_{index}")),
+            super::ResolvedFieldKey::Transparent => Err(decline(
                 OpClass::Constant,
                 "a named field of a zero-sized aggregate has no key in the type table",
             )),
@@ -408,13 +408,20 @@ impl<'a> JsCx<'a> {
             return pod_flat_scalar_expr(bits, layout);
         }
         if let Some(info) = self.flat_i64_array_info(ty) {
-            return flat_i64_array_const_expr(info, &ConstTree::Scalar { bits, bytes: 8 }, table)
-                .ok_or_else(|| {
-                    decline(
-                        OpClass::Constant,
-                        "scalar constant of a multi-element FlatI64Array",
-                    )
-                });
+            return flat_i64_array_const_expr(
+                info,
+                &ConstTree::Scalar {
+                    bits,
+                    width: mires_object::jir::types::IntWidth::W64,
+                },
+                table,
+            )
+            .ok_or_else(|| {
+                decline(
+                    OpClass::Constant,
+                    "scalar constant of a multi-element FlatI64Array",
+                )
+            });
         }
         match &descriptor.kind {
             TypeKind::Bool => Ok(jsast::boolean(bits != 0)),
@@ -441,7 +448,11 @@ impl<'a> JsCx<'a> {
                     },
                 ..
             } => {
-                if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(ty) {
+                if let Some(EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Number {
+                    width,
+                    signed,
+                })) = table.enum_repr(ty)
+                {
                     return Ok(match width.int_repr() {
                         mires_object::jir::types::IntRepr::BigInt => {
                             value::wide_int_literal(signed, width.bits(), width.truncate(bits))
@@ -462,7 +473,7 @@ impl<'a> JsCx<'a> {
                             format!("scalar constant `{bits}` names no variant of the enum"),
                         ));
                     };
-                    if !variants[index]
+                    if !variants[mires_object::jir::types::VariantIdx(index as u32)]
                         .fields
                         .iter()
                         .all(|field| table.is_zst(field.ty))
@@ -480,8 +491,8 @@ impl<'a> JsCx<'a> {
                 // names a niche variant, the untagged variant, or the sole inhabited variant,
                 // whose one non-zero-sized field holds the bits.
                 let (index, carries_payload) = if let EnumTagLayout::Niche(niche) = tag_layout {
-                    let index = value::niche_variant(table, variants, niche, bits);
-                    (index, index == niche.untagged_variant)
+                    let index = value::niche_variant(table, variants.as_slice(), niche, bits);
+                    (index, index == niche.untagged_variant.as_u32())
                 } else {
                     let mut inhabited = variants.iter().enumerate().filter(|(_, variant)| {
                         !variant
@@ -499,7 +510,8 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 };
-                let Some(variant) = variants.get(index as usize) else {
+                let Some(variant) = variants.get(mires_object::jir::types::VariantIdx(index))
+                else {
                     return Err(decline(OpClass::Constant, "niche names a missing variant"));
                 };
                 let mut entries = Vec::new();
@@ -631,7 +643,7 @@ impl<'a> JsCx<'a> {
                 "aggregate constant at an unknown type",
             ));
         };
-        if self.heap().native_string_enabled
+        if self.heap().native_string_enabled()
             && descriptor.candidate() == mires_object::jir::types::RepresentationCandidate::String
         {
             return Ok(jsast::object_of(vec![
@@ -847,7 +859,9 @@ impl<'a> JsCx<'a> {
                             fields: sfields, ..
                         },
                     ..
-                } => sfields.get(idx).map(|f| f.ty),
+                } => sfields
+                    .get(mires_object::jir::types::FieldIdx(idx as u32))
+                    .map(|f| f.ty),
                 TypeKind::Tuple(elems) => elems.get(idx).copied(),
                 _ => None,
             }
@@ -910,7 +924,7 @@ impl<'a> JsCx<'a> {
                 } = &desc.kind
                 {
                     if fields.len() == sfields.len() {
-                        if let Some(sub) = fields.get(inner.field as usize) {
+                        if let Some(sub) = fields.get(inner.field.as_usize()) {
                             let inner_size =
                                 desc.layout.size().and_then(|s| usize::try_from(s).ok());
                             if let Some(sz) = inner_size {
@@ -1046,7 +1060,8 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         match inner {
             ConstTree::Str(id) if value::is_str(table, pointee) => {
-                let text = self.interns.str(*id).unwrap_or("");
+                let text =
+                    self.interned_str(*id, OpClass::Constant, "string reference constant")?;
                 if value::is_mutable_ptr(table, ty) {
                     let bytes = text
                         .as_bytes()
@@ -1191,7 +1206,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn maybe_hoist_const_container(&mut self, ty: TypeId, pointee: TypeId, value: Expr) -> Expr {
-        if self.items.is_empty() {
+        if self.plans.items.is_empty() {
             return value;
         }
         let is_immut_ptr = matches!(
@@ -1263,7 +1278,9 @@ impl<'a> JsCx<'a> {
         vtable: mires_object::jir::StrId,
         depth: u32,
     ) -> Res<Expr> {
-        let meta_name = self.interns.str(vtable).unwrap_or("").to_owned();
+        let meta_name = self
+            .interned_str(vtable, OpClass::Constant, "dyn constant vtable name")?
+            .to_owned();
         if meta_name.is_empty() {
             return Err(decline(
                 OpClass::Constant,
@@ -1295,7 +1312,10 @@ impl<'a> JsCx<'a> {
                         "a pointer into the middle of a `static` is not supported by mires",
                     ));
                 }
-                let binding = jsast::id(self.interns.str(stat.link_name).unwrap_or("").to_owned());
+                let binding = jsast::id(
+                    self.interned_str(stat.link_name, OpClass::Constant, "static link name")?
+                        .to_owned(),
+                );
                 if self.table.is_indirect(concrete) {
                     binding
                 } else {
@@ -1357,7 +1377,7 @@ impl<'a> JsCx<'a> {
         elem_ty: TypeId,
         value: Expr,
     ) -> Expr {
-        if self.items.is_empty()
+        if self.plans.items.is_empty()
             || !elements.iter().all(const_tree_pure_for_hoist)
             || !expr_hoistable_const_ref(&value, true)
         {
@@ -1519,7 +1539,11 @@ impl<'a> JsCx<'a> {
         }
         let mut units: Vec<u16> = Vec::with_capacity(elements.len());
         for tree in elements {
-            let ConstTree::Scalar { bits, bytes: 2 } = tree else {
+            let ConstTree::Scalar {
+                bits,
+                width: mires_object::jir::types::IntWidth::W16,
+            } = tree
+            else {
                 return Err(decline(
                     OpClass::Constant,
                     "non-scalar element in Utf16Str const &[u16]",
@@ -1561,7 +1585,7 @@ impl<'a> JsCx<'a> {
                     value::kind(self.table, self.table.peeled(ty))
                 {
                     if let (Some(sig_desc), Some(entry)) =
-                        (self.interns.sig(*sig), self.items.get(&func_ref.item))
+                        (self.interns.sig(*sig), self.plans.items.get(&func_ref.item))
                     {
                         let arity = sig_desc.inputs.len();
                         let expected_params = arity + 1 + usize::from(entry.caller_location);
@@ -1587,7 +1611,10 @@ impl<'a> JsCx<'a> {
                         "a pointer into the middle of a `static` is not supported by mires",
                     ));
                 }
-                let binding = jsast::id(self.interns.str(stat.link_name).unwrap_or("").to_owned());
+                let binding = jsast::id(
+                    self.interned_str(stat.link_name, OpClass::Constant, "static link name")?
+                        .to_owned(),
+                );
                 let Some(pointee) = value::pointee_of(self.table, ty) else {
                     return Err(decline(
                         OpClass::Constant,
@@ -1629,7 +1656,14 @@ impl<'a> JsCx<'a> {
         start: u32,
         length: u64,
     ) -> Res<Expr> {
-        let mut buf = jsast::id(self.interns.str(target.link_name).unwrap_or("").to_owned());
+        let mut buf = jsast::id(
+            self.interned_str(
+                target.link_name,
+                OpClass::Constant,
+                "static slice link name",
+            )?
+            .to_owned(),
+        );
         for step in path {
             buf = self.apply_static_step(buf, *step)?;
         }
@@ -1648,7 +1682,14 @@ impl<'a> JsCx<'a> {
         is_raw: bool,
     ) -> Res<Expr> {
         let (last, prefix) = path.split_last();
-        let mut parent = jsast::id(self.interns.str(link_name).unwrap_or("").to_owned());
+        let mut parent = jsast::id(
+            self.interned_str(
+                link_name,
+                OpClass::Constant,
+                "static field pointer link name",
+            )?
+            .to_owned(),
+        );
         for step in prefix {
             parent = self.apply_static_step(parent, *step)?;
         }
@@ -1697,7 +1738,9 @@ impl<'a> JsCx<'a> {
     /// The caller `Location` of `fact`: the `panic_location` lang item's struct with its first
     /// three fields `file`, `line`, `col + 1` (Stage 6 `hoist_consts` pools repeated locations).
     pub fn caller_location_value(&mut self, fact: &SourceFact) -> Res<Expr> {
-        let file = self.interns.str(fact.file).unwrap_or("").to_owned();
+        let file = self
+            .interned_str(fact.file, OpClass::Constant, "caller location file")?
+            .to_owned();
         let line = fact.line;
         let column = fact.col + 1;
         let (file_key, file_is_mut_str, line_key, col_key) = self.location_field_keys()?;
@@ -1776,7 +1819,7 @@ fn try_unique_core_location_keys(
     for descriptor in types.iter() {
         let TypeKind::Adt {
             def,
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         } = &descriptor.kind
         else {
@@ -1790,7 +1833,7 @@ fn try_unique_core_location_keys(
             .name
             .and_then(|id| interns.str(id))
             .is_some_and(is_core_location_path);
-        if !is_core_path && !(is_named_location && crate_is_core(env.items, def.crate_id)) {
+        if !is_core_path && !(is_named_location && crate_is_core(env.plans.items, def.crate_id)) {
             continue;
         }
         let is_int = |ty: TypeId| {
@@ -1800,10 +1843,13 @@ fn try_unique_core_location_keys(
                     Some(TypeKind::Integer { .. })
                 )
         };
-        if !(is_int(fields[1].ty) && is_int(fields[2].ty)) {
+        let f0 = mires_object::jir::types::FieldIdx(0);
+        let f1 = mires_object::jir::types::FieldIdx(1);
+        let f2 = mires_object::jir::types::FieldIdx(2);
+        if !(is_int(fields[f1].ty) && is_int(fields[f2].ty)) {
             continue;
         }
-        if !value::pointee_of(types, fields[0].ty)
+        if !value::pointee_of(types, fields[f0].ty)
             .is_some_and(|pointee| value::is_str(types, pointee))
         {
             continue;
@@ -1818,11 +1864,11 @@ fn try_unique_core_location_keys(
                 )),
             }
         };
-        let file_is_mut_str = value::is_mut_str_ptr(types, fields[0].ty);
+        let file_is_mut_str = value::is_mut_str_ptr(types, fields[f0].ty);
         if let (Some(k0), Some(k1), Some(k2)) = (
-            key_name(fields[0].key)?,
-            key_name(fields[1].key)?,
-            key_name(fields[2].key)?,
+            key_name(fields[f0].key)?,
+            key_name(fields[f1].key)?,
+            key_name(fields[f2].key)?,
         ) {
             let keys = (k0, file_is_mut_str, k1, k2);
             match &found {
@@ -1896,7 +1942,7 @@ fn compute_location_field_keys(env: &super::LowerEnv<'_>) -> Res<(String, bool, 
 
     let mut global_loc_defs = BTreeSet::new();
     let mut named_core_crates = BTreeSet::new();
-    for (item_id, entry) in env.items {
+    for (item_id, entry) in env.plans.items {
         if let Some(def) = entry.caller_location_def {
             global_loc_defs.insert(def);
         }
@@ -1996,7 +2042,7 @@ fn collect_location_candidates<'a>(
     for descriptor in types.iter() {
         let TypeKind::Adt {
             def,
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         } = &descriptor.kind
         else {
@@ -2005,26 +2051,34 @@ fn collect_location_candidates<'a>(
         if fields.len() < 3 {
             continue;
         }
+        let f0 = mires_object::jir::types::FieldIdx(0);
+        let f1 = mires_object::jir::types::FieldIdx(1);
+        let f2 = mires_object::jir::types::FieldIdx(2);
         // Check cheap integer fields (`line`, `col`) before calling `pointee_of` (`ptr_info`).
-        if !(is_int(fields[1].ty) && is_int(fields[2].ty)) {
+        if !(is_int(fields[f1].ty) && is_int(fields[f2].ty)) {
             continue;
         }
-        let file_points_at_str = value::pointee_of(types, fields[0].ty)
+        let file_points_at_str = value::pointee_of(types, fields[f0].ty)
             .is_some_and(|pointee| value::is_str(types, pointee));
         if !file_points_at_str {
             continue;
         }
-        let file_is_mut_str = value::is_mut_str_ptr(types, fields[0].ty);
+        let file_is_mut_str = value::is_mut_str_ptr(types, fields[f0].ty);
         if let (Some(k0), Some(k1), Some(k2)) = (
-            key_name(fields[0].key)?,
-            key_name(fields[1].key)?,
-            key_name(fields[2].key)?,
+            key_name(fields[f0].key)?,
+            key_name(fields[f1].key)?,
+            key_name(fields[f2].key)?,
         ) {
             candidates.push(LocationCandidate {
                 ty_id: descriptor.id,
                 def: *def,
                 desc_name: descriptor.name.and_then(|id| interns.str(id)),
-                variant_name: interns.str(*name).unwrap_or(""),
+                variant_name: super::require_interned_str(
+                    interns,
+                    *name,
+                    OpClass::Constant,
+                    "location struct name",
+                )?,
                 keys: (k0, file_is_mut_str, k1, k2),
             });
         }
@@ -2357,7 +2411,7 @@ mod tests {
     use mires_object::opts::Opts;
 
     use super::*;
-    use crate::lower::js::{host, ProgramPlans};
+    use crate::lower::js::host;
     use crate::lower::plan::Plan;
 
     fn mk_desc(
@@ -2373,17 +2427,16 @@ mod tests {
             kind,
             layout,
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: match int {
+                    Some(i) => mires_object::jir::types::JsShape::Int(i),
+                    None => mires_object::jir::types::JsShape::Plain,
+                },
             },
         }
     }
@@ -2588,29 +2641,42 @@ mod tests {
             },
         );
 
-        let mut cx = JsCx::with_plans(
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 
         let pairs = ConstTree::Slice(vec![
             ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 65, bytes: 4 },
-                ConstTree::Scalar { bits: 90, bytes: 4 },
+                ConstTree::Scalar {
+                    bits: 65,
+                    width: mires_object::jir::types::IntWidth::W32,
+                },
+                ConstTree::Scalar {
+                    bits: 90,
+                    width: mires_object::jir::types::IntWidth::W32,
+                },
             ]),
             ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 97, bytes: 4 },
+                ConstTree::Scalar {
+                    bits: 97,
+                    width: mires_object::jir::types::IntWidth::W32,
+                },
                 ConstTree::Scalar {
                     bits: 122,
-                    bytes: 4,
+                    width: mires_object::jir::types::IntWidth::W32,
                 },
             ]),
         ]);
@@ -2675,7 +2741,10 @@ mod tests {
                 }),
                 offset: 0,
             },
-            ConstTree::Scalar { bits: 7, bytes: 4 },
+            ConstTree::Scalar {
+                bits: 7,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
         ])]);
         let static_expr = cx
             .const_expr(&static_ref_slice, tys.ref_slice_pair_ref)
@@ -2820,33 +2889,52 @@ mod tests {
             None,
         ));
 
-        let mut cx = JsCx::with_plans(
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_2,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 
         let bytes_tree = ConstTree::Slice(vec![
-            ConstTree::Scalar { bits: 65, bytes: 1 },
-            ConstTree::Scalar { bits: 66, bytes: 1 },
+            ConstTree::Scalar {
+                bits: 65,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
+            ConstTree::Scalar {
+                bits: 66,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
         ]);
         let u32s_tree = ConstTree::Slice(vec![
-            ConstTree::Scalar { bits: 65, bytes: 4 },
-            ConstTree::Scalar { bits: 66, bytes: 4 },
+            ConstTree::Scalar {
+                bits: 65,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            ConstTree::Scalar {
+                bits: 66,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
         ]);
         let neg_i8_tree = ConstTree::Slice(vec![
             ConstTree::Scalar {
                 bits: 255,
-                bytes: 1,
+                width: mires_object::jir::types::IntWidth::W8,
             },
-            ConstTree::Scalar { bits: 66, bytes: 1 },
+            ConstTree::Scalar {
+                bits: 66,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
         ]);
         let u8_js = jsast::expr_to_string(&cx.const_expr(&bytes_tree, t_ref_slice_u8).unwrap());
         let i8_ascii_js =
@@ -2879,7 +2967,7 @@ mod tests {
     ) {
         use std::collections::BTreeMap;
 
-        use mires_object::jir::types::{AdtMeta, FieldDescriptor};
+        use mires_object::jir::types::FieldDescriptor;
 
         use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
 
@@ -2946,9 +3034,11 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_leaf,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_p1),
                             ty: tys.unit,
@@ -2959,9 +3049,9 @@ mod tests {
                             ty: u8_ty,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             sized(1, 1),
             true,
@@ -2976,9 +3066,11 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_nested,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_p2),
                             ty: u8_ty,
@@ -2999,9 +3091,9 @@ mod tests {
                             ty: leaf_odd,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             sized(4, 1),
             true,
@@ -3025,9 +3117,11 @@ mod tests {
                     local_hash: 3,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_i8,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_p1),
                             ty: i8_ty,
@@ -3038,9 +3132,9 @@ mod tests {
                             ty: i8_ty,
                             offset: 1,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             sized(2, 1),
             true,
@@ -3148,29 +3242,45 @@ mod tests {
                 standard: None,
             },
         );
-        let mut cx = JsCx::with_plans(
+        let _plans_3 = crate::lower::WholeProgramPlans {
+            items: &items,
+            pod_flat: Some(&pf),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                pod_flat: Some(&pf),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_3,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 
         // 1. Nested Aggregate flattens by offset (`leaf_odd` at 0, `arr2_u8` at 1..3, `p2` at 3).
         let nested_tree = ConstTree::Aggregate(vec![
-            ConstTree::Scalar { bits: 40, bytes: 1 },
+            ConstTree::Scalar {
+                bits: 40,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
             ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 20, bytes: 1 },
-                ConstTree::Scalar { bits: 30, bytes: 1 },
+                ConstTree::Scalar {
+                    bits: 20,
+                    width: mires_object::jir::types::IntWidth::W8,
+                },
+                ConstTree::Scalar {
+                    bits: 30,
+                    width: mires_object::jir::types::IntWidth::W8,
+                },
             ]),
             ConstTree::Unit,
-            ConstTree::Scalar { bits: 10, bytes: 1 },
+            ConstTree::Scalar {
+                bits: 10,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
         ]);
         assert_eq!(
             jsast::expr_to_string(&cx.const_expr(&nested_tree, nested_flat).unwrap()),
@@ -3179,13 +3289,25 @@ mod tests {
 
         // 2. All-zero Aggregate compacts to `new Uint8Array(4)`.
         let zero_tree = ConstTree::Aggregate(vec![
-            ConstTree::Scalar { bits: 0, bytes: 1 },
+            ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
             ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 0, bytes: 1 },
-                ConstTree::Scalar { bits: 0, bytes: 1 },
+                ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                },
+                ConstTree::Scalar {
+                    bits: 0,
+                    width: mires_object::jir::types::IntWidth::W8,
+                },
             ]),
             ConstTree::Unit,
-            ConstTree::Scalar { bits: 0, bytes: 1 },
+            ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
         ]);
         assert_eq!(
             jsast::expr_to_string(&cx.const_expr(&zero_tree, nested_flat).unwrap()),
@@ -3195,15 +3317,27 @@ mod tests {
         // 3. Scalar on 1-byte leaf struct and multi-byte signed struct unpacks LE bytes.
         assert_eq!(
             jsast::expr_to_string(
-                &cx.const_expr(&ConstTree::Scalar { bits: 77, bytes: 1 }, leaf_odd)
-                    .unwrap()
+                &cx.const_expr(
+                    &ConstTree::Scalar {
+                        bits: 77,
+                        width: mires_object::jir::types::IntWidth::W8
+                    },
+                    leaf_odd
+                )
+                .unwrap()
             ),
             "new Uint8Array([77])"
         );
         assert_eq!(
             jsast::expr_to_string(
-                &cx.const_expr(&ConstTree::Scalar { bits: 0, bytes: 1 }, leaf_odd)
-                    .unwrap()
+                &cx.const_expr(
+                    &ConstTree::Scalar {
+                        bits: 0,
+                        width: mires_object::jir::types::IntWidth::W8
+                    },
+                    leaf_odd
+                )
+                .unwrap()
             ),
             "new Uint8Array(1)"
         );
@@ -3212,7 +3346,7 @@ mod tests {
                 &cx.const_expr(
                     &ConstTree::Scalar {
                         bits: 0x80ff,
-                        bytes: 2
+                        width: mires_object::jir::types::IntWidth::W16
                     },
                     i8_flat
                 )
@@ -3285,11 +3419,11 @@ mod tests {
         let tree = ConstTree::Aggregate(vec![
             ConstTree::Scalar {
                 bits: 0x6a09_e667_f3bc_c908,
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             },
             ConstTree::Scalar {
                 bits: 0xffff_ffff_0000_0001,
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             },
         ]);
         let expr = flat_i64_array_const_expr(info2, &tree, &interns.types).expect("flat const");
@@ -3304,8 +3438,14 @@ mod tests {
         assert!(is_nonempty_byte_typed_array_new(&expr));
 
         let zero_tree = ConstTree::Aggregate(vec![
-            ConstTree::Scalar { bits: 0, bytes: 8 },
-            ConstTree::Scalar { bits: 0, bytes: 8 },
+            ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W64,
+            },
+            ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W64,
+            },
         ]);
         let zero_expr =
             flat_i64_array_const_expr(info2, &zero_tree, &interns.types).expect("zero const");
@@ -3322,7 +3462,7 @@ mod tests {
         };
         let neg_one = ConstTree::Scalar {
             bits: u128::from(u64::MAX),
-            bytes: 8,
+            width: mires_object::jir::types::IntWidth::W64,
         };
         assert_eq!(
             jsast::expr_to_string(

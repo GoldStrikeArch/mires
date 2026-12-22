@@ -1,0 +1,637 @@
+//! Partition-cacheable per-partition heap & byte-view facts and deterministic whole-program
+//! solver for [`ByteViewPlan`] and [`HeapAnalysis`].
+//!
+//! Each partition scans ONLY its own items (without decoding sibling partitions' JIR bodies or
+//! `Func`s) into a compact, deterministic, postcard-serializable [`PartitionHeapFacts`] blob.
+//! Merging all partitions' facts in [`solve_heap_and_byte_views_from_partition_facts`] reproduces
+//! whole-program [`crate::analysis::byte_views::analyze_reachable`] and
+//! [`super::analyze_reachable_with_str_prov_and_pod_flat_ex`] decisions, while flagging
+//! `needs_tier_a_isolation` when exact inter-procedural Tier-A isolation verification is needed.
+
+mod dense_index;
+mod hash;
+mod scan;
+mod solve;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+use mires_object::item::AllocatorProvider;
+use mires_object::jir::semantic::{DefinitionId, StandardOperation};
+use mires_object::jir::types::TypeId;
+use mires_object::object::ItemKind;
+
+use crate::analysis::byte_views::{
+    ByteViewHazard, ByteViewPlan, CallSiteHandling, RawAllocCallSite, RawAllocCarrier,
+    RawAllocFnSummary,
+};
+use crate::analysis::ptr_world::PtrWorldPartitionSummary;
+use crate::analysis::reach::InterceptedOpPolicy;
+use crate::item::JsName;
+
+use scan::StrPoolBuilder;
+use wire::{encode_float_width, encode_int_width};
+
+use super::addr_free::AddrFreeUnsizeDep;
+use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
+use super::{HeapAnalysis, NonAdtBoxKey, NonAdtElemKey, TrackedSet, ZstKey};
+
+pub(crate) use hash::hash_partition_heap_slice;
+pub use scan::scan_partition_heap_facts;
+pub use solve::solve_heap_and_byte_views_from_partition_facts_with_allocator;
+
+/// Deterministically solves whole-program [`ByteViewPlan`] and [`HeapAnalysis`] from merged
+/// per-partition [`PartitionHeapFacts`] without decoding any partition's JIR bodies or `Func`s.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by ThinLTO Stage 1 heap/byte-views solver"
+    )
+)]
+pub fn solve_heap_and_byte_views_from_partition_facts(
+    facts: &[&PartitionHeapFacts],
+    opts: &crate::opts::Opts,
+    fat_str: bool,
+    string_provenance_observed: bool,
+    native_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+    isolation_override: Option<(bool, bool)>,
+) -> PartitionHeapSolveResult {
+    let allocator_provider = facts.iter().fold(AllocatorProvider::Unknown, |acc, part| {
+        acc.merge(part.allocator_provider)
+    });
+    solve_heap_and_byte_views_from_partition_facts_with_allocator(
+        facts,
+        allocator_provider,
+        opts,
+        fat_str,
+        string_provenance_observed,
+        native_bodies,
+        isolation_override,
+    )
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct HashZstKey(ZstKey);
+
+impl Hash for HashZstKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            ZstKey::Unit => state.write_u8(0),
+            ZstKey::Adt(d) => {
+                state.write_u8(1);
+                d.hash(state);
+            }
+            ZstKey::Array0 => state.write_u8(2),
+            ZstKey::Other => state.write_u8(3),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct HashFieldSlotKey(FieldSlotKey);
+
+impl Hash for HashFieldSlotKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            FieldSlotKey::Int(w, signed) => {
+                state.write_u8(if signed { 1 } else { 0 });
+                state.write_u32(encode_int_width(w));
+            }
+            FieldSlotKey::Float(w) => {
+                state.write_u8(2);
+                state.write_u32(encode_float_width(w));
+            }
+            FieldSlotKey::Bool => state.write_u8(3),
+            FieldSlotKey::Char => state.write_u8(4),
+            FieldSlotKey::Adt(d) => {
+                state.write_u8(5);
+                d.hash(state);
+            }
+            FieldSlotKey::PtrStr => state.write_u8(6),
+            FieldSlotKey::PtrSlice => state.write_u8(7),
+            FieldSlotKey::PtrDyn => state.write_u8(8),
+            FieldSlotKey::PtrOther => state.write_u8(9),
+            FieldSlotKey::FnPtr => state.write_u8(10),
+            FieldSlotKey::Tuple(n) => {
+                state.write_u8(11);
+                state.write_usize(n);
+            }
+            FieldSlotKey::Array(len) => {
+                state.write_u8(12);
+                state.write_u64(len);
+            }
+            FieldSlotKey::Other => state.write_u8(13),
+        }
+    }
+}
+
+#[inline]
+fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<Vec<U>> {
+    let mut out = Vec::with_capacity(src.len());
+    for item in src {
+        out.push(f(item)?);
+    }
+    Some(out)
+}
+
+/// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 12;
+
+// Bitflags packed into `ItemHeapFact::flags`.
+const FLAG_IS_ROOT: u32 = 1 << 0;
+const FLAG_HAS_FUNC_ENTRY: u32 = 1 << 1;
+const FLAG_IS_JIR_FUNC: u32 = 1 << 2;
+const FLAG_IS_RC_OR_SYNC: u32 = 1 << 3;
+const FLAG_IS_GLOBAL_ALLOC_IMPL: u32 = 1 << 4;
+const FLAG_IS_DROP_GLUE: u32 = 1 << 5;
+const FLAG_IS_STRING_DROP_GLUE: u32 = 1 << 6;
+const FLAG_IS_GLOBAL_VEC_DROP_GLUE: u32 = 1 << 7;
+const FLAG_IS_RAW_VEC_DROP_GLUE: u32 = 1 << 8;
+const FLAG_IS_NOOP_VEC_DROP_NSTR_FALSE: u32 = 1 << 9;
+const FLAG_IS_NOOP_VEC_DROP_NSTR_TRUE: u32 = 1 << 10;
+const FLAG_BV_RAW_BYTE_DEREFS: u32 = 1 << 11;
+const FLAG_BV_SCALAR_BYTE_VIEWS: u32 = 1 << 12;
+const FLAG_HAS_INT_TO_PTR: u32 = 1 << 13;
+const FLAG_USES_STRING_INTERNALS: u32 = 1 << 14;
+const FLAG_USES_VEC_INTERNALS: u32 = 1 << 15;
+const FLAG_HAS_BYTE_RETYPE_CANDIDATE: u32 = 1 << 16;
+const FLAG_NATIVE_VEC_FROM_RAW_PARTS: u32 = 1 << 17;
+const FLAG_NATIVE_STR_INTO_BYTES: u32 = 1 << 18;
+const FLAG_NATIVE_STR_FROM_VEC: u32 = 1 << 19;
+const FLAG_FB_BYTE_RETYPE: u32 = 1 << 20;
+const FLAG_FB_RAW_ALLOC: u32 = 1 << 21;
+const FLAG_FB_BOXES: u32 = 1 << 22;
+const FLAG_FB_SATURATE_PACKED_ARR: u32 = 1 << 23;
+const FLAG_NATIVE_STR_CAPACITY: u32 = 1 << 24;
+const FLAG_HAS_RC_RETYPE: u32 = 1 << 25;
+const FLAG_BV_RAW_ALLOC_CANDIDATE: u32 = 1 << 26;
+const FLAG_HAS_PTR_MASK_OR_BITOP: u32 = 1 << 27;
+const FLAG_HAS_OVER_ALIGNED: u32 = 1 << 28;
+const FLAG_HAS_MIXED_SCALAR_RETYPE: u32 = 1 << 29;
+const FLAG_BV_CATCH_UNWIND_CHECKS: u32 = 1 << 30;
+const ALL_VALID_FLAGS: u32 = (1 << 31) - 1;
+
+const DROP_SKIP_NSTR: u8 = 1 << 0;
+const DROP_SKIP_NVEC: u8 = 1 << 1;
+const DROP_SKIP_NVEC_NSTR: u8 = 1 << 2;
+const ALL_DROP_SKIP_BITS: u8 = DROP_SKIP_NSTR | DROP_SKIP_NVEC | DROP_SKIP_NVEC_NSTR;
+
+/// Policy condition guarding one direct/foreign/drop callee edge extracted from a JIR function.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum HeapCalleeGuard {
+    /// Always followed during heap reachability regardless of active native modes.
+    Always,
+    /// `CallSemantic::Standard(op)` skipped when `policy.skips_hook_in_reachability(op)`.
+    StandardCall(StandardOperation),
+    /// `StandardOperation::VecResize` on a TypedArray element, skipped when `policy.native_vec`.
+    VecResizeTa,
+    /// `OpKind::Drop` skipped according to [`DROP_SKIP_NSTR`] / [`DROP_SKIP_NVEC`] /
+    /// [`DROP_SKIP_NVEC_NSTR`].
+    DropMask(u8),
+}
+
+impl HeapCalleeGuard {
+    const fn is_skipped(self, policy: InterceptedOpPolicy) -> bool {
+        match self {
+            Self::Always => false,
+            Self::StandardCall(op) => policy.skips_hook_in_reachability(op),
+            Self::VecResizeTa => policy.native_vec(),
+            Self::DropMask(mask) => {
+                ((mask & DROP_SKIP_NSTR) != 0 && policy.native_string())
+                    || ((mask & DROP_SKIP_NVEC) != 0 && policy.native_vec())
+                    || ((mask & DROP_SKIP_NVEC_NSTR) != 0
+                        && policy.native_vec()
+                        && policy.native_string())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct HeapCalleeEdge {
+    callee: u32,
+    guard: HeapCalleeGuard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct PartFieldRefCallDep {
+    callee: u32,
+    arg_idx: u8,
+    needs_no_ret: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartFieldRefParamSummary {
+    param_idx: u8,
+    deps_may_ret: Vec<PartFieldRefCallDep>,
+    deps_no_ret: Option<Vec<PartFieldRefCallDep>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartOffset0ParamSummary {
+    param_idx: u8,
+    writes: bool,
+    deps: Vec<(u32, u8)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartAddrFreeParamSummary {
+    param_idx: u8,
+    deps_may_ret: Vec<PartFieldRefCallDep>,
+    deps_no_ret: Option<Vec<PartFieldRefCallDep>>,
+    unsize_deps_may_ret: Vec<AddrFreeUnsizeDep>,
+    unsize_deps_no_ret: Option<Vec<AddrFreeUnsizeDep>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CompactBoxedSet {
+    boxed_defs: Vec<DefinitionId>,
+    boxed_non_adt_keys: Vec<NonAdtBoxKey>,
+    boxed_array_elems: Vec<NonAdtElemKey>,
+    all_arrays_boxed: bool,
+    all_non_adt_boxed: bool,
+    all_adts_boxed: bool,
+}
+
+impl CompactBoxedSet {
+    fn from_boxed_set(set: &BoxedSet) -> Self {
+        Self {
+            boxed_defs: set.boxed_defs.iter().copied().collect(),
+            boxed_non_adt_keys: set.boxed_non_adt_keys.iter().cloned().collect(),
+            boxed_array_elems: set.boxed_array_elems.iter().copied().collect(),
+            all_arrays_boxed: set.all_arrays_boxed,
+            all_non_adt_boxed: set.all_non_adt_boxed,
+            all_adts_boxed: set.all_adts_boxed,
+        }
+    }
+
+    fn to_boxed_set(&self) -> BoxedSet {
+        BoxedSet {
+            boxed_defs: self.boxed_defs.iter().copied().collect(),
+            boxed_non_adt_keys: self.boxed_non_adt_keys.iter().cloned().collect(),
+            boxed_array_elems: self.boxed_array_elems.iter().copied().collect(),
+            all_arrays_boxed: self.all_arrays_boxed,
+            all_non_adt_boxed: self.all_non_adt_boxed,
+            all_adts_boxed: self.all_adts_boxed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartPendingFieldSlotBorrow {
+    key: FieldSlotKey,
+    containers: CompactBoxedSet,
+    deps: Vec<PartFieldRefCallDep>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CompactTrackedZsts {
+    Specific(Vec<ZstKey>),
+    All,
+}
+
+/// Flat `Vec`-backed representation of [`BoxScanAcc`] stored per item in [`PartitionHeapFacts`] so
+/// wire decoding never allocates per-item B-tree nodes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CompactBoxScanAcc {
+    boxed: CompactBoxedSet,
+    copy_one_boxed: CompactBoxedSet,
+    tail_adts: CompactBoxedSet,
+    dyn_unsized: CompactBoxedSet,
+    dyn_unsized_zsts: CompactTrackedZsts,
+    any_dyn_unref: bool,
+    zst_erased_refs: Vec<(ZstKey, CompactBoxedSet)>,
+    zst_ptr_edges: Vec<(ZstKey, ZstKey)>,
+    observed_zst_ptrs: Vec<ZstKey>,
+    zst_field_containers: Vec<(ZstKey, CompactBoxedSet)>,
+    ref_to_raw_zst_ptrs: Vec<ZstKey>,
+    field_slot_containers: Vec<(FieldSlotKey, CompactBoxedSet)>,
+    slot_ptr_edges: Vec<(FieldSlotKey, FieldSlotKey)>,
+    slot_to_zst_edges: Vec<(FieldSlotKey, ZstKey)>,
+    observed_slot_ptrs: Vec<FieldSlotKey>,
+    ref_to_raw_slot_ptrs: Vec<FieldSlotKey>,
+    needs_weakmap_box: Vec<DefinitionId>,
+    raw_field_projected: CompactBoxedSet,
+}
+
+impl CompactBoxScanAcc {
+    fn from_box_acc(acc: &BoxScanAcc) -> Self {
+        let dyn_unsized_zsts = match &acc.dyn_unsized_zsts {
+            TrackedSet::All => CompactTrackedZsts::All,
+            TrackedSet::Exact(s) => CompactTrackedZsts::Specific(s.iter().copied().collect()),
+        };
+        Self {
+            boxed: CompactBoxedSet::from_boxed_set(&acc.boxed),
+            copy_one_boxed: CompactBoxedSet::from_boxed_set(&acc.copy_one_boxed),
+            tail_adts: CompactBoxedSet::from_boxed_set(&acc.tail_adts),
+            dyn_unsized: CompactBoxedSet::from_boxed_set(&acc.dyn_unsized),
+            dyn_unsized_zsts,
+            any_dyn_unref: acc.any_dyn_unref,
+            zst_erased_refs: acc
+                .zst_erased_refs
+                .iter()
+                .map(|(&k, v)| (k, CompactBoxedSet::from_boxed_set(v)))
+                .collect(),
+            zst_ptr_edges: acc.zst_ptr_edges.iter().copied().collect(),
+            observed_zst_ptrs: acc.observed_zst_ptrs.iter().copied().collect(),
+            zst_field_containers: acc
+                .zst_field_containers
+                .iter()
+                .map(|(&k, v)| (k, CompactBoxedSet::from_boxed_set(v)))
+                .collect(),
+            ref_to_raw_zst_ptrs: acc.ref_to_raw_zst_ptrs.iter().copied().collect(),
+            field_slot_containers: acc
+                .field_slot_containers
+                .iter()
+                .map(|(&k, v)| (k, CompactBoxedSet::from_boxed_set(v)))
+                .collect(),
+            slot_ptr_edges: acc.slot_ptr_edges.iter().copied().collect(),
+            slot_to_zst_edges: acc.slot_to_zst_edges.iter().copied().collect(),
+            observed_slot_ptrs: acc.observed_slot_ptrs.iter().copied().collect(),
+            ref_to_raw_slot_ptrs: acc.ref_to_raw_slot_ptrs.iter().copied().collect(),
+            needs_weakmap_box: acc.needs_weakmap_box.iter().copied().collect(),
+            raw_field_projected: CompactBoxedSet::from_boxed_set(&acc.raw_field_projected),
+        }
+    }
+
+    fn to_box_acc(&self) -> BoxScanAcc {
+        let dyn_unsized_zsts = match &self.dyn_unsized_zsts {
+            CompactTrackedZsts::All => TrackedSet::All,
+            CompactTrackedZsts::Specific(v) => TrackedSet::Exact(v.iter().copied().collect()),
+        };
+        BoxScanAcc {
+            boxed: self.boxed.to_boxed_set(),
+            copy_one_boxed: self.copy_one_boxed.to_boxed_set(),
+            tail_adts: self.tail_adts.to_boxed_set(),
+            dyn_unsized: self.dyn_unsized.to_boxed_set(),
+            dyn_unsized_zsts,
+            any_dyn_unref: self.any_dyn_unref,
+            zst_erased_refs: self
+                .zst_erased_refs
+                .iter()
+                .map(|(k, v)| (*k, v.to_boxed_set()))
+                .collect(),
+            zst_ptr_edges: self.zst_ptr_edges.iter().copied().collect(),
+            observed_zst_ptrs: self.observed_zst_ptrs.iter().copied().collect(),
+            zst_field_containers: self
+                .zst_field_containers
+                .iter()
+                .map(|(k, v)| (*k, v.to_boxed_set()))
+                .collect(),
+            ref_to_raw_zst_ptrs: self.ref_to_raw_zst_ptrs.iter().copied().collect(),
+            field_slot_containers: self
+                .field_slot_containers
+                .iter()
+                .map(|(k, v)| (*k, v.to_boxed_set()))
+                .collect(),
+            slot_ptr_edges: self.slot_ptr_edges.iter().copied().collect(),
+            slot_to_zst_edges: self.slot_to_zst_edges.iter().copied().collect(),
+            observed_slot_ptrs: self.observed_slot_ptrs.iter().copied().collect(),
+            ref_to_raw_slot_ptrs: self.ref_to_raw_slot_ptrs.iter().copied().collect(),
+            needs_weakmap_box: self.needs_weakmap_box.iter().copied().collect(),
+            raw_field_projected: self.raw_field_projected.to_boxed_set(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartRawAllocCallSite {
+    callee: u32,
+    if_direct_ptr: CallSiteHandling,
+    if_struct_fields: Vec<(DefinitionId, u32, CallSiteHandling)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartRawAllocSummary {
+    direct_return_carrier: Option<RawAllocCarrier>,
+    has_locally_initialized_alloc: bool,
+    call_sites: Vec<PartRawAllocCallSite>,
+    addr_taken_callees: Vec<u32>,
+    param0_non_scalar_unscale_size: Option<u64>,
+    catch_unwind_checks: Vec<(u32, u64)>,
+}
+
+impl PartRawAllocSummary {
+    fn from_summary(summary: RawAllocFnSummary, str_pool: &mut StrPoolBuilder) -> Self {
+        Self {
+            direct_return_carrier: summary.direct_return_carrier,
+            has_locally_initialized_alloc: summary.has_locally_initialized_alloc,
+            call_sites: summary
+                .call_sites
+                .into_iter()
+                .map(|site| PartRawAllocCallSite {
+                    callee: str_pool.intern_name(&site.callee),
+                    if_direct_ptr: site.if_direct_ptr,
+                    if_struct_fields: site.if_struct_fields,
+                })
+                .collect(),
+            addr_taken_callees: summary
+                .addr_taken_callees
+                .into_iter()
+                .map(|n| str_pool.intern_name(&n))
+                .collect(),
+            param0_non_scalar_unscale_size: summary.param0_non_scalar_unscale_size,
+            catch_unwind_checks: summary
+                .catch_unwind_checks
+                .into_iter()
+                .map(|(n, sz)| (str_pool.intern_name(&n), sz))
+                .collect(),
+        }
+    }
+
+    fn to_summary(&self, str_pool: &[JsName]) -> RawAllocFnSummary {
+        RawAllocFnSummary {
+            direct_return_carrier: self.direct_return_carrier,
+            has_locally_initialized_alloc: self.has_locally_initialized_alloc,
+            call_sites: self
+                .call_sites
+                .iter()
+                .map(|site| RawAllocCallSite {
+                    callee: str_pool[site.callee as usize].clone(),
+                    if_direct_ptr: site.if_direct_ptr,
+                    if_struct_fields: site.if_struct_fields.clone(),
+                })
+                .collect(),
+            addr_taken_callees: self
+                .addr_taken_callees
+                .iter()
+                .map(|&idx| str_pool[idx as usize].clone())
+                .collect(),
+            param0_non_scalar_unscale_size: self.param0_non_scalar_unscale_size,
+            catch_unwind_checks: self
+                .catch_unwind_checks
+                .iter()
+                .map(|&(idx, sz)| (str_pool[idx as usize].clone(), sz))
+                .collect(),
+        }
+    }
+}
+
+/// Per-item summary captured from one partition without decoding sibling partitions.
+/// All symbol references are `u32` indices into the owning [`PartitionHeapFacts::str_pool`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ItemHeapFact {
+    name: u32,
+    kind: ItemKind,
+    flags: u32,
+    std_op: Option<StandardOperation>,
+    item_refs: Vec<u32>,
+    dead_intrinsic_fallbacks: Vec<u32>,
+    bv_direct_refs: Vec<u32>,
+    unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)>,
+    jir_callees: Vec<HeapCalleeEdge>,
+    packed_arr_candidates: Vec<TypeId>,
+    packed_arr_disqualified: Vec<TypeId>,
+    box_acc: Option<Box<CompactBoxScanAcc>>,
+    field_ref_params: Vec<PartFieldRefParamSummary>,
+    addr_free_ref_params: Vec<PartAddrFreeParamSummary>,
+    pending_field_slot_borrows: Vec<PartPendingFieldSlotBorrow>,
+    raw_alloc: Option<Box<PartRawAllocSummary>>,
+}
+
+impl ItemHeapFact {
+    #[inline]
+    const fn has_flag(&self, bit: u32) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    #[inline]
+    const fn is_root(&self) -> bool {
+        self.has_flag(FLAG_IS_ROOT)
+    }
+
+    #[inline]
+    const fn has_func_entry(&self) -> bool {
+        self.has_flag(FLAG_HAS_FUNC_ENTRY)
+    }
+
+    #[inline]
+    const fn is_jir_func(&self) -> bool {
+        self.has_flag(FLAG_IS_JIR_FUNC)
+    }
+
+    #[inline]
+    const fn is_rc_or_sync(&self) -> bool {
+        self.has_flag(FLAG_IS_RC_OR_SYNC)
+    }
+
+    #[inline]
+    const fn is_global_alloc_impl(&self) -> bool {
+        self.has_flag(FLAG_IS_GLOBAL_ALLOC_IMPL)
+    }
+
+    #[inline]
+    const fn is_drop_glue(&self) -> bool {
+        self.has_flag(FLAG_IS_DROP_GLUE)
+    }
+
+    #[inline]
+    const fn is_string_drop_glue(&self) -> bool {
+        self.has_flag(FLAG_IS_STRING_DROP_GLUE)
+    }
+
+    #[inline]
+    const fn is_global_vec_drop_glue(&self) -> bool {
+        self.has_flag(FLAG_IS_GLOBAL_VEC_DROP_GLUE)
+    }
+
+    #[inline]
+    const fn is_raw_vec_drop_glue(&self) -> bool {
+        self.has_flag(FLAG_IS_RAW_VEC_DROP_GLUE)
+    }
+
+    #[inline]
+    const fn is_noop_vec_drop(&self, native_string: bool) -> bool {
+        if native_string {
+            self.has_flag(FLAG_IS_NOOP_VEC_DROP_NSTR_TRUE)
+        } else {
+            self.has_flag(FLAG_IS_NOOP_VEC_DROP_NSTR_FALSE)
+        }
+    }
+
+    #[inline]
+    const fn is_bv_host_delegated(&self) -> bool {
+        const TYPED_HEAP_ONLY: InterceptedOpPolicy =
+            InterceptedOpPolicy::baseline().with_typed_heap(true);
+        match self.std_op {
+            Some(op) => {
+                InterceptedOpPolicy::is_host_delegated(op) || TYPED_HEAP_ONLY.is_dead_hook_item(op)
+            }
+            None => false,
+        }
+    }
+
+    #[inline]
+    const fn bv_hazard(&self) -> ByteViewHazard {
+        ByteViewHazard::new()
+            .with_if(
+                ByteViewHazard::RAW_BYTE_DEREFS,
+                self.has_flag(FLAG_BV_RAW_BYTE_DEREFS),
+            )
+            .with_if(
+                ByteViewHazard::SCALAR_BYTE_VIEWS,
+                self.has_flag(FLAG_BV_SCALAR_BYTE_VIEWS),
+            )
+            .with_if(
+                ByteViewHazard::RAW_ALLOC_CANDIDATE,
+                self.has_flag(FLAG_BV_RAW_ALLOC_CANDIDATE),
+            )
+            .with_if(
+                ByteViewHazard::HAS_CATCH_UNWIND_CHECKS,
+                self.has_flag(FLAG_BV_CATCH_UNWIND_CHECKS),
+            )
+    }
+}
+
+/// Compact, deterministic, postcard-serializable per-partition facts for whole-program
+/// [`ByteViewPlan`] and [`HeapAnalysis`] solving.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PartitionHeapFacts {
+    pub allocator_provider: AllocatorProvider,
+    pub has_native_type_candidate: bool,
+    str_pool: Vec<JsName>,
+    items: Vec<ItemHeapFact>,
+    vtables: Vec<(TypeId, Option<DefinitionId>, u32)>,
+    pub referenced_adt_defs: Vec<DefinitionId>,
+    pub referenced_adt_types: Vec<TypeId>,
+    pub referenced_non_adt_keys: Vec<NonAdtBoxKey>,
+    pub referenced_zst_keys: Vec<ZstKey>,
+    pub referenced_arr_vec_types: Vec<TypeId>,
+    /// Per-item `(specific Vec<T, Global> types, all_vecs_flag)` whose internals are accessed.
+    vec_int_types: BTreeMap<u32, (Vec<TypeId>, bool)>,
+    /// Per-item peeled `RcInner<[T]>`/`[T]`/`str` types targeted by `retype_rc`.
+    rc_retype_types: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item `Vec<T, Global>` types crossing unowned global `native_vec_enabled` consumers.
+    unowned_vec_consumers: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item peeled `Vec<T, Global>` target type for Vec hooks / `DropGlue(Vec<T, Global>)`.
+    item_vec_tys: BTreeMap<u32, TypeId>,
+    /// Per-item peeled `(RcInner, leaf_tail)` for `RcAllocSlice`/`ArcAllocSlice` hooks.
+    item_rc_slice_tys: BTreeMap<u32, (TypeId, Option<TypeId>)>,
+    /// Per-item pointer-world subgraphs keyed by item index in `self.items` so Stage 1 merges
+    /// ONLY whole-program reachable, non-skipped items (bit-for-bit monolithic parity).
+    pub ptr_world_items: BTreeMap<u32, PtrWorldPartitionSummary>,
+    /// Per-item offset-0-only pointer parameter summaries keyed by item index in `self.items`.
+    offset0_only_params: BTreeMap<u32, Vec<PartOffset0ParamSummary>>,
+    /// Discovered stdlib (`core`/`alloc`/`std`) crate IDs for `core::fmt::rt::ArgumentType`.
+    std_crate_ids: Vec<u64>,
+}
+
+/// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged
+/// [`PartitionHeapFacts`].
+///
+/// `reachable_jir` is materialized only when `needs_tier_a_isolation` is `true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionHeapSolveResult {
+    pub byte_views: ByteViewPlan,
+    pub analysis: HeapAnalysis,
+    pub needs_tier_a_isolation: bool,
+    pub reachable_jir: BTreeSet<JsName>,
+    pub raw_alloc_non_rc_pre_iso: bool,
+    pub any_byte_retype_candidate: bool,
+}

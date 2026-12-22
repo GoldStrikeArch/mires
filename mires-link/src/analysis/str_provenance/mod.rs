@@ -22,10 +22,10 @@ use crate::analysis::reach;
 use crate::analysis::std_index::{
     adt_short_name, visit_const_tree_refs, ConstTreeRef, StdCrateIndex,
 };
-use crate::analysis::type_escape::InternsKey;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
+use crate::ptr_key::InternsKey;
 
 mod demand;
 mod region;
@@ -36,7 +36,7 @@ mod tests;
 
 pub use region::compute_fat_region;
 #[cfg(test)]
-pub use region::compute_fat_region_with_mode;
+pub use region::{compute_fat_region_with_mode, FatRegionConfig};
 
 use demand::{
     check_multi_leaf_string_provenance, detect_func_demands, detect_func_monotone_demands,
@@ -456,16 +456,14 @@ fn analyze_plan_internal<'a, F: std::borrow::Borrow<Func>>(
 }
 
 fn is_diverging_thin_fn(item: &LinkItem) -> bool {
-    use mires_object::jir::summary::{ItemSummary, ThinFlags, THIN_SUMMARY_FORMAT};
+    use mires_object::jir::summary::{ItemSummary, ThinFlags};
     item.kind == ItemKind::Fn
         && item.jir.has_body()
         && item
             .jir
             .summary()
             .and_then(ItemSummary::thin)
-            .is_some_and(|t| {
-                t.format == THIN_SUMMARY_FORMAT && t.flags.contains(ThinFlags::IS_DIVERGING)
-            })
+            .is_some_and(|t| t.flags.contains(ThinFlags::IS_DIVERGING))
 }
 
 /// Fast cold-build probe: given a small decoded subset `probe_funcs` (candidate non-stdlib
@@ -705,7 +703,7 @@ fn discover_probe_std_crate_ids<F: std::borrow::Borrow<Func>>(
 
     // Mirror `StdCrateIndex::discover`'s stdlib ADT crate harvesting over only the unique
     // `Interns` tables shared by `probe_funcs`, avoiding a full-table scan.
-    let mut seen_interns: HashSet<InternsKey> = HashSet::new();
+    let mut seen_interns: HashSet<InternsKey<'_>> = HashSet::new();
     for (name, res) in probe_funcs {
         if res.is_err() {
             continue;
@@ -749,9 +747,11 @@ fn harvest_probe_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
             AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
                 Some(fields.as_slice())
             }
-            AdtKind::Enum { variants, .. } if variants.len() == 1 => {
-                Some(variants[0].fields.as_slice())
-            }
+            AdtKind::Enum { variants, .. } if variants.len() == 1 => Some(
+                variants[mires_object::jir::types::VariantIdx(0)]
+                    .fields
+                    .as_slice(),
+            ),
             _ => None,
         };
         if let Some(fields) = fields {
@@ -796,7 +796,7 @@ fn build_scoped_vtable_ref_map<'a, F>(
                     .jir
                     .summary()
                     .and_then(ItemSummary::thin)
-                    .and_then(|t| t.vtable_fact.as_ref())
+                    .and_then(mires_object::jir::summary::ThinSummary::as_vtable)
                     .map(|vf| (vf.concrete, vf.trait_ref))
             };
             if let Some(k) = key {
@@ -1505,20 +1505,21 @@ mod probe_tests {
             kind,
             layout,
             js: JsFacts {
-                int: int.map(|(signed, bits)| IntFacts {
-                    signed,
-                    width: IntWidth::from_bits(bits).expect("supported integer width"),
-                }),
-                is_indirect: false,
-                needs_clone: false,
-                peeled: id,
-                transparent: None,
-                crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
                 byte_element: matches!(int, Some((false, 8))),
-                pointer_form,
-                fields: Vec::new(),
+                shape: match (int, pointer_form) {
+                    (Some((signed, bits)), None) => {
+                        mires_object::jir::types::JsShape::Int(IntFacts {
+                            signed,
+                            width: IntWidth::from_bits(bits).expect("supported integer width"),
+                        })
+                    }
+                    (None, Some(form)) => mires_object::jir::types::JsShape::Pointer(form),
+                    (None, None) => mires_object::jir::types::JsShape::Plain,
+                    (Some(_), Some(_)) => {
+                        unreachable!("type cannot be both integer and pointer")
+                    }
+                },
+                ..JsFacts::plain(id)
             },
         }
     }
@@ -1711,7 +1712,10 @@ mod probe_tests {
                     ),
                     op(
                         Some(3),
-                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(4),
@@ -2246,7 +2250,10 @@ mod probe_tests {
                 ),
                 op(
                     Some(2),
-                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 1,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 op(
                     Some(3),
@@ -2434,7 +2441,7 @@ mod probe_tests {
 
     #[test]
     fn probe_fat_str_witness_bypasses_undecoded_diverging_callee_and_pins_it() {
-        use mires_object::jir::summary::{ThinFlags, ThinSummary, THIN_SUMMARY_FORMAT};
+        use mires_object::jir::summary::{ThinFlags, ThinSummary};
         use mires_object::jir::InlineHint;
 
         let mut fb = ProbeFixture::new();
@@ -2556,20 +2563,22 @@ mod probe_tests {
             panic_fn,
         );
 
-        let mut panic_thin = ThinSummary {
-            format: THIN_SUMMARY_FORMAT,
-            flags: ThinFlags::IS_DIVERGING,
-            inline_hint: InlineHint::Never,
-            block_count: 1,
-            op_count: 1,
-            est_bytes: 16,
-            param_count: 0,
-            call_edges: Vec::new(),
-            dyn_disqualified_traits: Vec::new(),
-            vtable_fact: None,
-            enum_escape_types: Vec::new(),
-            drop_glue_ty: None,
-        };
+        let mut panic_thin = ThinSummary::new(
+            ThinFlags::IS_DIVERGING,
+            16,
+            mires_object::jir::summary::ThinSummaryKind::Function(
+                mires_object::jir::summary::ThinFnSummary {
+                    inline_hint: InlineHint::Never,
+                    block_count: 1,
+                    op_count: 1,
+                    param_count: 0,
+                    call_edges: Vec::new(),
+                    dyn_disqualified_traits: Vec::new(),
+                    enum_escape_types: Vec::new(),
+                    drop_glue_ty: None,
+                },
+            ),
+        );
         let panic_summary_div = panic_it
             .jir
             .summary()

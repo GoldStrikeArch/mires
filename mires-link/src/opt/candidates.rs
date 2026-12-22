@@ -20,7 +20,8 @@
 
 use crate::jir::semantic::TypeId;
 use crate::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, NominalAbi, PinnedBoundary, TypeKind, TypeTable,
+    AdtKind, BoundaryKind, EnumRepr, FieldIdx, NominalAbi, PinnedBoundary, SpecializedEnumRepr,
+    TypeKind, TypeTable, VariantIdx, WireEnumRepr,
 };
 
 /// The most fields a scalarized aggregate may have. Above it the per-field block parameters at a
@@ -117,10 +118,11 @@ fn variant_shape_inner(
     {
         return None;
     }
-    if descriptor.js.transparent.is_some() || descriptor.js.unsized_tail.is_some() {
+    if descriptor.js.transparent.is_some() || descriptor.js.unsized_tail().is_some() {
         return None;
     }
-    let own_fields = || -> Vec<TypeId> { descriptor.js.fields.iter().map(|f| f.ty).collect() };
+    let own_fields =
+        || -> Vec<TypeId> { descriptor.aggregate_fields().iter().map(|f| f.ty).collect() };
     let fields: Vec<TypeId> = match &descriptor.kind {
         TypeKind::Tuple(_) => {
             if variant != 0 {
@@ -156,13 +158,16 @@ fn variant_shape_inner(
         } => {
             if !matches!(
                 table.enum_repr(ty),
-                Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+                Some(
+                    EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+                )
             ) || variants.iter().any(|v| v.fields.len() > MAX_FIELDS)
             {
                 return None;
             }
             variants
-                .get(variant as usize)?
+                .get(VariantIdx(variant))?
                 .fields
                 .iter()
                 .map(|f| f.ty)
@@ -191,12 +196,15 @@ pub fn enum_shape(table: &TypeTable, ty: TypeId) -> Option<EnumShape> {
     {
         return None;
     }
-    if descriptor.js.transparent.is_some() || descriptor.js.unsized_tail.is_some() {
+    if descriptor.js.transparent.is_some() || descriptor.js.unsized_tail().is_some() {
         return None;
     }
     if !matches!(
         table.enum_repr(ty),
-        Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+        )
     ) {
         return None;
     }
@@ -247,8 +255,8 @@ pub fn shape_survives_copy(table: &TypeTable, fields: &[TypeId]) -> bool {
 /// descriptor for the element — so a rewrite that would have to *read* an array's fields back out
 /// of a real array has nothing to print, and the node escapes instead.
 pub fn field_reads_resolve(table: &TypeTable, ty: TypeId, variant: u32, fields: usize) -> bool {
-    let downcast = (variant != 0).then_some(variant);
-    (0..fields as u32).all(|field| table.field(ty, downcast, field).is_some())
+    let downcast = (variant != 0).then_some(VariantIdx(variant));
+    (0..fields as u32).all(|field| table.field(ty, downcast, FieldIdx(field)).is_some())
 }
 
 /// The width and signedness of the integer `[u8; N]` may be transmuted to, when `ty` is that array
@@ -321,9 +329,10 @@ mod tests {
     use crate::jir::interns::StrId;
     use crate::jir::semantic::DefinitionId;
     use crate::jir::types::{
-        AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, TypeDescriptor,
-        VariantDescriptor,
+        EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, StructMeta,
+        TypeDescriptor, VariantDescriptor,
     };
+    use mires_object::index_vec::IndexVec;
 
     fn zst_desc(id: u128, kind: TypeKind) -> TypeDescriptor {
         TypeDescriptor {
@@ -331,19 +340,7 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                peeled: TypeId(id),
-                transparent: None,
-                crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
-                byte_element: false,
-                pointer_form: None,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(TypeId(id)),
         }
     }
 
@@ -368,13 +365,15 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: Vec::new(),
+                    variants: IndexVec::new(),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
         ));
         table.insert(zst_desc(
@@ -385,32 +384,34 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
                             logical_discr: 0,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: never,
                                 offset: 0,
-                            }],
+                            }]),
                         },
                         VariantDescriptor {
                             name: StrId(1),
                             logical_discr: 1,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Index(0),
                                 ty: unit,
                                 offset: 0,
-                            }],
+                            }]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
         ));
         table.insert(zst_desc(
@@ -435,15 +436,17 @@ mod tests {
                     local_hash: 3,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: never,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
         ));
 

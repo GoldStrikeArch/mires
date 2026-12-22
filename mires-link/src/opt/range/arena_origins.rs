@@ -948,11 +948,11 @@ impl Analysis {
                                 self.canon(self.ne_facts[ni].v) == ac && self.ne_facts[ni].c == s
                             })
                         })
-                    } else if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+                    } else if let Some(OpKind::Const(ConstTree::Scalar { bits, width })) =
                         self.def_kind(func, ac)
                     {
                         let max = self.widths[ac].map_or(u128::MAX, width_max);
-                        Some(mask(*bits, *bytes).min(max))
+                        Some(mask(*bits, width.bytes()).min(max))
                     } else {
                         ok = false;
                         break;
@@ -1053,10 +1053,12 @@ mod tests {
     use crate::jir::repr::{BlockTarget, FuncBuilder, RAssertMessage, RTerm, SwitchCase};
     use crate::jir::semantic::{AbiSignature, BinaryOp, InlineHint, Signature};
     use crate::jir::types::{
-        AdtKind, AdtMeta, AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, IntWidth,
-        JsFacts, LayoutFacts, PointerForm, RepresentationCandidate, TypeDescriptor,
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+        TypeDescriptor,
     };
     use crate::opt::witness;
+    use mires_object::index_vec::IndexVec;
 
     const O: OriginId = OriginId(0);
     const U32: TypeId = TypeId(1);
@@ -1106,19 +1108,7 @@ mod tests {
     }
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn arena_interns() -> Interns {
@@ -1137,7 +1127,7 @@ mod tests {
         let s_holder = interns.intern_str("Holder");
 
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -1175,11 +1165,9 @@ mod tests {
             let mut js = base_js(id);
             js.is_indirect = true;
             js.needs_clone = true;
-            js.fields = fields.clone();
-            let meta = AdtMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                ..AdtMeta::default()
+            let meta = StructMeta {
+                candidate: StructCandidate::Vec(HeapAllocator::Global),
+                ..StructMeta::default()
             };
             TypeDescriptor {
                 id,
@@ -1187,11 +1175,13 @@ mod tests {
                 kind: TypeKind::Adt {
                     def: VEC_DEF,
                     args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: s_vec,
-                        fields,
+                        fields: IndexVec::from(fields),
+                        meta,
                     },
-                    meta,
                 },
                 layout: LayoutFacts::sized(8, align4),
                 js,
@@ -1219,18 +1209,19 @@ mod tests {
         let mut node_js = base_js(NODE);
         node_js.is_indirect = true;
         node_js.needs_clone = true;
-        node_js.fields = node_fields.clone();
         interns.intern_type(TypeDescriptor {
             id: NODE,
             name: None,
             kind: TypeKind::Adt {
                 def: NODE_DEF,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_node,
-                    fields: node_fields,
+                    fields: IndexVec::from(node_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(16, align4),
             js: node_js,
@@ -1243,18 +1234,19 @@ mod tests {
         }];
         let mut other_js = base_js(OTHER_NODE);
         other_js.is_indirect = true;
-        other_js.fields = other_fields.clone();
         interns.intern_type(TypeDescriptor {
             id: OTHER_NODE,
             name: None,
             kind: TypeKind::Adt {
                 def: OTHER_DEF,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_other,
-                    fields: other_fields,
+                    fields: IndexVec::from(other_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, align4),
             js: other_js,
@@ -1271,18 +1263,19 @@ mod tests {
         let mut holder_js = base_js(HOLDER);
         holder_js.is_indirect = true;
         holder_js.needs_clone = true;
-        holder_js.fields = holder_fields.clone();
         interns.intern_type(TypeDescriptor {
             id: HOLDER,
             name: None,
             kind: TypeKind::Adt {
                 def: HOLDER_DEF,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_holder,
-                    fields: holder_fields,
+                    fields: IndexVec::from(holder_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align4),
             js: holder_js,
@@ -1309,7 +1302,7 @@ mod tests {
             (REF_VEC_OTHER, VEC_OTHER, PointerForm::Thin),
         ] {
             let mut js = base_js(id);
-            js.pointer_form = Some(form);
+            js.shape = JsShape::Pointer(form);
             interns.intern_type(TypeDescriptor {
                 id,
                 name: None,
@@ -2124,7 +2117,10 @@ mod tests {
         );
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2132,7 +2128,7 @@ mod tests {
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: u32::MAX as u128,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             O,
@@ -2510,7 +2506,7 @@ mod tests {
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: 9999,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             O,

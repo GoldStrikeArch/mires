@@ -37,6 +37,18 @@ impl<'a> JsCx<'a> {
         value: Expr,
         norm: U32Norm,
     ) -> Res<Expr> {
+        self.cast_with_norm_val(kind, from_ty, to_ty, value, None, norm)
+    }
+
+    pub(in super::super) fn cast_with_norm_val(
+        &mut self,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+        src_val: Option<ValueId>,
+        norm: U32Norm,
+    ) -> Res<Expr> {
         let table = self.table;
         match kind {
             CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, norm),
@@ -96,7 +108,10 @@ impl<'a> JsCx<'a> {
             }
             CastKind::PointerExposeProvenance => {
                 let address = match value::pointee_of(table, from_ty) {
-                    Some(pointee) => self.ptr_addr(pointee, value),
+                    Some(pointee) => {
+                        let op = super::super::ptr::PtrOperand::with_val(self, value, src_val);
+                        self.ptr_addr_operand(pointee, op)
+                    }
                     None if matches!(value::kind(table, from_ty), Some(TypeKind::FnPtr { .. })) => {
                         shim_call(ShimHelper::Addr, vec![value, jsast::num(1.0)])
                     }
@@ -252,7 +267,7 @@ impl<'a> JsCx<'a> {
                     .unwrap_or_else(jsast::null);
             if from_peeled == elem_from
                 && self.opts.is_optimized()
-                && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+                && self.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
                 && !table.crosses_transparent_union(from_pointee)
             {
                 if let Some(folded) = self.fold_single_field_pod_view(
@@ -420,7 +435,14 @@ impl<'a> JsCx<'a> {
                 }),
                 Some(TypeKind::FnPtr { sig }),
             ) => {
-                let target = jsast::id(self.interns.str(shim.link_name).unwrap_or("").to_owned());
+                let target = jsast::id(
+                    self.interned_str(
+                        shim.link_name,
+                        OpClass::Cast,
+                        "closure fn-pointer shim link name",
+                    )?
+                    .to_owned(),
+                );
                 let arity = self
                     .interns
                     .sig(*sig)
@@ -750,7 +772,7 @@ impl<'a> JsCx<'a> {
     /// buffer allocations.
     fn empty_slice_expr(&mut self, value: Expr, element: TypeId) -> Expr {
         let can_hoist = self.opts.is_optimized()
-            && !self.items.is_empty()
+            && !self.plans.items.is_empty()
             && self
                 .table
                 .get(self.table.peeled(element))
@@ -910,33 +932,29 @@ impl<'a> JsCx<'a> {
                     (0.0, 2f64.powi(bits as i32) - 1.0)
                 };
                 if self.opts.is_optimized() {
-                    let (setup, x) = if matches!(value, Expr::Ident(_) | Expr::Num(_)) {
-                        (Vec::new(), value)
-                    } else {
-                        let (bind, tmp) = self.temp(value);
-                        (vec![bind], tmp)
-                    };
+                    let mut setup = Vec::new();
+                    let x = self.bind_atom(&mut setup, value);
                     let inline = if signed {
                         jsast::cond(
-                            jsast::binary(JsBinOp::Le, x.clone(), jsast::num(min)),
+                            jsast::binary(JsBinOp::Le, x.to_expr(), jsast::num(min)),
                             jsast::num(min),
                             jsast::cond(
-                                jsast::binary(JsBinOp::Ge, x.clone(), jsast::num(max)),
+                                jsast::binary(JsBinOp::Ge, x.to_expr(), jsast::num(max)),
                                 jsast::num(max),
-                                jsast::i32_wrap(x),
+                                jsast::i32_wrap(x.into_expr()),
                             ),
                         )
                     } else {
                         let trunc = if bits == 32 {
-                            jsast::u32_wrap(x.clone())
+                            jsast::u32_wrap(x.to_expr())
                         } else {
-                            jsast::i32_wrap(x.clone())
+                            jsast::i32_wrap(x.to_expr())
                         };
                         jsast::cond(
-                            jsast::binary(JsBinOp::Ge, x.clone(), jsast::num(max)),
+                            jsast::binary(JsBinOp::Ge, x.to_expr(), jsast::num(max)),
                             jsast::num(max),
                             jsast::cond(
-                                jsast::binary(JsBinOp::Gt, x, jsast::num(0.0)),
+                                jsast::binary(JsBinOp::Gt, x.into_expr(), jsast::num(0.0)),
                                 trunc,
                                 jsast::num(0.0),
                             ),
@@ -1235,17 +1253,13 @@ mod bool_to_int_tests {
             kind: TypeKind::Integer { signed, width },
             layout: LayoutFacts::sized(bytes, NonZeroU64::new(bytes).expect("non-zero")),
             js: JsFacts {
-                int: Some(IntFacts { signed, width }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: bytes == 1,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
             },
         }
     }
@@ -1264,17 +1278,13 @@ mod bool_to_int_tests {
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: t_bool,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
         interns.intern_type(int_desc(t_u8, false, IntWidth::W8, 1));

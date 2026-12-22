@@ -81,6 +81,10 @@ pub enum ResolutionMode {
 }
 
 /// Configuration for `.d.ts` binding generation.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public bindgen configuration struct with orthogonal codegen and resolution toggles"
+)]
 #[derive(Clone, Debug)]
 pub struct BindgenOptions {
     /// ES module specifier (e.g. `"chart.js"`). `None` emits global bindings (browser/host globals).

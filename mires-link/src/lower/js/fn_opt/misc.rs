@@ -839,7 +839,7 @@ fn expr_safe_before_box_reads(
                 }
                 *remaining == 0 || !deps.iter().any(|d| d == id)
             }
-            AssignTarget::Member(obj, _) => {
+            AssignTarget::Member { object: obj, .. } => {
                 if !expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
                     || !expr_safe_before_box_reads(rhs, target, deps, in_try, remaining)
                 {
@@ -864,7 +864,7 @@ fn expr_safe_before_box_reads(
                 }
                 *remaining == 0 || !deps.iter().any(|d| d == id)
             }
-            AssignTarget::Member(obj, _) => {
+            AssignTarget::Member { object: obj, .. } => {
                 expr_safe_before_box_reads(obj, target, deps, in_try, remaining)
                     && expr_safe_before_box_reads(rhs, target, deps, in_try, remaining)
                     && *remaining == 0
@@ -885,7 +885,7 @@ fn expr_has_no_clobber_for_box(expr: &Expr, deps: &[String], in_try: bool) -> bo
         Expr::Call(c, _) => !is_readonly_box_callee(c, !in_try),
         Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
             AssignTarget::Ident(id) => deps.iter().any(|d| d == id),
-            AssignTarget::Member(..) | AssignTarget::Index(..) => true,
+            AssignTarget::Member { .. } | AssignTarget::Index(..) => true,
         },
         _ => false,
     })
@@ -977,7 +977,7 @@ fn stmt_has_no_clobber_for_box(stmt: &Stmt, deps: &[String], in_try: bool) -> bo
                                 return;
                             }
                         }
-                        AssignTarget::Member(..) | AssignTarget::Index(..) => {
+                        AssignTarget::Member { .. } | AssignTarget::Index(..) => {
                             self.clobbered = true;
                             return;
                         }

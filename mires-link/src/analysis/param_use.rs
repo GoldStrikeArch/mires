@@ -1169,17 +1169,13 @@ mod tests {
                 LayoutFacts::sized(4, std::num::NonZeroU64::MIN)
             },
             js: JsFacts {
-                int: None,
                 is_indirect: indirect,
                 needs_clone: indirect,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                shape: enum_repr.map_or(
+                    mires_object::jir::types::JsShape::Plain,
+                    mires_object::jir::types::JsShape::Enum,
+                ),
+                ..JsFacts::plain(id)
             },
         }
     }
@@ -1222,28 +1218,32 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: StrId(0),
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Index(0),
-                                ty: I32,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: I32,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             true,
             Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),

@@ -1,0 +1,1683 @@
+//! Stateful per-function SSA walker ([`LocalUfBuilder`]) populating [`LocalUf`] with pointer
+//! equivalence edges, local evidence flags, and stored-pointer dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
+use mires_object::index_vec::Idx;
+use mires_object::jir::interns::{Interns, StrId};
+use mires_object::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId,
+};
+use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
+
+use crate::analysis::byte_views::reachable_blocks;
+use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
+use crate::lower::js::value;
+
+use super::super::{ComponentByteView, ComponentFlags, IndirectSlot, PtrNode};
+use super::types::{
+    collect_contained_ptr_field_nodes, collect_struct_defs_in_ty, const_tree_is_pure_scalar,
+    field_node_for_type, is_byte_scalar_ty, is_direct_ptr_or_ref, is_u16_ptr_ty, is_wide_scalar_ty,
+    sig_structural_hash, sig_types_structural_hash, single_ptr_field_tuple, static_name_hash,
+    ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee, ty_is_thin_raw_ptr,
+    ty_may_carry_ptr, type_structural_hash,
+};
+use super::uf::{LocalNodeId, LocalUf, PointeeTarget};
+use super::{classify_raw_alloc_call, PtrItemLookup, PtrSkipContext, RawAllocOpKind};
+
+/// Output of [`LocalUfBuilder::build`]: populated local union-find and directed stored-pointer
+/// dependencies `(outer_ptr, inner_ptr)`.
+pub(super) struct LocalUfOutput {
+    pub(super) uf: LocalUf,
+    pub(super) stored_ptr_deps: Vec<(LocalNodeId, LocalNodeId)>,
+}
+
+/// Single-pass exhaustive SSA pointer-equivalence extractor for one function.
+pub(super) struct LocalUfBuilder<'a, I> {
+    item_id: ItemId,
+    func: &'a Func,
+    interns: &'a Interns,
+    items: &'a I,
+    skip: &'a PtrSkipContext<'a>,
+    memo: &'a mut BTreeMap<TypeId, bool>,
+    param_nodes_aligned: bool,
+    uf: LocalUf,
+    stored_ptr_deps: Vec<(LocalNodeId, LocalNodeId)>,
+    pointee_targets: BTreeMap<ValueId, PointeeTarget>,
+}
+
+impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
+    pub(super) fn build(
+        item_id: ItemId,
+        func: &'a Func,
+        interns: &'a Interns,
+        items: &'a I,
+        skip: &'a PtrSkipContext<'a>,
+        memo: &'a mut BTreeMap<TypeId, bool>,
+        param_nodes_aligned: bool,
+    ) -> LocalUfOutput {
+        let mut builder = Self {
+            item_id,
+            func,
+            interns,
+            items,
+            skip,
+            memo,
+            param_nodes_aligned,
+            uf: LocalUf::new(func.values.len(), func.cells.len()),
+            stored_ptr_deps: Vec::new(),
+            pointee_targets: BTreeMap::new(),
+        };
+        builder.run();
+        LocalUfOutput {
+            uf: builder.uf,
+            stored_ptr_deps: builder.stored_ptr_deps,
+        }
+    }
+
+    #[inline]
+    fn table(&self) -> &'a TypeTable {
+        &self.interns.types
+    }
+
+    fn value_carries_ptr(&mut self, v: ValueId) -> bool {
+        let table = self.table();
+        self.func
+            .ty(v)
+            .is_some_and(|t| ty_may_carry_ptr(table, t, self.memo))
+    }
+
+    fn record_structs_in_ty(&mut self, node: LocalNodeId, ty: TypeId) {
+        let mut sdefs = BTreeSet::new();
+        collect_struct_defs_in_ty(self.table(), ty, &mut sdefs);
+        for d in sdefs {
+            self.uf.add_struct(node, d);
+        }
+    }
+
+    fn run(&mut self) {
+        let reached = reachable_blocks(self.func, self.table());
+        self.seed_params();
+        self.propagate_pointee_targets(&reached);
+
+        let func = self.func;
+        for (bid, block) in func.blocks.iter_enumerated() {
+            if !reached.contains(&bid) {
+                continue;
+            }
+            for (op_idx, op) in block.all_ops().enumerate() {
+                self.visit_op(bid, op_idx as u32, op);
+            }
+            self.visit_term(&block.term);
+        }
+    }
+
+    /// 1. Parameters: connect each parameter to `FnParam` (when pre-abi_flat / aligned) and record
+    ///    `ParamPointee` when the param points to a pointer-carrying type.
+    fn seed_params(&mut self) {
+        let table = self.table();
+        let func = self.func;
+        for (pi, &param) in func.params().iter().enumerate() {
+            let Some(ty) = func.ty(param) else { continue };
+            if !ty_may_carry_ptr(table, ty, self.memo) {
+                continue;
+            }
+            if is_u16_ptr_ty(table, ty) {
+                self.uf.add_flag(self.uf.val(param), |f| {
+                    f.set(ComponentFlags::TOUCHES_U16_PTR)
+                });
+            }
+            if !self.param_nodes_aligned {
+                continue;
+            }
+            if let Ok(idx) = u16::try_from(pi) {
+                self.uf.link_node(
+                    self.uf.val(param),
+                    PtrNode::FnParam {
+                        item: self.item_id,
+                        param_idx: idx,
+                    },
+                );
+                if let Some(pt) = value::pointee_of(table, ty) {
+                    if ty_may_carry_ptr(table, pt, self.memo) {
+                        self.pointee_targets.insert(
+                            param,
+                            PointeeTarget::Node(PtrNode::ParamPointee {
+                                item: self.item_id,
+                                param_idx: idx,
+                            }),
+                        );
+                    }
+                    self.record_structs_in_ty(self.uf.val(param), pt);
+                }
+            }
+        }
+    }
+
+    /// Tracks `pointee_targets` across `Call` (`RetPointee`), `BorrowView`/`RawView`, and
+    /// `Copy`/`Move`/`Cast` to fixpoint (peeling single-pointer-field tuple field borrows).
+    fn propagate_pointee_targets(&mut self, reached: &BTreeSet<RBlockId>) {
+        let table = self.table();
+        let func = self.func;
+        for (bid, block) in func.blocks.iter_enumerated() {
+            if !reached.contains(&bid) {
+                continue;
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                let OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let RCallee::Direct {
+                    item: callee_id, ..
+                } = callee
+                else {
+                    continue;
+                };
+                if !self
+                    .skip
+                    .call_is_intercepted(op, func, self.interns, self.items)
+                    && classify_raw_alloc_call(callee, self.interns, args.len()).is_none()
+                    && !matches!(semantic, CallSemantic::RawParts | CallSemantic::Host(_))
+                {
+                    if let Some(pt) = func.ty(res).and_then(|t| value::pointee_of(table, t)) {
+                        if ty_may_carry_ptr(table, pt, self.memo) {
+                            self.pointee_targets
+                                .entry(res)
+                                .or_insert(PointeeTarget::Node(PtrNode::RetPointee {
+                                    item: *callee_id,
+                                }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pt_changed = true;
+        while pt_changed {
+            pt_changed = false;
+            for (bid, block) in func.blocks.iter_enumerated() {
+                if !reached.contains(&bid) {
+                    continue;
+                }
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if self.pointee_targets.contains_key(&res) {
+                        continue;
+                    }
+                    let found = match &op.kind {
+                        OpKind::BorrowView { root, path, .. }
+                        | OpKind::RawView { root, path, .. } => resolve_borrow_pointee_target(
+                            func,
+                            table,
+                            *root,
+                            path,
+                            &self.pointee_targets,
+                            self.memo,
+                        ),
+                        OpKind::Copy(src) | OpKind::Move(src) => {
+                            self.pointee_targets.get(src).copied()
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Subtype
+                                | CastKind::DynUpcast { .. },
+                            v,
+                            from,
+                            to,
+                        } if is_direct_ptr_or_ref(table, *from)
+                            && is_direct_ptr_or_ref(table, *to) =>
+                        {
+                            self.pointee_targets.get(v).copied()
+                        }
+                        _ => None,
+                    };
+                    if let Some(pt) = found {
+                        self.pointee_targets.insert(res, pt);
+                        pt_changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_op(&mut self, bid: RBlockId, op_idx: u32, op: &Op) {
+        if let Some(res) = op.result {
+            if let Some(rty) = self.func.ty(res) {
+                if is_u16_ptr_ty(self.table(), rty) {
+                    self.uf
+                        .add_flag(self.uf.val(res), |f| f.set(ComponentFlags::TOUCHES_U16_PTR));
+                }
+                if let Some(pt) = value::pointee_of(self.table(), rty) {
+                    self.record_structs_in_ty(self.uf.val(res), pt);
+                }
+            }
+        }
+
+        match &op.kind {
+            OpKind::Const(tree) => self.visit_const(tree, op.result),
+            OpKind::Copy(src) | OpKind::Move(src) => {
+                if let Some(res) = op.result {
+                    if self.value_carries_ptr(*src) {
+                        self.uf.union(self.uf.val(*src), self.uf.val(res));
+                    }
+                    if let Some(&pt) = self.pointee_targets.get(src) {
+                        self.pointee_targets.insert(res, pt);
+                    }
+                }
+            }
+            OpKind::Aggregate {
+                ty,
+                variant,
+                fields,
+                ..
+            } => self.visit_aggregate(*ty, *variant, fields, op.result),
+            OpKind::Repeat { v, .. } => {
+                if let Some(res) = op.result {
+                    if self.value_carries_ptr(*v) {
+                        if let Some(rty) = self.func.ty(res) {
+                            if let Some(fnode) = field_node_for_type(self.table(), rty, None, 0) {
+                                self.uf.link_node(self.uf.val(*v), fnode);
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                if let Some(res) = op.result {
+                    self.visit_field_access(*base, *variant, *field, res);
+                }
+            }
+            OpKind::SetField {
+                base,
+                variant,
+                field,
+                v,
+            } => self.visit_field_access(*base, *variant, *field, *v),
+            OpKind::CellLoad(cell) => {
+                if let Some(res) = op.result {
+                    if self.value_carries_ptr(res) {
+                        self.uf.union(self.uf.cell(*cell), self.uf.val(res));
+                    }
+                }
+            }
+            OpKind::CellStore { cell, v } => {
+                if self.value_carries_ptr(*v) {
+                    self.uf.union(self.uf.cell(*cell), self.uf.val(*v));
+                }
+            }
+            OpKind::BorrowView { root, path, .. } => self.visit_view(true, *root, path, op.result),
+            OpKind::RawView { root, path, .. } => self.visit_view(false, *root, path, op.result),
+            OpKind::SliceView { ptr, .. } => self.visit_slice_view(*ptr, op.result),
+            OpKind::Deref(ptr) => {
+                if let Some(res) = op.result {
+                    self.visit_deref_or_store(*ptr, res);
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => self.visit_deref_or_store(*ptr, *v),
+            OpKind::Binary { op: bop, l, r, .. } => self.visit_binary(*bop, *l, *r, op.result),
+            OpKind::Cast { kind, v, from, to } => self.visit_cast(kind, *v, *from, *to, op.result),
+            OpKind::Call { .. } => self.visit_call(bid, op_idx, op),
+            OpKind::Intrinsic {
+                name,
+                args,
+                fallback,
+                ..
+            } => self.visit_intrinsic(*name, args, fallback.map(|fb| fb.item), op.result),
+            OpKind::Host { args, .. } => self.taint_call_opaque(args, op.result),
+            OpKind::Drop { root, glue, .. } => self.visit_drop(*root, glue),
+            OpKind::NativeMap(_) => {
+                // NativeMap is a World-1 JS Map/Set or Tier-1 TypedArray table.
+                if let Some(res) = op.result {
+                    if self.value_carries_ptr(res) {
+                        self.uf
+                            .add_flag(self.uf.val(res), |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                    }
+                }
+            }
+            OpKind::SpillRead(_) => {
+                if let Some(res) = op.result {
+                    if self.value_carries_ptr(res) {
+                        self.uf.link_node(self.uf.val(res), PtrNode::OpaqueExternal);
+                    }
+                }
+            }
+            OpKind::SpillWrite { v, .. } => {
+                if self.value_carries_ptr(*v) {
+                    self.uf.link_node(self.uf.val(*v), PtrNode::OpaqueExternal);
+                }
+            }
+            OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. }
+            | OpKind::Assert { .. } => {}
+        }
+    }
+
+    fn visit_const(&mut self, tree: &ConstTree, result: Option<ValueId>) {
+        let Some(res) = result else { return };
+        let r = self.uf.val(res);
+        // Numeric scalar / unit pointer constants (null `0`, dangling alignment constants
+        // `< 0x8000_0000`, `NonNull::dangling()`) are plain numbers and do NOT force a World-1
+        // backing source.
+        if self.value_carries_ptr(res) && !const_tree_is_pure_scalar(tree) {
+            self.uf
+                .add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+        }
+        let table = self.table();
+        let interns = self.interns;
+        let items = self.items;
+        let uf = &mut self.uf;
+        let _ = visit_const_tree_refs(tree, &mut |cref| {
+            match cref {
+                ConstTreeRef::Global(GlobalReference::Static(sref))
+                | ConstTreeRef::StaticAccess(sref) => {
+                    if let Some(name) = interns.str(sref.link_name) {
+                        let snode = PtrNode::Static {
+                            name_hash: static_name_hash(name),
+                        };
+                        uf.link_node(r, snode);
+                        uf.add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                    }
+                }
+                ConstTreeRef::Global(GlobalReference::Function(fref)) => {
+                    if let Some(fname) = interns.str(fref.link_name) {
+                        if let Some((target_table, sig_args, sig_ret)) =
+                            items.fn_sig_by_name(fname, table)
+                        {
+                            connect_fn_sig_to_indirect_sig(
+                                fref.item,
+                                target_table,
+                                sig_args,
+                                sig_ret,
+                                uf,
+                            );
+                        }
+                    }
+                }
+                ConstTreeRef::Global(GlobalReference::Type(_)) | ConstTreeRef::Vtable(_) => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+
+    fn visit_aggregate(
+        &mut self,
+        ty: TypeId,
+        variant: u32,
+        fields: &[ValueId],
+        result: Option<ValueId>,
+    ) {
+        let table = self.table();
+        let peeled = table.peeled(ty);
+        let is_raw_ptr_agg = matches!(
+            table.get(peeled).map(|d| &d.kind),
+            Some(TypeKind::RawPointer { .. })
+        );
+        if is_raw_ptr_agg {
+            if let (Some(&first), Some(res)) = (fields.first(), result) {
+                self.uf.union(self.uf.val(first), self.uf.val(res));
+                if let Some(rty) = self.func.ty(res) {
+                    if !ty_is_thin_raw_ptr(table, rty) {
+                        self.uf.add_flag(self.uf.val(res), |f| {
+                            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                        });
+                    }
+                    if let Some(pt) = value::pointee_of(table, rty) {
+                        if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                            self.uf.add_flag(self.uf.val(res), |f| {
+                                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                            });
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(ptr_field) = single_ptr_field_tuple(table, peeled, self.memo) {
+            if let (Some(&fv), Some(res)) = (fields.get(ptr_field as usize), result) {
+                self.uf.union(self.uf.val(fv), self.uf.val(res));
+            }
+            return;
+        }
+
+        let var_opt = match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            }) => Some(variant),
+            _ => None,
+        };
+        let is_union = matches!(
+            table.get(peeled).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            })
+        );
+        for (fi, &fv) in fields.iter().enumerate() {
+            if !self.value_carries_ptr(fv) {
+                continue;
+            }
+            if let Some(fnode) = field_node_for_type(table, peeled, var_opt, fi as u32) {
+                self.uf.link_node(self.uf.val(fv), fnode);
+            }
+            if is_union {
+                if let Some(res) = result {
+                    self.uf.union(self.uf.val(fv), self.uf.val(res));
+                    self.uf.add_flag(self.uf.val(fv), |f| {
+                        f.set(
+                            ComponentFlags::HAS_UNSUPPORTED_W2_OP
+                                | ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE
+                                | ComponentFlags::TOUCHES_RAW_BYTES,
+                        );
+                        f.join_byte_view(ComponentByteView::RawByteDerefs);
+                    });
+                }
+            }
+        }
+    }
+
+    fn visit_field_access(
+        &mut self,
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+        val: ValueId,
+    ) {
+        if !self.value_carries_ptr(val) {
+            return;
+        }
+        let Some(bty) = self.func.ty(base) else {
+            return;
+        };
+        let table = self.table();
+        if single_ptr_field_tuple(table, bty, self.memo) == Some(field) {
+            self.uf.union(self.uf.val(base), self.uf.val(val));
+        } else if let Some(fnode) = field_node_for_type(table, bty, variant, field) {
+            self.uf.link_node(self.uf.val(val), fnode);
+        }
+    }
+
+    fn visit_view(&mut self, is_borrow: bool, root: Root, path: &[Proj], result: Option<ValueId>) {
+        let Some(res) = result else { return };
+        let r = self.uf.val(res);
+        let has_deref = path.iter().any(|p| matches!(p, Proj::Deref));
+        match root {
+            Root::Value(v) => {
+                if has_deref {
+                    self.uf.union(self.uf.val(v), r);
+                    if is_borrow || path.len() > 1 {
+                        self.uf
+                            .add_flag(r, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
+                    }
+                    if path.len() > 1 {
+                        self.uf.add_flag(r, |f| {
+                            f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                        });
+                    }
+                    if let Some(pt) = self
+                        .func
+                        .ty(v)
+                        .and_then(|vty| value::pointee_of(self.table(), vty))
+                    {
+                        self.record_structs_in_ty(r, pt);
+                    }
+                } else {
+                    // Taking the address of a stack aggregate value -> World 1.
+                    self.uf
+                        .add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                    if let Some(vty) = self.func.ty(v) {
+                        self.record_structs_in_ty(r, vty);
+                    }
+                }
+            }
+            Root::Cell(c) => {
+                if has_deref {
+                    self.uf.union(self.uf.cell(c), r);
+                    if is_borrow || path.len() > 1 {
+                        self.uf
+                            .add_flag(r, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
+                    }
+                    if path.len() > 1 {
+                        self.uf.add_flag(r, |f| {
+                            f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                        });
+                    }
+                } else {
+                    self.uf
+                        .add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                    if let Some(cty) = self.func.cells.get(c).map(|cd| cd.ty) {
+                        self.record_structs_in_ty(r, cty);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_slice_view(&mut self, ptr: ValueId, result: Option<ValueId>) {
+        let Some(res) = result else { return };
+        self.uf.union(self.uf.val(ptr), self.uf.val(res));
+        // Constructing a fat slice over World-2 memory is unsupported for pure W2
+        // (needs W1 slice carrier).
+        self.uf.add_flag(self.uf.val(res), |f| {
+            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP)
+        });
+        if let Some(pt) = self
+            .func
+            .ty(res)
+            .and_then(|rty| value::pointee_of(self.table(), rty))
+        {
+            if !ty_is_numeric_raw_u8_pointee(self.table(), pt) {
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                });
+            }
+        }
+    }
+
+    fn visit_deref_or_store(&mut self, ptr: ValueId, val: ValueId) {
+        let p = self.uf.val(ptr);
+        let Some(vty) = self.func.ty(val) else { return };
+        let table = self.table();
+        if !ty_is_linear_storable_pointee(table, vty) {
+            self.uf
+                .add_flag(p, |f| f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE));
+        }
+        if !ty_is_numeric_raw_u8_pointee(table, vty) {
+            self.uf.add_flag(p, |f| {
+                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+            });
+        }
+        if is_byte_scalar_ty(table, vty) {
+            self.uf
+                .add_flag(p, |f| f.set(ComponentFlags::HAS_BYTE_DEREF));
+        }
+        if ty_is_thin_raw_ptr(table, vty) {
+            self.stored_ptr_deps.push((p, self.uf.val(val)));
+        }
+        if ty_may_carry_ptr(table, vty, self.memo) {
+            self.connect_deref_contents(ptr, val, vty);
+        }
+    }
+
+    fn visit_binary(&mut self, bop: BinaryOp, l: ValueId, r: ValueId, result: Option<ValueId>) {
+        let Some(res) = result else { return };
+        let table = self.table();
+        match bop {
+            BinaryOp::Offset => {
+                self.uf.union(self.uf.val(l), self.uf.val(res));
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                // Bitwise masking on exposed pointer ints is handled via `IntToPtr`;
+                // if a pointer itself appears in a binary op, preserve flow.
+                if self
+                    .func
+                    .ty(l)
+                    .is_some_and(|t| is_direct_ptr_or_ref(table, t))
+                {
+                    self.uf.union(self.uf.val(l), self.uf.val(res));
+                    self.uf
+                        .add_flag(self.uf.val(l), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
+                }
+                if self
+                    .func
+                    .ty(r)
+                    .is_some_and(|t| is_direct_ptr_or_ref(table, t))
+                {
+                    self.uf.union(self.uf.val(r), self.uf.val(res));
+                    self.uf
+                        .add_flag(self.uf.val(r), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_cast(
+        &mut self,
+        kind: &CastKind,
+        v: ValueId,
+        from: TypeId,
+        to: TypeId,
+        result: Option<ValueId>,
+    ) {
+        let Some(res) = result else { return };
+        let table = self.table();
+        let from_ptr = is_direct_ptr_or_ref(table, from);
+        let to_ptr = is_direct_ptr_or_ref(table, to);
+        match kind {
+            CastKind::PointerWithExposedProvenance => {
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(
+                        ComponentFlags::HAS_INT_TO_PTR
+                            | ComponentFlags::HAS_W2_DEMAND
+                            | ComponentFlags::TOUCHES_RAW_BYTES
+                            | ComponentFlags::HAS_UNSUPPORTED_W2_OP,
+                    );
+                });
+            }
+            CastKind::PointerExposeProvenance => {
+                if from_ptr {
+                    self.uf
+                        .add_flag(self.uf.val(v), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
+                }
+            }
+            CastKind::PtrToPtr
+            | CastKind::PointerCoercion
+            | CastKind::Subtype
+            | CastKind::DynUpcast { .. } => {
+                if from_ptr && to_ptr {
+                    self.uf.union(self.uf.val(v), self.uf.val(res));
+                    if let Some(&pt) = self.pointee_targets.get(&v) {
+                        self.pointee_targets.insert(res, pt);
+                    }
+                    self.classify_ptr_cast_hazards(from, to, self.uf.val(res));
+                } else if to_ptr && ty_may_carry_ptr(table, from, self.memo) {
+                    self.uf.union(self.uf.val(v), self.uf.val(res));
+                } else if matches!(kind, CastKind::PointerCoercion) {
+                    // `ClosureFnPointer` / `ReifyFnPointer`: connect fn item to `IndirectSig`.
+                    connect_coerced_fn_to_indirect_sig(table, from, self.items, &mut self.uf);
+                }
+            }
+            CastKind::FnPtrToPtr => {
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(ComponentFlags::HAS_W1_SOURCE | ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                });
+            }
+            CastKind::Transmute => self.visit_transmute(v, res, from, to),
+            CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat => {}
+        }
+    }
+
+    fn visit_transmute(&mut self, src: ValueId, res: ValueId, from: TypeId, to: TypeId) {
+        let table = self.table();
+        let from_ptr = is_direct_ptr_or_ref(table, from);
+        let to_ptr = is_direct_ptr_or_ref(table, to);
+        let from_carries = ty_may_carry_ptr(table, from, self.memo);
+        let to_carries = ty_may_carry_ptr(table, to, self.memo);
+        if from_ptr && to_ptr {
+            self.uf.union(self.uf.val(src), self.uf.val(res));
+            self.classify_ptr_cast_hazards(from, to, self.uf.val(res));
+        } else if !from_carries && to_carries {
+            // Integer / bit-pattern transmuted into a pointer!
+            self.uf.add_flag(self.uf.val(res), |f| {
+                f.set(
+                    ComponentFlags::HAS_INT_TO_PTR
+                        | ComponentFlags::HAS_W2_DEMAND
+                        | ComponentFlags::TOUCHES_RAW_BYTES
+                        | ComponentFlags::HAS_UNSUPPORTED_W2_OP,
+                );
+            });
+            let mut fields = Vec::new();
+            collect_contained_ptr_field_nodes(table, to, self.memo, &mut fields);
+            for fnod in fields {
+                self.uf.link_node(self.uf.val(res), fnod);
+            }
+        } else if from_carries && to_carries {
+            self.uf.union(self.uf.val(src), self.uf.val(res));
+            let mut fields = Vec::new();
+            collect_contained_ptr_field_nodes(table, from, self.memo, &mut fields);
+            collect_contained_ptr_field_nodes(table, to, self.memo, &mut fields);
+            for fnod in fields {
+                self.uf.link_node(self.uf.val(res), fnod);
+            }
+            if table.peeled(from) != table.peeled(to) {
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(
+                        ComponentFlags::HAS_UNSUPPORTED_W2_OP
+                            | ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE
+                            | ComponentFlags::TOUCHES_RAW_BYTES,
+                    );
+                    f.join_byte_view(ComponentByteView::RawByteDerefs);
+                });
+            }
+        }
+    }
+
+    fn visit_call(&mut self, bid: RBlockId, op_idx: u32, op: &Op) {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return;
+        };
+
+        // 1. Intercepted Tier-A / native stdlib calls (Box, RawVec, Vec, String, Rc):
+        //    modeled as pure World-1 managed sources without dragging in raw-alloc fallback bodies!
+        if self
+            .skip
+            .call_is_intercepted(op, self.func, self.interns, self.items)
+        {
+            self.visit_intercepted_call(args, op.result);
+            return;
+        }
+
+        // 2. Direct raw allocator calls (`__rust_alloc*`, `__rust_realloc`, `__rust_dealloc`).
+        if let Some(alloc_kind) = classify_raw_alloc_call(callee, self.interns, args.len()) {
+            let site_node = PtrNode::AllocSite {
+                item: self.item_id,
+                block: bid.index() as u32,
+                op_idx,
+            };
+            self.visit_raw_alloc_call(site_node, alloc_kind, args, op.result);
+            return;
+        }
+
+        // 3. `CallSemantic::RawParts`: `from_raw_parts` / `slice_from_raw_parts`.
+        if matches!(semantic, CallSemantic::RawParts) {
+            if let (Some(&a0), Some(res)) = (args.first(), op.result) {
+                self.uf.union(self.uf.val(a0), self.uf.val(res));
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                });
+                if let Some(pt) = self
+                    .func
+                    .ty(res)
+                    .and_then(|t| value::pointee_of(self.table(), t))
+                {
+                    if !ty_is_numeric_raw_u8_pointee(self.table(), pt) {
+                        self.uf.add_flag(self.uf.val(res), |f| {
+                            f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        // 4. `CallSemantic::Host`: opaque JS interop boundary.
+        if matches!(semantic, CallSemantic::Host(_)) {
+            self.taint_call_opaque(args, op.result);
+            return;
+        }
+
+        // 5. Ordinary calls by `RCallee`.
+        match callee {
+            RCallee::Direct {
+                item: callee_id, ..
+            } => self.visit_direct_call(*callee_id, args, op.result),
+            RCallee::Indirect { signature, .. } => {
+                self.visit_indirect_call(*signature, args, op.result);
+            }
+            RCallee::Virtual { slot, receiver } => {
+                self.visit_virtual_call(*slot, *receiver, args, op.result);
+            }
+            RCallee::Foreign { .. } | RCallee::Runtime { .. } => {
+                self.taint_call_opaque(args, op.result);
+            }
+            RCallee::Nop => {}
+        }
+    }
+
+    fn visit_intercepted_call(&mut self, args: &[ValueId], result: Option<ValueId>) {
+        let Some(res) = result else { return };
+        if !self.value_carries_ptr(res) {
+            return;
+        }
+        self.uf
+            .add_flag(self.uf.val(res), |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+        // For slice/ptr-returning methods on a Vec/String/Box receiver,
+        // tie the returned pointer to the receiver's field/value if ptr.
+        if let Some(&a0) = args.first() {
+            let table = self.table();
+            if self
+                .func
+                .ty(a0)
+                .is_some_and(|t| is_direct_ptr_or_ref(table, t))
+                && self
+                    .func
+                    .ty(res)
+                    .is_some_and(|t| is_direct_ptr_or_ref(table, t))
+            {
+                self.uf
+                    .add_flag(self.uf.val(a0), |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+            }
+        }
+    }
+
+    fn visit_raw_alloc_call(
+        &mut self,
+        site_node: PtrNode,
+        alloc_kind: RawAllocOpKind,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) {
+        let mark_raw_alloc = |uf: &mut LocalUf, target: LocalNodeId, over_aligned: bool| {
+            uf.add_flag(target, |f| {
+                f.set(
+                    ComponentFlags::MAY_BE_RAW_ALLOC
+                        | ComponentFlags::HAS_BLK_RAW_ALLOC
+                        | ComponentFlags::TOUCHES_RAW_BYTES,
+                );
+                f.join_byte_view(ComponentByteView::RawByteDerefs);
+                f.set_if(ComponentFlags::HAS_W2_DEMAND, over_aligned);
+            });
+        };
+        match alloc_kind {
+            RawAllocOpKind::Alloc | RawAllocOpKind::AllocZeroed => {
+                if let Some(res) = result {
+                    let r = self.uf.val(res);
+                    self.uf.link_node(r, site_node);
+                    let over_aligned = args
+                        .get(1)
+                        .and_then(|&a| const_u64(self.func, a))
+                        .is_some_and(|align| align > 16);
+                    mark_raw_alloc(&mut self.uf, r, over_aligned);
+                }
+            }
+            RawAllocOpKind::Realloc => {
+                if let Some(&p_arg) = args.first() {
+                    let p = self.uf.val(p_arg);
+                    self.uf.link_node(p, site_node);
+                    if let Some(res) = result {
+                        self.uf.union(p, self.uf.val(res));
+                    }
+                    let over_aligned = args
+                        .get(2)
+                        .and_then(|&a| const_u64(self.func, a))
+                        .is_some_and(|align| align > 16);
+                    mark_raw_alloc(&mut self.uf, p, over_aligned);
+                }
+            }
+            RawAllocOpKind::Dealloc => {
+                if let Some(&p_arg) = args.first() {
+                    self.uf.link_node(self.uf.val(p_arg), site_node);
+                }
+            }
+        }
+    }
+
+    fn visit_direct_call(&mut self, callee_id: ItemId, args: &[ValueId], result: Option<ValueId>) {
+        for (ai, &arg) in args.iter().enumerate() {
+            if !self.value_carries_ptr(arg) {
+                continue;
+            }
+            if let Ok(idx) = u16::try_from(ai) {
+                self.uf.link_node(
+                    self.uf.val(arg),
+                    PtrNode::FnParam {
+                        item: callee_id,
+                        param_idx: idx,
+                    },
+                );
+                if let Some(&pt) = self.pointee_targets.get(&arg) {
+                    let pnode = PtrNode::ParamPointee {
+                        item: callee_id,
+                        param_idx: idx,
+                    };
+                    pt.link_node(&mut self.uf, pnode);
+                }
+            }
+        }
+        if let Some(res) = result {
+            if self.value_carries_ptr(res) {
+                self.uf
+                    .link_node(self.uf.val(res), PtrNode::FnRet { item: callee_id });
+                if let Some(pt) = self
+                    .func
+                    .ty(res)
+                    .and_then(|t| value::pointee_of(self.table(), t))
+                {
+                    if ty_may_carry_ptr(self.table(), pt, self.memo) {
+                        self.pointee_targets.insert(
+                            res,
+                            PointeeTarget::Node(PtrNode::RetPointee { item: callee_id }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_indirect_call(
+        &mut self,
+        signature: TypeId,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) {
+        let table = self.table();
+        let sig_hash = match table.get(table.peeled(signature)).map(|d| &d.kind) {
+            Some(TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. }) => self
+                .interns
+                .sig(*sig)
+                .map(|s| sig_structural_hash(table, s)),
+            _ => None,
+        };
+        let Some(sh) = sig_hash else {
+            self.taint_call_opaque(args, result);
+            return;
+        };
+        for (ai, &arg) in args.iter().enumerate() {
+            if !self.value_carries_ptr(arg) {
+                continue;
+            }
+            if let Ok(idx) = u16::try_from(ai) {
+                self.uf.link_node(
+                    self.uf.val(arg),
+                    PtrNode::IndirectSig {
+                        sig_hash: sh,
+                        slot: IndirectSlot::Param(idx),
+                    },
+                );
+            }
+            self.uf.add_flag(self.uf.val(arg), |f| {
+                f.set(ComponentFlags::HAS_W1_SOURCE | ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+            });
+        }
+        if let Some(res) = result {
+            if self.value_carries_ptr(res) {
+                self.uf.link_node(
+                    self.uf.val(res),
+                    PtrNode::IndirectSig {
+                        sig_hash: sh,
+                        slot: IndirectSlot::Ret,
+                    },
+                );
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(ComponentFlags::HAS_W1_SOURCE | ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                });
+            }
+        }
+    }
+
+    fn visit_virtual_call(
+        &mut self,
+        slot: u32,
+        receiver: TypeId,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) {
+        let table = self.table();
+        let trait_def = match table.get(table.peeled(receiver)).map(|d| &d.kind) {
+            Some(TypeKind::Dynamic { principal, .. }) => *principal,
+            _ => None,
+        };
+        for (ai, &arg) in args.iter().enumerate() {
+            if !self.value_carries_ptr(arg) {
+                continue;
+            }
+            if let Ok(idx) = u16::try_from(ai) {
+                self.uf.link_node(
+                    self.uf.val(arg),
+                    PtrNode::DynVtableSlot {
+                        trait_def,
+                        vtable_slot: slot,
+                        slot: IndirectSlot::Param(idx),
+                    },
+                );
+            }
+            self.uf.add_flag(self.uf.val(arg), |f| {
+                f.set(ComponentFlags::HAS_W1_SOURCE | ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+            });
+        }
+        if let Some(res) = result {
+            if self.value_carries_ptr(res) {
+                self.uf.link_node(
+                    self.uf.val(res),
+                    PtrNode::DynVtableSlot {
+                        trait_def,
+                        vtable_slot: slot,
+                        slot: IndirectSlot::Ret,
+                    },
+                );
+                self.uf.add_flag(self.uf.val(res), |f| {
+                    f.set(ComponentFlags::HAS_W1_SOURCE | ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                });
+            }
+        }
+    }
+
+    fn visit_intrinsic(
+        &mut self,
+        name: StrId,
+        args: &[ValueId],
+        fallback: Option<ItemId>,
+        result: Option<ValueId>,
+    ) {
+        let iname = self.interns.str(name).unwrap_or("");
+        match iname {
+            "arith_offset" | "offset" => {
+                if let (Some(&p), Some(res)) = (args.first(), result) {
+                    self.uf.union(self.uf.val(p), self.uf.val(res));
+                }
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" | "compare_bytes" => {
+                if let (Some(&a), Some(&b)) = (args.first(), args.get(1)) {
+                    self.uf.union(self.uf.val(a), self.uf.val(b));
+                }
+            }
+            "ptr_mask" => {
+                if let (Some(&p), Some(res)) = (args.first(), result) {
+                    self.uf.union(self.uf.val(p), self.uf.val(res));
+                    self.uf
+                        .add_flag(self.uf.val(p), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
+                }
+            }
+            "read_via_copy" => {
+                if let (Some(&ptr), Some(res)) = (args.first(), result) {
+                    self.visit_deref_or_store(ptr, res);
+                }
+            }
+            "write_via_move" => {
+                if let (Some(&ptr), Some(&val)) = (args.first(), args.get(1)) {
+                    self.visit_deref_or_store(ptr, val);
+                }
+            }
+            "black_box" | "likely" | "unlikely" | "rustc_peek" => {
+                if let (Some(&src), Some(res)) = (args.first(), result) {
+                    if self.value_carries_ptr(src) {
+                        self.uf.union(self.uf.val(src), self.uf.val(res));
+                    }
+                }
+            }
+            "select_unpredictable" => {
+                if let (Some(&t_val), Some(&f_val), Some(res)) = (args.get(1), args.get(2), result)
+                {
+                    if self.value_carries_ptr(res) {
+                        self.uf.union(self.uf.val(t_val), self.uf.val(res));
+                        self.uf.union(self.uf.val(f_val), self.uf.val(res));
+                    }
+                }
+            }
+            "forget"
+            | "assume"
+            | "cold_path"
+            | "prefetch_read_data"
+            | "prefetch_write_data"
+            | "prefetch_read_instruction"
+            | "prefetch_write_instruction" => {}
+            "copy" | "copy_nonoverlapping" => {
+                if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
+                    self.visit_copy_intrinsic(src, dst);
+                }
+            }
+            "typed_swap_nonoverlapping" => {
+                if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
+                    self.visit_typed_swap_intrinsic(src, dst);
+                }
+            }
+            "write_bytes" => {
+                if let Some(&dst) = args.first() {
+                    if let Some(dty) = self
+                        .func
+                        .ty(dst)
+                        .and_then(|t| value::pointee_of(self.table(), t))
+                    {
+                        self.mark_pointee_type_hazards(self.uf.val(dst), dty);
+                    }
+                }
+            }
+            "transmute" | "transmute_unchecked" => {
+                if let (Some(&src), Some(res)) = (args.first(), result) {
+                    if let (Some(from), Some(to)) = (self.func.ty(src), self.func.ty(res)) {
+                        self.visit_transmute(src, res, from, to);
+                    }
+                }
+            }
+            "aggregate_raw_ptr" => {
+                if let (Some(&data), Some(res)) = (args.first(), result) {
+                    self.uf.union(self.uf.val(data), self.uf.val(res));
+                    self.uf.add_flag(self.uf.val(res), |f| {
+                        f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                    });
+                    if let Some(pt) = self
+                        .func
+                        .ty(res)
+                        .and_then(|t| value::pointee_of(self.table(), t))
+                    {
+                        if !ty_is_numeric_raw_u8_pointee(self.table(), pt) {
+                            self.uf.add_flag(self.uf.val(res), |f| {
+                                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                            });
+                        }
+                    }
+                }
+            }
+            "ptr_guaranteed_cmp" => {
+                for &a in args {
+                    if self.value_carries_ptr(a) {
+                        self.uf.add_flag(self.uf.val(a), |f| {
+                            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                        });
+                    }
+                }
+            }
+            "raw_eq"
+            | "volatile_load"
+            | "volatile_store"
+            | "unaligned_volatile_load"
+            | "unaligned_volatile_store" => {
+                for &a in args {
+                    if let Some(aty) = self.func.ty(a) {
+                        if ty_may_carry_ptr(self.table(), aty, self.memo) {
+                            self.uf.add_flag(self.uf.val(a), |f| {
+                                f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                            });
+                            if let Some(pt) = value::pointee_of(self.table(), aty) {
+                                if !ty_is_numeric_raw_u8_pointee(self.table(), pt) {
+                                    self.uf.add_flag(self.uf.val(a), |f| {
+                                        f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "catch_unwind" | "try" => self.taint_call_opaque(args, result),
+            _ => self.visit_intrinsic_fallback(fallback, args, result),
+        }
+    }
+
+    fn mark_pointee_type_hazards(&mut self, node: LocalNodeId, pointee_ty: TypeId) {
+        let table = self.table();
+        if !ty_is_linear_storable_pointee(table, pointee_ty) {
+            self.uf
+                .add_flag(node, |f| f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE));
+        }
+        if !ty_is_numeric_raw_u8_pointee(table, pointee_ty) {
+            self.uf.add_flag(node, |f| {
+                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+            });
+        }
+    }
+
+    fn connect_pointee_slots(&mut self, src: ValueId, dst: ValueId, pointee_ty: TypeId) {
+        let fallback = PtrNode::IndirectPointee {
+            pointee_hash: type_structural_hash(self.table(), pointee_ty),
+        };
+        let s_id = match self.pointee_targets.get(&src).copied() {
+            Some(pt) => pt.uf_id(&mut self.uf),
+            None => self.uf.canonical(fallback),
+        };
+        let d_id = match self.pointee_targets.get(&dst).copied() {
+            Some(pt) => pt.uf_id(&mut self.uf),
+            None => self.uf.canonical(fallback),
+        };
+        self.uf.union(s_id, d_id);
+    }
+
+    fn visit_copy_intrinsic(&mut self, src: ValueId, dst: ValueId) {
+        self.uf.union(self.uf.val(src), self.uf.val(dst));
+        let Some(sty) = self
+            .func
+            .ty(src)
+            .and_then(|t| value::pointee_of(self.table(), t))
+        else {
+            return;
+        };
+        self.mark_pointee_type_hazards(self.uf.val(src), sty);
+        if ty_may_carry_ptr(self.table(), sty, self.memo) {
+            let mut fields = Vec::new();
+            collect_contained_ptr_field_nodes(self.table(), sty, self.memo, &mut fields);
+            for fnod in fields {
+                self.uf.link_node(self.uf.val(src), fnod);
+            }
+            self.connect_pointee_slots(src, dst, sty);
+        }
+    }
+
+    fn visit_typed_swap_intrinsic(&mut self, src: ValueId, dst: ValueId) {
+        self.uf.union(self.uf.val(src), self.uf.val(dst));
+        // Lowered via World-1 `deref_read`/`deref_write` in `lower/js/intrinsics/mem.rs`.
+        self.uf.add_flag(self.uf.val(src), |f| {
+            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+        });
+        let Some(sty) = self
+            .func
+            .ty(src)
+            .and_then(|t| value::pointee_of(self.table(), t))
+        else {
+            return;
+        };
+        self.mark_pointee_type_hazards(self.uf.val(src), sty);
+        // Connect the swapped pointees directly without conflating
+        // the outer `*mut T` with pointer fields stored inside `T`.
+        if ty_may_carry_ptr(self.table(), sty, self.memo) {
+            self.connect_pointee_slots(src, dst, sty);
+        }
+    }
+
+    fn visit_intrinsic_fallback(
+        &mut self,
+        fallback: Option<ItemId>,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) {
+        if let Some(fb_item) = fallback {
+            for (ai, &arg) in args.iter().enumerate() {
+                if self.value_carries_ptr(arg) {
+                    if let Ok(idx) = u16::try_from(ai) {
+                        self.uf.link_node(
+                            self.uf.val(arg),
+                            PtrNode::FnParam {
+                                item: fb_item,
+                                param_idx: idx,
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(res) = result {
+                if self.value_carries_ptr(res) {
+                    self.uf
+                        .link_node(self.uf.val(res), PtrNode::FnRet { item: fb_item });
+                }
+            }
+        } else {
+            // Pure arithmetic / math / atomic / metadata intrinsics that take
+            // pointers conservatively taint pointer operands if any.
+            let table = self.table();
+            for &a in args {
+                if self
+                    .func
+                    .ty(a)
+                    .is_some_and(|t| is_direct_ptr_or_ref(table, t))
+                {
+                    self.uf.add_flag(self.uf.val(a), |f| {
+                        f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                    });
+                }
+            }
+        }
+    }
+
+    fn visit_drop(&mut self, root: Root, glue: &DropGlue) {
+        let DropGlue::Direct(target) = glue else {
+            return;
+        };
+        let callee_id = target.item;
+        let param_node = PtrNode::ParamPointee {
+            item: callee_id,
+            param_idx: 0,
+        };
+        match root {
+            Root::Value(v) => {
+                if self.value_carries_ptr(v) {
+                    self.uf.link_node(self.uf.val(v), param_node);
+                }
+            }
+            Root::Cell(c) => {
+                if self
+                    .func
+                    .cells
+                    .get(c)
+                    .is_some_and(|cd| ty_may_carry_ptr(self.table(), cd.ty, self.memo))
+                {
+                    self.uf.link_node(self.uf.cell(c), param_node);
+                }
+            }
+        }
+    }
+
+    fn visit_term(&mut self, term: &RTerm) {
+        match term {
+            RTerm::Return(Some(v)) => {
+                if self.value_carries_ptr(*v) {
+                    self.uf
+                        .link_node(self.uf.val(*v), PtrNode::FnRet { item: self.item_id });
+                    if let Some(&pt) = self.pointee_targets.get(v) {
+                        let rnode = PtrNode::RetPointee { item: self.item_id };
+                        pt.link_node(&mut self.uf, rnode);
+                    }
+                }
+            }
+            RTerm::Throw(Some(v)) if self.value_carries_ptr(*v) => {
+                self.uf.link_node(self.uf.val(*v), PtrNode::OpaqueExternal);
+            }
+            _ => {}
+        }
+
+        let func = self.func;
+        term.for_each_target(|target| {
+            let Some(dst_block) = func.blocks.get(target.block) else {
+                return;
+            };
+            for (&arg, &param) in target.args.iter().zip(dst_block.params.iter()) {
+                if self.value_carries_ptr(param) {
+                    self.uf.union(self.uf.val(arg), self.uf.val(param));
+                }
+            }
+        });
+    }
+
+    fn connect_deref_contents(&mut self, ptr: ValueId, val: ValueId, val_ty: TypeId) {
+        if let Some(&target) = self.pointee_targets.get(&ptr) {
+            match target {
+                PointeeTarget::LocalCell(c) => {
+                    self.uf.union(self.uf.cell(c), self.uf.val(val));
+                }
+                PointeeTarget::LocalValue(v) => {
+                    self.uf.union(self.uf.val(v), self.uf.val(val));
+                }
+                PointeeTarget::Node(n) => {
+                    self.uf.link_node(self.uf.val(val), n);
+                }
+            }
+        } else {
+            let fallback = PtrNode::IndirectPointee {
+                pointee_hash: type_structural_hash(self.table(), val_ty),
+            };
+            self.uf.link_node(self.uf.val(val), fallback);
+        }
+    }
+
+    fn classify_ptr_cast_hazards(&mut self, from: TypeId, to: TypeId, node: LocalNodeId) {
+        let table = self.table();
+        let (Some(from_pt), Some(to_pt)) =
+            (value::pointee_of(table, from), value::pointee_of(table, to))
+        else {
+            return;
+        };
+        let fp = table.peeled(from_pt);
+        let tp = table.peeled(to_pt);
+        if !ty_is_numeric_raw_u8_pointee(table, fp) || !ty_is_numeric_raw_u8_pointee(table, tp) {
+            self.uf.add_flag(node, |f| {
+                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+            });
+        }
+        if fp == tp {
+            return;
+        }
+        let f_byte = is_byte_scalar_ty(table, fp);
+        let t_byte = is_byte_scalar_ty(table, tp);
+        let f_wide = is_wide_scalar_ty(table, fp);
+        let t_wide = is_wide_scalar_ty(table, tp);
+        let f_zst = table.is_zst(fp);
+        let t_zst = table.is_zst(tp);
+        // Casting from `*MaybeUninit<u8>` (transparent union over byte) lowers via `unscale_uninit`,
+        // which expects a fresh retypable block rather than a fixed `es = 1` `alloc_raw_u8` Uint8Array.
+        if f_byte && !t_byte && !t_zst && table.crosses_transparent_union(from_pt) {
+            self.uf.add_flag(node, |f| {
+                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+            });
+        }
+
+        if f_byte && t_byte {
+            // `*u8 <-> *i8` sign-view cast.
+            self.uf.add_flag(node, |f| {
+                f.join_byte_view(ComponentByteView::RawByteDerefs);
+                f.set(ComponentFlags::TOUCHES_RAW_BYTES);
+            });
+        } else if (f_wide && t_byte) || (f_byte && t_wide) {
+            // Scalar <-> byte pointer cast (`scale_scalar` / `unscale_scalar`).
+            // Only wide -> byte (`scale_scalar`) demands World-2 linear memory on its own; a one-way
+            // `*mut u8 -> *mut T` cast is the standard fresh-block retype for every typed allocation
+            // and keeps World-1 `undefined`-tracking for uninitialized cross-width retype guards.
+            self.uf.add_flag(node, |f| {
+                f.join_byte_view(ComponentByteView::DirectInline);
+                f.set_if(ComponentFlags::HAS_W2_DEMAND, f_wide && t_byte);
+                f.set(ComponentFlags::TOUCHES_RAW_BYTES);
+            });
+        } else if (f_byte && !t_zst) || (t_byte && !f_zst) {
+            // Non-scalar <-> byte pointer cast (`scale` / `unscale` / `retype_rc` / `unscale_1_ind`),
+            // or byte <-> thin-pointer cast (linear-storable in World-2 if stored pointer is W2).
+            let both_linear = ty_is_linear_storable_pointee(table, fp)
+                && ty_is_linear_storable_pointee(table, tp);
+            self.uf.add_flag(node, |f| {
+                f.join_byte_view(ComponentByteView::RawByteDerefs);
+                f.set(ComponentFlags::TOUCHES_RAW_BYTES);
+                if both_linear {
+                    f.set(ComponentFlags::HAS_W2_DEMAND);
+                } else {
+                    f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE);
+                }
+            });
+        } else if (f_zst && !t_zst) || (t_zst && !f_zst) {
+            // ZST erasure / un-erasure (`*const () <-> *const T`).
+            if t_byte || f_byte {
+                self.uf.add_flag(node, |f| {
+                    f.join_byte_view(ComponentByteView::RawByteDerefs);
+                    f.set(ComponentFlags::TOUCHES_RAW_BYTES);
+                });
+            }
+            if !ty_is_linear_storable_pointee(table, fp)
+                || !ty_is_linear_storable_pointee(table, tp)
+            {
+                self.uf
+                    .add_flag(node, |f| f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE));
+            }
+        } else if f_wide && t_wide {
+            self.uf.add_flag(node, |f| {
+                f.set(ComponentFlags::HAS_W2_DEMAND | ComponentFlags::TOUCHES_RAW_BYTES);
+                f.join_byte_view(ComponentByteView::DirectInline);
+            });
+        } else {
+            // Heterogeneous aggregate/unsized pointer coercion or cast.
+            if matches!(
+                table.get(tp).map(|d| &d.kind),
+                Some(TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str)
+            ) {
+                self.uf
+                    .add_flag(node, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
+            }
+            if !ty_is_linear_storable_pointee(table, fp)
+                || !ty_is_linear_storable_pointee(table, tp)
+            {
+                self.uf
+                    .add_flag(node, |f| f.set(ComponentFlags::HAS_NON_LINEAR_POINTEE));
+            }
+        }
+    }
+
+    fn taint_call_opaque(&mut self, args: &[ValueId], result: Option<ValueId>) {
+        let table = self.table();
+        let mut fields = Vec::new();
+        for &arg in args {
+            if let Some(aty) = self.func.ty(arg) {
+                if ty_may_carry_ptr(table, aty, self.memo) {
+                    self.uf.link_node(self.uf.val(arg), PtrNode::OpaqueExternal);
+                    fields.clear();
+                    collect_contained_ptr_field_nodes(table, aty, self.memo, &mut fields);
+                    for &fnod in &fields {
+                        self.uf.link_node(self.uf.val(arg), fnod);
+                    }
+                }
+            }
+        }
+        if let Some(res) = result {
+            if let Some(rty) = self.func.ty(res) {
+                if ty_may_carry_ptr(table, rty, self.memo) {
+                    self.uf.link_node(self.uf.val(res), PtrNode::OpaqueExternal);
+                    fields.clear();
+                    collect_contained_ptr_field_nodes(table, rty, self.memo, &mut fields);
+                    for &fnod in &fields {
+                        self.uf.link_node(self.uf.val(res), fnod);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn const_u64(func: &Func, v: ValueId) -> Option<u64> {
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if op.result == Some(v) {
+                if let OpKind::Const(ConstTree::Scalar { bits, .. }) = &op.kind {
+                    return u64::try_from(*bits).ok();
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the [`PointeeTarget`] of a `BorrowView`/`RawView`, peeling any trailing `Proj::Field`
+/// projections through single-pointer-field tuples so `&mut t.0` / `&mut (*p).0` maps to the
+/// enclosing tuple's slot instead of a type-global `AnonField`.
+fn resolve_borrow_pointee_target(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+    pointee_targets: &BTreeMap<ValueId, PointeeTarget>,
+    memo: &mut BTreeMap<TypeId, bool>,
+) -> Option<PointeeTarget> {
+    let root_ty = match root {
+        Root::Value(v) => func.ty(v)?,
+        Root::Cell(c) => func.cells.get(c)?.ty,
+    };
+    let mut step_parents: Vec<(TypeId, Option<u32>, TypeId)> = Vec::with_capacity(path.len());
+    let mut cur_ty = root_ty;
+    let mut cur_variant: Option<u32> = None;
+    for proj in path {
+        let parent_ty = cur_ty;
+        let parent_variant = cur_variant;
+        match proj {
+            Proj::Deref => {
+                cur_ty = value::pointee_of(table, cur_ty)?;
+                cur_variant = None;
+            }
+            Proj::Downcast { variant } => {
+                cur_variant = Some(*variant);
+            }
+            Proj::Field { ty, .. } => {
+                cur_ty = *ty;
+                cur_variant = None;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let p = table.peeled(cur_ty);
+                cur_ty = match table.get(p).map(|d| &d.kind) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return None,
+                };
+                cur_variant = None;
+            }
+            Proj::Subslice { .. } => {
+                cur_variant = None;
+            }
+        }
+        step_parents.push((parent_ty, parent_variant, cur_ty));
+    }
+
+    let mut end = path.len();
+    while end > 0 {
+        if let Proj::Field { field, .. } = path[end - 1] {
+            let (base_ty, _, _) = step_parents[end - 1];
+            if single_ptr_field_tuple(table, base_ty, memo) == Some(field) {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if end == 0 {
+        if !ty_may_carry_ptr(table, root_ty, memo) {
+            return None;
+        }
+        return Some(match root {
+            Root::Cell(c) => PointeeTarget::LocalCell(c),
+            Root::Value(v) => PointeeTarget::LocalValue(v),
+        });
+    }
+
+    let (base_ty, variant, after_ty) = step_parents[end - 1];
+    match path[end - 1] {
+        Proj::Field { field, .. } => {
+            field_node_for_type(table, base_ty, variant, field).map(PointeeTarget::Node)
+        }
+        Proj::Deref => {
+            if end == 1 {
+                if let Root::Value(v) = root {
+                    if let Some(&pt) = pointee_targets.get(&v) {
+                        return Some(pt);
+                    }
+                }
+            }
+            if end < path.len() {
+                return Some(PointeeTarget::Node(PtrNode::IndirectPointee {
+                    pointee_hash: type_structural_hash(table, after_ty),
+                }));
+            }
+            None
+        }
+        Proj::Index(_) | Proj::ConstantIndex { .. } if end < path.len() => {
+            field_node_for_type(table, base_ty, None, 0).map(PointeeTarget::Node)
+        }
+        _ => None,
+    }
+}
+
+fn connect_fn_sig_to_indirect_sig(
+    fn_item: ItemId,
+    target_table: &TypeTable,
+    sig_args: &[TypeId],
+    sig_ret: TypeId,
+    uf: &mut LocalUf,
+) {
+    let mut target_memo = BTreeMap::new();
+    let sh = sig_types_structural_hash(target_table, sig_args, sig_ret);
+    for (pi, &arg_ty) in sig_args.iter().enumerate() {
+        if ty_may_carry_ptr(target_table, arg_ty, &mut target_memo) {
+            if let Ok(idx) = u16::try_from(pi) {
+                let a = uf.canonical(PtrNode::FnParam {
+                    item: fn_item,
+                    param_idx: idx,
+                });
+                let b = uf.canonical(PtrNode::IndirectSig {
+                    sig_hash: sh,
+                    slot: IndirectSlot::Param(idx),
+                });
+                uf.union(a, b);
+            }
+        }
+    }
+    if ty_may_carry_ptr(target_table, sig_ret, &mut target_memo) {
+        let a = uf.canonical(PtrNode::FnRet { item: fn_item });
+        let b = uf.canonical(PtrNode::IndirectSig {
+            sig_hash: sh,
+            slot: IndirectSlot::Ret,
+        });
+        uf.union(a, b);
+    }
+}
+
+fn connect_coerced_fn_to_indirect_sig<I: PtrItemLookup>(
+    table: &TypeTable,
+    from_ty: TypeId,
+    items: &I,
+    uf: &mut LocalUf,
+) {
+    match table.get(table.peeled(from_ty)).map(|d| &d.kind) {
+        Some(TypeKind::FnDef {
+            instance: Some(inst),
+            ..
+        })
+        | Some(TypeKind::Closure {
+            fn_pointer_shim: Some(inst),
+            ..
+        }) => {
+            if let Some((target_table, sig_args, sig_ret)) = items.fn_sig_by_id(inst.item, table) {
+                connect_fn_sig_to_indirect_sig(inst.item, target_table, sig_args, sig_ret, uf);
+            }
+        }
+        _ => {}
+    }
+}

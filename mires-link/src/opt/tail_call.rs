@@ -21,16 +21,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use mires_jir_ssa::repr::{
-    BlockTarget, Carrier, CellDef, CellId, Func, InvokeOp, Op, OpKind, PassResult, Proj, RBlock,
-    RBlockId, RCallee, RTerm, Root, ValueDef, ValueId, VerifiedFunc,
+    BlockTarget, Carrier, CarrierCommit, CellDef, CellId, Decision, Func, FuncStage, Op, OpKind,
+    Proj, RBlock, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId, VerifiedFunc,
 };
-use mires_object::index_vec::IndexVec;
+use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::interns::{Interns, SigId, StrId};
 use mires_object::jir::origin::{CallerLocation, OriginId, SourceFact};
 use mires_object::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, GlobalReference, StandardOperation,
-    TypeId,
+    BodySemantic, CallSemantic, Callee as SemCallee, ConstTree, DropGlue, GlobalReference,
+    StandardOperation, TypeId,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, FieldKey, NominalAbi, PinnedBoundary, RepresentationCandidate,
@@ -40,8 +40,12 @@ use mires_object::object::ItemKind;
 
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
+use crate::jir::NonEmpty;
 use crate::opt::cfg::Cfg;
-use crate::opt::observed_carriers;
+use crate::opt::graft::{
+    graft_callee_blocks, redirect_grafted_throws_to_unwind, Callee, CalleeInvokePolicy, CalleeMap,
+    GraftConfig, InnerInvokeUnwind,
+};
 use crate::plan::native_types::NativeBody;
 use crate::ptr_key::InternsKey;
 
@@ -91,23 +95,14 @@ enum CarriedRet {
     Cell(CellId),
 }
 
-/// Returns `true` if `func` contains any direct self-recursive call in tail position and rewrites
-/// every such site in place into a loop back-edge to a fresh loop header block.
-///
-/// Callers in the compiler driver should prefer [`eliminate_self_tail_calls_verified`], which
-/// executes transactionally with full SSA verification and rollback on failure.
-pub fn eliminate_self_tail_calls(
-    self_name: &JsName,
-    func: &mut Func,
-    table: &TypeTable,
-    interns: &Interns,
-) -> bool {
-    eliminate_self_tail_calls_inner(self_name, func, table, interns).sites_eliminated > 0
+/// Validated non-empty set of self-recursive tail call sites proved ready for loopification.
+struct SelfTailPlan {
+    sites: NonEmpty<SelfTailSite>,
 }
 
 /// Transactionally applies self-tail-call elimination to a verified function, returning `Some`
 /// iff at least one self-tail-call was eliminated and the result passed SSA verification.
-pub fn eliminate_self_tail_calls_verified<S>(
+pub fn eliminate_self_tail_calls_verified<S: FuncStage>(
     self_name: &JsName,
     func: &VerifiedFunc<S>,
     interns: &Interns,
@@ -116,18 +111,15 @@ pub fn eliminate_self_tail_calls_verified<S>(
         return None;
     }
     let before_self_calls = count_direct_self_calls(self_name, func.as_func(), interns);
-    let res = func.clone().try_pass_with_interns(
-        interns,
-        observed_carriers,
-        |candidate| {
-            if !eliminate_self_tail_calls(self_name, candidate, &interns.types, interns) {
-                return PassResult::Abort(());
-            }
-            PassResult::Changed(())
-        },
-        |_| (),
-    );
-    let Ok((verified, ())) = res else {
+    let Decision::Rewrite(plan) =
+        plan_self_tail_calls(self_name, func.as_func(), &interns.types, interns)
+    else {
+        return None;
+    };
+    let Ok((verified, _)) =
+        func.clone()
+            .apply_checked_with_interns(interns, plan, apply_self_tail_plan)
+    else {
         return None;
     };
     let after_self_calls = count_direct_self_calls(self_name, verified.as_func(), interns);
@@ -146,7 +138,7 @@ pub fn eliminate_self_tail_calls_verified<S>(
 
 /// Runs [`eliminate_self_tail_calls_verified`] across every verified function in `funcs` (optionally
 /// restricted to `only_names` when `Some`), returning the set of modified function names.
-pub fn run_self_tail_calls<S>(
+pub fn run_self_tail_calls<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     interns_overrides: Option<&BTreeMap<JsName, Arc<Interns>>>,
@@ -239,7 +231,7 @@ pub fn collect_box_drop_wrapper_callees(
                         }
                     }
                     mires_object::jir::semantic::Terminator::Call(call) => {
-                        if let Callee::Direct(direct) = &call.callee {
+                        if let SemCallee::Direct(direct) = &call.callee {
                             if let Some(target_name) = interns.str(direct.link_name) {
                                 next_targets.push(JsName::new(target_name.to_owned()));
                             }
@@ -371,20 +363,20 @@ fn count_direct_self_calls(self_name: &JsName, func: &Func, interns: &Interns) -
     count
 }
 
-fn eliminate_self_tail_calls_inner(
+fn plan_self_tail_calls(
     self_name: &JsName,
-    func: &mut Func,
+    func: &Func,
     table: &TypeTable,
     interns: &Interns,
-) -> SelfTcoStats {
+) -> Decision<SelfTcoStats, SelfTailPlan> {
     if func.blocks.is_empty() {
-        return SelfTcoStats::default();
+        return Decision::Skip(SelfTcoStats::default());
     }
     // Never reuse a stack frame when any frame-local cell or value address can escape, because
     // `lower/js` hoists boxed cell allocations to the function prelude rather than allocating fresh
     // boxes per loop iteration.
     if has_escaping_frame_borrow(func) {
-        return SelfTcoStats::default();
+        return Decision::Skip(SelfTcoStats::default());
     }
 
     let borrowed_cells = collect_borrowed_cells(func);
@@ -428,10 +420,13 @@ fn eliminate_self_tail_calls_inner(
         }
     }
 
-    if sites.is_empty() {
-        return SelfTcoStats::default();
+    match NonEmpty::from_vec(sites) {
+        Some(sites) => Decision::Rewrite(SelfTailPlan { sites }),
+        None => Decision::Skip(SelfTcoStats::default()),
     }
+}
 
+fn apply_self_tail_plan(func: &mut Func, plan: SelfTailPlan) -> SelfTcoStats {
     // Split `bb0` into a 0-op entry pre-header jumping to `loop_header`, which carries the
     // function's parameters as loop-carried block parameters.
     let loop_header = split_entry_to_loop_header(func);
@@ -443,7 +438,7 @@ fn eliminate_self_tail_calls_inner(
         .collect();
 
     let mut eliminated = 0u32;
-    for site in sites {
+    for site in plan.sites {
         let block_id = if site.block == RBlockId(0) {
             loop_header
         } else {
@@ -910,7 +905,7 @@ fn prune_unreachable_and_compact(func: &mut Func) {
 /// `repr_bodies`, elides `<Box<T> as Drop>::drop` completely and removes the entry from
 /// `repr_bodies` so Phase C lowers the iterative, dealloc-free SSA loop instead of the recursive
 /// 3-line `NativeBody`.
-pub fn eliminate_recursive_drop_glue<S>(
+pub fn eliminate_recursive_drop_glue<S: FuncStage>(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
@@ -936,7 +931,7 @@ pub fn eliminate_recursive_drop_glue<S>(
 
 /// Parallel-safe variant of [`eliminate_recursive_drop_glue`] taking `&table` immutably and
 /// storing any updated per-item `Interns` in `interns_overrides` (for isolated ThinLTO partitions).
-pub fn eliminate_recursive_drop_glue_with_overrides<S>(
+pub fn eliminate_recursive_drop_glue_with_overrides<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
@@ -1053,7 +1048,7 @@ struct LoopifiedBoxDrop<S> {
     spliced_callees: BTreeSet<JsName>,
 }
 
-fn try_loopify_box_drop_glue<S>(
+fn try_loopify_box_drop_glue<S: FuncStage>(
     d_box_name: &JsName,
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -1091,16 +1086,17 @@ fn try_loopify_box_drop_glue<S>(
 
     // Case A: `D_box` already has direct self-recursive tail drop(s) (e.g. after Phase O inlined
     // `D_T` / `D_OptBoxT` into `D_box`).
-    if let Some(direct) = try_loopify_already_inlined_box_drop(
+    let target = BoxDropTarget {
         d_box_name,
-        d_box_verified,
-        d_box_interns,
         box_ty,
         p0,
         p0_ty,
         is_native_box,
-        options.has_custom_allocator,
-    ) {
+        has_custom_allocator: options.has_custom_allocator,
+    };
+    if let Some(direct) =
+        try_loopify_already_inlined_box_drop(target, d_box_verified, d_box_interns)
+    {
         return Some(LoopifiedBoxDrop {
             func: direct,
             new_interns: None,
@@ -1123,9 +1119,12 @@ fn try_loopify_box_drop_glue<S>(
     let mut working_interns: Option<Interns> = None;
     let mut prepared_wrappers: Vec<(JsName, Func)> = Vec::with_capacity(chain.len());
     let mut spliced_callees: BTreeSet<JsName> = BTreeSet::new();
+    let mut merged_policy = d_box_verified.carrier_policy();
 
     for wrapper_name in &chain {
-        let wrapper_func = funcs.get(wrapper_name)?.as_ref().ok()?.as_func();
+        let wrapper_verified = funcs.get(wrapper_name)?.as_ref().ok()?;
+        merged_policy = merged_policy.union(wrapper_verified.carrier_policy());
+        let wrapper_func = wrapper_verified.as_func();
         let wrapper_interns = item_interns(wrapper_name, table, overrides)?;
         collect_direct_callees(wrapper_func, wrapper_interns, &mut spliced_callees);
 
@@ -1172,7 +1171,8 @@ fn try_loopify_box_drop_glue<S>(
     let unw_entry = head.unwind_entry.map(map_block);
 
     // Splice the first wrapper (`D_T`) at `D_box`'s unique pointee `Drop` site.
-    let (first_name, first_wrapper) = prepared_wrappers.remove(0);
+    let mut wrapper_iter = prepared_wrappers.into_iter();
+    let (first_name, first_wrapper) = wrapper_iter.next()?;
     debug_assert_eq!(first_name, head.pointee_glue_name);
     let site_origin = candidate.blocks[drop_bb]
         .op(head.drop_oi)
@@ -1189,7 +1189,7 @@ fn try_loopify_box_drop_glue<S>(
 
     // Splice each subsequent tail wrapper in `chain` (`D_OptBoxT`, etc.) wherever it appears in
     // tail position before `norm_entry`.
-    for (wrapper_name, wrapper_func) in prepared_wrappers {
+    for (wrapper_name, wrapper_func) in wrapper_iter {
         let mut target_sites = find_drop_sites_reaching_free(
             &candidate,
             active_interns,
@@ -1233,13 +1233,15 @@ fn try_loopify_box_drop_glue<S>(
 
     let b_free_continue = build_free_and_continue_block(
         &mut candidate,
-        loop_header,
-        cur_slot,
-        box_ty,
-        p0_ty,
-        norm_entry,
-        post_kind,
-        entry_origin,
+        BoxLoopPlan {
+            loop_header,
+            cur_slot,
+            box_ty,
+            p0_ty,
+            norm_free_entry: norm_entry,
+            post_kind,
+            origin: entry_origin,
+        },
         &active_interns.types,
     )?;
 
@@ -1257,18 +1259,12 @@ fn try_loopify_box_drop_glue<S>(
 
     prune_unreachable_and_compact(&mut candidate);
 
-    let verified = match d_box_verified.clone().try_pass_with_interns(
-        active_interns,
-        observed_carriers,
-        |slot| {
-            *slot = candidate;
-            PassResult::Changed(())
-        },
-        |_| (),
-    ) {
-        Ok((verified, ())) => verified,
-        Err(()) => return None,
-    };
+    let (verified, (), _) = d_box_verified
+        .clone()
+        .try_commit_carriers_with_interns(active_interns, CarrierCommit::new(merged_policy), |fm| {
+            *fm.raw_mut() = candidate;
+        })
+        .ok()?;
 
     if crate::opt::witness::enabled() {
         if !Cfg::of(verified.as_func()).has_cycle() {
@@ -1292,24 +1288,42 @@ fn try_loopify_box_drop_glue<S>(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "handles 0-hop already-inlined recursive Box drop glues using the same verified loopification core"
-)]
-fn try_loopify_already_inlined_box_drop<S>(
-    d_box_name: &JsName,
-    d_box_verified: &VerifiedFunc<S>,
-    interns: &Interns,
+#[derive(Clone, Copy)]
+struct BoxDropTarget<'a> {
+    d_box_name: &'a JsName,
     box_ty: TypeId,
     p0: ValueId,
     p0_ty: TypeId,
     is_native_box: bool,
     has_custom_allocator: bool,
+}
+
+fn try_loopify_already_inlined_box_drop<S: FuncStage>(
+    target: BoxDropTarget<'_>,
+    d_box_verified: &VerifiedFunc<S>,
+    interns: &Interns,
 ) -> Option<VerifiedFunc<S>> {
+    let BoxDropTarget {
+        d_box_name,
+        box_ty,
+        p0,
+        p0_ty,
+        is_native_box,
+        has_custom_allocator,
+    } = target;
     let func = d_box_verified.as_func();
     let table = &interns.types;
     let p0_derived = collect_p0_derived_values(func, interns, p0);
     let p0_aliases = collect_p0_direct_aliases(func, p0);
+    let dealloc_check = BoxDeallocCheck {
+        func,
+        interns,
+        p0_aliases: &p0_aliases,
+        box_ty,
+        forbidden_callee: d_box_name,
+        has_custom_allocator: has_custom_allocator && !is_native_box,
+        allow_canonical_box_drop_call: true,
+    };
 
     // Collect every direct self-drop or self-call inside `D_box` whose normal continuation is
     // strictly a valid box-dealloc-and-return subgraph (never reading pointee fields or running
@@ -1350,15 +1364,7 @@ fn try_loopify_already_inlined_box_drop<S>(
                 if !normal.args.is_empty() || !unwind.args.is_empty() {
                     continue;
                 }
-                if !is_valid_box_unwind_subgraph(
-                    func,
-                    interns,
-                    unwind.block,
-                    &p0_aliases,
-                    box_ty,
-                    d_box_name,
-                    has_custom_allocator && !is_native_box,
-                ) {
+                if !dealloc_check.is_valid_unwind_subgraph(unwind.block) {
                     continue;
                 }
                 (normal.block, Some(unwind.block))
@@ -1387,17 +1393,9 @@ fn try_loopify_already_inlined_box_drop<S>(
             let post_kind = if norm_start == bb {
                 PostDropKind::Empty
             } else {
-                let Some(classified) = classify_box_post_drop_subgraph(
-                    func,
-                    interns,
-                    norm_start,
-                    &p0_derived,
-                    &p0_aliases,
-                    box_ty,
-                    d_box_name,
-                    has_custom_allocator && !is_native_box,
-                    true,
-                ) else {
+                let Some(classified) =
+                    dealloc_check.classify_post_drop_subgraph(norm_start, &p0_derived)
+                else {
                     continue;
                 };
                 if is_native_box {
@@ -1410,13 +1408,11 @@ fn try_loopify_already_inlined_box_drop<S>(
         }
     }
 
-    if sites.is_empty() {
-        return None;
-    }
+    let sites = NonEmpty::from_vec(sites)?;
 
     // All tail sites must agree on the same post-drop entry block (or all be Empty).
-    let canonical_norm = sites[0].2;
-    let canonical_kind = sites[0].4;
+    let canonical_norm = sites.first.2;
+    let canonical_kind = sites.first.4;
     if sites.iter().any(|&(_, _, n, _, k)| {
         k != canonical_kind || (canonical_kind == PostDropKind::BoxDealloc && n != canonical_norm)
     }) {
@@ -1438,7 +1434,7 @@ fn try_loopify_already_inlined_box_drop<S>(
     let norm_entry = map_block(canonical_norm);
 
     if is_native_box {
-        for &(bb, _, norm_b, unw_opt, _) in &sites {
+        for &(bb, _, norm_b, unw_opt, _) in sites.iter() {
             if norm_b != bb {
                 let mapped_norm = map_block(norm_b);
                 candidate.blocks[mapped_norm].plain_ops.clear();
@@ -1454,13 +1450,15 @@ fn try_loopify_already_inlined_box_drop<S>(
 
     let b_free_continue = build_free_and_continue_block(
         &mut candidate,
-        loop_header,
-        cur_slot,
-        box_ty,
-        p0_ty,
-        norm_entry,
-        canonical_kind,
-        entry_origin,
+        BoxLoopPlan {
+            loop_header,
+            cur_slot,
+            box_ty,
+            p0_ty,
+            norm_free_entry: norm_entry,
+            post_kind: canonical_kind,
+            origin: entry_origin,
+        },
         table,
     )?;
 
@@ -1481,18 +1479,12 @@ fn try_loopify_already_inlined_box_drop<S>(
     if is_native_box && func_calls_box_dealloc(&candidate, interns, box_ty) {
         return None;
     }
-    let verified = match d_box_verified.clone().try_pass_with_interns(
-        interns,
-        observed_carriers,
-        |slot| {
-            *slot = candidate;
-            PassResult::Changed(())
-        },
-        |_| (),
-    ) {
-        Ok((verified, ())) => verified,
-        Err(()) => return None,
-    };
+    let (verified, ()) = d_box_verified
+        .clone()
+        .apply_checked_with_interns(interns, candidate, |slot, next| {
+            *slot = next;
+        })
+        .ok()?;
     if crate::opt::witness::enabled() && !Cfg::of(verified.as_func()).has_cycle() {
         return None;
     }
@@ -1655,28 +1647,19 @@ fn prepare_box_drop_post_blocks(
         return Some((norm_entry, PostDropKind::Empty));
     }
 
-    let post_kind = classify_box_post_drop_subgraph(
+    let dealloc_check = BoxDeallocCheck {
         func,
         interns,
-        norm_entry,
-        &p0_derived,
-        &p0_aliases,
+        p0_aliases: &p0_aliases,
         box_ty,
-        &head.pointee_glue_name,
+        forbidden_callee: &head.pointee_glue_name,
         has_custom_allocator,
-        true,
-    )?;
+        allow_canonical_box_drop_call: true,
+    };
+    let post_kind = dealloc_check.classify_post_drop_subgraph(norm_entry, &p0_derived)?;
 
     if let Some(unw) = head.unwind_entry {
-        if !is_valid_box_unwind_subgraph(
-            func,
-            interns,
-            unw,
-            &p0_aliases,
-            box_ty,
-            &head.pointee_glue_name,
-            has_custom_allocator,
-        ) {
+        if !dealloc_check.is_valid_unwind_subgraph(unw) {
             return None;
         }
     }
@@ -1823,218 +1806,268 @@ fn collect_p0_direct_aliases(func: &Func, p0: ValueId) -> BTreeSet<ValueId> {
     aliases
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies that the post-drop subgraph performs only Box<T, Global> deallocation"
-)]
-fn classify_box_post_drop_subgraph(
-    func: &Func,
-    interns: &Interns,
-    start: RBlockId,
-    p0_derived: &BTreeSet<ValueId>,
-    p0_aliases: &BTreeSet<ValueId>,
+struct BoxDeallocCheck<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    p0_aliases: &'a BTreeSet<ValueId>,
     box_ty: TypeId,
-    forbidden_callee: &JsName,
+    forbidden_callee: &'a JsName,
     has_custom_allocator: bool,
     allow_canonical_box_drop_call: bool,
-) -> Option<PostDropKind> {
-    let table = &interns.types;
-    let mut visited: Vec<RBlockId> = Vec::new();
-    let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
-    let mut queue: VecDeque<RBlockId> = VecDeque::new();
-    seen.insert(start);
-    queue.push_back(start);
+}
 
-    let mut total_ops = 0usize;
-    let mut has_dealloc_call = false;
-    let mut local_defs: BTreeSet<ValueId> = BTreeSet::new();
+impl BoxDeallocCheck<'_> {
+    fn classify_post_drop_subgraph(
+        &self,
+        start: RBlockId,
+        p0_derived: &BTreeSet<ValueId>,
+    ) -> Option<PostDropKind> {
+        let func = self.func;
+        let interns = self.interns;
+        let table = &interns.types;
+        let mut visited: Vec<RBlockId> = Vec::new();
+        let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut queue: VecDeque<RBlockId> = VecDeque::new();
+        seen.insert(start);
+        queue.push_back(start);
 
-    while let Some(bb) = queue.pop_front() {
-        if visited.len() >= MAX_FREE_BLOCKS {
-            return None;
-        }
-        visited.push(bb);
-        let block = func.blocks.get(bb)?;
-        for &p in &block.params {
-            local_defs.insert(p);
-        }
-        for op in block.all_ops() {
-            if let Some(r) = op.result {
-                local_defs.insert(r);
-            }
-        }
-        match &block.term {
-            RTerm::Goto(t) => {
-                if seen.insert(t.block) {
-                    queue.push_back(t.block);
-                }
-            }
-            RTerm::Switch { cases, default, .. } => {
-                for c in cases {
-                    if seen.insert(c.target.block) {
-                        queue.push_back(c.target.block);
-                    }
-                }
-                if seen.insert(default.block) {
-                    queue.push_back(default.block);
-                }
-            }
-            RTerm::Invoke { normal, unwind, .. } => {
-                if !is_trivial_rethrow_target(func, unwind.block) {
-                    return None;
-                }
-                if seen.insert(normal.block) {
-                    queue.push_back(normal.block);
-                }
-            }
-            RTerm::Return(None) | RTerm::Unreachable => {}
-            RTerm::Return(Some(r)) if table.is_zst(func.values[*r].ty) => {}
-            _ => return None,
-        }
-    }
+        let mut total_ops = 0usize;
+        let mut has_dealloc_call = false;
+        let mut local_defs: BTreeSet<ValueId> = BTreeSet::new();
 
-    // Must be acyclic.
-    if subgraph_has_cycle(func, &seen) {
-        return None;
-    }
-
-    for &bb in &visited {
-        let block = &func.blocks[bb];
-        for op in block.all_ops() {
-            total_ops += 1;
-            if total_ops > MAX_FREE_OPS {
+        while let Some(bb) = queue.pop_front() {
+            if visited.len() >= MAX_FREE_BLOCKS {
                 return None;
             }
-            // Every operand read in `B_free_norm` must come strictly from `p0_derived` or inside
-            // `B_free_norm` itself (never from `*v_ptr` or pointee fields).
-            let mut all_uses_safe = true;
-            op.kind.for_each_use(|u| {
-                if !p0_derived.contains(&u) && !local_defs.contains(&u) {
-                    all_uses_safe = false;
-                }
-            });
-            if !all_uses_safe {
-                return None;
+            visited.push(bb);
+            let block = func.blocks.get(bb)?;
+            for &p in &block.params {
+                local_defs.insert(p);
             }
-            match &op.kind {
-                OpKind::Const(_)
-                | OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Field { .. }
-                | OpKind::Discriminant(_)
-                | OpKind::Deref(_)
-                | OpKind::Binary { .. }
-                | OpKind::Unary { .. }
-                | OpKind::VtableEq { .. }
-                | OpKind::Cast { .. }
-                | OpKind::BorrowView { .. }
-                | OpKind::RawView { .. }
-                | OpKind::SliceView { .. }
-                | OpKind::Aggregate { .. }
-                | OpKind::Repeat { .. }
-                | OpKind::CellAlloc(_)
-                | OpKind::CellLoad(_)
-                | OpKind::CellStore { .. }
-                | OpKind::Drop {
-                    glue: DropGlue::None,
-                    ..
-                } => {}
-                OpKind::Call {
-                    callee: RCallee::Nop,
-                    ..
-                } => {}
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if has_custom_allocator {
-                        return None;
-                    }
-                    if !is_allowed_box_dealloc_call(
-                        func,
-                        interns,
-                        callee,
-                        args,
-                        semantic,
-                        p0_aliases,
-                        box_ty,
-                        forbidden_callee,
-                        allow_canonical_box_drop_call,
-                    ) {
-                        return None;
-                    }
-                    has_dealloc_call = true;
+            for op in block.all_ops() {
+                if let Some(r) = op.result {
+                    local_defs.insert(r);
                 }
-                OpKind::Intrinsic { name, .. }
-                    if interns.str(*name).is_some_and(is_pure_box_layout_intrinsic) => {}
+            }
+            match &block.term {
+                RTerm::Goto(t) => {
+                    if seen.insert(t.block) {
+                        queue.push_back(t.block);
+                    }
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    for c in cases {
+                        if seen.insert(c.target.block) {
+                            queue.push_back(c.target.block);
+                        }
+                    }
+                    if seen.insert(default.block) {
+                        queue.push_back(default.block);
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    if !is_trivial_rethrow_target(func, unwind.block) {
+                        return None;
+                    }
+                    if seen.insert(normal.block) {
+                        queue.push_back(normal.block);
+                    }
+                }
+                RTerm::Return(None) | RTerm::Unreachable => {}
+                RTerm::Return(Some(r)) if table.is_zst(func.values[*r].ty) => {}
                 _ => return None,
             }
         }
+
+        // Must be acyclic.
+        if subgraph_has_cycle(func, &seen) {
+            return None;
+        }
+
+        for &bb in &visited {
+            let block = &func.blocks[bb];
+            for op in block.all_ops() {
+                total_ops += 1;
+                if total_ops > MAX_FREE_OPS {
+                    return None;
+                }
+                // Every operand read in `B_free_norm` must come strictly from `p0_derived` or
+                // inside `B_free_norm` itself (never from `*v_ptr` or pointee fields).
+                let mut all_uses_safe = true;
+                op.kind.for_each_use(|u| {
+                    if !p0_derived.contains(&u) && !local_defs.contains(&u) {
+                        all_uses_safe = false;
+                    }
+                });
+                if !all_uses_safe {
+                    return None;
+                }
+                match &op.kind {
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::Deref(_)
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::VtableEq { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Call {
+                        callee: RCallee::Nop,
+                        ..
+                    } => {}
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        if self.has_custom_allocator
+                            || !self.is_allowed_dealloc_call(callee, args, semantic)
+                        {
+                            return None;
+                        }
+                        has_dealloc_call = true;
+                    }
+                    OpKind::Intrinsic { name, .. }
+                        if interns.str(*name).is_some_and(is_pure_box_layout_intrinsic) => {}
+                    _ => return None,
+                }
+            }
+        }
+
+        if has_dealloc_call {
+            Some(PostDropKind::BoxDealloc)
+        } else {
+            Some(PostDropKind::Empty)
+        }
     }
 
-    if has_dealloc_call {
-        Some(PostDropKind::BoxDealloc)
-    } else {
-        Some(PostDropKind::Empty)
+    fn is_allowed_dealloc_call(
+        &self,
+        callee: &RCallee,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+    ) -> bool {
+        if matches!(
+            semantic,
+            CallSemantic::Standard(
+                StandardOperation::TypedDealloc
+                    | StandardOperation::TypedDeallocRaw
+                    | StandardOperation::BoxDrop
+            )
+        ) {
+            return true;
+        }
+        match callee {
+            RCallee::Runtime { member, .. } => self.interns.str(*member) == Some("dealloc"),
+            RCallee::Direct { link_name, .. } => {
+                let Some(name) = self.interns.str(*link_name) else {
+                    return false;
+                };
+                if name == self.forbidden_callee.as_str() {
+                    return false;
+                }
+                if is_raw_dealloc_symbol(name) {
+                    return true;
+                }
+                // In a canonical `DropGlue(Box<T, Global>)` shim (`_1: *mut Box<T>` or
+                // `&mut Box<T>`), the single post-pointee call taking a direct alias/reborrow of
+                // `_1` (`&mut (*_1)`) is `<Box<T, Global> as Drop>::drop`.
+                self.allow_canonical_box_drop_call
+                    && args.len() == 1
+                    && self.p0_aliases.contains(&args[0])
+                    && self
+                        .func
+                        .values
+                        .get(args[0])
+                        .is_some_and(|d| pointee_of(&self.interns.types, d.ty) == Some(self.box_ty))
+            }
+            RCallee::Foreign { symbol, .. } => {
+                self.interns.str(*symbol).is_some_and(is_raw_dealloc_symbol)
+            }
+            _ => false,
+        }
     }
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks Box::drop and dealloc call legality against p0 provenance"
-)]
-fn is_allowed_box_dealloc_call(
-    func: &Func,
-    interns: &Interns,
-    callee: &RCallee,
-    args: &[ValueId],
-    semantic: &CallSemantic,
-    p0_aliases: &BTreeSet<ValueId>,
-    box_ty: TypeId,
-    forbidden_callee: &JsName,
-    allow_canonical_box_drop_call: bool,
-) -> bool {
-    if matches!(
-        semantic,
-        CallSemantic::Standard(
-            StandardOperation::TypedDealloc
-                | StandardOperation::TypedDeallocRaw
-                | StandardOperation::BoxDrop
-        )
-    ) {
-        return true;
-    }
-    match callee {
-        RCallee::Runtime { member, .. } => interns.str(*member) == Some("dealloc"),
-        RCallee::Direct { link_name, .. } => {
-            let Some(name) = interns.str(*link_name) else {
+    fn is_valid_unwind_subgraph(&self, start: RBlockId) -> bool {
+        let func = self.func;
+        let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut queue: VecDeque<RBlockId> = VecDeque::new();
+        seen.insert(start);
+        queue.push_back(start);
+
+        let mut visited_count = 0usize;
+        while let Some(bb) = queue.pop_front() {
+            visited_count += 1;
+            if visited_count > MAX_FREE_BLOCKS {
+                return false;
+            }
+            let Some(block) = func.blocks.get(bb) else {
                 return false;
             };
-            if name == forbidden_callee.as_str() {
-                return false;
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                        ..
+                    } => return false,
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } if !matches!(callee, RCallee::Nop)
+                        && (self.has_custom_allocator
+                            || !self.is_allowed_dealloc_call(callee, args, semantic)) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
             }
-            if is_raw_dealloc_symbol(name) {
-                return true;
+            match &block.term {
+                RTerm::Throw(None) | RTerm::Unreachable => {}
+                RTerm::Goto(t) => {
+                    if seen.insert(t.block) {
+                        queue.push_back(t.block);
+                    }
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    for c in cases {
+                        if seen.insert(c.target.block) {
+                            queue.push_back(c.target.block);
+                        }
+                    }
+                    if seen.insert(default.block) {
+                        queue.push_back(default.block);
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    if seen.insert(normal.block) {
+                        queue.push_back(normal.block);
+                    }
+                    if seen.insert(unwind.block) {
+                        queue.push_back(unwind.block);
+                    }
+                }
+                _ => return false,
             }
-            // In a canonical `DropGlue(Box<T, Global>)` shim (`_1: *mut Box<T>` or `&mut Box<T>`),
-            // the single post-pointee call taking a direct alias/reborrow of `_1` (`&mut (*_1)`) is
-            // `<Box<T, Global> as Drop>::drop`.
-            if allow_canonical_box_drop_call
-                && args.len() == 1
-                && p0_aliases.contains(&args[0])
-                && func
-                    .values
-                    .get(args[0])
-                    .is_some_and(|d| pointee_of(&interns.types, d.ty) == Some(box_ty))
-            {
-                return true;
-            }
-            false
         }
-        RCallee::Foreign { symbol, .. } => interns.str(*symbol).is_some_and(is_raw_dealloc_symbol),
-        _ => false,
+        !subgraph_has_cycle(func, &seen)
     }
 }
 
@@ -2043,90 +2076,6 @@ fn is_raw_dealloc_symbol(name: &str) -> bool {
         || name == "___rust_dealloc"
         || name.ends_with("___rust_dealloc")
         || name.ends_with("__rust_dealloc")
-}
-
-fn is_valid_box_unwind_subgraph(
-    func: &Func,
-    interns: &Interns,
-    start: RBlockId,
-    p0_aliases: &BTreeSet<ValueId>,
-    box_ty: TypeId,
-    forbidden_callee: &JsName,
-    has_custom_allocator: bool,
-) -> bool {
-    let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
-    let mut queue: VecDeque<RBlockId> = VecDeque::new();
-    seen.insert(start);
-    queue.push_back(start);
-
-    let mut visited_count = 0usize;
-    while let Some(bb) = queue.pop_front() {
-        visited_count += 1;
-        if visited_count > MAX_FREE_BLOCKS {
-            return false;
-        }
-        let Some(block) = func.blocks.get(bb) else {
-            return false;
-        };
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::Drop {
-                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
-                    ..
-                } => return false,
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } if !matches!(callee, RCallee::Nop)
-                    && (has_custom_allocator
-                        || !is_allowed_box_dealloc_call(
-                            func,
-                            interns,
-                            callee,
-                            args,
-                            semantic,
-                            p0_aliases,
-                            box_ty,
-                            forbidden_callee,
-                            true,
-                        )) =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        match &block.term {
-            RTerm::Throw(None) | RTerm::Unreachable => {}
-            RTerm::Goto(t) => {
-                if seen.insert(t.block) {
-                    queue.push_back(t.block);
-                }
-            }
-            RTerm::Switch { cases, default, .. } => {
-                for c in cases {
-                    if seen.insert(c.target.block) {
-                        queue.push_back(c.target.block);
-                    }
-                }
-                if seen.insert(default.block) {
-                    queue.push_back(default.block);
-                }
-            }
-            RTerm::Invoke { normal, unwind, .. } => {
-                if seen.insert(normal.block) {
-                    queue.push_back(normal.block);
-                }
-                if seen.insert(unwind.block) {
-                    queue.push_back(unwind.block);
-                }
-            }
-            _ => return false,
-        }
-    }
-    !subgraph_has_cycle(func, &seen)
 }
 
 fn subgraph_has_cycle(func: &Func, nodes: &BTreeSet<RBlockId>) -> bool {
@@ -2470,6 +2419,20 @@ fn reaches_block_trivially_from(
     false
 }
 
+fn is_drop_splice_throwing_op(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call { .. }
+            | OpKind::Drop {
+                glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                ..
+            }
+            | OpKind::Host { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Assert { .. }
+    )
+}
+
 /// Splices a 1-parameter `DropGlue` `callee` over the `OpKind::Drop` at `(block_id, op_idx)`.
 ///
 /// Preserves internal `RTerm::Invoke` unwind handlers inside `callee` (e.g. `<Node as Drop>::drop`
@@ -2519,171 +2482,79 @@ fn splice_drop_site(
             mutable: true,
         }
     };
+    let orig_values_len = func.values.len();
     let arg_val = func.values.push(ValueDef {
         ty: callee_param_ty,
         carrier: Carrier::Baseline,
         origin: site_origin,
     });
 
-    let value_offset = func.values.len() as u32;
-    let cell_offset = func.cells.len() as u32;
-    let block_offset = func.blocks.len() as u32;
-    let callee_block_count = callee.blocks.len();
-    let continuation = RBlockId(block_offset + callee_block_count as u32);
-
-    func.values.reserve(callee.values.len());
-    for def in &callee.values {
-        func.values.push(*def);
-    }
-    func.cells.reserve(callee.cells.len());
-    for cell in &callee.cells {
-        func.cells.push(*cell);
-    }
-
-    let map_val = |v: ValueId| ValueId(v.0 + value_offset);
-    let map_cell = |c: CellId| CellId(c.0 + cell_offset);
-    let map_blk = |b: RBlockId| RBlockId(b.0 + block_offset);
-    let remap_cells = cell_offset != 0 && !callee.cells.is_empty();
-
-    func.blocks.reserve(callee_block_count + 1);
-    for mut src in callee.blocks.into_iter() {
-        for p in &mut src.params {
-            *p = map_val(*p);
+    let continuation = RBlockId::new(func.blocks.len() + callee.blocks.len());
+    let grafted = match graft_callee_blocks(
+        func,
+        callee,
+        GraftConfig {
+            continuation,
+            pass_return_value: false,
+            invoke_policy: CalleeInvokePolicy::KeepUnwind,
+        },
+        is_drop_splice_throwing_op,
+    ) {
+        Ok(g) => g,
+        Err(_) => {
+            func.values.truncate(orig_values_len);
+            return None;
         }
-        for op in &mut src.plain_ops {
-            if let Some(res) = &mut op.result {
-                *res = map_val(*res);
-            }
-            op.kind.visit_values_mut(|v| *v = map_val(*v));
-            if remap_cells {
-                op.kind.visit_cells_mut(|c| *c = map_cell(*c));
-            }
-        }
-        src.term = match src.term {
-            RTerm::Return(_) => RTerm::Goto(BlockTarget::bare(continuation)),
-            RTerm::Invoke {
-                mut op,
-                mut normal,
-                mut unwind,
-            } => {
-                if let Some(res) = op.result_mut() {
-                    *res = map_val(*res);
-                }
-                op.visit_values_mut(|v| *v = map_val(*v));
-                if remap_cells {
-                    op.visit_cells_mut(|c| *c = map_cell(*c));
-                }
-                normal.block = map_blk(normal.block);
-                for a in &mut normal.args {
-                    *a = map_val(*a);
-                }
-                unwind.block = map_blk(unwind.block);
-                for a in &mut unwind.args {
-                    *a = map_val(*a);
-                }
-                RTerm::Invoke { op, normal, unwind }
-            }
-            mut other => {
-                other.visit_values_mut(|v| *v = map_val(*v));
-                other.targets_mut(|b| *b = map_blk(*b));
-                other
-            }
-        };
-        func.blocks.push(src);
-    }
+    };
 
     let (cont_ops, cont_term) = if is_invoke_site {
         let old_term = std::mem::replace(&mut func.blocks[block_id].term, RTerm::Unreachable);
         let RTerm::Invoke { normal, .. } = old_term else {
+            func.blocks[block_id].term = old_term;
             return None;
         };
         func.blocks[block_id]
             .plain_ops
             .push(Op::value(arg_val, site_origin, arg_kind));
-        func.blocks[block_id].term =
-            RTerm::Goto(BlockTarget::new(map_blk(RBlockId(0)), vec![arg_val]));
+        func.blocks[block_id].term = RTerm::Goto(BlockTarget::new(grafted.entry, vec![arg_val]));
         (Vec::new(), RTerm::Goto(normal))
     } else {
         let rest = func.blocks[block_id].plain_ops.split_off(op_idx + 1);
-        func.blocks[block_id].plain_ops.pop();
+        func.blocks[block_id].plain_ops.pop()?;
         func.blocks[block_id]
             .plain_ops
             .push(Op::value(arg_val, site_origin, arg_kind));
         let old_term = std::mem::replace(
             &mut func.blocks[block_id].term,
-            RTerm::Goto(BlockTarget::new(map_blk(RBlockId(0)), vec![arg_val])),
+            RTerm::Goto(BlockTarget::new(grafted.entry, vec![arg_val])),
         );
         (rest, old_term)
     };
 
-    func.blocks.push(RBlock {
+    let pushed_cont = func.blocks.push(RBlock {
         params: Vec::new(),
         plain_ops: cont_ops,
         term: cont_term,
     });
+    debug_assert_eq!(pushed_cont, continuation);
 
     if let Some(unw_target) = caller_unwind {
         let unw_edge = BlockTarget::bare(unw_target);
-        let mut idx = block_offset as usize;
-        while idx < func.blocks.len() {
-            let cur_id = RBlockId(idx as u32);
-            if cur_id == continuation {
-                idx += 1;
-                continue;
-            }
-            let throwing_pos = func.blocks[cur_id].plain_ops.iter().position(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::Call { .. }
-                        | OpKind::Drop {
-                            glue: DropGlue::Direct(_) | DropGlue::Dynamic,
-                            ..
-                        }
-                        | OpKind::Host { .. }
-                        | OpKind::Intrinsic { .. }
-                        | OpKind::Assert { .. }
-                )
-            });
-            if let Some(pos) = throwing_pos {
-                let fresh_next = func.blocks.next_idx();
-                let cur_block = &mut func.blocks[cur_id];
-                let tail_ops = cur_block.plain_ops.split_off(pos + 1);
-                let throwing_op = cur_block.plain_ops.pop()?;
-                let invoke_op = InvokeOp::try_from_op(throwing_op).ok()?;
-                let tail_term = std::mem::replace(
-                    &mut cur_block.term,
-                    RTerm::Invoke {
-                        op: Box::new(invoke_op),
-                        normal: BlockTarget::bare(fresh_next),
-                        unwind: unw_edge.clone(),
-                    },
-                );
-                func.blocks.push(RBlock {
-                    params: Vec::new(),
-                    plain_ops: tail_ops,
-                    term: tail_term,
-                });
-                idx += 1;
-                continue;
-            }
-            // Existing `RTerm::Invoke` inside `callee` preserves its own internal cleanup handler;
-            // only callee `Throw(None)` exits redirect to `caller_unwind` so `cur_box` is freed.
-            if matches!(func.blocks[cur_id].term, RTerm::Throw(None)) {
-                func.blocks[cur_id].term = RTerm::Goto(unw_edge.clone());
-            }
-            idx += 1;
-        }
+        redirect_grafted_throws_to_unwind(
+            func,
+            grafted.entry,
+            continuation,
+            &unw_edge,
+            InnerInvokeUnwind::PreserveAll,
+            is_drop_splice_throwing_op,
+        );
     }
 
     Some(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs the shared free-cur-then-loop-with-next-box continuation block"
-)]
-fn build_free_and_continue_block(
-    func: &mut Func,
+#[derive(Clone, Copy)]
+struct BoxLoopPlan {
     loop_header: RBlockId,
     cur_slot: CellId,
     box_ty: TypeId,
@@ -2691,8 +2562,22 @@ fn build_free_and_continue_block(
     norm_free_entry: RBlockId,
     post_kind: PostDropKind,
     origin: OriginId,
+}
+
+fn build_free_and_continue_block(
+    func: &mut Func,
+    plan: BoxLoopPlan,
     table: &TypeTable,
 ) -> Option<RBlockId> {
+    let BoxLoopPlan {
+        loop_header,
+        cur_slot,
+        box_ty,
+        p0_ty,
+        norm_free_entry,
+        post_kind,
+        origin,
+    } = plan;
     let next_box = func.values.push(ValueDef {
         ty: box_ty,
         carrier: Carrier::Baseline,
@@ -2797,12 +2682,12 @@ fn clone_free_subgraph_to_target(
         }
     }
 
-    let mut val_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut val_map = CalleeMap::<ValueId>::empty(func.values.len());
     for &bb in &order {
         let params = func.blocks[bb].params.clone();
         for p in params {
             let def = func.values[p];
-            val_map.insert(p, func.values.push(def));
+            val_map.insert(Callee(p), func.values.push(def));
         }
         let op_results: Vec<ValueId> = func.blocks[bb]
             .all_ops()
@@ -2810,38 +2695,38 @@ fn clone_free_subgraph_to_target(
             .collect();
         for r in op_results {
             let def = func.values[r];
-            val_map.insert(r, func.values.push(def));
+            val_map.insert(Callee(r), func.values.push(def));
         }
     }
 
-    let base_idx = func.blocks.len() as u32;
-    let mut blk_map: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+    let base_idx = func.blocks.len();
+    let mut blk_map = CalleeMap::<RBlockId>::empty(func.blocks.len());
     for (i, &bb) in order.iter().enumerate() {
-        blk_map.insert(bb, RBlockId(base_idx + i as u32));
+        blk_map.insert(Callee(bb), RBlockId::new(base_idx + i));
     }
 
     let mut cloned_blocks: Vec<RBlock> = Vec::with_capacity(order.len());
     for &bb in &order {
         let mut blk = func.blocks[bb].clone();
         for p in &mut blk.params {
-            if let Some(&mapped) = val_map.get(p) {
+            if let Some(mapped) = val_map.get(Callee(*p)) {
                 *p = mapped;
             }
         }
         for mut op in blk.all_ops_mut() {
             if let Some(r) = op.result_mut() {
-                if let Some(&mapped) = val_map.get(r) {
+                if let Some(mapped) = val_map.get(Callee(*r)) {
                     *r = mapped;
                 }
             }
             op.visit_values_mut(|v| {
-                if let Some(&mapped) = val_map.get(v) {
+                if let Some(mapped) = val_map.get(Callee(*v)) {
                     *v = mapped;
                 }
             });
         }
         blk.term.visit_values_mut(|v| {
-            if let Some(&mapped) = val_map.get(v) {
+            if let Some(mapped) = val_map.get(Callee(*v)) {
                 *v = mapped;
             }
         });
@@ -2849,7 +2734,7 @@ fn clone_free_subgraph_to_target(
             RTerm::Return(_) => RTerm::Goto(BlockTarget::bare(continue_target)),
             mut other => {
                 other.targets_mut(|t| {
-                    if let Some(&mapped) = blk_map.get(t) {
+                    if let Some(mapped) = blk_map.get(Callee(*t)) {
                         *t = mapped;
                     }
                 });
@@ -2862,7 +2747,7 @@ fn clone_free_subgraph_to_target(
     for blk in cloned_blocks {
         func.blocks.push(blk);
     }
-    blk_map.get(&start).copied()
+    blk_map.get(Callee(start))
 }
 
 fn rewrite_tail_box_drop_to_loop(
@@ -3221,12 +3106,14 @@ fn remap_type_descriptor(
     if let Some(tr) = &desc.js.transparent {
         needed.push(tr.ty);
     }
-    if let Some(tail) = &desc.js.unsized_tail {
+    if let Some(tail) = desc.js.unsized_tail() {
         needed.push(tail.ty);
     }
-    for f in &mut desc.js.fields {
-        needed.push(f.ty);
-        remap_field_key(&mut f.key, src, dst)?;
+    if let Some(fields) = desc.js.positional_fields_mut() {
+        for f in fields {
+            needed.push(f.ty);
+            remap_field_key(&mut f.key, src, dst)?;
+        }
     }
     match &mut desc.kind {
         TypeKind::Never
@@ -3272,7 +3159,7 @@ fn remap_type_descriptor(
         TypeKind::Adt { args, kind, .. } => {
             needed.extend(args.iter().copied());
             match kind {
-                AdtKind::Struct { name, fields } | AdtKind::Union { name, fields } => {
+                AdtKind::Struct { name, fields, .. } | AdtKind::Union { name, fields, .. } => {
                     *name = dst.intern_str(src.str(*name)?);
                     for f in fields {
                         needed.push(f.ty);
@@ -3309,15 +3196,18 @@ mod tests {
 
     use crate::item::{ItemMap, LinkJir, Linkage};
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::{FuncBuilder, PreAbi, SwitchCase, ThrowingOpKind};
+    use crate::jir::repr::{
+        CallLikeThrowingOpKind, FuncBuilder, InvokeOp, PreAbi, SwitchCase, ThrowingOpKind,
+    };
     use crate::jir::semantic::{
         AbiSignature, BinaryOp, Body, DefinitionId, DirectItemRef, DropGlueLoop, FnBody,
         InlineHint, ItemId, Signature,
     };
     use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
-        AdtMeta, DropKind, EnumTagLayout, FieldDescriptor, IntFacts, IntWidth, JsFacts,
-        LayoutFacts, PointerForm, VariantDescriptor, WireEnumRepr,
+        DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, HeapAllocator, IntFacts,
+        IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, StructCandidate, StructMeta,
+        VariantDescriptor, WireEnumRepr,
     };
     use mires_jsast::jsast;
 
@@ -3384,19 +3274,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: layout_zst,
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: UNIT,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(UNIT),
         });
         let layout_4 = sized_layout(4, 4, DropKind::None);
         interns.types.insert(TypeDescriptor {
@@ -3408,20 +3286,11 @@ mod tests {
             },
             layout: layout_4,
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(U32)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -3433,20 +3302,11 @@ mod tests {
             },
             layout: layout_4,
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: true,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(I32)
             },
         });
         let layout_1 = sized_layout(1, 1, DropKind::None);
@@ -3455,19 +3315,7 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: layout_1,
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: BOOL,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(BOOL),
         });
         interns.types.insert(TypeDescriptor {
             id: REF_U32,
@@ -3478,17 +3326,8 @@ mod tests {
             },
             layout: layout_4,
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: REF_U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
-                byte_element: false,
-                fields: Vec::new(),
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_U32)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -3500,17 +3339,8 @@ mod tests {
             },
             layout: layout_4,
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: REF_MUT_I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
-                byte_element: false,
-                fields: Vec::new(),
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_MUT_I32)
             },
         });
         interns
@@ -3541,17 +3371,8 @@ mod tests {
             kind,
             layout,
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
-                byte_element: false,
-                fields: Vec::new(),
+                shape: JsShape::Pointer(form),
+                ..JsFacts::plain(id)
             },
         });
     }
@@ -3565,12 +3386,9 @@ mod tests {
     ) {
         let box_name = interns.intern_str("Box");
         let layout = sized_layout(4, 4, DropKind::Own);
-        let meta = AdtMeta {
-            candidate: RepresentationCandidate::Box,
-            abi: NominalAbi::Rust,
-            allocator: AllocatorIdentity::Global,
-            boundary: PinnedBoundary::None,
-            ..AdtMeta::default()
+        let meta = StructMeta {
+            candidate: StructCandidate::Box(HeapAllocator::Global),
+            ..StructMeta::default()
         };
         interns.types.insert(TypeDescriptor {
             id: box_id,
@@ -3581,46 +3399,31 @@ mod tests {
                     local_hash: def_hash,
                 },
                 args: vec![pointee],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: box_name,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: ptr_pointee,
                         offset: 0,
-                    }],
+                    }]),
+                    meta,
                 },
-                meta,
             },
             layout,
             js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
                 transparent: Some(mires_object::jir::types::TransparentField {
-                    field: 0,
+                    field: FieldIdx(0),
                     ty: ptr_pointee,
                 }),
-                peeled: ptr_pointee,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Thin),
-                byte_element: false,
-                fields: vec![FieldDescriptor {
-                    key: FieldKey::Transparent,
-                    ty: ptr_pointee,
-                    offset: 0,
-                }],
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ptr_pointee)
             },
         });
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "test fixture registers Node/Option/Box/List/BadNode descriptors together"
-    )]
-    fn node_and_list_interns() -> Interns {
-        let mut interns = base_interns();
+    fn register_node_and_option_types(interns: &mut Interns) {
         let node_name = interns.intern_str("Node");
         let val_k = interns.intern_str("val");
         let next_k = interns.intern_str("next");
@@ -3628,12 +3431,6 @@ mod tests {
         let none_v = interns.intern_str("None");
         let some_v = interns.intern_str("Some");
         let f0_k = interns.intern_str("_0");
-        let f1_k = interns.intern_str("_1");
-        let list_name = interns.intern_str("List");
-        let nil_v = interns.intern_str("Nil");
-        let cons_v = interns.intern_str("Cons");
-        let bad_name = interns.intern_str("BadNode");
-        let after_k = interns.intern_str("after");
 
         let node_layout = sized_layout(8, 4, DropKind::Own);
         interns.types.insert(TypeDescriptor {
@@ -3645,9 +3442,11 @@ mod tests {
                     local_hash: 100,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: node_name,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(val_k),
                             ty: I32,
@@ -3658,41 +3457,22 @@ mod tests {
                             ty: OPT_BOX_NODE,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: node_layout,
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: NODE,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: vec![
-                    FieldDescriptor {
-                        key: FieldKey::Name(val_k),
-                        ty: I32,
-                        offset: 0,
-                    },
-                    FieldDescriptor {
-                        key: FieldKey::Name(next_k),
-                        ty: OPT_BOX_NODE,
-                        offset: 4,
-                    },
-                ],
+                ..JsFacts::plain(NODE)
             },
         });
-        insert_ref_or_ptr(&mut interns, PTR_NODE, NODE, true, PointerForm::Thin);
-        insert_ref_or_ptr(&mut interns, REF_MUT_NODE, NODE, false, PointerForm::Thin);
-        insert_global_box(&mut interns, BOX_NODE, NODE, PTR_NODE, 200);
+        insert_ref_or_ptr(interns, PTR_NODE, NODE, true, PointerForm::Thin);
+        insert_ref_or_ptr(interns, REF_MUT_NODE, NODE, false, PointerForm::Thin);
+        insert_global_box(interns, BOX_NODE, NODE, PTR_NODE, 200);
         insert_ref_or_ptr(
-            &mut interns,
+            interns,
             REF_MUT_BOX_NODE,
             BOX_NODE,
             false,
@@ -3709,51 +3489,54 @@ mod tests {
                     local_hash: 201,
                 },
                 args: vec![BOX_NODE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: none_v,
                             logical_discr: 0,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                         },
                         VariantDescriptor {
                             name: some_v,
                             logical_discr: 1,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0_k),
                                 ty: BOX_NODE,
                                 offset: 0,
-                            }],
+                            }]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: opt_layout,
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: OPT_BOX_NODE,
-                unsized_tail: None,
-                enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(OPT_BOX_NODE)
             },
         });
         insert_ref_or_ptr(
-            &mut interns,
+            interns,
             REF_MUT_OPT_BOX_NODE,
             OPT_BOX_NODE,
             false,
             PointerForm::Thin,
         );
+    }
+
+    fn register_list_types(interns: &mut Interns) {
+        let f0_k = interns.intern_str("_0");
+        let f1_k = interns.intern_str("_1");
+        let list_name = interns.intern_str("List");
+        let nil_v = interns.intern_str("Nil");
+        let cons_v = interns.intern_str("Cons");
 
         // `enum List { Nil, Cons(i32, Box<List>) }`
         let list_layout = sized_layout(8, 4, DropKind::Structural);
@@ -3766,17 +3549,19 @@ mod tests {
                     local_hash: 101,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: nil_v,
                             logical_discr: 0,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                         },
                         VariantDescriptor {
                             name: cons_v,
                             logical_discr: 1,
-                            fields: vec![
+                            fields: IndexVec::from(vec![
                                 FieldDescriptor {
                                     key: FieldKey::Name(f0_k),
                                     ty: I32,
@@ -3787,40 +3572,39 @@ mod tests {
                                     ty: BOX_LIST,
                                     offset: 4,
                                 },
-                            ],
+                            ]),
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: list_layout,
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: LIST,
-                unsized_tail: None,
-                enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(LIST)
             },
         });
-        insert_ref_or_ptr(&mut interns, PTR_LIST, LIST, true, PointerForm::Thin);
-        insert_ref_or_ptr(&mut interns, REF_MUT_LIST, LIST, false, PointerForm::Thin);
-        insert_global_box(&mut interns, BOX_LIST, LIST, PTR_LIST, 202);
+        insert_ref_or_ptr(interns, PTR_LIST, LIST, true, PointerForm::Thin);
+        insert_ref_or_ptr(interns, REF_MUT_LIST, LIST, false, PointerForm::Thin);
+        insert_global_box(interns, BOX_LIST, LIST, PTR_LIST, 202);
         insert_ref_or_ptr(
-            &mut interns,
+            interns,
             REF_MUT_BOX_LIST,
             BOX_LIST,
             false,
             PointerForm::Slot,
         );
+    }
+
+    fn register_bad_node_types(interns: &mut Interns) {
+        let next_k = interns.intern_str("next");
+        let bad_name = interns.intern_str("BadNode");
+        let after_k = interns.intern_str("after");
 
         // `struct BadNode { next: Box<BadNode>, after: i32 }` (where `after` drops after `next`)
         let bad_layout = sized_layout(8, 4, DropKind::Structural);
@@ -3833,9 +3617,11 @@ mod tests {
                     local_hash: 102,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: bad_name,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(next_k),
                             ty: BOX_BAD_NODE,
@@ -3846,59 +3632,40 @@ mod tests {
                             ty: I32,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: bad_layout,
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: BAD_NODE,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: vec![
-                    FieldDescriptor {
-                        key: FieldKey::Name(next_k),
-                        ty: BOX_BAD_NODE,
-                        offset: 0,
-                    },
-                    FieldDescriptor {
-                        key: FieldKey::Name(after_k),
-                        ty: I32,
-                        offset: 4,
-                    },
-                ],
+                ..JsFacts::plain(BAD_NODE)
             },
         });
+        insert_ref_or_ptr(interns, PTR_BAD_NODE, BAD_NODE, true, PointerForm::Thin);
         insert_ref_or_ptr(
-            &mut interns,
-            PTR_BAD_NODE,
-            BAD_NODE,
-            true,
-            PointerForm::Thin,
-        );
-        insert_ref_or_ptr(
-            &mut interns,
+            interns,
             REF_MUT_BAD_NODE,
             BAD_NODE,
             false,
             PointerForm::Thin,
         );
-        insert_global_box(&mut interns, BOX_BAD_NODE, BAD_NODE, PTR_BAD_NODE, 203);
+        insert_global_box(interns, BOX_BAD_NODE, BAD_NODE, PTR_BAD_NODE, 203);
         insert_ref_or_ptr(
-            &mut interns,
+            interns,
             REF_MUT_BOX_BAD_NODE,
             BOX_BAD_NODE,
             false,
             PointerForm::Slot,
         );
+    }
 
+    fn node_and_list_interns() -> Interns {
+        let mut interns = base_interns();
+        register_node_and_option_types(&mut interns);
+        register_list_types(&mut interns);
+        register_bad_node_types(&mut interns);
         interns
     }
 
@@ -3960,7 +3727,10 @@ mod tests {
 
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -3991,7 +3761,10 @@ mod tests {
 
         let one = b.op(
             bb_rec,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -4017,7 +3790,7 @@ mod tests {
             U32,
             O,
         );
-        let call_kind = ThrowingOpKind::Call {
+        let call_kind = CallLikeThrowingOpKind::Call {
             callee: RCallee::Direct {
                 item: id,
                 link_name: sym,
@@ -4064,30 +3837,23 @@ mod tests {
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
         });
-        let items = crate::lower::js::host::ItemIndex::new();
-        let vtables = crate::lower::js::unsize::VtableIndex::new();
         let opts = crate::opts::Opts::for_profile(crate::opts::Profile::Dev);
         let input = crate::lower::LowerInput {
             name: &js_name,
             summary: &summary,
             body: crate::item::BodyRef::Decoded(&body),
             origins: None,
+            origin_object: None,
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
+            plans: &crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::default(),
-            track_panic_unwind: false,
+            ascii: None,
         };
-        let lowered = crate::lower::lower_func(&input, func)
-            .unwrap_or_else(|d| panic!("lower_func declined `{name}`: {d:?}"));
+        let lowered = crate::lower::lower_func_probe(&input, func)
+            .unwrap_or_else(|d| panic!("lower_func_probe declined `{name}`: {d:?}"));
         let cfg = crate::lower::js::verify_ast::VerifyConfig::default();
         if let Err(errs) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, &cfg) {
             panic!(
@@ -4148,7 +3914,10 @@ mod tests {
 
         let one = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -4259,7 +4028,10 @@ mod tests {
             let n = b.param(U32, O);
             let one = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -4375,7 +4147,7 @@ mod tests {
             b.effect(entry, OpKind::CellStore { cell: c, v: n }, O);
             let res = b.invoke_op(
                 entry,
-                ThrowingOpKind::Call {
+                CallLikeThrowingOpKind::Call {
                     callee: RCallee::Direct {
                         item: id,
                         link_name: sym,

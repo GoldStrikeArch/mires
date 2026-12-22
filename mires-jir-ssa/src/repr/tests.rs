@@ -1,10 +1,13 @@
 use super::*;
+use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{
     AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload,
 };
-use mires_object::jir::types::{AdtKind, SigAbi, TypeKind};
+use mires_object::jir::types::{
+    AdtKind, EnumMeta, IntWidth, JsShape, NominalAbi, PinnedBoundary, SigAbi, StructMeta, TypeKind,
+};
 use mires_object::jir::verify::VerifyErrorKind;
 
 #[test]
@@ -84,10 +87,10 @@ fn invoke_term(op: InvokeOp) -> RTerm {
 fn rblock_all_ops_and_invoke_op_preserve_separation() {
     let op0 = dummy_op(Some(ValueId(0)), OpKind::Const(ConstTree::Unit));
     let op1 = dummy_op(Some(ValueId(1)), OpKind::Copy(ValueId(0)));
-    let protected_call = InvokeOp::new(
+    let protected_call = InvokeOp::call_like(
         Some(ValueId(2)),
         OriginId(0),
-        ThrowingOpKind::Call {
+        CallLikeThrowingOpKind::Call {
             callee: RCallee::Nop,
             args: Vec::new(),
             track_caller: CallerLocation::None,
@@ -152,11 +155,35 @@ fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
         Err(non_throwing)
     );
 
+    // `Drop` and `Assert` with `result: Some(_)` must be rejected by `InvokeOp::try_from_op`.
+    let bad_drop = Op::value(
+        ValueId(9),
+        OriginId(0),
+        OpKind::Drop {
+            root: Root::Cell(CellId(0)),
+            path: Vec::new(),
+            glue: DropGlue::Dynamic,
+        },
+    );
+    assert_eq!(InvokeOp::try_from_op(bad_drop.clone()), Err(bad_drop));
+
+    let bad_assert = Op::value(
+        ValueId(9),
+        OriginId(0),
+        OpKind::Assert {
+            cond: ValueId(0),
+            expected: true,
+            msg: RAssertMessage::NullPointer,
+            track_caller: CallerLocation::None,
+        },
+    );
+    assert_eq!(InvokeOp::try_from_op(bad_assert.clone()), Err(bad_assert));
+
     let variants = vec![
-        InvokeOp::new(
+        InvokeOp::call_like(
             Some(ValueId(3)),
             OriginId(1),
-            ThrowingOpKind::Call {
+            CallLikeThrowingOpKind::Call {
                 callee: RCallee::Indirect {
                     function: ValueId(0),
                     signature: TypeId(7),
@@ -166,10 +193,10 @@ fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
                 semantic: CallSemantic::Ordinary,
             },
         ),
-        InvokeOp::new(
+        InvokeOp::call_like(
             Some(ValueId(4)),
             OriginId(2),
-            ThrowingOpKind::Intrinsic {
+            CallLikeThrowingOpKind::Intrinsic {
                 name: StrId(9),
                 types: vec![TypeId(1)],
                 fallback: None,
@@ -177,33 +204,29 @@ fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
                 track_caller: CallerLocation::None,
             },
         ),
-        InvokeOp::new(
+        InvokeOp::call_like(
             Some(ValueId(5)),
             OriginId(3),
-            ThrowingOpKind::Host {
+            CallLikeThrowingOpKind::Host {
                 payload: HostPayload::Extern(BytesId(1)),
                 args: vec![ValueId(1)],
             },
         ),
-        InvokeOp::effect(
+        InvokeOp::drop(
             OriginId(4),
-            ThrowingOpKind::Drop {
-                root: Root::Cell(CellId(2)),
-                path: vec![Proj::Index(ValueId(0))],
-                glue: DropGlue::Dynamic,
-            },
+            Root::Cell(CellId(2)),
+            vec![Proj::Index(ValueId(0))],
+            DropGlue::Dynamic,
         ),
-        InvokeOp::effect(
+        InvokeOp::assert(
             OriginId(5),
-            ThrowingOpKind::Assert {
-                cond: ValueId(0),
-                expected: true,
-                msg: RAssertMessage::BoundsCheck {
-                    length: ValueId(1),
-                    index: ValueId(2),
-                },
-                track_caller: CallerLocation::None,
+            ValueId(0),
+            true,
+            RAssertMessage::BoundsCheck {
+                length: ValueId(1),
+                index: ValueId(2),
             },
+            CallerLocation::None,
         ),
     ];
 
@@ -212,6 +235,75 @@ fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
         let promoted = InvokeOp::try_from_op(plain).expect("throwing op promotes");
         assert_eq!(promoted, invoke);
     }
+
+    // `set_call_like_kind` preserves `result`, while `set_effect_kind` clears `result = None`.
+    let mut mut_inv = InvokeOp::call_like(
+        Some(ValueId(7)),
+        OriginId(1),
+        CallLikeThrowingOpKind::Call {
+            callee: RCallee::Nop,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+    );
+    mut_inv.set_call_like_kind(CallLikeThrowingOpKind::Host {
+        payload: HostPayload::Extern(BytesId(2)),
+        args: vec![ValueId(0)],
+    });
+    assert_eq!(mut_inv.result(), Some(ValueId(7)));
+    assert!(mut_inv.call_like_result_mut().is_some());
+
+    mut_inv.set_effect_kind(ThrowingOpKind::Assert {
+        cond: ValueId(0),
+        expected: true,
+        msg: RAssertMessage::NullPointer,
+        track_caller: CallerLocation::None,
+    });
+    assert_eq!(mut_inv.result(), None);
+    assert!(mut_inv.call_like_result_mut().is_none());
+
+    // `OpMut::set_call_like_kind` and `OpMut::set_effect_kind` maintain the same invariant.
+    let mut plain_op = Op::value(ValueId(8), OriginId(0), OpKind::Const(ConstTree::Unit));
+    OpMut::Plain(&mut plain_op).set_call_like_kind(CallLikeThrowingOpKind::Host {
+        payload: HostPayload::Extern(BytesId(3)),
+        args: Vec::new(),
+    });
+    assert_eq!(plain_op.result, Some(ValueId(8)));
+    OpMut::Plain(&mut plain_op).set_effect_kind(ThrowingOpKind::Drop {
+        root: Root::Cell(CellId(0)),
+        path: Vec::new(),
+        glue: DropGlue::Dynamic,
+    });
+    assert_eq!(plain_op.result, None);
+
+    // `CallLikeThrowingOpKind` conversions and operand visitors.
+    let mut call_like = CallLikeThrowingOpKind::Call {
+        callee: RCallee::Indirect {
+            function: ValueId(1),
+            signature: TypeId(2),
+        },
+        args: vec![ValueId(3)],
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+    };
+    assert_eq!(call_like.uses(), vec![ValueId(1), ValueId(3)]);
+    call_like.visit_values_mut(|v| v.0 += 10);
+    assert_eq!(call_like.uses(), vec![ValueId(11), ValueId(13)]);
+    let throwing: ThrowingOpKind = call_like.clone().into();
+    assert_eq!(
+        CallLikeThrowingOpKind::try_from(throwing),
+        Ok(call_like.clone())
+    );
+    let op_kind: OpKind = call_like.clone().into();
+    assert_eq!(CallLikeThrowingOpKind::try_from(op_kind), Ok(call_like));
+    assert!(CallLikeThrowingOpKind::try_from(ThrowingOpKind::Drop {
+        root: Root::Cell(CellId(0)),
+        path: Vec::new(),
+        glue: DropGlue::Dynamic,
+    })
+    .is_err());
+    assert!(CallLikeThrowingOpKind::try_from(OpKind::Copy(ValueId(0))).is_err());
 }
 
 #[test]
@@ -229,27 +321,22 @@ fn test_type_table() -> TypeTable {
     use std::num::NonZeroU64;
 
     use mires_object::jir::types::{
-        AdtMeta, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, PointerForm,
-        TypeDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
     };
 
-    let make = |id: u128, kind: TypeKind, is_indirect: bool| TypeDescriptor {
+    let make = |id: u128, kind: TypeKind, is_indirect: bool, shape: JsShape| TypeDescriptor {
         id: TypeId(id),
         name: None,
         kind,
         layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect,
             needs_clone: is_indirect,
             crosses_transparent_union: false,
             transparent: None,
             peeled: TypeId(id),
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape,
         },
     };
 
@@ -262,10 +349,14 @@ fn test_type_table() -> TypeTable {
             width: IntWidth::W32,
         },
         false,
+        JsShape::Int(IntFacts {
+            signed: true,
+            width: IntWidth::W32,
+        }),
     ));
-    table.insert(make(2, TypeKind::Bool, false));
+    table.insert(make(2, TypeKind::Bool, false, JsShape::Plain));
     // 3: struct Pair { a: i32, b: bool }
-    let pair_fields = vec![
+    let pair_fields = IndexVec::from(vec![
         FieldDescriptor {
             key: FieldKey::Name(StrId(0)),
             ty: TypeId(1),
@@ -276,8 +367,8 @@ fn test_type_table() -> TypeTable {
             ty: TypeId(2),
             offset: 4,
         },
-    ];
-    let mut pair = make(
+    ]);
+    table.insert(make(
         3,
         TypeKind::Adt {
             def: DefinitionId {
@@ -285,44 +376,43 @@ fn test_type_table() -> TypeTable {
                 local_hash: 10,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: StrId(2),
-                fields: pair_fields.clone(),
+                fields: pair_fields,
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         true,
-    );
-    pair.js.fields = pair_fields;
-    table.insert(pair);
-    // 4: [i32; 2] (only Index(0) in js.fields, matching backend encoding)
-    let mut arr = make(
+        JsShape::Plain,
+    ));
+    // 4: [i32; 2] (only Index(0) in JsShape::PositionalFields, matching backend encoding)
+    table.insert(make(
         4,
         TypeKind::Array {
             element: TypeId(1),
             length: 2,
         },
         true,
-    );
-    arr.js.fields = vec![FieldDescriptor {
-        key: FieldKey::Index(0),
-        ty: TypeId(1),
-        offset: 0,
-    }];
-    table.insert(arr);
+        JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: TypeId(1),
+            offset: 0,
+        }])),
+    ));
     // 5: &mut i32
-    let mut ref_i32 = make(
+    table.insert(make(
         5,
         TypeKind::Reference {
             pointee: TypeId(1),
             mutable: true,
         },
         false,
-    );
-    ref_i32.js.pointer_form = Some(PointerForm::Slot);
-    table.insert(ref_i32);
+        JsShape::Pointer(PointerForm::Slot),
+    ));
     // 6: TypeKind::Opaque
-    table.insert(make(6, TypeKind::Opaque, false));
+    table.insert(make(6, TypeKind::Opaque, false, JsShape::Plain));
     // 7: Adt { kind: AdtKind::Opaque }
     table.insert(make(
         7,
@@ -332,10 +422,12 @@ fn test_type_table() -> TypeTable {
                 local_hash: 11,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Opaque,
-            meta: AdtMeta::default(),
         },
         false,
+        JsShape::Plain,
     ));
     table
 }
@@ -660,7 +752,10 @@ fn verifier_handles_more_than_64_values_and_cells() {
     for _ in 0..70 {
         last_v = builder.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             I32,
             OriginId(0),
         );
@@ -722,8 +817,8 @@ fn verifier_handles_more_than_64_values_and_cells() {
 )]
 fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
     use mires_object::jir::types::{
-        AdtMeta, EnumTagLayout, IntFacts, IntWidth, JsFacts, LayoutFacts, SigDescriptor,
-        TypeDescriptor, VariantDescriptor,
+        EnumTagLayout, IntFacts, JsFacts, LayoutFacts, SigDescriptor, TypeDescriptor,
+        VariantDescriptor,
     };
 
     const I32: TypeId = TypeId(10);
@@ -745,18 +840,9 @@ fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
         track_caller: false,
         unwind: false,
     });
-    let mk_js = |peeled, int| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+    let mk_js = |peeled, int: Option<IntFacts>| JsFacts {
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(peeled)
     };
     let insert = |interns: &mut Interns, id, kind, int| {
         interns.intern_type(TypeDescriptor {
@@ -810,24 +896,26 @@ fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
                 local_hash: 14,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: StrId(0),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: StrId(0),
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         None,
     );
@@ -1038,7 +1126,7 @@ fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
 #[test]
 fn verified_func_enforces_verification_and_stage_transitions() {
     use mires_object::jir::semantic::InlineHint;
-    use mires_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+    use mires_object::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
 
     let mut interns = Interns::new();
     let i32_ty = TypeId(1);
@@ -1051,20 +1139,11 @@ fn verified_func_enforces_verification_and_stage_transitions() {
         },
         layout: LayoutFacts::unknown(true),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: true,
                 width: IntWidth::W32,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: i32_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(i32_ty)
         },
     });
     let item = ItemId {
@@ -1093,12 +1172,15 @@ fn verified_func_enforces_verification_and_stage_transitions() {
         .into_verified::<PreAbi>(&interns.types)
         .is_err());
 
-    // Valid IR enters `VerifiedFunc<PreAbi>`, supports `with_item` and `try_pass_with_interns`,
-    // and advances to `VerifiedFunc<AbiRewritten>`.
+    // Valid IR enters `VerifiedFunc<PreAbi>`, supports `with_item`, `try_commit_carriers_with_interns`,
+    // `try_pass_tracked_with_interns`, and advances to `VerifiedFunc<AbiRewritten>`.
     let mut good = FuncBuilder::new(item, sig);
     let c = good.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 7,
+            width: IntWidth::W32,
+        }),
         i32_ty,
         OriginId(0),
     );
@@ -1116,56 +1198,58 @@ fn verified_func_enforces_verification_and_stage_transitions() {
     assert_eq!(retagged.carrier_policy(), CarrierPolicy::BASELINE);
 
     let widened_policy = CarrierPolicy::BASELINE.with(Carrier::FmtKernel);
-    let (retagged, out) = retagged
-        .try_pass_with_interns(
+    let (retagged, out, dirty) = retagged
+        .try_commit_carriers_with_interns(
             &interns,
-            |_| widened_policy,
+            CarrierCommit::allowing(Carrier::FmtKernel),
             |func| {
-                func.blocks[RBlockId(0)].plain_ops[0].kind =
-                    OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 });
-                PassResult::<u32, VerifyError>::Changed(42)
+                func.plain_ops_mut(RBlockId(0))[0].kind = OpKind::Const(ConstTree::Scalar {
+                    bits: 42,
+                    width: IntWidth::W32,
+                });
+                42u32
             },
-            |e| e,
         )
         .expect("valid rewrite re-verifies");
+    assert!(dirty);
     assert_eq!(out, 42);
     assert_eq!(retagged.carrier_policy(), widened_policy);
 
     // An invalid rewrite fails re-verification.
-    let invalid_rewrite = retagged.clone().try_pass_with_interns(
-        &interns,
-        |_| CarrierPolicy::BASELINE,
-        |func| {
-            func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
-            PassResult::<(), VerifyError>::Changed(())
-        },
-        |e| e,
-    );
+    let invalid_rewrite = retagged
+        .clone()
+        .try_pass_tracked_with_interns(&interns, |func| {
+            *func.term_mut(RBlockId(0)) = RTerm::Return(Some(ValueId(999)));
+        });
     assert!(invalid_rewrite.is_err());
 
-    // `try_rewrite_to_abi` transitions `PreAbi -> AbiRewritten` with verification and updates
-    // the recorded `CarrierPolicy`, rejecting invalid rewrites.
-    let invalid_abi =
-        retagged
-            .clone()
-            .try_rewrite_to_abi(&interns.types, CarrierPolicy::BASELINE, |func| {
-                func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
-            });
+    // `try_rewrite_to_abi_with_interns` transitions `PreAbi -> AbiRewritten` with verification
+    // under the existing `CarrierPolicy`, rejecting invalid rewrites.
+    let invalid_abi = retagged
+        .clone()
+        .try_rewrite_to_abi_with_interns(&interns, |func| {
+            func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
+        });
     assert!(invalid_abi.is_err());
 
     let (abi_mutated, tag) = retagged
         .clone()
-        .try_rewrite_to_abi(&interns.types, CarrierPolicy::BASELINE, |func| {
-            func.blocks[RBlockId(0)].plain_ops[0].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 });
+        .try_rewrite_to_abi_with_interns(&interns, |func| {
+            func.blocks[RBlockId(0)].plain_ops[0].kind = OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            });
             "abi"
         })
         .expect("valid ABI rewrite verifies");
     assert_eq!(tag, "abi");
-    assert_eq!(abi_mutated.carrier_policy(), CarrierPolicy::BASELINE);
+    assert_eq!(abi_mutated.carrier_policy(), widened_policy);
     assert_eq!(
         abi_mutated.blocks[RBlockId(0)].plain_ops[0].kind,
-        OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+        OpKind::Const(ConstTree::Scalar {
+            bits: 99,
+            width: IntWidth::W32,
+        })
     );
 
     let rewritten: VerifiedFunc<AbiRewritten> = retagged.into_abi_rewritten_unchanged();
@@ -1174,7 +1258,10 @@ fn verified_func_enforces_verification_and_stage_transitions() {
     assert_eq!(erased.carrier_policy(), widened_policy);
     assert_eq!(
         erased.blocks[RBlockId(0)].plain_ops[0].kind,
-        OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })
+        OpKind::Const(ConstTree::Scalar {
+            bits: 42,
+            width: IntWidth::W32,
+        })
     );
 }
 
@@ -1250,7 +1337,10 @@ fn verifier_fast_paths_preserve_all_edge_case_invariants() {
         for _ in 0..70 {
             vals.push(b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 I32,
                 OriginId(0),
             ));
@@ -1447,7 +1537,10 @@ fn defs_compute_func_op_and_ops_with_loc() {
     let c0 = b.cell(I32, false, OriginId(2));
     let v_const = b.op(
         b0,
-        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 7,
+            width: IntWidth::W32,
+        }),
         I32,
         OriginId(3),
     );
@@ -1462,7 +1555,7 @@ fn defs_compute_func_op_and_ops_with_loc() {
     let p_norm1 = b.block_param(b1, I32, OriginId(6));
     let v_inv = b.invoke_op(
         b0,
-        ThrowingOpKind::Call {
+        CallLikeThrowingOpKind::Call {
             callee: RCallee::Nop,
             args: vec![p0],
             track_caller: CallerLocation::None,
@@ -1650,7 +1743,7 @@ fn defs_compute_func_op_and_ops_with_loc() {
 
 fn verified_test_env() -> (Interns, ItemId, Signature, TypeId) {
     use mires_object::jir::semantic::InlineHint;
-    use mires_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+    use mires_object::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
 
     let mut interns = Interns::new();
     let i32_ty = TypeId(1);
@@ -1663,20 +1756,11 @@ fn verified_test_env() -> (Interns, ItemId, Signature, TypeId) {
         },
         layout: LayoutFacts::unknown(true),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: true,
                 width: IntWidth::W32,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: i32_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(i32_ty)
         },
     });
     let item = ItemId {
@@ -1706,7 +1790,10 @@ fn simple_const_func(item: ItemId, sig: Signature, i32_ty: TypeId, bits: u128) -
     b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c0), OriginId(0));
     let v = b.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits,
+            width: IntWidth::W32,
+        }),
         i32_ty,
         OriginId(0),
     );
@@ -1843,19 +1930,7 @@ fn decision_apply_checked_and_run_plan_enforce_zero_trust_invariants() {
         name: None,
         kind: TypeKind::FnPtr { sig: fn_sig_id },
         layout: mires_object::jir::types::LayoutFacts::unknown(true),
-        js: mires_object::jir::types::JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: fn_ptr_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: mires_object::jir::types::JsFacts::plain(fn_ptr_ty),
     });
 
     let vf: VerifiedFunc<PreAbi> = simple_const_func(item, sig, i32_ty, 10)
@@ -1884,7 +1959,7 @@ fn decision_apply_checked_and_run_plan_enforce_zero_trust_invariants() {
             |func, new_bits| {
                 func.blocks[RBlockId(0)].plain_ops[1].kind = OpKind::Const(ConstTree::Scalar {
                     bits: new_bits,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 });
                 new_bits
             },
@@ -1893,7 +1968,10 @@ fn decision_apply_checked_and_run_plan_enforce_zero_trust_invariants() {
     assert_eq!(bits, 42);
     assert_eq!(
         vf.blocks[RBlockId(0)].plain_ops[1].kind,
-        OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })
+        OpKind::Const(ConstTree::Scalar {
+            bits: 42,
+            width: IntWidth::W32,
+        })
     );
 
     // Ordinary `apply_checked` / `run_plan` cannot widen `CarrierPolicy`.
@@ -2099,8 +2177,10 @@ fn func_mut_and_rblock_mut_track_every_mutation_and_subpass() {
         assert!(!fm.is_dirty());
 
         let ((), r1_dirty) = fm.track_subpass(|sub| {
-            sub.plain_ops_mut(RBlockId(0))[1].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 88, bytes: 4 });
+            sub.plain_ops_mut(RBlockId(0))[1].kind = OpKind::Const(ConstTree::Scalar {
+                bits: 88,
+                width: IntWidth::W32,
+            });
         });
         assert!(r1_dirty);
         assert!(fm.is_dirty());
@@ -2261,8 +2341,10 @@ fn spill_ops_rejected_in_pre_abi_and_allowed_in_abi_rewritten() {
     // Subsequent tracked pass on `AbiRewritten` keeps valid spill ops verified.
     let (abi, (), changed) = abi
         .try_pass_tracked_with_interns(&interns, |fm| {
-            fm.plain_ops_mut(RBlockId(0))[1].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 9, bytes: 4 });
+            fm.plain_ops_mut(RBlockId(0))[1].kind = OpKind::Const(ConstTree::Scalar {
+                bits: 9,
+                width: IntWidth::W32,
+            });
         })
         .expect("AbiRewritten tracked pass preserves spill legality");
     assert!(changed);
@@ -2284,9 +2366,434 @@ fn spill_ops_rejected_in_pre_abi_and_allowed_in_abi_rewritten() {
     let erased: VerifiedFunc<AnyStage> = abi.erase_stage();
     let (_, (), changed) = erased
         .try_pass_tracked_with_interns(&interns, |fm| {
-            fm.plain_ops_mut(RBlockId(0))[1].kind =
-                OpKind::Const(ConstTree::Scalar { bits: 11, bytes: 4 });
+            fm.plain_ops_mut(RBlockId(0))[1].kind = OpKind::Const(ConstTree::Scalar {
+                bits: 11,
+                width: IntWidth::W32,
+            });
         })
         .expect("erased AbiRewritten with spills remains valid under AnyStage");
     assert!(changed);
+}
+
+#[test]
+fn try_apply_checked_verifies_stage_interns_and_carriers_and_drops_on_abort() {
+    let (mut interns, item, _, i32_ty) = verified_test_env();
+    let zero_sig_id = interns.intern_sig(mires_object::jir::types::SigDescriptor {
+        inputs: Vec::new(),
+        output: i32_ty,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let fn_ty = TypeId(2);
+    interns.intern_type(mires_object::jir::types::TypeDescriptor {
+        id: fn_ty,
+        name: None,
+        kind: TypeKind::FnPtr { sig: zero_sig_id },
+        layout: mires_object::jir::types::LayoutFacts::unknown(true),
+        js: mires_object::jir::types::JsFacts::plain(fn_ty),
+    });
+    let sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            spread: None,
+            caller_location: false,
+            inline: mires_object::jir::semantic::InlineHint::None,
+        },
+        arguments: vec![fn_ty],
+        result: i32_ty,
+    };
+    let mut b = FuncBuilder::new(item, sig);
+    let entry = FuncBuilder::ENTRY;
+    let fp = b.param(fn_ty, OriginId(0));
+    let c = b.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
+        i32_ty,
+        OriginId(0),
+    );
+    b.terminate(entry, RTerm::Return(Some(c)));
+    let vf: VerifiedFunc<PreAbi> = b
+        .finish()
+        .into_verified_with_interns(&interns)
+        .expect("valid PreAbi func");
+
+    // Aborting inside `apply` drops any partial invalid mutation without invoking the verifier.
+    let aborted: Result<(VerifiedFunc<PreAbi>, ()), Option<VerifyError>> =
+        vf.clone().try_apply_checked_with_interns(
+            &interns,
+            (),
+            |func, ()| {
+                func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
+                Err(None)
+            },
+            Some,
+        );
+    assert!(matches!(aborted, Err(None)));
+
+    // Valid rewrite commits and preserves `PreAbi` + `CarrierPolicy::BASELINE`.
+    let (updated, val) = vf
+        .clone()
+        .try_apply_checked_with_interns(
+            &interns,
+            77u128,
+            |func, bits| {
+                func.blocks[RBlockId(0)].plain_ops[0].kind = OpKind::Const(ConstTree::Scalar {
+                    bits,
+                    width: IntWidth::W32,
+                });
+                Ok::<u128, VerifyError>(bits)
+            },
+            |err| err,
+        )
+        .expect("valid rewrite commits");
+    assert_eq!(val, 77);
+    assert_eq!(updated.carrier_policy(), CarrierPolicy::BASELINE);
+
+    // Rejects unauthorized carrier widening.
+    let bad_carrier = vf.clone().try_apply_checked(
+        &interns.types,
+        (),
+        |func, ()| {
+            func.values[c].carrier = Carrier::NativeBox;
+            Ok::<(), VerifyError>(())
+        },
+        |err| err,
+    );
+    assert!(bad_carrier.is_err());
+
+    // Rejects `SpillWrite` in `PreAbi`.
+    let slot1 = SpillSlot::new(1).expect("non-zero");
+    let bad_spill = vf.clone().try_apply_checked_with_interns(
+        &interns,
+        (),
+        |func, ()| {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::SpillWrite { index: slot1, v: c },
+            });
+            Ok::<(), VerifyError>(())
+        },
+        |err| err,
+    );
+    assert!(bad_spill.is_err());
+
+    // `try_apply_checked_with_interns` catches indirect call signature arity mismatch.
+    let bad_indirect = vf.try_apply_checked_with_interns(
+        &interns,
+        (),
+        |func, ()| {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fp,
+                        signature: fn_ty,
+                    },
+                    args: vec![c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            });
+            Ok::<(), VerifyError>(())
+        },
+        |err| err,
+    );
+    assert!(bad_indirect.is_err());
+}
+
+#[test]
+fn typed_array_kind_tier1_and_native_map_storage_helpers() {
+    for (idx, kind) in TypedArrayKind::ALL.into_iter().enumerate() {
+        assert_eq!(kind.raw_tag(), idx as u8);
+        assert_eq!(TypedArrayKind::from_raw_kind(idx as u8), Some(kind));
+        assert_eq!(TypedArrayKind::from_ctor_name(kind.ctor_name()), Some(kind));
+        assert!(!kind.suffix().is_empty());
+        assert_eq!(Tier1ValKind::Typed(kind).code(), idx as i8);
+        assert!(!Tier1ValKind::Typed(kind).is_js_array());
+    }
+    assert_eq!(TypedArrayKind::from_raw_kind(8), None);
+    assert_eq!(TypedArrayKind::from_ctor_name("BigInt64Array"), None);
+    assert_eq!(TypedArrayKind::U8.ctor_name(), "Uint8Array");
+    assert_eq!(TypedArrayKind::F64.suffix(), "f64");
+
+    assert_eq!(Tier1KeyKind::U32.code(), 0);
+    assert_eq!(Tier1KeyKind::I32.code(), 1);
+    assert_eq!(Tier1KeyKind::F64.code(), 2);
+    assert_eq!(Tier1ValKind::None.code(), -1);
+    assert!(!Tier1ValKind::None.is_js_array());
+    assert_eq!(Tier1ValKind::JsArray.code(), 8);
+    assert!(Tier1ValKind::JsArray.is_js_array());
+
+    let js_map = NativeMapMeta {
+        map_ty: TypeId(3),
+        key_ty: TypeId(1),
+        storage: NativeMapStorage::JsMap {
+            val_ty: TypeId(2),
+            unboxed_values: true,
+            preserve_key: false,
+            is_btree_str: true,
+        },
+        checks_hash_capacity: false,
+    };
+    assert_eq!(js_map.kind(), NativeMapKind::JsMap);
+    assert_eq!(js_map.val_ty(), Some(TypeId(2)));
+    assert!(!js_map.is_tier1());
+    assert!(!js_map.is_set());
+    assert!(js_map.unboxed_values());
+    assert!(!js_map.preserve_key());
+    assert!(js_map.is_btree_str());
+    assert_eq!(js_map.tier1_layout(), None);
+    assert_eq!(js_map.tier1_key(), None);
+    assert_eq!(js_map.tier1_val(), None);
+
+    let js_set = NativeMapMeta {
+        map_ty: TypeId(3),
+        key_ty: TypeId(1),
+        storage: NativeMapStorage::JsSet,
+        checks_hash_capacity: true,
+    };
+    assert_eq!(js_set.kind(), NativeMapKind::JsSet);
+    assert_eq!(js_set.val_ty(), None);
+    assert!(!js_set.is_tier1());
+    assert!(js_set.is_set());
+    assert!(!js_set.unboxed_values());
+    assert!(!js_set.preserve_key());
+    assert!(!js_set.is_btree_str());
+    assert_eq!(js_set.tier1_layout(), None);
+    assert_eq!(js_set.tier1_key(), None);
+    assert_eq!(js_set.tier1_val(), None);
+
+    let t1_layout = Tier1Layout {
+        key: Tier1KeyKind::F64,
+        val: Tier1ValKind::Typed(TypedArrayKind::U32),
+        key_is_bool: false,
+    };
+    let t1_map = NativeMapMeta {
+        map_ty: TypeId(3),
+        key_ty: TypeId(1),
+        storage: NativeMapStorage::Tier1Map {
+            val_ty: TypeId(2),
+            layout: t1_layout,
+        },
+        checks_hash_capacity: true,
+    };
+    assert_eq!(t1_map.kind(), NativeMapKind::Tier1Map);
+    assert_eq!(t1_map.val_ty(), Some(TypeId(2)));
+    assert!(t1_map.is_tier1());
+    assert!(!t1_map.is_set());
+    assert!(!t1_map.unboxed_values());
+    assert!(!t1_map.preserve_key());
+    assert!(!t1_map.is_btree_str());
+    assert_eq!(t1_map.tier1_layout(), Some(t1_layout));
+    assert_eq!(t1_map.tier1_key(), Some((Tier1KeyKind::F64, false)));
+    assert_eq!(
+        t1_map.tier1_val(),
+        Some(Tier1ValKind::Typed(TypedArrayKind::U32))
+    );
+
+    let t1_set = NativeMapMeta {
+        map_ty: TypeId(3),
+        key_ty: TypeId(2),
+        storage: NativeMapStorage::Tier1Set {
+            key: Tier1KeyKind::U32,
+            key_is_bool: true,
+        },
+        checks_hash_capacity: true,
+    };
+    assert_eq!(t1_set.kind(), NativeMapKind::Tier1Set);
+    assert_eq!(t1_set.val_ty(), None);
+    assert!(t1_set.is_tier1());
+    assert!(t1_set.is_set());
+    assert_eq!(
+        t1_set.tier1_layout(),
+        Some(Tier1Layout {
+            key: Tier1KeyKind::U32,
+            val: Tier1ValKind::None,
+            key_is_bool: true,
+        })
+    );
+    assert_eq!(t1_set.tier1_key(), Some((Tier1KeyKind::U32, true)));
+    assert_eq!(t1_set.tier1_val(), Some(Tier1ValKind::None));
+}
+
+#[test]
+fn native_map_key_visitors_and_verifier_checks() {
+    let mut pair = NativeMapKey::PackedPair {
+        first: ValueId(1),
+        second: ValueId(2),
+        a_bits: 16,
+        b_bits: 16,
+        a_bool: false,
+        b_bool: false,
+    };
+    assert_eq!(pair.primary_val(), ValueId(1));
+    assert_eq!(pair.preserve_orig(), None);
+    assert!(!pair.reads_memory());
+    let mut uses = Vec::new();
+    pair.for_each_use(|v| uses.push(v));
+    assert_eq!(uses, vec![ValueId(1), ValueId(2)]);
+    pair.visit_values_mut(|v| v.0 += 10);
+    assert_eq!(
+        pair,
+        NativeMapKey::PackedPair {
+            first: ValueId(11),
+            second: ValueId(12),
+            a_bits: 16,
+            b_bits: 16,
+            a_bool: false,
+            b_bool: false,
+        }
+    );
+
+    let mut owned = NativeMapKey::OwnedString {
+        val: ValueId(3),
+        preserve_orig: Some(ValueId(4)),
+    };
+    assert_eq!(owned.primary_val(), ValueId(3));
+    assert_eq!(owned.preserve_orig(), Some(ValueId(4)));
+    assert!(owned.reads_memory());
+    uses.clear();
+    owned.for_each_use(|v| uses.push(v));
+    assert_eq!(uses, vec![ValueId(3), ValueId(4)]);
+    owned.visit_values_mut(|v| v.0 += 5);
+    assert_eq!(
+        owned,
+        NativeMapKey::OwnedString {
+            val: ValueId(8),
+            preserve_orig: Some(ValueId(9)),
+        }
+    );
+
+    let direct = NativeMapKey::Direct {
+        val: ValueId(0),
+        is_bool: true,
+    };
+    assert!(!direct.reads_memory());
+    assert_eq!(direct.preserve_orig(), None);
+
+    // Verifier checks NativeMapMeta types and action/storage compatibility.
+    let table = test_type_table();
+    const I32: TypeId = TypeId(1);
+    const BOOL: TypeId = TypeId(2);
+    const PAIR: TypeId = TypeId(3);
+
+    let js_map_meta = NativeMapMeta {
+        map_ty: PAIR,
+        key_ty: I32,
+        storage: NativeMapStorage::JsMap {
+            val_ty: BOOL,
+            unboxed_values: false,
+            preserve_key: false,
+            is_btree_str: false,
+        },
+        checks_hash_capacity: false,
+    };
+    let js_set_meta = NativeMapMeta {
+        map_ty: PAIR,
+        key_ty: I32,
+        storage: NativeMapStorage::JsSet,
+        checks_hash_capacity: false,
+    };
+    let bad_ty_meta = NativeMapMeta {
+        map_ty: TypeId(999),
+        ..js_map_meta
+    };
+
+    // Valid JsMap Has verifies.
+    let good = verify_single_block_func(vec![PAIR, I32], BOOL, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: js_map_meta,
+                action: NativeMapAction::Has {
+                    map: p[0],
+                    key: NativeMapKey::Direct {
+                        val: p[1],
+                        is_bool: false,
+                    },
+                },
+            })),
+            BOOL,
+            OriginId(0),
+        )
+    });
+    good.verify(&table).expect("valid NativeMap::Has verifies");
+
+    // Unregistered meta.map_ty fails verification.
+    let bad_ty = verify_single_block_func(vec![PAIR], I32, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: bad_ty_meta,
+                action: NativeMapAction::Len { map: p[0] },
+            })),
+            I32,
+            OriginId(0),
+        )
+    });
+    assert!(bad_ty.verify(&table).is_err());
+
+    // Tier1Field on JsMap fails verification.
+    let bad_t1 = verify_single_block_func(vec![PAIR], I32, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: js_map_meta,
+                action: NativeMapAction::Tier1Field {
+                    map: p[0],
+                    field: Tier1ArrayField::Ctrl,
+                },
+            })),
+            I32,
+            OriginId(0),
+        )
+    });
+    assert!(bad_t1.verify(&table).is_err());
+
+    // SetInsert on JsMap fails verification.
+    let bad_set_insert = verify_single_block_func(vec![PAIR, I32], BOOL, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: js_map_meta,
+                action: NativeMapAction::SetInsert {
+                    map: p[0],
+                    key: NativeMapKey::Direct {
+                        val: p[1],
+                        is_bool: false,
+                    },
+                },
+            })),
+            BOOL,
+            OriginId(0),
+        )
+    });
+    assert!(bad_set_insert.verify(&table).is_err());
+
+    // Insert on JsSet fails verification.
+    let bad_map_insert = verify_single_block_func(vec![PAIR, I32, BOOL], BOOL, |b, p| {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: js_set_meta,
+                action: NativeMapAction::Insert {
+                    map: p[0],
+                    key: NativeMapKey::Direct {
+                        val: p[1],
+                        is_bool: false,
+                    },
+                    val: p[2],
+                },
+            })),
+            BOOL,
+            OriginId(0),
+        )
+    });
+    assert!(bad_map_insert.verify(&table).is_err());
 }

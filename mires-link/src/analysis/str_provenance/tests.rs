@@ -15,7 +15,8 @@ use mires_object::jir::semantic::{
     FnBody, GlobalReference, ItemId, Signature, StaticBody, StaticRef, VtableBody, VtableMethod,
 };
 use mires_object::jir::types::{
-    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId,
+    EnumMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+    NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta, TypeDescriptor, TypeId,
     TypeKind, TypeTable,
 };
 
@@ -24,7 +25,7 @@ use crate::item::{JsName, LinkItem};
 use super::region::ty_may_carry_str;
 use super::{
     analyze_plan_with_mode, analyze_reachable_with_mode, compute_fat_region_with_mode,
-    FatStrRegion, StrProvenanceMode, StrProvenancePlan,
+    FatRegionConfig, FatStrRegion, StrProvenanceMode, StrProvenancePlan,
 };
 
 struct FixtureBuilder {
@@ -55,26 +56,26 @@ fn make_desc(
         Some(sz) => LayoutFacts::sized(sz, align),
         None => LayoutFacts::unsized_layout(0, align),
     };
+    let shape = if let Some(pf) = pointer_form {
+        JsShape::Pointer(pf)
+    } else if let Some((signed, bits)) = int {
+        JsShape::Int(IntFacts {
+            signed,
+            width: IntWidth::from_bits(bits).unwrap(),
+        })
+    } else {
+        JsShape::Plain
+    };
     TypeDescriptor {
         id,
         name: None,
         kind,
         layout,
         js: JsFacts {
-            int: int.map(|(signed, bits)| IntFacts {
-                signed,
-                width: mires_object::jir::types::IntWidth::from_bits(bits).unwrap(),
-            }),
             is_indirect,
-            needs_clone: false,
-            peeled: id,
-            transparent: None,
-            crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
             byte_element: matches!(int, Some((false, 8))),
-            pointer_form,
-            fields: Vec::new(),
+            shape,
+            ..JsFacts::plain(id)
         },
     }
 }
@@ -188,11 +189,13 @@ impl FixtureBuilder {
                     local_hash: 1,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             Some(8),
             None,
@@ -207,11 +210,13 @@ impl FixtureBuilder {
                     local_hash: 1,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             Some(8),
             None,
@@ -723,7 +728,10 @@ fn single_as_bytes_slice_iter_does_not_trigger() {
             ),
             op(
                 Some(10),
-                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
             ),
             op(
                 Some(11),
@@ -857,7 +865,10 @@ fn memchr_single_slice_distance_and_align_does_not_trigger() {
             ),
             op(
                 Some(5),
-                OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 15,
+                    width: IntWidth::W32,
+                }),
             ),
             op(
                 Some(6),
@@ -1121,9 +1132,11 @@ fn build_fmt_arguments_test(args_crate_id: u64, taint_args_field: bool) -> bool 
                 local_hash: 42,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: variant_name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(template_key),
                         ty: fb.ptr_u8_ty,
@@ -1134,9 +1147,9 @@ fn build_fmt_arguments_test(args_crate_id: u64, taint_args_field: bool) -> bool 
                         ty: fb.ptr_u8_ty,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(8),
         None,
@@ -1292,16 +1305,16 @@ fn run_region(items: Vec<(JsName, LinkItem, Func)>) -> FatStrRegion {
         table.insert(name.clone(), item);
         funcs.insert(name, Ok(func));
     }
-    compute_fat_region_with_mode(
-        &table,
-        &funcs,
-        &BTreeMap::new(),
-        &crate::lower::js::unsize::VtableIndex::new(),
-        &[],
-        true,
-        true,
-        StrProvenanceMode::Auto,
-    )
+    compute_fat_region_with_mode(&FatRegionConfig {
+        table: &table,
+        funcs: &funcs,
+        native_bodies: &BTreeMap::new(),
+        vtables_index: &crate::lower::js::unsize::VtableIndex::new(),
+        extra_roots: &[],
+        native_string_enabled: true,
+        fast_str_hooks_enabled: true,
+        mode: StrProvenanceMode::Auto,
+    })
 }
 
 #[test]
@@ -1473,19 +1486,20 @@ fn decoupled_str_prov_string_as_ptr_and_ptr_eq_fail_closed() {
                 local_hash: 40,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(12),
         None,
         None,
         true,
     );
-    s_desc.adt_meta_mut().unwrap().candidate =
-        mires_object::jir::types::RepresentationCandidate::String;
+    s_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     fb2.interns.types.insert(s_desc);
     fb2.interns.types.insert(make_desc(
         41,
@@ -1952,15 +1966,17 @@ fn fat_region_ty_may_carry_str_excludes_owned_arc_str_and_fails_closed_on_export
                 local_hash: 45,
             },
             args: vec![str_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: arc_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: fb.ptr_str_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(8),
         None,
@@ -2338,16 +2354,16 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
     funcs.insert(write_k.clone(), Ok(write_f));
     funcs.insert(push_k.clone(), Ok(push_f));
 
-    let region = compute_fat_region_with_mode(
-        &table,
-        &funcs,
-        &BTreeMap::new(),
-        &vtables,
-        &[],
-        false,
-        true,
-        StrProvenanceMode::Auto,
-    );
+    let region = compute_fat_region_with_mode(&FatRegionConfig {
+        table: &table,
+        funcs: &funcs,
+        native_bodies: &BTreeMap::new(),
+        vtables_index: &vtables,
+        extra_roots: &[],
+        native_string_enabled: false,
+        fast_str_hooks_enabled: true,
+        mode: StrProvenanceMode::Auto,
+    });
     let region = region
         .active()
         .expect("region should activate around fat_entry");
@@ -2367,16 +2383,16 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
     // If the `&str`-carrying vtable method is missing from `funcs` (e.g. declined),
     // region partitioning must fail closed instead of leaving a fat->bstr vtable mismatch.
     funcs.remove(&write_k);
-    let declined_region = compute_fat_region_with_mode(
-        &table,
-        &funcs,
-        &BTreeMap::new(),
-        &vtables,
-        &[],
-        false,
-        true,
-        StrProvenanceMode::Auto,
-    );
+    let declined_region = compute_fat_region_with_mode(&FatRegionConfig {
+        table: &table,
+        funcs: &funcs,
+        native_bodies: &BTreeMap::new(),
+        vtables_index: &vtables,
+        extra_roots: &[],
+        native_string_enabled: false,
+        fast_str_hooks_enabled: true,
+        mode: StrProvenanceMode::Auto,
+    });
     assert!(
         !declined_region.is_enabled(),
         "vtable with unmanaged &str method must fail closed"
@@ -2616,16 +2632,16 @@ fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static()
         funcs.insert(main_k, Ok(main_f));
         funcs.insert(entry_k, Ok(entry_f));
 
-        compute_fat_region_with_mode(
-            &table,
-            &funcs,
-            &BTreeMap::new(),
-            &crate::lower::js::unsize::VtableIndex::new(),
-            &[],
-            false,
-            true,
-            StrProvenanceMode::Auto,
-        )
+        compute_fat_region_with_mode(&FatRegionConfig {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &BTreeMap::new(),
+            vtables_index: &crate::lower::js::unsize::VtableIndex::new(),
+            extra_roots: &[],
+            native_string_enabled: false,
+            fast_str_hooks_enabled: true,
+            mode: StrProvenanceMode::Auto,
+        })
     };
 
     assert!(
@@ -2853,16 +2869,16 @@ fn shared_clone_callee_propagates_transitively_into_shared_clones() {
     funcs.insert(mid_k.clone(), Ok(mid_f));
     funcs.insert(leaf_k.clone(), Ok(leaf_f));
 
-    let region = compute_fat_region_with_mode(
-        &table,
-        &funcs,
-        &BTreeMap::new(),
-        &crate::lower::js::unsize::VtableIndex::new(),
-        &[],
-        false,
-        true,
-        StrProvenanceMode::Auto,
-    );
+    let region = compute_fat_region_with_mode(&FatRegionConfig {
+        table: &table,
+        funcs: &funcs,
+        native_bodies: &BTreeMap::new(),
+        vtables_index: &crate::lower::js::unsize::VtableIndex::new(),
+        extra_roots: &[],
+        native_string_enabled: false,
+        fast_str_hooks_enabled: true,
+        mode: StrProvenanceMode::Auto,
+    });
     let region = region
         .active()
         .expect("region should activate around fat_entry");
@@ -3644,15 +3660,17 @@ fn loop_carried_mut_parser_field_str_subslice_triggers_fat_decoupled() {
                 local_hash: 21,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: parser_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(rest_field_name),
                     ty: fb.ref_str_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(8),
         None,
@@ -3827,15 +3845,17 @@ fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled(
                 local_hash: 30,
             },
             args: vec![fb.usize_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: range_from_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(start_field),
                     ty: fb.usize_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(4),
         None,
@@ -3850,9 +3870,11 @@ fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled(
                 local_hash: 31,
             },
             args: vec![fb.usize_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: range_name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(start_field),
                         ty: fb.usize_ty,
@@ -3863,9 +3885,9 @@ fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled(
                         ty: fb.usize_ty,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(8),
         None,
@@ -4618,15 +4640,17 @@ fn str_get_range_to_prefix_as_bytes_does_not_set_parent_param_uses_str_bytes() {
                 local_hash: 45,
             },
             args: vec![fb.usize_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: range_to_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(end_field),
                     ty: fb.usize_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         Some(4),
         None,
@@ -5131,7 +5155,7 @@ fn byte_loop_slice_view_preserves_loop_carried_only_when_offset() {
 fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
     use super::demand::{count_type_str_leaves_cached, ty_carries_str_subslice, StrLeafCount};
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+        AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
         TypeDescriptor, VariantDescriptor,
     };
 
@@ -5143,17 +5167,9 @@ fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
     let u32_ty = TypeId(3);
 
     let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
-        int: None,
         is_indirect,
         needs_clone: is_indirect,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        ..JsFacts::plain(id)
     };
 
     interns.types.insert(TypeDescriptor {
@@ -5196,21 +5212,21 @@ fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
             }
             variants.push(VariantDescriptor {
                 name: v_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(f_name),
                     ty: TypeId(base_zero + j),
                     offset: 0,
-                }],
+                }]),
                 logical_discr: j as i128,
             });
         }
         variants.push(VariantDescriptor {
             name: v_name,
-            fields: vec![FieldDescriptor {
+            fields: IndexVec::from(vec![FieldDescriptor {
                 key: FieldKey::Name(f_name),
                 ty: u32_ty,
                 offset: 0,
-            }],
+            }]),
             logical_discr: n as i128,
         });
         interns.types.insert(TypeDescriptor {
@@ -5222,13 +5238,15 @@ fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
                     local_hash: (base_zero + i) as u64,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants,
+                    variants: IndexVec::from(variants),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::unknown(true),
             js: mk_js(TypeId(base_zero + i), true),
@@ -5257,16 +5275,18 @@ fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
                 local_hash: 200,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: v_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v_name,
-                        fields: vec![
+                        fields: IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(f_name),
                                 ty: ref_str_ty,
@@ -5277,15 +5297,15 @@ fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
                                 ty: ref_list_ty,
                                 offset: 8,
                             },
-                        ],
+                        ]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::unknown(true),
         js: mk_js(list_ty, true),
@@ -5302,28 +5322,30 @@ fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
                 local_hash: 202,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: v_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f_name),
                             ty: ref_str_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::unknown(true),
         js: mk_js(opt_str_ty, true),

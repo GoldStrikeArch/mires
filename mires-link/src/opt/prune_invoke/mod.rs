@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::{Idx, IndexVec};
 
-use super::tx::{try_rewrite_func, Evidence, TxOutcome, WitnessProof};
+use super::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome, WitnessProof};
 use super::witness::{self, ClosedWitness, InvokePruneReason, InvokePrunedSite};
 use crate::analysis::refs::{self, RefScan};
 use crate::item::AllocatorProvider;
@@ -23,7 +23,8 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
-    Carrier, CellId, Func, Op, OpKind, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
+    Carrier, CellId, Func, FuncStage, Op, OpKind, RBlockId, RCallee, RTerm, Root, ValueId,
+    VerifiedFunc,
 };
 use crate::jir::semantic::{
     BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, HostPayload, ItemId,
@@ -1293,7 +1294,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
     }
 }
 
-impl<S> ThrowAnalysis<'_, VerifiedFunc<S>> {
+impl<S: FuncStage> ThrowAnalysis<'_, VerifiedFunc<S>> {
     fn plan_and_verify_prunes(
         &self,
         solved: &SolvedMayThrow,
@@ -1348,7 +1349,7 @@ impl<S> ThrowAnalysis<'_, VerifiedFunc<S>> {
             let pre_verified = self.funcs[name]
                 .as_ref()
                 .expect("ok_entries only contains Ok funcs");
-            let outcome = try_rewrite_func(pre_verified, &interns.types, |rewritten| {
+            let outcome = try_rewrite_func_with_interns(pre_verified, interns, |rewritten| {
                 let sites = NonEmpty::from_vec(pruned_sites.to_vec())?;
                 let dce_witnesses = apply_pruned_invokes_and_dce(rewritten, interns, pruned_sites);
                 Some((
@@ -1657,7 +1658,7 @@ fn apply_pruned_invokes_and_dce(
 }
 
 /// Prunes `RTerm::Invoke` terminators with independent witness checking and per-function rollback.
-pub(crate) fn run_checked<S>(
+pub(crate) fn run_checked<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     live: &BTreeSet<JsName>,
@@ -2061,29 +2062,18 @@ mod guard_tests {
     use crate::jir::repr::{BlockTarget, FuncBuilder, PreAbi, RCallee, ThrowingOpKind};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, Signature, TypeId};
     use crate::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        PointerForm, TypeDescriptor,
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
     };
     use crate::sourcemap::item_map;
+    use mires_object::index_vec::IndexVec;
 
     const O: OriginId = OriginId(0);
     const UNIT: TypeId = TypeId(0);
     const U32: TypeId = TypeId(1);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn test_item(name: &str, interns: Interns) -> LinkItem {
@@ -2119,7 +2109,7 @@ mod guard_tests {
             js: base_js(UNIT),
         });
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -2163,7 +2153,7 @@ mod guard_tests {
         const PTR_NODE: TypeId = TypeId(12);
 
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -2187,7 +2177,7 @@ mod guard_tests {
         });
         // Recursive type: `struct Node { next: *const Node, val: u32 }` (`!seen.insert(NODE)`).
         let mut ptr_js = base_js(PTR_NODE);
-        ptr_js.pointer_form = Some(PointerForm::Slot);
+        ptr_js.shape = JsShape::Pointer(PointerForm::Slot);
         types.insert(TypeDescriptor {
             id: PTR_NODE,
             name: None,
@@ -2198,7 +2188,7 @@ mod guard_tests {
             layout: LayoutFacts::sized(4, align4),
             js: ptr_js,
         });
-        let node_fields = vec![
+        let node_fields = IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Name(StrId(0)),
                 ty: PTR_NODE,
@@ -2209,9 +2199,7 @@ mod guard_tests {
                 ty: U32,
                 offset: 4,
             },
-        ];
-        let mut node_js = base_js(NODE);
-        node_js.fields = node_fields.clone();
+        ]);
         types.insert(TypeDescriptor {
             id: NODE,
             name: None,
@@ -2221,14 +2209,16 @@ mod guard_tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(2),
                     fields: node_fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align4),
-            js: node_js,
+            js: base_js(NODE),
         });
 
         assert!(
@@ -2266,7 +2256,10 @@ mod guard_tests {
             let entry = FuncBuilder::ENTRY;
             let _c = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );

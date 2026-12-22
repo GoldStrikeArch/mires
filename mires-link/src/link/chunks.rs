@@ -10,14 +10,15 @@ use mires_object::index_vec::{Idx, IndexVec};
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use crate::jsast;
-use crate::opts::{DiscoverChunks, Opts, RuntimeMode};
+use crate::opts::{ChunkName, DiscoverChunks, Opts, RuntimeMode};
 
 use super::emit::{
-    build_deployment_manifest, export_name_of, print_units, root_identity, stub_missing_checked,
-    InlineRuntime, PrintedUnit, SharedRuntime, Unit, UnitDest,
+    build_deployment_manifest, export_name_of_link, print_units, root_identity,
+    stub_missing_checked, EmittedItem, InlineRuntime, PrintedUnit, SharedRuntime, Unit, UnitDest,
 };
+use super::partition::CguPartitionMap;
 use super::statics::{self, EvalUnit, InitializedItem};
-use super::{compile::LaneRun, layout, reach_from, report_zombies};
+use super::{compile::LaneRun, layout, reach_from, report_zombies, FinalizedStep};
 
 /// Dense index identifying an entry in a `ChunkPartition`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -63,42 +64,56 @@ pub(crate) enum LinkTarget<'a> {
     },
 }
 
-/// Borrowed view of a validated [`LinkTarget::Split`] passed to [`write_chunks`].
-pub(super) struct SplitTarget<'a> {
-    pub(super) output: &'a Path,
-    pub(super) shared_name: &'a str,
-    pub(super) chunks: &'a BTreeMap<String, ChunkSpec>,
+/// Owned split-chunk bucket produced during `LoweredProgram::finalize` after `statics` and
+/// zombie analysis complete and JIR payloads are stripped into [`EmittedItem`]s.
+pub(super) struct PlannedChunkBucket {
+    label: String,
+    owned_empty: bool,
+    exported: BTreeSet<JsName>,
+    steps: Vec<FinalizedStep>,
+    crossings: Vec<EmittedItem>,
+    stubs: Vec<EmittedItem>,
+}
+
+pub(super) struct PlannedEntryBucket {
+    roots: Vec<JsName>,
+    bucket: PlannedChunkBucket,
+}
+
+/// Complete, JIR-free split-chunk plan consumed by [`write_chunks`].
+pub(super) struct PlannedChunks {
+    primary: ChunkId,
+    entries: IndexVec<ChunkId, PlannedEntryBucket>,
+    shared: PlannedChunkBucket,
+}
+
+impl PlannedChunks {
+    fn iter_buckets(&self) -> impl Iterator<Item = (ChunkOwner, &PlannedChunkBucket)> {
+        self.entries
+            .iter_enumerated()
+            .map(|(id, entry)| (ChunkOwner::Entry(id), &entry.bucket))
+            .chain(std::iter::once((ChunkOwner::Shared, &self.shared)))
+    }
+
+    fn kind(&self, owner: ChunkOwner) -> EntryKind {
+        match owner {
+            ChunkOwner::Entry(_) => EntryKind::Entry,
+            ChunkOwner::Shared => EntryKind::Shared,
+        }
+    }
+
+    fn roots(&self, owner: ChunkOwner) -> &[JsName] {
+        match owner {
+            ChunkOwner::Entry(id) => &self.entries[id].roots,
+            ChunkOwner::Shared => &[],
+        }
+    }
 }
 
 impl<'a> LinkTarget<'a> {
-    pub(crate) const fn output(&self) -> Option<&'a Path> {
-        match *self {
-            Self::Single { output } => output,
-            Self::Split { output, .. } => Some(output),
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) const fn is_split(&self) -> bool {
         matches!(self, Self::Split { .. })
-    }
-
-    pub(super) fn unit_dest(&self) -> UnitDest {
-        UnitDest::from_opt_path(self.output())
-    }
-
-    pub(super) fn as_split(&self) -> Option<SplitTarget<'_>> {
-        match self {
-            Self::Single { .. } => None,
-            Self::Split {
-                output,
-                shared_name,
-                chunks,
-            } => Some(SplitTarget {
-                output,
-                shared_name: shared_name.as_str(),
-                chunks,
-            }),
-        }
     }
 }
 
@@ -122,27 +137,50 @@ impl<'a> ResolvedLinkConfig<'a> {
         table: &BTreeMap<JsName, LinkItem>,
         output: Option<&'a Path>,
     ) -> Option<Self> {
-        let esm = &opts.module;
-        let discover = !matches!(esm.discover_chunks, DiscoverChunks::Off);
+        let esm = opts.module();
+        let discover = !matches!(esm.discover_chunks(), DiscoverChunks::Off);
 
-        let mut chunks_list = esm.chunks.clone();
+        let mut chunks_list: Vec<(ChunkName, String)> = esm.chunks().to_vec();
 
         if discover {
-            let explicit_by_name: BTreeMap<String, String> = esm.chunks.iter().cloned().collect();
-            let mut seen_pairs: BTreeSet<(String, String)> = esm.chunks.iter().cloned().collect();
+            let explicit_by_name: BTreeMap<&str, &str> = esm
+                .chunks()
+                .iter()
+                .map(|(name, entry)| (name.as_str(), entry.as_str()))
+                .collect();
+            let mut seen_pairs: BTreeSet<(String, String)> = esm
+                .chunks()
+                .iter()
+                .map(|(name, entry)| (name.as_str().to_owned(), entry.clone()))
+                .collect();
 
             let mut discovered: Vec<(&str, &str)> = table
                 .values()
                 .filter_map(|item| {
                     let chunk = item.linkage.chunk()?;
-                    Some((chunk, export_name_of(item)))
+                    Some((chunk, export_name_of_link(item)))
                 })
                 .collect();
             discovered.sort();
 
             let mut had_error = false;
             for (chunk_name, entry_name) in discovered {
-                if chunk_name == esm.shared_chunk {
+                let Ok(parsed_chunk_name) = ChunkName::parse(chunk_name) else {
+                    dcx.err(format!(
+                        "the attribute-discovered chunk `{chunk_name}` (on `{entry_name}`) is not \
+                         a valid chunk name"
+                    ));
+                    had_error = true;
+                    continue;
+                };
+                if entry_name.is_empty() {
+                    dcx.err(format!(
+                        "the attribute-discovered chunk `{chunk_name}` has an empty entry name"
+                    ));
+                    had_error = true;
+                    continue;
+                }
+                if parsed_chunk_name == *esm.shared_chunk() {
                     dcx.err(format!(
                         "the attribute-discovered chunk `{chunk_name}` (on `{entry_name}`) has the same \
                          name as the shared chunk; rename it or pass \
@@ -151,7 +189,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     had_error = true;
                     continue;
                 }
-                if let Some(existing_entry) = explicit_by_name.get(chunk_name) {
+                if let Some(&existing_entry) = explicit_by_name.get(chunk_name) {
                     if existing_entry != entry_name {
                         dcx.err(format!(
                             "chunk `{chunk_name}` is pinned to `{existing_entry}` by \
@@ -163,7 +201,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     continue;
                 }
                 if seen_pairs.insert((chunk_name.to_owned(), entry_name.to_owned())) {
-                    chunks_list.push((chunk_name.to_owned(), entry_name.to_owned()));
+                    chunks_list.push((parsed_chunk_name, entry_name.to_owned()));
                 }
             }
 
@@ -173,17 +211,23 @@ impl<'a> ResolvedLinkConfig<'a> {
         }
 
         let mut chunks: BTreeMap<String, ChunkSpec> = BTreeMap::new();
+        let mut unique_chunks: Vec<(ChunkName, String)> = Vec::new();
         for (name, entry) in &chunks_list {
-            let spec = chunks.entry(name.clone()).or_insert_with(|| ChunkSpec {
-                entries: Vec::new(),
+            let spec = chunks.entry(name.as_str().to_owned()).or_insert_with(|| {
+                unique_chunks.push((name.clone(), entry.clone()));
+                ChunkSpec {
+                    entries: Vec::new(),
+                }
             });
             if !spec.entries.contains(entry) {
                 spec.entries.push(entry.clone());
             }
         }
 
-        let mut effective = opts.clone();
-        effective.module.chunks = chunks_list;
+        let effective = opts
+            .clone()
+            .try_with_chunks(unique_chunks)
+            .expect("validated chunk list satisfies EsmConfig invariants");
 
         if chunks.is_empty() {
             return Some(Self {
@@ -202,7 +246,7 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let file_name = output.file_name().and_then(|name| name.to_str());
         let chunk_ext = effective.chunk_ext().js_ext();
-        let shared_name = effective.module.shared_chunk.clone();
+        let shared_name = effective.shared_chunk().as_str().to_owned();
         let collides = chunks.keys().any(|chunk| {
             file_name == Some(format!("{chunk}.js").as_str())
                 || file_name == Some(format!("{chunk}.{chunk_ext}").as_str())
@@ -214,7 +258,7 @@ impl<'a> ResolvedLinkConfig<'a> {
             );
             return None;
         }
-        if effective.optimization_report.is_some() {
+        if effective.optimization_report().is_some() {
             dcx.err(
                 "`js-opt-report` cannot be combined with `js-chunk` until reports account for each \
                  emitted chunk",
@@ -231,18 +275,15 @@ impl<'a> ResolvedLinkConfig<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) const fn is_split(&self) -> bool {
         self.target.is_split()
-    }
-
-    pub(crate) const fn output(&self) -> Option<&'a Path> {
-        self.target.output()
     }
 }
 
 /// Whether attribute-discovered chunks are active for `opts` and `table`.
 pub(crate) fn has_discovered_chunks(opts: &Opts, table: &BTreeMap<JsName, LinkItem>) -> bool {
-    !matches!(opts.module.discover_chunks, DiscoverChunks::Off)
+    !matches!(opts.discover_chunks(), DiscoverChunks::Off)
         && table.values().any(|item| item.linkage.chunk().is_some())
 }
 
@@ -266,9 +307,9 @@ struct ChunkBucket<'a> {
     owned: Vec<JsName>,
     imported: BTreeMap<ChunkOwner, BTreeSet<&'a JsName>>,
     exported: BTreeSet<&'a JsName>,
-    initialized: Vec<InitializedItem<'a>>,
-    crossings: Vec<LinkItem>,
-    stubs: Vec<LinkItem>,
+    steps: Vec<FinalizedStep>,
+    crossings: Vec<EmittedItem>,
+    stubs: Vec<EmittedItem>,
 }
 
 impl<'a> ChunkBucket<'a> {
@@ -278,9 +319,20 @@ impl<'a> ChunkBucket<'a> {
             owned: Vec::new(),
             imported: BTreeMap::new(),
             exported: BTreeSet::new(),
-            initialized: Vec::new(),
+            steps: Vec::new(),
             crossings: Vec::new(),
             stubs: Vec::new(),
+        }
+    }
+
+    fn into_planned(self) -> PlannedChunkBucket {
+        PlannedChunkBucket {
+            label: self.label.to_owned(),
+            owned_empty: self.owned.is_empty(),
+            exported: self.exported.into_iter().cloned().collect(),
+            steps: self.steps,
+            crossings: self.crossings,
+            stubs: self.stubs,
         }
     }
 }
@@ -350,13 +402,6 @@ impl<'a> ChunkPartition<'a> {
             .chain(std::iter::once((ChunkOwner::Shared, &self.shared.bucket)))
     }
 
-    fn kind(&self, owner: ChunkOwner) -> EntryKind {
-        match owner {
-            ChunkOwner::Entry(_) => EntryKind::Entry,
-            ChunkOwner::Shared => EntryKind::Shared,
-        }
-    }
-
     fn roots(&self, owner: ChunkOwner) -> &[&'a JsName] {
         match owner {
             ChunkOwner::Entry(id) => &self.entries[id].plan.roots,
@@ -377,14 +422,15 @@ impl<'a> ChunkPartition<'a> {
 
 /// Every binding reached from several entries lives in shared, except pinned named entry
 /// points. External imports instead declare a local binding in every unit that uses them.
-fn plan_chunks<'a>(
+pub(super) fn plan_chunks(
     dcx: &Sink,
     opts: &Opts,
-    table: &'a BTreeMap<JsName, LinkItem>,
-    target: &SplitTarget<'a>,
-    label: &'a str,
-) -> Option<ChunkPartition<'a>> {
-    let chunks = target.chunks;
+    table: &BTreeMap<JsName, LinkItem>,
+    cgu_map: &CguPartitionMap,
+    shared_name: &str,
+    chunks: &BTreeMap<String, ChunkSpec>,
+    label: &str,
+) -> Option<PlannedChunks> {
     let mut entries: IndexVec<ChunkId, EntryChunkBucket<'_>> =
         IndexVec::with_capacity(chunks.len() + 1);
     let claimed: BTreeSet<&JsName> = chunks
@@ -392,7 +438,7 @@ fn plan_chunks<'a>(
         .flat_map(|spec| &spec.entries)
         .filter_map(|entry| entry_item(table, entry))
         .collect();
-    let extra_roots: BTreeSet<&str> = opts.roots.iter().map(String::as_str).collect();
+    let extra_roots: BTreeSet<&str> = opts.roots().iter().map(String::as_str).collect();
     let roots = table
         .iter()
         .filter(|(name, item)| {
@@ -431,7 +477,7 @@ fn plan_chunks<'a>(
         primary: primary_id,
         entries,
         shared: SharedChunkBucket {
-            bucket: ChunkBucket::new(target.shared_name),
+            bucket: ChunkBucket::new(shared_name),
         },
     };
 
@@ -559,38 +605,76 @@ fn plan_chunks<'a>(
         }
         let bucket = partition.bucket_mut(at);
         let placed = layout(table, &bucket.owned);
-        bucket.initialized = statics::initialize_all(dcx, placed);
+        bucket.steps = statics::initialize_all(dcx, placed)
+            .into_iter()
+            .map(|step| match step {
+                InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
+                InitializedItem::Cycle(items) => FinalizedStep::Cycle(
+                    items
+                        .into_iter()
+                        .map(|item| EmittedItem::from_link_item(item, cgu_map))
+                        .collect(),
+                ),
+            })
+            .collect();
         bucket.crossings = crossings;
         bucket.stubs = stub_missing_checked(dcx, table, &bucket.owned);
     }
-    Some(partition)
+    let planned_entries: IndexVec<ChunkId, PlannedEntryBucket> = partition
+        .entries
+        .into_vec()
+        .into_iter()
+        .map(|entry| PlannedEntryBucket {
+            roots: entry.plan.roots.into_iter().cloned().collect(),
+            bucket: entry.bucket.into_planned(),
+        })
+        .collect();
+    Some(PlannedChunks {
+        primary: partition.primary,
+        entries: planned_entries,
+        shared: partition.shared.bucket.into_planned(),
+    })
 }
 
 /// Print the primary and the other units with one rename map, returning the primary
 /// to the caller that writes it and publishes the deployment manifest.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders pre-planned split chunks from JIR-free EmittedItem table"
+)]
 pub(super) fn write_chunks(
     dcx: &Sink,
     opts: &Opts,
     sources: &BTreeMap<String, String>,
-    table: &BTreeMap<JsName, LinkItem>,
-    target: &SplitTarget<'_>,
+    table: &BTreeMap<JsName, EmittedItem>,
+    output: &Path,
+    shared_name: &str,
+    planned: &PlannedChunks,
     label: &str,
     lane: &LaneRun,
 ) -> Option<(PrintedUnit, ArtifactManifest)> {
-    let partition = plan_chunks(dcx, opts, table, target, label)?;
-    let primary = ChunkOwner::Entry(partition.primary);
-    let output = target.output;
-    let shared_name = target.shared_name;
+    let primary = ChunkOwner::Entry(planned.primary);
     let chunk_ext = opts.chunk_ext().js_ext();
-    let mut units: Vec<Unit<'_>> = Vec::with_capacity(partition.entries.len() + 1);
-    for (at, bucket) in partition.iter_buckets() {
+    let mut units: Vec<Unit<'_>> = Vec::with_capacity(planned.entries.len() + 1);
+    for (at, bucket) in planned.iter_buckets() {
         // The shared chunk is written only when there is something to share: its absence is how
         // mires-build reads "two chunks had nothing in common".
-        if at == ChunkOwner::Shared && bucket.owned.is_empty() {
+        if at == ChunkOwner::Shared && bucket.owned_empty {
             continue;
         }
-        let mut items = statics::print_order(&bucket.initialized);
-        items.splice(0..0, bucket.crossings.iter());
+        let mut items: Vec<&EmittedItem> =
+            Vec::with_capacity(bucket.crossings.len() + bucket.steps.len() + bucket.stubs.len());
+        items.extend(bucket.crossings.iter());
+        for step in &bucket.steps {
+            match step {
+                FinalizedStep::Item(name) => {
+                    if let Some(item) = table.get(name) {
+                        items.push(item);
+                    }
+                }
+                FinalizedStep::Cycle(cycle_items) => items.extend(cycle_items.iter()),
+            }
+        }
         items.extend(bucket.stubs.iter());
         let dest = if at == primary {
             UnitDest::File(output.to_owned())
@@ -600,10 +684,10 @@ pub(super) fn write_chunks(
             UnitDest::File(output.with_file_name(format!("{}.{chunk_ext}", bucket.label)))
         };
         units.push(Unit {
-            label: bucket.label.to_owned(),
+            label: bucket.label.clone(),
             dest,
             items,
-            exports: bucket.exported.clone(),
+            exports: bucket.exported.iter().collect(),
             test_main: None,
         });
     }
@@ -623,9 +707,10 @@ pub(super) fn write_chunks(
         &units,
         lane.wide_byte_views(),
         lane.world2_mode(),
-        runtime
-            .as_mut()
-            .map_or(InlineRuntime::Local(None), InlineRuntime::Shared),
+        runtime.as_mut().map_or(
+            InlineRuntime::Local(crate::runtime_emit::BoxSymMode::NonEnumerable),
+            InlineRuntime::Shared,
+        ),
     );
     let mut deployment = build_deployment_manifest(
         opts,
@@ -657,7 +742,7 @@ pub(super) fn write_chunks(
     }
     // The primary module is returned to the caller, which writes its destination.
     // Only the optional shared unit at the end can be absent.
-    for (((at, _), unit), printed) in partition
+    for (((at, _), unit), printed) in planned
         .iter_buckets()
         .zip(&units)
         .skip(1)
@@ -670,16 +755,16 @@ pub(super) fn write_chunks(
             dcx.err(format!("error writing `{}`: {err}", path.display()));
         }
         deployment.artifacts.extend(printed.artifacts);
-        let roots: BTreeMap<String, String> = partition
+        let roots: BTreeMap<String, String> = planned
             .roots(at)
             .iter()
-            .filter_map(|&root| {
+            .filter_map(|root| {
                 table
                     .get(root)
                     .map(|item| (item.name.to_string(), root_identity(item)))
             })
             .collect();
-        let kind = partition.kind(at);
+        let kind = planned.kind(at);
         let file_name = match ArtifactPath::from_file_name(path) {
             Ok(name) => name,
             Err(err) => {
@@ -730,35 +815,34 @@ fn cross_chunk_import<'a>(
     ext: &str,
     names: impl IntoIterator<Item = &'a JsName>,
     opts: &Opts,
-) -> LinkItem {
+) -> EmittedItem {
     let source = format!("./{chunk}.{ext}");
     let named: Vec<(String, String)> = names
         .into_iter()
         .map(|name| (name.as_str().to_owned(), name.as_str().to_owned()))
         .collect();
     let decl = jsast::import_named(named, source.clone());
-    let style = match opts.minify.is_enabled() {
-        true => jsast::Style::Compact,
+    let style = match opts.minify().is_enabled() {
+        true => jsast::Style::compact(),
         false => jsast::Style::Readable,
     };
-    LinkItem {
+    EmittedItem {
         name: JsName::new(format!("$chunk${chunk}")),
         kind: ItemKind::Import,
         js: jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             style,
-            opts.ecma_target,
+            opts.ecma_target(),
         ),
         refs: Default::default(),
-        zombies: Vec::new(),
         linkage: Linkage::internal(),
         debug_path: source,
         crate_name: "generated".to_owned(),
-        synthesized: None,
         map: ItemMap::default(),
         dts: None,
-        optimization: Default::default(),
-        allocator_provider: Default::default(),
-        jir: Default::default(),
+        root_item_id: None,
+        fn_abi_params: None,
+        has_jir_summary: false,
+        cgu_bucket: None,
     }
 }

@@ -58,23 +58,35 @@ pub(super) const MAX_CUSTOM_HOOK_DEPS: usize = 8;
 pub(super) const MAX_RO_AUDIT_STATES: usize = 512;
 
 #[derive(Clone, Copy, Default)]
-struct ReactMemoPresence {
-    has_box_new: bool,
-    has_any_host_box: bool,
-    has_slot_set: bool,
-    has_memo_cache_alloc: bool,
-    has_react_hook: bool,
-    has_island_dispatch_marker: bool,
-}
+struct ReactMemoPresence(u8);
 
 impl ReactMemoPresence {
-    fn all_found(self) -> bool {
-        self.has_box_new
-            && self.has_any_host_box
-            && self.has_slot_set
-            && self.has_memo_cache_alloc
-            && self.has_react_hook
-            && self.has_island_dispatch_marker
+    const BOX_NEW: u8 = 1 << 0;
+    const ANY_HOST_BOX: u8 = 1 << 1;
+    const SLOT_SET: u8 = 1 << 2;
+    const MEMO_CACHE_ALLOC: u8 = 1 << 3;
+    const REACT_HOOK: u8 = 1 << 4;
+    const ISLAND_DISPATCH_MARKER: u8 = 1 << 5;
+    const ALL: u8 = Self::BOX_NEW
+        | Self::ANY_HOST_BOX
+        | Self::SLOT_SET
+        | Self::MEMO_CACHE_ALLOC
+        | Self::REACT_HOOK
+        | Self::ISLAND_DISPATCH_MARKER;
+
+    #[inline]
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    #[inline]
+    const fn all_found(self) -> bool {
+        self.0 == Self::ALL
     }
 }
 
@@ -91,7 +103,8 @@ fn scan_presence(
         ) else {
             continue;
         };
-        let check_dispatch = !p.has_island_dispatch_marker && func.params().len() == 3;
+        let check_dispatch =
+            !p.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER) && func.params().len() == 3;
         for blk in &func.blocks {
             for op in blk.all_ops() {
                 match &op.kind {
@@ -99,8 +112,10 @@ fn scan_presence(
                         if let Some(intr) = call_host_intrinsic(op, interns) {
                             match intr {
                                 HostIntrinsic::BoxNew => {
-                                    p.has_box_new = true;
-                                    p.has_any_host_box = true;
+                                    p.set(
+                                        ReactMemoPresence::BOX_NEW
+                                            | ReactMemoPresence::ANY_HOST_BOX,
+                                    );
                                 }
                                 HostIntrinsic::BoxVal
                                 | HostIntrinsic::BoxRef
@@ -108,36 +123,39 @@ fn scan_presence(
                                 | HostIntrinsic::BoxTake
                                 | HostIntrinsic::BoxDrop
                                 | HostIntrinsic::BoxAlive => {
-                                    p.has_any_host_box = true;
+                                    p.set(ReactMemoPresence::ANY_HOST_BOX);
                                 }
                                 HostIntrinsic::SlotSet => {
-                                    p.has_slot_set = true;
+                                    p.set(ReactMemoPresence::SLOT_SET);
                                 }
                                 _ => {}
                             }
                         } else if semantic.host_payload().is_some() {
-                            if !p.has_memo_cache_alloc && is_memo_cache_alloc(op, interns).is_some()
+                            if !p.has(ReactMemoPresence::MEMO_CACHE_ALLOC)
+                                && is_memo_cache_alloc(op, interns).is_some()
                             {
-                                p.has_memo_cache_alloc = true;
+                                p.set(ReactMemoPresence::MEMO_CACHE_ALLOC);
                             }
-                            if !p.has_react_hook && common::is_direct_react_hook_call(op, interns) {
-                                p.has_react_hook = true;
+                            if !p.has(ReactMemoPresence::REACT_HOOK)
+                                && common::is_direct_react_hook_call(op, interns)
+                            {
+                                p.set(ReactMemoPresence::REACT_HOOK);
                             }
                             if check_dispatch
-                                && !p.has_island_dispatch_marker
+                                && !p.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER)
                                 && callbacks::is_js_arg_prop_get(
                                     op,
                                     interns,
                                     island::DISPATCH_MARKER_PROP,
                                 )
                             {
-                                p.has_island_dispatch_marker = true;
+                                p.set(ReactMemoPresence::ISLAND_DISPATCH_MARKER);
                             }
                         }
                     }
                     OpKind::Const(ConstTree::Str(sid)) if check_dispatch => {
                         if interns.str(*sid) == Some(island::DISPATCH_MARKER_PROP) {
-                            p.has_island_dispatch_marker = true;
+                            p.set(ReactMemoPresence::ISLAND_DISPATCH_MARKER);
                         }
                     }
                     OpKind::Const(ConstTree::Reference(inner)) if check_dispatch => {
@@ -146,7 +164,7 @@ fn scan_presence(
                             ConstTree::Str(sid)
                                 if interns.str(*sid) == Some(island::DISPATCH_MARKER_PROP)
                         ) {
-                            p.has_island_dispatch_marker = true;
+                            p.set(ReactMemoPresence::ISLAND_DISPATCH_MARKER);
                         }
                     }
                     _ => {}
@@ -196,49 +214,61 @@ pub(crate) fn run(
 ) -> ReactMemoOutcome {
     let presence = scan_presence(table, funcs, live);
     let mut stats = ReactMemoPassStats::default();
-    let mut touched = if presence.has_box_new && presence.has_slot_set {
-        let (zc_touched, zc_slots) =
-            zero_copy::elide_memo_host_box_clones_with_count(table, funcs, live, items, heap);
-        stats.zero_copy_slots = zc_slots;
-        zc_touched
-    } else {
-        BTreeSet::new()
-    };
+    let mut touched =
+        if presence.has(ReactMemoPresence::BOX_NEW) && presence.has(ReactMemoPresence::SLOT_SET) {
+            let (zc_touched, zc_slots) =
+                zero_copy::elide_memo_host_box_clones_with_count(table, funcs, live, items, heap);
+            stats.zero_copy_slots = zc_slots;
+            zc_touched
+        } else {
+            BTreeSet::new()
+        };
+    // Unbox plain Copy-scalar `HostBox<T>` handles BEFORE `analyze_program` / `scopes` so
+    // `BoxNew(scalar)` becomes `RawToJs(scalar)` first and cannot be wrapped in a dead `c(N)`
+    // `BoxAlloc` memo scope caching a primitive constant.
+    if presence.has(ReactMemoPresence::ANY_HOST_BOX) {
+        let (unbox_touched, unbox_count) = unbox_scalar::run_with_count(table, funcs, live, items);
+        stats.scalar_states_unboxed = unbox_count;
+        touched.extend(unbox_touched);
+    }
     let mut island_report: Option<ReactArtifactReport> = None;
     let mut vdom_report: Option<ReactArtifactReport> = None;
-    if presence.has_memo_cache_alloc
-        || presence.has_react_hook
-        || presence.has_island_dispatch_marker
-    {
+    if presence.has(
+        ReactMemoPresence::MEMO_CACHE_ALLOC
+            | ReactMemoPresence::REACT_HOOK
+            | ReactMemoPresence::ISLAND_DISPATCH_MARKER,
+    ) {
         let facts = analysis::analyze_program(table, funcs, live, items);
-        if presence.has_react_hook {
+        if presence.has(ReactMemoPresence::REACT_HOOK) {
             let (ch_touched, ch_count) = custom_hooks::memoize_custom_hooks_with_stats(
                 table, funcs, live, items, heap, &facts,
             );
             stats.custom_hooks_memoized = ch_count;
             touched.extend(ch_touched);
         }
-        if presence.has_memo_cache_alloc {
+        if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC) {
             let (sc_touched, sc_counts) = scopes::memoize_c0_components_keeping_empty(
                 table, funcs, live, items, heap, &facts,
             );
             stats.memo_scopes_by_fn = sc_counts;
             touched.extend(sc_touched);
         }
-        if presence.has_memo_cache_alloc && presence.has_box_new {
+        if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC)
+            && presence.has(ReactMemoPresence::BOX_NEW)
+        {
             let (cb_touched, cb_counts) =
                 callbacks::stabilize_event_only_callbacks_with_counts(table, funcs, live, items);
             stats.callbacks_by_fn = cb_counts;
             touched.extend(cb_touched);
         }
-        if presence.has_memo_cache_alloc {
+        if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC) {
             let (kl_touched, kl_counts) =
                 keyed::memoize_keyed_lists_with_counts(table, funcs, live, items, heap, &facts);
             stats.keyed_lists_by_fn = kl_counts;
             touched.extend(kl_touched);
             touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
         }
-        if presence.has_island_dispatch_marker {
+        if presence.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER) {
             let island_out = island::run_with_report(table, funcs, live, items, &facts, &stats);
             touched.extend(island_out.touched);
             island_report = island_out.report;
@@ -246,11 +276,6 @@ pub(crate) fn run(
         if island_report.is_none() {
             vdom_report = Some(build_vdom_report(table, funcs, live, items, &facts, &stats));
         }
-    }
-    if presence.has_any_host_box {
-        let (unbox_touched, unbox_count) = unbox_scalar::run_with_count(table, funcs, live, items);
-        stats.scalar_states_unboxed = unbox_count;
-        touched.extend(unbox_touched);
     }
 
     let report = match island_report {
@@ -639,7 +664,7 @@ pub(crate) fn run_pre_post_repr_zero_copy(
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
     let presence = scan_presence(table, funcs, live);
-    if !(presence.has_box_new && presence.has_slot_set) {
+    if !(presence.has(ReactMemoPresence::BOX_NEW) && presence.has(ReactMemoPresence::SLOT_SET)) {
         return BTreeSet::new();
     }
     zero_copy::elide_memo_host_box_clones(table, funcs, live, items, heap)

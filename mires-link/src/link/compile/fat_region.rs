@@ -1,16 +1,20 @@
 //! Region-scoped `fat_str` partition installation, synthetic clone/adapter allocation,
 //! vtable remapping, and fast `Uint8Array` / `NativeString` bridge `NativeBody` installation.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::analysis::byte_views::{ByteViewMode, ByteViewPlan};
+use crate::analysis::func_table::FuncTable;
 use crate::analysis::heap::HeapPlan;
 use crate::analysis::host_str_region::{HostBridgeKind, HostStrRegion, HostToBytesAdapter};
-use crate::analysis::str_provenance::{ActiveFatStrRegion, FatStrRegion};
+use crate::analysis::str_provenance::{ActiveFatStrRegion, FatStrRegion, StrProvenancePlan};
+use crate::diag::Sink;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{OpKind, RCallee, VerifiedFunc};
+use crate::jir::repr::{Func, OpKind, RCallee, VerifiedFunc};
 use crate::jir::semantic::{
     Body, BodySemantic, CallSemantic, DefinitionId, ItemId, StandardOperation, VtableMethod,
 };
@@ -24,10 +28,877 @@ use crate::lower::js::unsize::VtableIndex;
 use crate::lower::StrWireRepr;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
+use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::native_types::NativeBody;
 
-use super::driver::TableUndoLog;
 use super::report::LaneHostStrMode;
+
+/// Whole-program `&str` representation and owned-`String` provenance state shared across the
+/// monolithic compiler lane and ThinLTO Stage 1/2.
+///
+/// Encoding this as a 3-state enum eliminates the impossible `(fat_str = false,
+/// string_provenance_observed = true)` combination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StrProvState {
+    /// Default primitive JS string representation for `&str`.
+    #[default]
+    Primitive,
+    /// Fat-slice `&str` (`{ $b, $o, $l }`) with owned-`String` provenance still unobserved, so
+    /// universal `{ s, cap }` `String` and fast fat-slice `str` hooks stay decoupled.
+    FatDecoupled,
+    /// Fat-slice `&str` with observed (or conservatively assumed) owned-`String` provenance.
+    FatObserved,
+}
+
+impl StrProvState {
+    pub(crate) fn from_plan(plan: &StrProvenancePlan) -> Self {
+        match plan {
+            StrProvenancePlan::Primitive => Self::Primitive,
+            StrProvenancePlan::FatDecoupled { .. } => Self::FatDecoupled,
+            StrProvenancePlan::FatObserved { .. } => Self::FatObserved,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_flags(fat_str: bool, string_prov_obs: bool) -> Self {
+        if !fat_str {
+            Self::Primitive
+        } else if string_prov_obs {
+            Self::FatObserved
+        } else {
+            Self::FatDecoupled
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_fat(self) -> bool {
+        !matches!(self, Self::Primitive)
+    }
+
+    #[inline]
+    pub(crate) const fn string_observed(self) -> bool {
+        matches!(self, Self::FatObserved)
+    }
+
+    #[inline]
+    pub(crate) const fn is_fat_decoupled(self) -> bool {
+        matches!(self, Self::FatDecoupled)
+    }
+
+    #[inline]
+    pub(crate) fn observe_string_provenance(&mut self, observed: bool) {
+        if observed && matches!(self, Self::FatDecoupled) {
+            *self = Self::FatObserved;
+        }
+    }
+}
+
+/// Pre-repr native container mode snapshot kept in lockstep between `repr.bodies` and post-repr
+/// heap refreshes across both monolithic and ThinLTO lanes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeContainerModes {
+    pub(crate) native_string: bool,
+    pub(crate) native_vec: bool,
+}
+
+impl NativeContainerModes {
+    #[inline]
+    pub(crate) const fn from_heap(heap: &HeapPlan) -> Self {
+        Self {
+            native_string: heap.native_string_enabled(),
+            native_vec: heap.native_vec_enabled(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn can_upgrade(self) -> bool {
+        !self.native_string || !self.native_vec
+    }
+
+    #[inline]
+    pub(crate) const fn is_upgraded_by(self, heap: &HeapPlan) -> bool {
+        (heap.native_string_enabled() && !self.native_string)
+            || (heap.native_vec_enabled() && !self.native_vec)
+    }
+
+    #[inline]
+    pub(crate) fn clamp_heap(self, heap: &mut HeapPlan) {
+        heap.clamp_native_container_modes(self.native_string, self.native_vec);
+    }
+}
+
+/// Atomically refreshed whole-program byte-view and heap analysis snapshot shared across the
+/// monolithic lane, partitioned baseline lane, and ThinLTO Stage 2.
+#[derive(Clone, Debug)]
+pub(crate) struct HeapSnapshot {
+    pub(crate) byte_views: ByteViewPlan,
+    pub(crate) heap: HeapPlan,
+    pub(crate) plain_box_only: bool,
+    pub(crate) windowed_chunk_slice_params: BTreeMap<JsName, u64>,
+    pub(crate) has_int_to_ptr: bool,
+}
+
+impl Default for HeapSnapshot {
+    fn default() -> Self {
+        Self {
+            byte_views: ByteViewPlan::default(),
+            heap: HeapPlan::default(),
+            plain_box_only: false,
+            windowed_chunk_slice_params: BTreeMap::new(),
+            has_int_to_ptr: true,
+        }
+    }
+}
+
+impl HeapSnapshot {
+    /// Sound conservative snapshot for unoptimized (`dev`) builds, avoiding whole-program
+    /// byte-view and heap reachability scans whose optimizations are all disabled in `dev`.
+    pub(crate) fn conservative_dev(fat_str: bool) -> Self {
+        let heap = HeapPlan::conservative_with_fat_str(fat_str);
+        Self {
+            byte_views: ByteViewPlan::RawByteDerefs,
+            heap,
+            plain_box_only: false,
+            windowed_chunk_slice_params: BTreeMap::new(),
+            has_int_to_ptr: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fast_direct_bytes(&self) -> bool {
+        self.heap.typed_heap_enabled()
+            && !self.heap.non_rc_raw_alloc_reachable()
+            && self.byte_views.mode() != ByteViewMode::RawByteDerefs
+    }
+
+    /// Re-filters post-SSA SMI `u32` and split `i64` field sets against `self.heap.ptr_world()`
+    /// and `self.byte_views`, installing the resulting sets into `self.heap`.
+    pub(crate) fn refresh_post_ssa_enum_fields<F: Borrow<Func>>(
+        &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        enum_plan: Option<&EnumReprPlan>,
+    ) {
+        let Some(enum_plan) = enum_plan else {
+            self.heap.set_smi_u32_fields(BTreeSet::new());
+            self.heap.set_split_i64_fields(BTreeSet::new());
+            return;
+        };
+        let raw_bv = self.byte_views.mode() == ByteViewMode::RawByteDerefs;
+        let smi_u32_fields = if enum_plan.smi_u32_fields.is_empty() {
+            BTreeSet::new()
+        } else {
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
+                table,
+                self.heap.ptr_world(),
+                raw_bv,
+                &enum_plan.smi_u32_fields,
+            );
+            crate::analysis::heap::filter_smi_u32_fields_post_ssa(table, funcs, &filtered)
+        };
+        self.heap.set_smi_u32_fields(smi_u32_fields);
+        let split_i64_fields = if enum_plan.split_i64_fields.is_empty() {
+            BTreeSet::new()
+        } else {
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
+                table,
+                self.heap.ptr_world(),
+                raw_bv,
+                &enum_plan.split_i64_fields,
+            );
+            crate::analysis::heap::filter_split_i64_fields_post_ssa(table, funcs, &filtered)
+        };
+        self.heap.set_split_i64_fields(split_i64_fields);
+    }
+}
+
+/// Complete registry of Phase B1 optimization and representation steps across all compilation lanes.
+///
+/// Adding a new variant forces [`LaneStrategy::disposition`] (exhaustive `match`, zero `_`
+/// wildcards) to explicitly declare how every lane handles it, preventing silent optimization
+/// drift between the monolithic and ThinLTO pipelines.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum B1Step {
+    PreReprOGroup,
+    DeadStaticOnce,
+    PodFlat,
+    NativeTypes,
+    PreOPruneDrops,
+    PreOReactMemoZeroCopy,
+    PostReprOGroup,
+    PostONativeTypesUpgrade,
+    PostReprPruneDrops,
+    ReactMemo,
+    FmtKernel,
+    Utf16StrPlan,
+    StrRegion,
+    TailCallOpt,
+    FlatI64Array,
+    PostAbiErasedCast,
+    SoaPlan,
+}
+
+impl B1Step {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 17] = [
+        Self::PreReprOGroup,
+        Self::DeadStaticOnce,
+        Self::PodFlat,
+        Self::NativeTypes,
+        Self::PreOPruneDrops,
+        Self::PreOReactMemoZeroCopy,
+        Self::PostReprOGroup,
+        Self::PostONativeTypesUpgrade,
+        Self::PostReprPruneDrops,
+        Self::ReactMemo,
+        Self::FmtKernel,
+        Self::Utf16StrPlan,
+        Self::StrRegion,
+        Self::TailCallOpt,
+        Self::FlatI64Array,
+        Self::PostAbiErasedCast,
+        Self::SoaPlan,
+    ];
+}
+
+/// How a compilation lane executes one [`B1Step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum B1Disposition {
+    /// Runs whole-program during Phase B1.
+    WholeProgram,
+    /// Runs per-partition in Stage 1 summary/facts or isolated Stage 2 Phase O.
+    PartitionLocal,
+    /// Deferred to Phase C lowering (`SoaPlan`, `PostAbiErasedCast` in monolithic).
+    PhaseC,
+    /// Intentionally skipped by this lane.
+    Skipped,
+}
+
+/// Compilation lane selector governing exhaustive [`B1Step`] dispositions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LaneStrategy {
+    MonolithicDev,
+    MonolithicOpt,
+    ThinLtoWholeProgramB1,
+    ThinLtoIncremental,
+    PartitionedBaseline,
+}
+
+impl LaneStrategy {
+    /// Exhaustive disposition matrix for every [`B1Step`] across every lane (deliberately zero `_`
+    /// wildcard arms so new B1 passes cannot silently bypass ThinLTO or monolithic accounting).
+    pub(crate) const fn disposition(self, step: B1Step) -> B1Disposition {
+        match self {
+            Self::MonolithicDev | Self::PartitionedBaseline => match step {
+                B1Step::TailCallOpt => B1Disposition::WholeProgram,
+                B1Step::PreReprOGroup
+                | B1Step::DeadStaticOnce
+                | B1Step::PodFlat
+                | B1Step::NativeTypes
+                | B1Step::PreOPruneDrops
+                | B1Step::PreOReactMemoZeroCopy
+                | B1Step::PostReprOGroup
+                | B1Step::PostONativeTypesUpgrade
+                | B1Step::PostReprPruneDrops
+                | B1Step::ReactMemo
+                | B1Step::FmtKernel
+                | B1Step::Utf16StrPlan
+                | B1Step::StrRegion
+                | B1Step::FlatI64Array
+                | B1Step::PostAbiErasedCast
+                | B1Step::SoaPlan => B1Disposition::Skipped,
+            },
+            Self::MonolithicOpt => match step {
+                B1Step::PreReprOGroup
+                | B1Step::DeadStaticOnce
+                | B1Step::PodFlat
+                | B1Step::NativeTypes
+                | B1Step::PreOPruneDrops
+                | B1Step::PreOReactMemoZeroCopy
+                | B1Step::PostReprOGroup
+                | B1Step::PostONativeTypesUpgrade
+                | B1Step::PostReprPruneDrops
+                | B1Step::ReactMemo
+                | B1Step::FmtKernel
+                | B1Step::Utf16StrPlan
+                | B1Step::StrRegion
+                | B1Step::TailCallOpt
+                | B1Step::FlatI64Array => B1Disposition::WholeProgram,
+                B1Step::PostAbiErasedCast | B1Step::SoaPlan => B1Disposition::PhaseC,
+            },
+            Self::ThinLtoWholeProgramB1 => match step {
+                B1Step::PodFlat
+                | B1Step::PreReprOGroup
+                | B1Step::PostReprOGroup
+                | B1Step::PreOPruneDrops
+                | B1Step::PreOReactMemoZeroCopy => B1Disposition::PartitionLocal,
+                B1Step::DeadStaticOnce
+                | B1Step::NativeTypes
+                | B1Step::PostONativeTypesUpgrade
+                | B1Step::PostReprPruneDrops
+                | B1Step::ReactMemo
+                | B1Step::FmtKernel
+                | B1Step::Utf16StrPlan
+                | B1Step::StrRegion
+                | B1Step::TailCallOpt
+                | B1Step::FlatI64Array
+                | B1Step::PostAbiErasedCast
+                | B1Step::SoaPlan => B1Disposition::WholeProgram,
+            },
+            Self::ThinLtoIncremental => match step {
+                B1Step::PodFlat
+                | B1Step::PreReprOGroup
+                | B1Step::PostReprOGroup
+                | B1Step::PreOPruneDrops
+                | B1Step::FmtKernel
+                | B1Step::TailCallOpt => B1Disposition::PartitionLocal,
+                B1Step::DeadStaticOnce
+                | B1Step::NativeTypes
+                | B1Step::PreOReactMemoZeroCopy
+                | B1Step::PostONativeTypesUpgrade
+                | B1Step::PostReprPruneDrops
+                | B1Step::ReactMemo
+                | B1Step::Utf16StrPlan
+                | B1Step::StrRegion
+                | B1Step::FlatI64Array
+                | B1Step::PostAbiErasedCast
+                | B1Step::SoaPlan => B1Disposition::Skipped,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn runs_whole_program(self, step: B1Step) -> bool {
+        matches!(self.disposition(step), B1Disposition::WholeProgram)
+    }
+
+    #[inline]
+    pub(crate) const fn runs_partition_local(self, step: B1Step) -> bool {
+        matches!(self.disposition(step), B1Disposition::PartitionLocal)
+    }
+}
+
+enum OriginUndo {
+    /// Original `OriginTable` lives in backing `Object` S5 (kept alive until `SelectedLane::run`
+    /// returns): drop the displaced heap table immediately and re-decode only on rare retry.
+    ReDecodeFromObject,
+    /// Original `OriginTable` came from a synthetic item without S5 backing: retain in heap RAM.
+    Saved(crate::jir::origin::OriginTable),
+}
+
+fn restore_table_undo(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    summaries: BTreeMap<JsName, crate::jir::summary::ItemSummary>,
+    origins: BTreeMap<JsName, OriginUndo>,
+    bodies: BTreeMap<JsName, Body>,
+) {
+    // Restore summaries before origins so `redecode_origins_from_object` reads pristine blob
+    // descriptors even when Phase O updated both summary and origins.
+    for (name, prev) in summaries {
+        if let Some(item) = table.get_mut(&name) {
+            let _ = item.jir.replace_summary(prev);
+        }
+    }
+    for (name, prev) in origins {
+        if let Some(item) = table.get_mut(&name) {
+            match prev {
+                OriginUndo::Saved(orig) => {
+                    let _ = item.jir.replace_origins(orig);
+                }
+                OriginUndo::ReDecodeFromObject => {
+                    item.jir.redecode_origins_from_object().expect(
+                        "invariant: backing object S5 origins remain available during retry",
+                    );
+                }
+            }
+        }
+    }
+    for (name, prev) in bodies {
+        if let Some(item) = table.get_mut(&name) {
+            let _ = item.jir.replace_body(prev);
+        }
+    }
+}
+
+/// RAII transactional guard over `&'a mut BTreeMap<JsName, LinkItem>`.
+///
+/// Records the first displaced summary, origin table, or body for each mutated item before
+/// applying the edit. Dropping without calling [`Self::commit`] automatically restores every
+/// recorded item to its pre-transaction state.
+pub(crate) struct TableTxn<'a> {
+    table: Option<&'a mut BTreeMap<JsName, LinkItem>>,
+    origins: BTreeMap<JsName, OriginUndo>,
+    summaries: BTreeMap<JsName, crate::jir::summary::ItemSummary>,
+    bodies: BTreeMap<JsName, Body>,
+}
+
+impl<'a> TableTxn<'a> {
+    pub(crate) fn new(table: &'a mut BTreeMap<JsName, LinkItem>) -> Self {
+        Self {
+            table: Some(table),
+            origins: BTreeMap::new(),
+            summaries: BTreeMap::new(),
+            bodies: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn table(&self) -> &BTreeMap<JsName, LinkItem> {
+        self.table
+            .as_deref()
+            .expect("invariant: TableTxn active until commit or rollback")
+    }
+
+    #[inline]
+    pub(crate) fn table_mut(&mut self) -> &mut BTreeMap<JsName, LinkItem> {
+        self.table
+            .as_deref_mut()
+            .expect("invariant: TableTxn active until commit or rollback")
+    }
+
+    pub(crate) fn replace_origins(
+        &mut self,
+        name: &JsName,
+        origins: crate::jir::origin::OriginTable,
+    ) {
+        let Some(item) = self.table_mut().get_mut(name) else {
+            return;
+        };
+        let can_redecode = item.jir.can_redecode_origins_from_object();
+        if let Some(prev) = item.jir.replace_origins(origins) {
+            self.origins.entry(name.clone()).or_insert_with(|| {
+                if can_redecode {
+                    OriginUndo::ReDecodeFromObject
+                } else {
+                    OriginUndo::Saved(prev)
+                }
+            });
+        }
+    }
+
+    pub(crate) fn replace_summary(
+        &mut self,
+        name: &JsName,
+        summary: crate::jir::summary::ItemSummary,
+    ) {
+        let Some(item) = self.table_mut().get_mut(name) else {
+            return;
+        };
+        if let Some(prev) = item.jir.replace_summary(summary) {
+            self.summaries.entry(name.clone()).or_insert(prev);
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "transactional body replacement API tested directly alongside edit_body_in_place"
+        )
+    )]
+    pub(crate) fn replace_body(&mut self, name: &JsName, body: Body) {
+        let Some(item) = self.table_mut().get_mut(name) else {
+            return;
+        };
+        if let Some(prev) = item.jir.replace_body(body) {
+            self.bodies.entry(name.clone()).or_insert(prev);
+        }
+    }
+
+    /// Snapshots `name`'s body on first mutation before invoking `edit` in place.
+    pub(crate) fn edit_body_in_place(&mut self, name: &JsName, edit: impl FnOnce(&mut LinkItem)) {
+        let Self { table, bodies, .. } = self;
+        let Some(item) = table
+            .as_deref_mut()
+            .expect("invariant: TableTxn active until commit or rollback")
+            .get_mut(name)
+        else {
+            return;
+        };
+        if !bodies.contains_key(name) {
+            if let Some(prev) = item.jir.body().cloned() {
+                bodies.insert(name.clone(), prev);
+            }
+        }
+        edit(item);
+    }
+
+    /// Commits all recorded edits, dropping the undo log without restoring, and returns the
+    /// underlying mutable item table.
+    pub(crate) fn commit(mut self) -> &'a mut BTreeMap<JsName, LinkItem> {
+        self.origins.clear();
+        self.summaries.clear();
+        self.bodies.clear();
+        self.table
+            .take()
+            .expect("invariant: TableTxn active until commit or rollback")
+    }
+
+    /// Explicitly rolls back all recorded edits and returns the restored item table.
+    pub(crate) fn rollback(mut self) -> &'a mut BTreeMap<JsName, LinkItem> {
+        let table = self
+            .table
+            .take()
+            .expect("invariant: TableTxn active until commit or rollback");
+        restore_table_undo(
+            table,
+            std::mem::take(&mut self.summaries),
+            std::mem::take(&mut self.origins),
+            std::mem::take(&mut self.bodies),
+        );
+        table
+    }
+}
+
+impl Drop for TableTxn<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            restore_table_undo(
+                table,
+                std::mem::take(&mut self.summaries),
+                std::mem::take(&mut self.origins),
+                std::mem::take(&mut self.bodies),
+            );
+        }
+    }
+}
+
+/// Encapsulates `(table, defined, live)` so synthetic item registration and removal always keep
+/// all three structures in lockstep.
+pub(crate) struct LinkWorld<'a> {
+    table: &'a mut BTreeMap<JsName, LinkItem>,
+    defined: BTreeSet<JsName>,
+    live: BTreeSet<JsName>,
+}
+
+impl<'a> LinkWorld<'a> {
+    pub(crate) fn from_reachable(
+        table: &'a mut BTreeMap<JsName, LinkItem>,
+        reachable: &[JsName],
+    ) -> Self {
+        let defined: BTreeSet<JsName> = table.keys().cloned().collect();
+        let live: BTreeSet<JsName> = reachable.iter().cloned().collect();
+        Self {
+            table,
+            defined,
+            live,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        table: &'a mut BTreeMap<JsName, LinkItem>,
+        defined: BTreeSet<JsName>,
+        live: BTreeSet<JsName>,
+    ) -> Self {
+        Self {
+            table,
+            defined,
+            live,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn table(&self) -> &BTreeMap<JsName, LinkItem> {
+        self.table
+    }
+
+    #[inline]
+    pub(crate) fn table_mut(&mut self) -> &mut BTreeMap<JsName, LinkItem> {
+        self.table
+    }
+
+    #[inline]
+    pub(crate) fn defined(&self) -> &BTreeSet<JsName> {
+        &self.defined
+    }
+
+    #[inline]
+    pub(crate) fn live(&self) -> &BTreeSet<JsName> {
+        &self.live
+    }
+
+    #[inline]
+    pub(crate) fn split_mut(
+        &mut self,
+    ) -> (
+        &mut BTreeMap<JsName, LinkItem>,
+        &mut BTreeSet<JsName>,
+        &mut BTreeSet<JsName>,
+    ) {
+        (self.table, &mut self.defined, &mut self.live)
+    }
+
+    #[inline]
+    pub(crate) fn register_name(&mut self, name: JsName) {
+        self.defined.insert(name.clone());
+        self.live.insert(name);
+    }
+
+    /// Registers `item` in `defined` and `live` and inserts it into `table` iff absent.
+    pub(crate) fn register_item(&mut self, item: LinkItem) -> bool {
+        self.register_name(item.name.clone());
+        match self.table.entry(item.name.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(item);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// Registers `item` in `defined`, `live`, and `table` (overwriting any existing entry, e.g.
+    /// enum sentinels).
+    pub(crate) fn insert_or_overwrite_item(&mut self, item: LinkItem) {
+        self.register_name(item.name.clone());
+        self.table.insert(item.name.clone(), item);
+    }
+
+    /// Registers a freshly allocated compiler-generated item in `defined`, `live`, and `table`,
+    /// emitting a compiler-bug diagnostic if the name collides with an existing item.
+    pub(crate) fn insert_fresh_item_or_err(
+        &mut self,
+        dcx: &Sink,
+        item: LinkItem,
+        pass_label: &str,
+    ) -> bool {
+        self.register_name(item.name.clone());
+        match self.table.entry(item.name.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(item);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                dcx.err(format!(
+                    "mires: {pass_label} allocated the name `{}`, which the \
+                     program already defines; this is a compiler bug, please report it",
+                    slot.key().as_str()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Removes a previously installed synthetic item from `table`, `defined`, and `live` in
+    /// lockstep.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "symmetric LinkWorld counterpart to WorldTxn::remove_synthetic_item; exercised in unit tests"
+        )
+    )]
+    pub(crate) fn remove_synthetic_item(&mut self, name: &JsName) {
+        self.table.remove(name);
+        self.defined.remove(name);
+        self.live.remove(name);
+    }
+
+    /// Opens an RAII transactional [`WorldTxn`] over this world.
+    pub(crate) fn begin_txn(self) -> WorldTxn<'a> {
+        WorldTxn {
+            txn: TableTxn::new(self.table),
+            defined: self.defined,
+            live: self.live,
+        }
+    }
+}
+
+/// Transactional [`LinkWorld`] pairing an RAII [`TableTxn`] with lockstep `defined`/`live` sets.
+pub(crate) struct WorldTxn<'a> {
+    txn: TableTxn<'a>,
+    defined: BTreeSet<JsName>,
+    live: BTreeSet<JsName>,
+}
+
+impl<'a> WorldTxn<'a> {
+    #[inline]
+    pub(crate) fn table(&self) -> &BTreeMap<JsName, LinkItem> {
+        self.txn.table()
+    }
+
+    #[inline]
+    pub(crate) fn table_mut(&mut self) -> &mut BTreeMap<JsName, LinkItem> {
+        self.txn.table_mut()
+    }
+
+    #[inline]
+    pub(crate) fn defined(&self) -> &BTreeSet<JsName> {
+        &self.defined
+    }
+
+    #[inline]
+    pub(crate) fn live(&self) -> &BTreeSet<JsName> {
+        &self.live
+    }
+
+    #[inline]
+    pub(crate) fn split_txn_and_sets_mut(
+        &mut self,
+    ) -> (
+        &mut TableTxn<'a>,
+        &mut BTreeSet<JsName>,
+        &mut BTreeSet<JsName>,
+    ) {
+        (&mut self.txn, &mut self.defined, &mut self.live)
+    }
+
+    #[inline]
+    pub(crate) fn split_table_and_sets_mut(
+        &mut self,
+    ) -> (
+        &mut BTreeMap<JsName, LinkItem>,
+        &mut BTreeSet<JsName>,
+        &mut BTreeSet<JsName>,
+    ) {
+        (self.txn.table_mut(), &mut self.defined, &mut self.live)
+    }
+
+    #[inline]
+    pub(crate) fn register_name(&mut self, name: JsName) {
+        self.defined.insert(name.clone());
+        self.live.insert(name);
+    }
+
+    #[inline]
+    pub(crate) fn unregister_name_if_absent(&mut self, name: &JsName) {
+        if !self.txn.table().contains_key(name) {
+            self.defined.remove(name);
+            self.live.remove(name);
+        }
+    }
+
+    /// Removes a synthetic item from `table`, `defined`, and `live` in lockstep.
+    pub(crate) fn remove_synthetic_item(&mut self, name: &JsName) {
+        self.txn.table_mut().remove(name);
+        self.defined.remove(name);
+        self.live.remove(name);
+    }
+
+    /// Commits all recorded table edits and returns the underlying [`LinkWorld`].
+    pub(crate) fn commit(self) -> LinkWorld<'a> {
+        LinkWorld {
+            table: self.txn.commit(),
+            defined: self.defined,
+            live: self.live,
+        }
+    }
+
+    /// Rolls back all recorded table edits and returns the restored [`LinkWorld`].
+    pub(crate) fn rollback(self) -> LinkWorld<'a> {
+        LinkWorld {
+            table: self.txn.rollback(),
+            defined: self.defined,
+            live: self.live,
+        }
+    }
+}
+
+/// Scoped RAII guard that temporarily detaches `repr_bodies` entries from a [`FuncTable`] so
+/// interprocedural passes do not transform functions already replaced by native bodies, then
+/// restores the detached entries verbatim on [`Drop`] without spuriously bumping `IrEpoch`.
+pub(crate) struct WithoutReprBodiesGuard<'a, S> {
+    funcs: &'a mut FuncTable<S>,
+    excluded: Vec<(JsName, Result<VerifiedFunc<S>, Decline>)>,
+}
+
+impl<'a, S> WithoutReprBodiesGuard<'a, S> {
+    pub(crate) fn new(
+        funcs: &'a mut FuncTable<S>,
+        repr_bodies: &BTreeMap<JsName, NativeBody>,
+    ) -> Self {
+        let mut excluded = Vec::new();
+        if !repr_bodies.is_empty() {
+            funcs.mutate_batch(|entries, _touched| {
+                for name in repr_bodies.keys() {
+                    if let Some(entry) = entries.remove(name) {
+                        excluded.push((name.clone(), entry));
+                    }
+                }
+                false
+            });
+        }
+        Self { funcs, excluded }
+    }
+}
+
+impl<S> Deref for WithoutReprBodiesGuard<'_, S> {
+    type Target = FuncTable<S>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.funcs
+    }
+}
+
+impl<S> DerefMut for WithoutReprBodiesGuard<'_, S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.funcs
+    }
+}
+
+impl<S> Drop for WithoutReprBodiesGuard<'_, S> {
+    fn drop(&mut self) {
+        if !self.excluded.is_empty() {
+            let excluded = std::mem::take(&mut self.excluded);
+            self.funcs.mutate_batch(|entries, _touched| {
+                for (name, entry) in excluded {
+                    entries.insert(name, entry);
+                }
+                false
+            });
+        }
+    }
+}
+
+/// Scoped RAII guard detaching `repr_bodies` from a raw `BTreeMap` function map (used by ThinLTO
+/// Stage 2) and restoring them verbatim on [`Drop`].
+pub(crate) struct WithoutReprBodiesMapGuard<'a, S> {
+    funcs: &'a mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    excluded: Vec<(JsName, Result<VerifiedFunc<S>, Decline>)>,
+}
+
+impl<'a, S> WithoutReprBodiesMapGuard<'a, S> {
+    pub(crate) fn new(
+        funcs: &'a mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+        repr_bodies: &BTreeMap<JsName, NativeBody>,
+    ) -> Self {
+        let mut excluded = Vec::new();
+        if !repr_bodies.is_empty() {
+            for name in repr_bodies.keys() {
+                if let Some(entry) = funcs.remove(name) {
+                    excluded.push((name.clone(), entry));
+                }
+            }
+        }
+        Self { funcs, excluded }
+    }
+}
+
+impl<S> Deref for WithoutReprBodiesMapGuard<'_, S> {
+    type Target = BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.funcs
+    }
+}
+
+impl<S> DerefMut for WithoutReprBodiesMapGuard<'_, S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.funcs
+    }
+}
+
+impl<S> Drop for WithoutReprBodiesMapGuard<'_, S> {
+    fn drop(&mut self) {
+        for (name, entry) in std::mem::take(&mut self.excluded) {
+            self.funcs.insert(name, entry);
+        }
+    }
+}
 
 /// Synthetic `DefinitionId::crate_id` namespace reserved for fat-region clones and adapters.
 const FAT_CLONE_CRATE_ID: u64 = u64::MAX - 2;
@@ -56,25 +927,65 @@ pub(crate) struct ActiveHostRegionInstalled {
     pub(crate) abi_excluded_ids: BTreeSet<ItemId>,
 }
 
-/// Installed region-scoped string representation partition: uniform default (`Bytes` or
-/// `FatSlice`), partitioned `FatSlice` vs `Bytes`, whole-program `HostUtf16`, or partitioned
-/// `HostUtf16` vs `Bytes`.
+/// Self-contained whole-program string representation region: uniform `Bytes`, uniform `FatSlice`,
+/// partitioned `FatSlice` vs `Bytes`, whole-program `HostUtf16`, or partitioned `HostUtf16` vs
+/// `Bytes`.
+///
+/// Folds the former separate `fat_str: bool` + `InstalledFatRegion` pair into one exhaustive enum
+/// so impossible combinations (e.g. `fat_str = true` with `HostUtf16Whole`) are unrepresentable.
 #[derive(Default)]
-pub(crate) enum InstalledFatRegion {
+pub(crate) enum InstalledStrRegion {
     #[default]
-    Disabled,
-    Active(Box<ActiveFatRegion>),
+    UniformBytes,
+    UniformFat,
+    PartitionedFat(Box<ActiveFatRegion>),
     HostUtf16Whole,
     HostUtf16Partition(Box<ActiveHostRegionInstalled>),
 }
 
-impl InstalledFatRegion {
-    pub(crate) fn is_enabled(&self) -> bool {
-        !matches!(self, Self::Disabled)
+impl InstalledStrRegion {
+    #[inline]
+    pub(crate) const fn uniform(fat_str: bool) -> Self {
+        if fat_str {
+            Self::UniformFat
+        } else {
+            Self::UniformBytes
+        }
     }
 
-    pub(crate) fn is_fat_partition(&self) -> bool {
-        matches!(self, Self::Active(_))
+    /// Whether a non-uniform speculative string region (`PartitionedFat`, `HostUtf16Whole`, or
+    /// `HostUtf16Partition`) is active (for retry eligibility and ThinLTO cache persistence).
+    #[inline]
+    pub(crate) const fn is_speculative_region(&self) -> bool {
+        matches!(
+            self,
+            Self::PartitionedFat(_) | Self::HostUtf16Whole | Self::HostUtf16Partition(_)
+        )
+    }
+
+    #[inline]
+    pub(crate) const fn is_fat_partition(&self) -> bool {
+        matches!(self, Self::PartitionedFat(_))
+    }
+
+    /// Whether at least one item in the program uses `StrWireRepr::FatSlice`.
+    #[inline]
+    pub(crate) const fn has_fat_items(&self) -> bool {
+        matches!(self, Self::UniformFat | Self::PartitionedFat(_))
+    }
+
+    /// Whether at least one item in the program uses a non-fat (`Bytes` or `HostUtf16`) string
+    /// representation (eligibility gate for ASCII bstr analysis).
+    #[inline]
+    pub(crate) const fn has_non_fat_items(&self) -> bool {
+        !matches!(self, Self::UniformFat)
+    }
+
+    /// Effective `fat_str` flag reported to link-time JS export facades: `true` only under uniform
+    /// fat strings (a fat partition keeps every root/export outside `R` on `StrWireRepr::Bytes`).
+    #[inline]
+    pub(crate) const fn facade_fat_str(&self) -> bool {
+        matches!(self, Self::UniformFat)
     }
 
     pub(crate) fn host_str_mode(&self) -> LaneHostStrMode {
@@ -83,52 +994,51 @@ impl InstalledFatRegion {
             Self::HostUtf16Partition(active) => {
                 LaneHostStrMode::Partitioned(active.host_items.clone())
             }
-            Self::Disabled | Self::Active(_) => LaneHostStrMode::Off,
+            Self::UniformBytes | Self::UniformFat | Self::PartitionedFat(_) => LaneHostStrMode::Off,
         }
     }
 
     pub(crate) fn has_added_items(&self) -> bool {
         match self {
-            Self::Active(active) => !active.added_items.is_empty(),
+            Self::PartitionedFat(active) => !active.added_items.is_empty(),
             Self::HostUtf16Partition(active) => !active.added_items.is_empty(),
-            Self::Disabled | Self::HostUtf16Whole => false,
+            Self::UniformBytes | Self::UniformFat | Self::HostUtf16Whole => false,
         }
     }
 
     pub(crate) fn added_items(&self) -> impl Iterator<Item = &JsName> {
         let items = match self {
-            Self::Active(active) => Some(&active.added_items),
+            Self::PartitionedFat(active) => Some(&active.added_items),
             Self::HostUtf16Partition(active) => Some(&active.added_items),
-            Self::Disabled | Self::HostUtf16Whole => None,
+            Self::UniformBytes | Self::UniformFat | Self::HostUtf16Whole => None,
         };
         items.into_iter().flat_map(|set| set.iter())
     }
 
     pub(crate) fn added_item_ids(&self) -> &[ItemId] {
         match self {
-            Self::Active(active) => &active.added_item_ids,
-            Self::Disabled | Self::HostUtf16Whole | Self::HostUtf16Partition(_) => &[],
+            Self::PartitionedFat(active) => &active.added_item_ids,
+            Self::UniformBytes
+            | Self::UniformFat
+            | Self::HostUtf16Whole
+            | Self::HostUtf16Partition(_) => &[],
         }
     }
 
     pub(crate) fn abi_excluded_ids(&self) -> impl Iterator<Item = ItemId> + '_ {
         let ids = match self {
-            Self::Active(active) => Some(&active.abi_excluded_ids),
+            Self::PartitionedFat(active) => Some(&active.abi_excluded_ids),
             Self::HostUtf16Partition(active) => Some(&active.abi_excluded_ids),
-            Self::Disabled | Self::HostUtf16Whole => None,
+            Self::UniformBytes | Self::UniformFat | Self::HostUtf16Whole => None,
         };
         ids.into_iter().flat_map(|set| set.iter().copied())
     }
 
-    pub(crate) fn str_repr_for(
-        &self,
-        name: &JsName,
-        default_fat_str: bool,
-        plan: Option<&AbiPlan>,
-    ) -> StrWireRepr {
+    pub(crate) fn str_repr_for(&self, name: &JsName, plan: Option<&AbiPlan>) -> StrWireRepr {
         match self {
-            Self::Disabled => StrWireRepr::from_fat(default_fat_str),
-            Self::Active(active) => {
+            Self::UniformBytes => StrWireRepr::Bytes,
+            Self::UniformFat => StrWireRepr::FatSlice,
+            Self::PartitionedFat(active) => {
                 let is_fat = active.fat_items.contains(name)
                     || plan
                         .and_then(|p| p.clones().get(name))
@@ -156,17 +1066,15 @@ impl InstalledFatRegion {
             Self::HostUtf16Partition(active) => {
                 crate::plan::bstr_abi::HostStrMask::Partition(&active.host_items)
             }
-            Self::Disabled | Self::Active(_) => crate::plan::bstr_abi::HostStrMask::None,
+            Self::UniformBytes | Self::UniformFat | Self::PartitionedFat(_) => {
+                crate::plan::bstr_abi::HostStrMask::None
+            }
         }
     }
 
-    pub(crate) fn is_fat(
-        &self,
-        name: &JsName,
-        default_fat_str: bool,
-        plan: Option<&AbiPlan>,
-    ) -> bool {
-        self.str_repr_for(name, default_fat_str, plan).is_fat()
+    #[inline]
+    pub(crate) fn is_fat(&self, name: &JsName, plan: Option<&AbiPlan>) -> bool {
+        self.str_repr_for(name, plan).is_fat()
     }
 
     pub(crate) fn vtables_for<'a>(
@@ -174,7 +1082,7 @@ impl InstalledFatRegion {
         is_fat: bool,
         default_vtables: &'a VtableIndex,
     ) -> &'a VtableIndex {
-        if let Self::Active(active) = self {
+        if let Self::PartitionedFat(active) = self {
             if is_fat {
                 return active.fat_vtables.as_ref().unwrap_or(default_vtables);
             }
@@ -188,7 +1096,7 @@ impl InstalledFatRegion {
         plan_retargets: &crate::lower::CallRetargets,
     ) -> Option<crate::lower::CallRetargets> {
         let base = match self {
-            Self::Active(active) => {
+            Self::PartitionedFat(active) => {
                 if repr.is_fat() {
                     &active.fat_call_retargets
                 } else {
@@ -196,7 +1104,10 @@ impl InstalledFatRegion {
                 }
             }
             Self::HostUtf16Partition(active) if repr.is_host_utf16() => &active.host_call_retargets,
-            Self::Disabled | Self::HostUtf16Whole | Self::HostUtf16Partition(_) => return None,
+            Self::UniformBytes
+            | Self::UniformFat
+            | Self::HostUtf16Whole
+            | Self::HostUtf16Partition(_) => return None,
         };
         if base.is_empty() {
             return None;
@@ -209,9 +1120,9 @@ impl InstalledFatRegion {
     }
 }
 
-/// Mutable lane driver state threaded into [`install_fat_region_and_bodies`].
+/// Mutable lane driver state threaded into [`install_fat_region_and_bodies`] and
+/// [`install_host_region_and_bodies`].
 pub(crate) struct FatRegionEnv<'a> {
-    pub(crate) table: &'a mut BTreeMap<JsName, LinkItem>,
     pub(crate) defined: &'a mut BTreeSet<JsName>,
     pub(crate) live: &'a mut BTreeSet<JsName>,
     pub(crate) names: &'a mut Vec<JsName>,
@@ -232,23 +1143,23 @@ enum ClonePayload<S> {
 }
 
 /// Allocates collision-free synthetic clone/adapter names and [`ItemId`]s and registers cloned
-/// [`LinkItem`]s into `table`, `items`, `funcs`/`repr_bodies`, and an active region partition.
-struct CloneInstaller<'a> {
-    table: &'a mut BTreeMap<JsName, LinkItem>,
+/// [`LinkItem`]s into `txn`, `items`, `funcs`/`repr_bodies`, and an active region partition.
+struct CloneInstaller<'a, 't> {
+    txn: &'a mut TableTxn<'t>,
     defined: &'a BTreeSet<JsName>,
     items: &'a mut ItemIndex,
     active: Option<Box<ActiveFatRegion>>,
     next_hash: u64,
 }
 
-impl<'a> CloneInstaller<'a> {
+impl<'a, 't> CloneInstaller<'a, 't> {
     fn new(
-        table: &'a mut BTreeMap<JsName, LinkItem>,
+        txn: &'a mut TableTxn<'t>,
         defined: &'a BTreeSet<JsName>,
         items: &'a mut ItemIndex,
     ) -> Self {
         Self {
-            table,
+            txn,
             defined,
             items,
             active: None,
@@ -256,10 +1167,10 @@ impl<'a> CloneInstaller<'a> {
         }
     }
 
-    fn into_installed(self) -> InstalledFatRegion {
+    fn into_installed(self) -> InstalledStrRegion {
         match self.active {
-            Some(active) => InstalledFatRegion::Active(active),
-            None => InstalledFatRegion::Disabled,
+            Some(active) => InstalledStrRegion::PartitionedFat(active),
+            None => InstalledStrRegion::UniformFat,
         }
     }
 
@@ -274,7 +1185,7 @@ impl<'a> CloneInstaller<'a> {
 
     fn fresh_name(&mut self, base: &JsName, suffix: &str) -> JsName {
         let mut candidate = JsName::new(format!("{}${suffix}", base.as_str()));
-        while self.table.contains_key(&candidate) || self.defined.contains(&candidate) {
+        while self.txn.table().contains_key(&candidate) || self.defined.contains(&candidate) {
             self.next_hash += 1;
             candidate = JsName::new(format!("{}${suffix}{}", base.as_str(), self.next_hash));
         }
@@ -312,7 +1223,7 @@ impl<'a> CloneInstaller<'a> {
         if !self.is_region_active() {
             return None;
         }
-        let orig_item = self.table.get(orig_name)?.clone();
+        let orig_item = self.txn.table().get(orig_name)?.clone();
         let clone_name = self.fresh_name(orig_name, suffix);
         let synth_id = self.fresh_item_id();
 
@@ -335,7 +1246,7 @@ impl<'a> CloneInstaller<'a> {
             }
         }
 
-        self.table.insert(clone_name.clone(), cloned_item);
+        self.txn.table_mut().insert(clone_name.clone(), cloned_item);
         match payload {
             ClonePayload::Func(cloned_func) => {
                 funcs.insert(clone_name.clone(), Ok(cloned_func.with_item(synth_id)));
@@ -366,12 +1277,14 @@ impl<'a> CloneInstaller<'a> {
         if !self.is_region_active() {
             return;
         }
-        let Some(entry_item) = self.table.get(entry_name).cloned() else {
+        let Some(entry_item) = self.txn.table().get(entry_name).cloned() else {
             return;
         };
         let adapter_name = self.fresh_name(entry_name, "b2f");
         let adapter_item = crate::plan::native_types::clone_link_item(entry_item, &adapter_name);
-        self.table.insert(adapter_name.clone(), adapter_item);
+        self.txn
+            .table_mut()
+            .insert(adapter_name.clone(), adapter_item);
         repr_bodies.insert(adapter_name.clone(), adapter_body);
         if let Some(active) = self.active.as_deref_mut() {
             active.fat_items.insert(adapter_name.clone());
@@ -506,35 +1419,43 @@ fn remap_vtable_item(
 
 /// Installs region-scoped `$fstr` clones, vtables, `$f2b`/`$b2f` boundary adapters, fast
 /// `Uint8Array` `core::str` `NativeBody`s, and `&str`-crossing `NativeString` bridges without
-/// recording a `TableUndoLog`.
+/// retaining a caller-owned transaction (commits immediately).
 pub(crate) fn install_fat_region_and_bodies_no_undo<S>(
+    table: &mut BTreeMap<JsName, LinkItem>,
     env: &mut FatRegionEnv<'_>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     region_plan: &FatStrRegion,
-) -> (InstalledFatRegion, FatStrOptCtx) {
-    install_fat_region_and_bodies(env, funcs, repr_bodies, region_plan, None)
+) -> (InstalledStrRegion, FatStrOptCtx) {
+    let mut txn = TableTxn::new(table);
+    let out = install_fat_region_and_bodies(&mut txn, env, funcs, repr_bodies, region_plan);
+    let _ = txn.commit();
+    out
 }
 
 /// Installs region-scoped `$fstr` clones, vtables, `$f2b`/`$b2f` boundary adapters, fast
-/// `Uint8Array` `core::str` `NativeBody`s, and `&str`-crossing `NativeString` bridges.
+/// `Uint8Array` `core::str` `NativeBody`s, and `&str`-crossing `NativeString` bridges, recording
+/// any in-place vtable edits into `txn`.
 pub(super) fn install_fat_region_and_bodies<S>(
+    txn: &mut TableTxn<'_>,
     env: &mut FatRegionEnv<'_>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     region_plan: &FatStrRegion,
-    mut table_undo: Option<&mut TableUndoLog>,
-) -> (InstalledFatRegion, FatStrOptCtx) {
+) -> (InstalledStrRegion, FatStrOptCtx) {
     let passes = crate::opt::pass_config::PassConfig::from_opts(env.opts);
-    if !env.fat_str || !passes.is_optimized() || !passes.bstr_opt() {
-        return (InstalledFatRegion::default(), FatStrOptCtx::default());
+    if !env.fat_str {
+        return (InstalledStrRegion::UniformBytes, FatStrOptCtx::default());
+    }
+    if !passes.is_optimized() || !passes.bstr_opt() {
+        return (InstalledStrRegion::UniformFat, FatStrOptCtx::default());
     }
 
     let mut opt_ctx = FatStrOptCtx::default();
     let offered_set: BTreeSet<JsName> = env.names.iter().cloned().collect();
 
     let installed = {
-        let mut installer = CloneInstaller::new(env.table, env.defined, env.items);
+        let mut installer = CloneInstaller::new(txn, env.defined, env.items);
 
         // 0. If region-scoped `fat_str` is enabled, install `$fstr` clones for shared downward
         //    callees, clone shared `&str`-carrying vtables, install `$f2b`/`$b2f` adapters, and
@@ -547,7 +1468,6 @@ pub(super) fn install_fat_region_and_bodies<S>(
                 repr_bodies,
                 active_region,
                 &mut opt_ctx,
-                &mut table_undo,
             );
         }
 
@@ -561,11 +1481,11 @@ pub(super) fn install_fat_region_and_bodies<S>(
 
         // 2. Install fast `Uint8Array` fat-slice `NativeBody`s for all live `is_fast_str_op()`
         //    items when Tier A typed heap is active and raw byte views are absent.
-        let fast_direct_bytes = env.heap.typed_heap_enabled
+        let fast_direct_bytes = env.heap.typed_heap_enabled()
             && !env.heap.non_rc_raw_alloc_reachable()
             && env.byte_views.mode() != ByteViewMode::RawByteDerefs;
         opt_ctx.fast_direct_bytes = fast_direct_bytes;
-        opt_ctx.track_string_capacity = env.heap.string_capacity_observed;
+        opt_ctx.track_string_capacity = env.heap.string_capacity_observed();
         if fast_direct_bytes {
             install_fast_str_op_bodies(
                 &mut installer,
@@ -580,12 +1500,14 @@ pub(super) fn install_fat_region_and_bodies<S>(
 
         // 3. Bridge the 10 `&str`-crossing `NativeString` operations inside `fat_str = true`
         //    functions (`fat_items` when region-scoped, or all functions when whole-program).
-        if env.heap.native_string_enabled {
+        if env.heap.native_string_enabled() {
             install_nstr_bridges(
                 &mut installer,
-                env.live,
-                &offered_set,
-                env.heap,
+                &mut NstrBridgeScope {
+                    live: env.live,
+                    offered_set: &offered_set,
+                    heap: env.heap,
+                },
                 funcs,
                 repr_bodies,
                 &mut opt_ctx,
@@ -597,7 +1519,7 @@ pub(super) fn install_fat_region_and_bodies<S>(
         if let Some(active) = installer.active.as_deref() {
             retarget_fat_item_calls(
                 &active.fat_items,
-                installer.table,
+                installer.txn.table(),
                 funcs,
                 repr_bodies,
                 &std_retargets.by_id,
@@ -623,13 +1545,12 @@ pub(super) fn install_fat_region_and_bodies<S>(
 }
 
 fn install_region_partition<S>(
-    installer: &mut CloneInstaller<'_>,
+    installer: &mut CloneInstaller<'_, '_>,
     default_vtables: &VtableIndex,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     region_plan: &ActiveFatStrRegion,
     opt_ctx: &mut FatStrOptCtx,
-    table_undo: &mut Option<&mut TableUndoLog>,
 ) {
     {
         let active = installer.activate();
@@ -681,23 +1602,18 @@ fn install_region_partition<S>(
             .insert(vt_name.as_str().to_owned(), clone_vt.as_str().to_owned());
     }
 
-    // Remap `fat_only_vtables` in place in `table`.
+    // Remap `fat_only_vtables` in place in `table`, recording original bodies in `txn`.
     for vt_name in &region_plan.fat_only_vtables {
-        if let Some(vt_item) = installer.table.get_mut(vt_name) {
-            if let Some(log) = table_undo.as_deref_mut() {
-                if let Some(body) = vt_item.jir.body() {
-                    log.record_body(vt_name, body.clone());
-                }
-            }
+        installer.txn.edit_body_in_place(vt_name, |vt_item| {
             remap_vtable_item(vt_item, &clone_name_map, &vtable_clone_names);
-        }
+        });
     }
 
     // Clone and remap `shared_vtables` into `table` and build `fat_vtables` index.
     if !vtable_clone_names.is_empty() {
         let mut fat_vt_idx = default_vtables.clone();
         for (orig_vt, clone_vt) in &vtable_clone_names {
-            if let Some(orig_item) = installer.table.get(orig_vt).cloned() {
+            if let Some(orig_item) = installer.txn.table().get(orig_vt).cloned() {
                 let mut cloned_vt = crate::plan::native_types::clone_link_item(orig_item, clone_vt);
                 remap_vtable_item(&mut cloned_vt, &clone_name_map, &vtable_clone_names);
                 if let Some(vtable) = cloned_vt.jir.body().and_then(Body::as_vtable) {
@@ -706,7 +1622,10 @@ fn install_region_partition<S>(
                         clone_vt.as_str().to_owned(),
                     );
                 }
-                installer.table.insert(clone_vt.clone(), cloned_vt);
+                installer
+                    .txn
+                    .table_mut()
+                    .insert(clone_vt.clone(), cloned_vt);
                 let active = installer.activate();
                 active.fat_items.insert(clone_vt.clone());
                 active.added_items.insert(clone_vt.clone());
@@ -749,7 +1668,7 @@ fn install_region_partition<S>(
     if let Some(active) = installer.active.as_deref() {
         retarget_fat_item_calls(
             &active.fat_items,
-            installer.table,
+            installer.txn.table(),
             funcs,
             repr_bodies,
             &orig_id_to_clone,
@@ -808,7 +1727,7 @@ struct FatStdRetargets {
 }
 
 fn install_fast_str_op_bodies<S>(
-    installer: &mut CloneInstaller<'_>,
+    installer: &mut CloneInstaller<'_, '_>,
     live: &BTreeSet<JsName>,
     offered_set: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -817,7 +1736,7 @@ fn install_fast_str_op_bodies<S>(
     retargets: &mut FatStdRetargets,
 ) {
     let mut fast_ops = Vec::new();
-    for (name, item) in installer.table.iter() {
+    for (name, item) in installer.txn.table().iter() {
         if !live.contains(name) || !offered_set.contains(name) || repr_bodies.contains_key(name) {
             continue;
         }
@@ -887,24 +1806,27 @@ fn install_fast_str_op_bodies<S>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "installs bridged NativeString bodies and updates heap + region retarget maps"
-)]
+struct NstrBridgeScope<'a> {
+    live: &'a BTreeSet<JsName>,
+    offered_set: &'a BTreeSet<JsName>,
+    heap: &'a mut HeapPlan,
+}
+
 fn install_nstr_bridges<S>(
-    installer: &mut CloneInstaller<'_>,
-    live: &BTreeSet<JsName>,
-    offered_set: &BTreeSet<JsName>,
-    heap: &mut HeapPlan,
+    installer: &mut CloneInstaller<'_, '_>,
+    scope: &mut NstrBridgeScope<'_>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     opt_ctx: &mut FatStrOptCtx,
     retargets: &mut FatStdRetargets,
 ) {
+    let live = scope.live;
+    let offered_set = scope.offered_set;
+    let heap = &mut *scope.heap;
     let mut bridge_targets: BTreeMap<JsName, StandardOperation> = BTreeMap::new();
     let mut unbridgeable = false;
     if !installer.is_region_active() {
-        for (name, item) in installer.table.iter() {
+        for (name, item) in installer.txn.table().iter() {
             if !live.contains(name) || !offered_set.contains(name) {
                 continue;
             }
@@ -926,7 +1848,8 @@ fn install_nstr_bridges<S>(
         }
         let Ok(func) = entry else { continue };
         let Some(interns) = installer
-            .table
+            .txn
+            .table()
             .get(fname)
             .and_then(|item| item.jir.interns())
         else {
@@ -953,7 +1876,7 @@ fn install_nstr_bridges<S>(
                     };
                     let target_name = JsName::new(target_str.to_owned());
                     if !offered_set.contains(&target_name)
-                        || !installer.table.contains_key(&target_name)
+                        || !installer.txn.table().contains_key(&target_name)
                     {
                         unbridgeable = true;
                         continue;
@@ -967,14 +1890,15 @@ fn install_nstr_bridges<S>(
     if unbridgeable {
         // Fail closed if any `&str`-crossing `NativeString` call cannot be routed to a
         // bridged `NativeBody` (e.g. under partial `lane_only` filtering).
-        heap.native_string_enabled = false;
+        heap.disable_native_string();
         return;
     }
 
     for (target_name, op) in bridge_targets {
         let installed_name = if installer.is_region_active() {
             let orig_id = installer
-                .table
+                .txn
+                .table()
                 .get(&target_name)
                 .and_then(|item| item.jir.body_item_id());
             let Some((clone_name, synth_id)) = installer.install_synthetic_clone(
@@ -983,7 +1907,7 @@ fn install_nstr_bridges<S>(
                 "fstr",
                 ClonePayload::Native(build_fat_str_nstr_bridge_body(
                     op,
-                    heap.string_capacity_observed,
+                    heap.string_capacity_observed(),
                 )),
                 funcs,
                 repr_bodies,
@@ -999,7 +1923,7 @@ fn install_nstr_bridges<S>(
             if !repr_bodies.contains_key(&target_name) {
                 repr_bodies.insert(
                     target_name.clone(),
-                    build_fat_str_nstr_bridge_body(op, heap.string_capacity_observed),
+                    build_fat_str_nstr_bridge_body(op, heap.string_capacity_observed()),
                 );
             }
             target_name
@@ -1110,13 +2034,14 @@ fn build_host_to_bytes_adapter_body(target_name: &JsName, spec: &HostToBytesAdap
 /// Installs a whole-program or partitioned `HostUtf16` region plan, synthesizing `$h2b` boundary
 /// adapters for direct `HostUtf16 -> Bytes` calls.
 pub(crate) fn install_host_region_and_bodies(
+    table: &mut BTreeMap<JsName, LinkItem>,
     env: &mut FatRegionEnv<'_>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     plan: &HostStrRegion,
-) -> InstalledFatRegion {
+) -> InstalledStrRegion {
     match plan {
-        HostStrRegion::Disabled => InstalledFatRegion::Disabled,
-        HostStrRegion::WholeProgram => InstalledFatRegion::HostUtf16Whole,
+        HostStrRegion::Disabled => InstalledStrRegion::UniformBytes,
+        HostStrRegion::WholeProgram => InstalledStrRegion::HostUtf16Whole,
         HostStrRegion::Partitioned(active_plan) => {
             let mut installed = Box::new(ActiveHostRegionInstalled {
                 host_items: active_plan.host_items.clone(),
@@ -1124,21 +2049,21 @@ pub(crate) fn install_host_region_and_bodies(
             });
             let mut counter = 1u64;
             for (callee_name, spec) in &active_plan.h2b_adapters {
-                let Some(callee_item) = env.table.get(callee_name).cloned() else {
+                let Some(callee_item) = table.get(callee_name).cloned() else {
                     continue;
                 };
                 let Some(callee_id) = callee_item.jir.body_item_id() else {
-                    return InstalledFatRegion::Disabled;
+                    return InstalledStrRegion::UniformBytes;
                 };
                 let mut adapter_name = JsName::new(format!("{}$h2b", callee_name.as_str()));
-                while env.table.contains_key(&adapter_name) || env.defined.contains(&adapter_name) {
+                while table.contains_key(&adapter_name) || env.defined.contains(&adapter_name) {
                     counter += 1;
                     adapter_name = JsName::new(format!("{}$h2b{}", callee_name.as_str(), counter));
                 }
                 let adapter_item =
                     crate::plan::native_types::clone_link_item(callee_item, &adapter_name);
                 let adapter_body = build_host_to_bytes_adapter_body(callee_name, spec);
-                env.table.insert(adapter_name.clone(), adapter_item);
+                table.insert(adapter_name.clone(), adapter_item);
                 env.defined.insert(adapter_name.clone());
                 env.live.insert(adapter_name.clone());
                 env.names.push(adapter_name.clone());
@@ -1149,7 +2074,7 @@ pub(crate) fn install_host_region_and_bodies(
                     .insert(callee_id, adapter_name);
                 installed.abi_excluded_ids.insert(callee_id);
             }
-            InstalledFatRegion::HostUtf16Partition(installed)
+            InstalledStrRegion::HostUtf16Partition(installed)
         }
     }
 }
@@ -1157,7 +2082,27 @@ pub(crate) fn install_host_region_and_bodies(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::{ItemKind, ItemMap, Linkage};
     use crate::jir::repr::PreAbi;
+
+    fn dummy_item(name: &str) -> LinkItem {
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        }
+    }
 
     #[test]
     fn install_fat_region_and_bodies_no_undo_noop_when_disabled() {
@@ -1170,7 +2115,6 @@ mod tests {
         let mut heap = HeapPlan::default();
         let opts = Opts::default();
         let mut env = FatRegionEnv {
-            table: &mut table,
             defined: &mut defined,
             live: &mut live,
             names: &mut names,
@@ -1184,14 +2128,200 @@ mod tests {
         let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
         let mut repr_bodies = BTreeMap::new();
         let (installed, opt_ctx) = install_fat_region_and_bodies_no_undo(
+            &mut table,
             &mut env,
             &mut funcs,
             &mut repr_bodies,
             &FatStrRegion::Disabled,
         );
-        assert!(!installed.is_enabled());
+        assert!(!installed.is_speculative_region());
+        assert!(!installed.has_fat_items());
+        assert!(installed.has_non_fat_items());
+        assert!(!installed.facade_fat_str());
         assert!(!installed.has_added_items());
         assert!(installed.added_item_ids().is_empty());
         assert!(!opt_ctx.fast_direct_bytes);
+    }
+
+    #[test]
+    fn installed_str_region_folds_fat_str_and_facade_semantics() {
+        let f = JsName::new("app$f".to_owned());
+        let g = JsName::new("app$g".to_owned());
+        assert_eq!(
+            InstalledStrRegion::UniformBytes.str_repr_for(&f, None),
+            StrWireRepr::Bytes
+        );
+        assert!(!InstalledStrRegion::UniformBytes.facade_fat_str());
+        assert!(InstalledStrRegion::UniformBytes.has_non_fat_items());
+        assert!(!InstalledStrRegion::UniformBytes.has_fat_items());
+
+        assert_eq!(
+            InstalledStrRegion::UniformFat.str_repr_for(&f, None),
+            StrWireRepr::FatSlice
+        );
+        assert!(InstalledStrRegion::UniformFat.facade_fat_str());
+        assert!(!InstalledStrRegion::UniformFat.has_non_fat_items());
+        assert!(InstalledStrRegion::UniformFat.has_fat_items());
+
+        let part = InstalledStrRegion::PartitionedFat(Box::new(ActiveFatRegion {
+            fat_items: BTreeSet::from([f.clone()]),
+            ..ActiveFatRegion::default()
+        }));
+        assert_eq!(part.str_repr_for(&f, None), StrWireRepr::FatSlice);
+        assert_eq!(part.str_repr_for(&g, None), StrWireRepr::Bytes);
+        assert!(!part.facade_fat_str());
+        assert!(part.has_non_fat_items());
+        assert!(part.has_fat_items());
+        assert!(part.is_speculative_region());
+    }
+
+    #[test]
+    fn table_txn_auto_restores_on_drop_and_persists_on_commit() {
+        let name = JsName::new("item$h1".to_owned());
+        let mut item = dummy_item(name.as_str());
+        let orig_summary =
+            crate::jir::summary::ItemSummary::synthetic_available(name.clone(), None);
+        let mut edited_summary = orig_summary.clone();
+        edited_summary.key.link_name = JsName::new("mutated".to_owned());
+        item.jir = crate::item::LinkJir::from_decoded(
+            orig_summary,
+            Body::Static(mires_object::jir::semantic::StaticBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                ty: mires_object::jir::TypeId(1),
+                mutable: false,
+                init: mires_object::jir::semantic::ConstTree::Unit,
+            }),
+            crate::jir::origin::OriginTable::empty(mires_object::jir::StrId(0)),
+            Arc::new(crate::jir::Interns::new()),
+        );
+        let mutated_body = Body::Static(mires_object::jir::semantic::StaticBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            ty: mires_object::jir::TypeId(1),
+            mutable: true,
+            init: mires_object::jir::semantic::ConstTree::Unit,
+        });
+        let mut table = BTreeMap::from([(name.clone(), item)]);
+
+        {
+            let mut txn = TableTxn::new(&mut table);
+            txn.replace_summary(&name, edited_summary.clone());
+            txn.replace_body(&name, mutated_body.clone());
+            assert_eq!(
+                txn.table()[&name]
+                    .jir
+                    .summary()
+                    .map(|s| s.key.link_name.as_str()),
+                Some("mutated")
+            );
+            assert!(matches!(
+                txn.table()[&name].jir.body(),
+                Some(Body::Static(s)) if s.mutable
+            ));
+            // Drop without commit -> auto-restores!
+        }
+        assert_eq!(
+            table[&name].jir.summary().map(|s| s.key.link_name.as_str()),
+            Some("item$h1")
+        );
+        assert!(matches!(
+            table[&name].jir.body(),
+            Some(Body::Static(s)) if !s.mutable
+        ));
+
+        let mut txn = TableTxn::new(&mut table);
+        txn.replace_summary(&name, edited_summary);
+        txn.replace_body(&name, mutated_body);
+        let _ = txn.commit();
+        assert_eq!(
+            table[&name].jir.summary().map(|s| s.key.link_name.as_str()),
+            Some("mutated")
+        );
+        assert!(matches!(
+            table[&name].jir.body(),
+            Some(Body::Static(s)) if s.mutable
+        ));
+    }
+
+    #[test]
+    fn link_world_keeps_table_defined_live_in_lockstep() {
+        let orig = JsName::new("orig".to_owned());
+        let synth = JsName::new("synth".to_owned());
+        let mut table = BTreeMap::from([(orig.clone(), dummy_item(orig.as_str()))]);
+        let reachable = vec![orig];
+        let mut world = LinkWorld::from_reachable(&mut table, &reachable);
+        assert!(world.register_item(dummy_item(synth.as_str())));
+        assert!(world.table().contains_key(&synth));
+        assert!(world.defined().contains(&synth));
+        assert!(world.live().contains(&synth));
+        world.remove_synthetic_item(&synth);
+        assert!(!world.table().contains_key(&synth));
+        assert!(!world.defined().contains(&synth));
+        assert!(!world.live().contains(&synth));
+    }
+
+    #[test]
+    fn without_repr_bodies_guard_restores_without_bumping_epoch() {
+        let keep = JsName::new("keep".to_owned());
+        let hidden = JsName::new("hidden".to_owned());
+        let mut map: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        map.insert(
+            keep.clone(),
+            Err(Decline::Boundary(
+                crate::jir::decline::BoundaryDecline::Exported,
+            )),
+        );
+        map.insert(
+            hidden.clone(),
+            Err(Decline::Boundary(
+                crate::jir::decline::BoundaryDecline::Exported,
+            )),
+        );
+        let mut funcs = FuncTable::from_map(map);
+        let epoch_before = funcs.epoch();
+        let repr_bodies = BTreeMap::from([(
+            hidden.clone(),
+            NativeBody {
+                parameters: Vec::new(),
+                statements: Vec::new(),
+            },
+        )]);
+        {
+            let guard = WithoutReprBodiesGuard::new(&mut funcs, &repr_bodies);
+            assert!(guard.get(&keep).is_some());
+            assert!(guard.get(&hidden).is_none());
+            assert_eq!(guard.epoch(), epoch_before);
+        }
+        assert!(funcs.get(&hidden).is_some());
+        assert_eq!(funcs.epoch(), epoch_before);
+    }
+
+    #[test]
+    fn b1_step_disposition_matrix_covers_all_steps_without_drift() {
+        for step in B1Step::ALL {
+            let mono = LaneStrategy::MonolithicOpt.disposition(step);
+            let thin_b1 = LaneStrategy::ThinLtoWholeProgramB1.disposition(step);
+            assert_ne!(
+                mono,
+                B1Disposition::Skipped,
+                "MonolithicOpt must execute every B1Step ({step:?})"
+            );
+            assert_ne!(
+                thin_b1,
+                B1Disposition::Skipped,
+                "ThinLtoWholeProgramB1 must account for every B1Step ({step:?})"
+            );
+        }
     }
 }

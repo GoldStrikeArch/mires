@@ -22,7 +22,8 @@ use mires_object::jir::types::{TypeId, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::semantic_ops::map::{
-    emit_pack_tuple, emit_unpack_tuple, EntryKeyEncoding, HashAuxOp, MapEntryMeta, MapInlineOp,
+    emit_pack_tuple, emit_unpack_tuple, EntryKeyEncoding, EntryValLayout, HashAuxOp, MapEntryMeta,
+    MapInlineOp,
 };
 use crate::ptr;
 
@@ -478,41 +479,43 @@ fn decode_scalar_vacant_key(idx: usize, meta: MapEntryMeta) -> Expr {
     }
 }
 
-fn zst_ref(meta: MapEntryMeta) -> Expr {
-    ptr::slot(jsast::null(), jsast::num(meta.val_align as f64))
+fn zst_ref(align: u64) -> Expr {
+    ptr::slot(jsast::null(), jsast::num(align as f64))
 }
 
 fn tier1_val_ref_expr(map_id: Expr, slot_expr: Expr, meta: MapEntryMeta) -> Expr {
-    if meta.val_is_zst {
-        zst_ref(meta)
-    } else if meta.val_is_indirect {
-        jsast::index(jsast::member(map_id, "v"), slot_expr)
-    } else {
-        ptr::slot(jsast::member(map_id, "v"), slot_expr)
+    match meta.val_layout {
+        EntryValLayout::Zst { align } => zst_ref(align),
+        EntryValLayout::Indirect => jsast::index(jsast::member(map_id, "v"), slot_expr),
+        EntryValLayout::Direct => ptr::slot(jsast::member(map_id, "v"), slot_expr),
     }
 }
 
 fn tier2_val_ref_expr(entry_expr: Expr, meta: MapEntryMeta) -> Expr {
-    if meta.val_is_zst {
-        zst_ref(meta)
-    } else if meta.val_is_indirect {
-        if meta.preserve_key {
-            jsast::index(entry_expr, jsast::num(0))
-        } else {
-            entry_expr
+    match meta.val_layout {
+        EntryValLayout::Zst { align } => zst_ref(align),
+        EntryValLayout::Indirect => {
+            if meta.preserve_key {
+                jsast::index(entry_expr, jsast::num(0))
+            } else {
+                entry_expr
+            }
         }
-    } else {
-        ptr::slot(entry_expr, jsast::num(0))
+        EntryValLayout::Direct => ptr::slot(entry_expr, jsast::num(0)),
     }
 }
 
 fn tier2_val_owned_expr(entry_expr: Expr, meta: MapEntryMeta) -> Expr {
-    if meta.val_is_zst {
-        jsast::undefined()
-    } else if meta.preserve_key || !meta.val_is_indirect {
-        jsast::index(entry_expr, jsast::num(0))
-    } else {
-        entry_expr
+    match meta.val_layout {
+        EntryValLayout::Zst { .. } => jsast::undefined(),
+        EntryValLayout::Direct => jsast::index(entry_expr, jsast::num(0)),
+        EntryValLayout::Indirect => {
+            if meta.preserve_key {
+                jsast::index(entry_expr, jsast::num(0))
+            } else {
+                entry_expr
+            }
+        }
     }
 }
 
@@ -592,7 +595,7 @@ impl<'a> JsCx<'a> {
             ));
             let state_expr = if let Some(layout) = meta.tier1 {
                 shim_call(
-                    layout.key.find_helper(),
+                    super::emit::native_map::tier1_find_helper(layout.key),
                     vec![jsast::id(map_var), jsast::id(key_var)],
                 )
             } else {
@@ -677,7 +680,7 @@ impl<'a> JsCx<'a> {
         if self.scalar_entries.is_empty() {
             return Ok(None);
         }
-        let Some(inline_ops) = self.map_inline_ops else {
+        let Some(inline_ops) = self.plans.repr.map_inline_ops else {
             return Ok(None);
         };
         let RCallee::Direct { link_name, .. } = callee else {
@@ -723,7 +726,7 @@ impl<'a> JsCx<'a> {
                 let [_, val_arg] = args else {
                     return Ok(None);
                 };
-                if meta.val_is_zst {
+                if meta.val_layout.is_zst() {
                     return Ok(Some(Lowered::value(jsast::undefined())));
                 }
                 let val_expr = self.expr_of(*val_arg)?;
@@ -737,7 +740,7 @@ impl<'a> JsCx<'a> {
                         val_expr,
                     );
                     Ok(Some(Lowered::Value(vec![old_stmt, write_stmt], old_id)))
-                } else if meta.preserve_key || !meta.val_is_indirect {
+                } else if meta.preserve_key || !meta.val_layout.is_indirect() {
                     let (old_stmt, old_id) =
                         self.temp(jsast::index(state_id.clone(), jsast::num(0)));
                     let write_stmt = jsast::assign_stmt(
@@ -761,7 +764,7 @@ impl<'a> JsCx<'a> {
             HashAuxOp::OccupiedRemove => {
                 if let Some(layout) = meta.tier1 {
                     let mut stmts = Vec::with_capacity(5);
-                    let ret_expr = if meta.val_is_zst {
+                    let ret_expr = if meta.val_layout.is_zst() {
                         jsast::undefined()
                     } else {
                         let (old_stmt, old_id) = self.temp(jsast::index(
@@ -788,7 +791,7 @@ impl<'a> JsCx<'a> {
                         jsast::AssignTarget::member(map_id.clone(), "tomb"),
                         jsast::num(1),
                     )));
-                    if layout.val.is_js_array() && !meta.val_is_zst {
+                    if layout.val.is_js_array() && !meta.val_layout.is_zst() {
                         stmts.push(jsast::assign_stmt(
                             jsast::AssignTarget::index(jsast::member(map_id, "v"), state_id),
                             jsast::undefined(),
@@ -814,12 +817,12 @@ impl<'a> JsCx<'a> {
                     let (slot_stmt, slot_id) = self.temp(jsast::unary(
                         jsast::UnOp::BitNot,
                         shim_call(
-                            layout.key.put_helper(),
+                            super::emit::native_map::tier1_put_helper(layout.key),
                             vec![map_id.clone(), key_id, v_code],
                         ),
                     ));
                     stmts.push(slot_stmt);
-                    if !meta.val_is_zst {
+                    if !meta.val_layout.is_zst() {
                         let val_expr = self.expr_of(*val_arg)?;
                         stmts.push(jsast::assign_stmt(
                             jsast::AssignTarget::index(
@@ -832,14 +835,14 @@ impl<'a> JsCx<'a> {
                     let ret_expr = tier1_val_ref_expr(map_id, slot_id, meta);
                     Ok(Some(Lowered::Value(stmts, ret_expr)))
                 } else {
-                    let val_expr = if meta.val_is_zst {
+                    let val_expr = if meta.val_layout.is_zst() {
                         jsast::num(0)
                     } else {
                         self.expr_of(*val_arg)?
                     };
                     let stored = if meta.preserve_key {
                         jsast::array(vec![val_expr, jsast::id(ScalarEntrySlot::raw_key_var(idx))])
-                    } else if meta.val_is_zst || meta.val_is_indirect {
+                    } else if meta.val_layout.is_zst() || meta.val_layout.is_indirect() {
                         val_expr
                     } else {
                         jsast::array(vec![val_expr])

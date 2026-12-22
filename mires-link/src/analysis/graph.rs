@@ -144,7 +144,7 @@ pub fn natural_loops(block_count: usize, doms: &Dominators) -> LoopInfo {
             continue;
         }
         for &header in succs {
-            if (header.0 as usize) >= block_count || !doms.dominates(header, latch) {
+            if header.index() >= block_count || !doms.dominates(header, latch) {
                 continue;
             }
             let body = loops_by_header.entry(header).or_default();
@@ -156,7 +156,7 @@ pub fn natural_loops(block_count: usize, doms: &Dominators) -> LoopInfo {
             while let Some(node) = stack.pop() {
                 if let Some(preds) = doms.preds.get(node) {
                     for &pred in preds {
-                        if (pred.0 as usize) < block_count
+                        if pred.index() < block_count
                             && doms.is_reachable(pred)
                             && body.insert(pred)
                         {
@@ -488,7 +488,10 @@ mod tests {
         let dead = b.block();
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );

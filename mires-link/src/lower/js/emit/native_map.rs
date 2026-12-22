@@ -12,12 +12,12 @@ use crate::lower::semantic_ops::map::{
 };
 use crate::ptr;
 use mires_jir_ssa::repr::{
-    NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapKind, NativeMapMeta, NativeMapOp, Op,
-    OpKind, Tier1ArrayField, ValueId,
+    NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage, Op,
+    OpKind, Tier1ArrayField, Tier1KeyKind, Tier1ValKind, ValueId,
 };
 use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::ConstTree;
-use mires_object::jir::types::TypeId;
+use mires_object::jir::types::{FieldIdx, IntWidth, TypeId, VariantIdx};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::call::Lowered;
@@ -26,27 +26,27 @@ use super::super::{decline, shim_call, JsCx, Res};
 
 const HASH_MAX_ITEMS_32: f64 = 0x2fff_ffffu32 as f64;
 
-fn tier1_find_helper(key_code: u8) -> ShimHelper {
-    match key_code {
-        1 => ShimHelper::T1FindI32,
-        2 => ShimHelper::T1FindF64,
-        _ => ShimHelper::T1FindU32,
+pub(in crate::lower::js) fn tier1_find_helper(key: Tier1KeyKind) -> ShimHelper {
+    match key {
+        Tier1KeyKind::U32 => ShimHelper::T1FindU32,
+        Tier1KeyKind::I32 => ShimHelper::T1FindI32,
+        Tier1KeyKind::F64 => ShimHelper::T1FindF64,
     }
 }
 
-fn tier1_put_helper(key_code: u8) -> ShimHelper {
-    match key_code {
-        1 => ShimHelper::T1PutI32,
-        2 => ShimHelper::T1PutF64,
-        _ => ShimHelper::T1PutU32,
+pub(in crate::lower::js) fn tier1_put_helper(key: Tier1KeyKind) -> ShimHelper {
+    match key {
+        Tier1KeyKind::U32 => ShimHelper::T1PutU32,
+        Tier1KeyKind::I32 => ShimHelper::T1PutI32,
+        Tier1KeyKind::F64 => ShimHelper::T1PutF64,
     }
 }
 
-fn tier1_del_helper(key_code: u8) -> ShimHelper {
-    match key_code {
-        1 => ShimHelper::T1DelI32,
-        2 => ShimHelper::T1DelF64,
-        _ => ShimHelper::T1DelU32,
+fn tier1_del_helper(key: Tier1KeyKind) -> ShimHelper {
+    match key {
+        Tier1KeyKind::U32 => ShimHelper::T1DelU32,
+        Tier1KeyKind::I32 => ShimHelper::T1DelI32,
+        Tier1KeyKind::F64 => ShimHelper::T1DelF64,
     }
 }
 
@@ -83,12 +83,12 @@ impl<'a> JsCx<'a> {
                         ))],
                     ));
                 }
-                let expr = if meta.kind.is_tier1() {
+                let expr = if let Some(layout) = meta.tier1_layout() {
                     shim_call(
                         ShimHelper::T1New,
                         vec![
-                            jsast::num(f64::from(meta.tier1_key_code)),
-                            jsast::num(f64::from(meta.tier1_val_code)),
+                            jsast::num(f64::from(layout.key.code())),
+                            jsast::num(f64::from(layout.val.code())),
                             cap_expr,
                         ],
                     )
@@ -110,11 +110,11 @@ impl<'a> JsCx<'a> {
             }
             NativeMapAction::Has { map, key } => {
                 let recv = self.native_map_recv(*map)?;
-                let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-                let expr = if meta.kind.is_tier1() {
+                let key_expr = self.emit_native_map_key(meta, *key, &mut prelude)?;
+                let expr = if let Some((key_kind, _)) = meta.tier1_key() {
                     jsast::binary(
                         BinOp::Ge,
-                        shim_call(tier1_find_helper(meta.tier1_key_code), vec![recv, key_expr]),
+                        shim_call(tier1_find_helper(key_kind), vec![recv, key_expr]),
                         jsast::num(0),
                     )
                 } else {
@@ -124,19 +124,24 @@ impl<'a> JsCx<'a> {
             }
             NativeMapAction::Probe { map, key } => {
                 let recv = self.native_map_recv(*map)?;
-                let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-                let expr = match meta.kind {
-                    NativeMapKind::JsMap => jsast::method_call(recv, "get", vec![key_expr]),
-                    NativeMapKind::JsSet => jsast::method_call(recv, "has", vec![key_expr]),
-                    NativeMapKind::Tier1Map | NativeMapKind::Tier1Set => {
-                        shim_call(tier1_find_helper(meta.tier1_key_code), vec![recv, key_expr])
+                let key_expr = self.emit_native_map_key(meta, *key, &mut prelude)?;
+                let expr = match meta.storage {
+                    NativeMapStorage::JsMap { .. } => {
+                        jsast::method_call(recv, "get", vec![key_expr])
+                    }
+                    NativeMapStorage::JsSet => jsast::method_call(recv, "has", vec![key_expr]),
+                    NativeMapStorage::Tier1Map { layout, .. } => {
+                        shim_call(tier1_find_helper(layout.key), vec![recv, key_expr])
+                    }
+                    NativeMapStorage::Tier1Set { key: key_kind, .. } => {
+                        shim_call(tier1_find_helper(key_kind), vec![recv, key_expr])
                     }
                 };
                 Ok(Lowered::Value(prelude, expr))
             }
             NativeMapAction::SlotIsHit { slot } => {
                 let s = self.expr_of(*slot)?;
-                let expr = match meta.kind {
+                let expr = match meta.kind() {
                     NativeMapKind::JsMap => jsast::binary(BinOp::StrictNe, s, jsast::undefined()),
                     NativeMapKind::JsSet => s,
                     NativeMapKind::Tier1Map | NativeMapKind::Tier1Set => {
@@ -151,10 +156,10 @@ impl<'a> JsCx<'a> {
                     return Ok(Lowered::Value(prelude, jsast::undefined()));
                 }
                 let s = self.expr_of(*slot)?;
-                let expr = if meta.kind.is_tier1() {
+                let expr = if meta.is_tier1() {
                     let recv = self.native_map_recv(*map)?;
                     jsast::index(jsast::member(recv, "v"), s)
-                } else if (val_is_indirect && !meta.preserve_key) || meta.unboxed_values {
+                } else if (val_is_indirect && !meta.preserve_key()) || meta.unboxed_values() {
                     s
                 } else {
                     jsast::index(s, jsast::num(0))
@@ -169,11 +174,11 @@ impl<'a> JsCx<'a> {
                         ptr::slot(jsast::null(), jsast::num(val_align as f64)),
                     ));
                 }
-                if !meta.kind.is_tier1() && !val_is_indirect && meta.unboxed_values && *mutable {
+                if !meta.is_tier1() && !val_is_indirect && meta.unboxed_values() && *mutable {
                     return self.lower_unboxed_mut_slot_ref(meta, *map, *slot, prelude);
                 }
                 let s = self.expr_of(*slot)?;
-                let expr = if meta.kind.is_tier1() {
+                let expr = if meta.is_tier1() {
                     let recv = self.native_map_recv(*map)?;
                     if val_is_indirect {
                         jsast::index(jsast::member(recv, "v"), s)
@@ -181,12 +186,12 @@ impl<'a> JsCx<'a> {
                         ptr::slot(jsast::member(recv, "v"), s)
                     }
                 } else if val_is_indirect {
-                    if meta.preserve_key {
+                    if meta.preserve_key() {
                         jsast::index(s, jsast::num(0))
                     } else {
                         s
                     }
-                } else if meta.unboxed_values {
+                } else if meta.unboxed_values() {
                     ptr::slot(jsast::array(vec![s]), jsast::num(0))
                 } else {
                     ptr::slot(s, jsast::num(0))
@@ -200,13 +205,13 @@ impl<'a> JsCx<'a> {
                 }
                 let val_expr = self.expr_of(*val)?;
                 let s = self.expr_of(*slot)?;
-                if meta.kind.is_tier1() {
+                if meta.is_tier1() {
                     let recv = self.native_map_recv(*map)?;
                     prelude.push(jsast::assign_stmt(
                         AssignTarget::Index(Box::new(jsast::member(recv, "v")), Box::new(s)),
                         val_expr,
                     ));
-                } else if !val_is_indirect && !meta.unboxed_values {
+                } else if !val_is_indirect && !meta.unboxed_values() {
                     prelude.push(jsast::assign_stmt(
                         AssignTarget::Index(Box::new(s), Box::new(jsast::num(0))),
                         val_expr,
@@ -230,17 +235,17 @@ impl<'a> JsCx<'a> {
                 Ok(Lowered::Value(prelude, jsast::member(recv, prop)))
             }
             NativeMapAction::Insert { map, key, val } => {
-                self.lower_native_map_insert(op, nm, *map, key, *val, prelude)
+                self.lower_native_map_insert(op, nm, *map, *key, *val, prelude)
             }
             NativeMapAction::SetInsert { map, key } => {
-                self.lower_native_set_insert(op, meta, *map, key, prelude)
+                self.lower_native_set_insert(op, meta, *map, *key, prelude)
             }
             NativeMapAction::Remove { map, key } => {
-                self.lower_native_map_remove(op, meta, *map, key, prelude)
+                self.lower_native_map_remove(op, meta, *map, *key, prelude)
             }
             NativeMapAction::Clear { map } => {
                 let recv = self.native_map_recv(*map)?;
-                if meta.kind.is_tier1() {
+                if meta.is_tier1() {
                     prelude.push(jsast::expr_stmt(shim_call(ShimHelper::T1Clear, vec![recv])));
                 } else {
                     prelude.push(jsast::expr_stmt(jsast::method_call(recv, "clear", vec![])));
@@ -268,13 +273,13 @@ impl<'a> JsCx<'a> {
                             vec![jsast::string("capacity overflow")],
                         ))],
                     ));
-                    if meta.kind.is_tier1() {
+                    if meta.is_tier1() {
                         prelude.push(jsast::expr_stmt(shim_call(
                             ShimHelper::T1Reserve,
                             vec![recv_ref, add_ref],
                         )));
                     }
-                } else if meta.kind.is_tier1() {
+                } else if meta.is_tier1() {
                     prelude.push(jsast::expr_stmt(shim_call(
                         ShimHelper::T1Reserve,
                         vec![recv, add],
@@ -286,14 +291,22 @@ impl<'a> JsCx<'a> {
     }
 
     fn emit_native_map_new(&mut self, meta: NativeMapMeta) -> Expr {
-        match meta.kind {
-            NativeMapKind::JsMap => jsast::new(jsast::id("Map"), vec![]),
-            NativeMapKind::JsSet => jsast::new(jsast::id("Set"), vec![]),
-            NativeMapKind::Tier1Map | NativeMapKind::Tier1Set => shim_call(
+        match meta.storage {
+            NativeMapStorage::JsMap { .. } => jsast::new(jsast::id("Map"), vec![]),
+            NativeMapStorage::JsSet => jsast::new(jsast::id("Set"), vec![]),
+            NativeMapStorage::Tier1Map { layout, .. } => shim_call(
                 ShimHelper::T1New,
                 vec![
-                    jsast::num(f64::from(meta.tier1_key_code)),
-                    jsast::num(f64::from(meta.tier1_val_code)),
+                    jsast::num(f64::from(layout.key.code())),
+                    jsast::num(f64::from(layout.val.code())),
+                    jsast::num(0),
+                ],
+            ),
+            NativeMapStorage::Tier1Set { key, .. } => shim_call(
+                ShimHelper::T1New,
+                vec![
+                    jsast::num(f64::from(key.code())),
+                    jsast::num(f64::from(Tier1ValKind::None.code())),
                     jsast::num(0),
                 ],
             ),
@@ -311,7 +324,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn native_map_val_info(&self, meta: NativeMapMeta) -> Res<(bool, bool, u64)> {
-        let Some(raw_v_ty) = meta.val_ty else {
+        let Some(raw_v_ty) = meta.val_ty() else {
             return Ok((false, true, 1));
         };
         let peeled = self.table.peeled(raw_v_ty);
@@ -324,13 +337,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn bind_if_complex(&mut self, expr: Expr, prelude: &mut Vec<Stmt>) -> Expr {
-        if matches!(expr, Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_)) {
-            expr
-        } else {
-            let (stmt, id) = self.temp(expr);
-            prelude.push(stmt);
-            id
-        }
+        self.bind_atom(prelude, expr).into_expr()
     }
 
     fn const_u32_le(&self, v: ValueId, bound: u32) -> bool {
@@ -339,38 +346,39 @@ impl<'a> JsCx<'a> {
         };
         matches!(
             op.kind,
-            OpKind::Const(ConstTree::Scalar { bits, bytes: 1 | 2 | 4 }) if (bits as u32) <= bound
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+            }) if (bits as u32) <= bound
         )
     }
 
     fn emit_native_map_key(
         &mut self,
         meta: NativeMapMeta,
-        key: &NativeMapKey,
+        key: NativeMapKey,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Expr> {
-        let primary = self.expr_of(key.primary)?;
-        match key.kind {
-            NativeMapKeyKind::Direct { is_bool } => {
-                if meta.kind.is_tier1() && (is_bool || meta.tier1_key_is_bool) {
+        match key {
+            NativeMapKey::Direct { val, is_bool } => {
+                let primary = self.expr_of(val)?;
+                let tier1_key_is_bool = meta.tier1_key().is_some_and(|(_, b)| b);
+                if meta.is_tier1() && (is_bool || tier1_key_is_bool) {
                     Ok(jsast::cond(primary, jsast::num(1), jsast::num(0)))
                 } else {
                     Ok(primary)
                 }
             }
-            NativeMapKeyKind::PackedPair {
+            NativeMapKey::PackedPair {
+                first,
+                second,
                 a_bits,
                 b_bits,
                 a_bool,
                 b_bool,
             } => {
-                let sec_id = key.secondary.ok_or_else(|| {
-                    decline(
-                        OpClass::Statement,
-                        "PackedPair key missing secondary operand",
-                    )
-                })?;
-                let secondary = self.expr_of(sec_id)?;
+                let primary = self.expr_of(first)?;
+                let secondary = self.expr_of(second)?;
                 let a = unsigned_part(primary, a_bits, a_bool);
                 let b = unsigned_part(secondary, b_bits, b_bool);
                 if u16::from(a_bits) + u16::from(b_bits) <= 32 {
@@ -389,7 +397,8 @@ impl<'a> JsCx<'a> {
                     ))
                 }
             }
-            NativeMapKeyKind::StrRef => {
+            NativeMapKey::StrRef { val } => {
+                let primary = self.expr_of(val)?;
                 if self.str_repr.is_fat() {
                     let s = self.bind_if_complex(primary, prelude);
                     Ok(shim_call(
@@ -404,10 +413,11 @@ impl<'a> JsCx<'a> {
                     Ok(primary)
                 }
             }
-            NativeMapKeyKind::OwnedString => {
-                if self.heap().native_string_enabled {
+            NativeMapKey::OwnedString { val, .. } => {
+                let primary = self.expr_of(val)?;
+                if self.heap().native_string_enabled() {
                     Ok(jsast::member(primary, "s"))
-                } else if self.heap().native_vec_enabled {
+                } else if self.heap().native_vec_enabled() {
                     let peeled_k = self.table.peeled(meta.key_ty);
                     let vec_key = native_vec_string_field(self.table, self.interns, peeled_k)
                         .ok_or_else(|| {
@@ -442,19 +452,20 @@ impl<'a> JsCx<'a> {
                     ))
                 }
             }
-            NativeMapKeyKind::U16SliceRef => {
+            NativeMapKey::U16SliceRef { val } => {
+                let primary = self.expr_of(val)?;
                 if self.utf16_str_enabled() {
                     Ok(primary)
                 } else {
-                    let (buf, off, len) =
-                        self.native_map_slice_parts(key.primary, primary, prelude);
+                    let (buf, off, len) = self.native_map_slice_parts(val, primary, prelude);
                     Ok(shim_call(ShimHelper::U16Key, vec![buf, off, len]))
                 }
             }
-            NativeMapKeyKind::OwnedU16Vec => {
-                if self.utf16_str_enabled() && self.heap().native_vec_enabled {
+            NativeMapKey::OwnedU16Vec { val, .. } => {
+                let primary = self.expr_of(val)?;
+                if self.utf16_str_enabled() && self.heap().native_vec_enabled() {
                     Ok(jsast::member(primary, "buf"))
-                } else if self.heap().native_vec_enabled {
+                } else if self.heap().native_vec_enabled() {
                     let v_ref = self.bind_if_complex(primary, prelude);
                     Ok(shim_call(
                         ShimHelper::U16Key,
@@ -485,12 +496,14 @@ impl<'a> JsCx<'a> {
                     ))
                 }
             }
-            NativeMapKeyKind::U8SliceRef => {
-                let (buf, off, len) = self.native_map_slice_parts(key.primary, primary, prelude);
+            NativeMapKey::U8SliceRef { val } => {
+                let primary = self.expr_of(val)?;
+                let (buf, off, len) = self.native_map_slice_parts(val, primary, prelude);
                 Ok(shim_call(ShimHelper::BstrOf, vec![buf, off, len]))
             }
-            NativeMapKeyKind::OwnedU8Vec => {
-                if self.heap().native_vec_enabled {
+            NativeMapKey::OwnedU8Vec { val, .. } => {
+                let primary = self.expr_of(val)?;
+                if self.heap().native_vec_enabled() {
                     let v_ref = self.bind_if_complex(primary, prelude);
                     Ok(shim_call(
                         ShimHelper::BstrOf,
@@ -563,7 +576,7 @@ impl<'a> JsCx<'a> {
             .ok_or_else(|| decline(OpClass::Statement, "Option missing None variant"))?
             as u32;
         if let Some((nv, _, _)) = repr.niche_variants() {
-            if nv == none_variant {
+            if nv == VariantIdx(none_variant) {
                 if let Some(e) = value::niche_none_expr(self.table, repr) {
                     return Ok(e);
                 }
@@ -581,7 +594,7 @@ impl<'a> JsCx<'a> {
             .enumerate()
             .find_map(|(i, v)| {
                 if v.fields.len() == 1 {
-                    let key = value::field_key_name(self.interns, v.fields[0].key)
+                    let key = value::field_key_name(self.interns, v.fields[FieldIdx(0)].key)
                         .unwrap_or_else(|| "_0".to_owned());
                     Some((i as u32, key))
                 } else {
@@ -613,7 +626,7 @@ impl<'a> JsCx<'a> {
                 Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
                 Some(OpKind::NativeMap(p)) => {
                     if let NativeMapAction::Probe { key, .. } = &p.action {
-                        probe_key = Some(key.clone());
+                        probe_key = Some(*key);
                     }
                     break;
                 }
@@ -628,7 +641,7 @@ impl<'a> JsCx<'a> {
         };
         let recv = self.native_map_recv(map)?;
         let map_ref = self.bind_if_complex(recv, &mut prelude);
-        let key_expr = self.emit_native_map_key(meta, &key, &mut prelude)?;
+        let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
         let key_ref = self.bind_if_complex(key_expr, &mut prelude);
         let null_proto = || jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]);
         let (desc_stmt, desc_id) = self.temp(null_proto());
@@ -663,7 +676,7 @@ impl<'a> JsCx<'a> {
         op: &Op,
         nm: &NativeMapOp,
         map: ValueId,
-        key: &NativeMapKey,
+        key: NativeMapKey,
         val: ValueId,
         mut prelude: Vec<Stmt>,
     ) -> Res<Lowered> {
@@ -680,13 +693,13 @@ impl<'a> JsCx<'a> {
             self.expr_of(val)?
         };
 
-        if meta.kind.is_tier1() {
+        if let Some(layout) = meta.tier1_layout() {
             let (idx_stmt, idx_id) = self.temp(shim_call(
-                tier1_put_helper(meta.tier1_key_code),
+                tier1_put_helper(layout.key),
                 vec![
                     recv.clone(),
                     key_expr,
-                    jsast::num(f64::from(meta.tier1_val_code)),
+                    jsast::num(f64::from(layout.val.code())),
                 ],
             ));
             prelude.push(idx_stmt);
@@ -762,8 +775,8 @@ impl<'a> JsCx<'a> {
         let key_ref = self.bind_if_complex(key_expr, &mut prelude);
         let Some(res) = op.result else {
             // Void fast path: direct `m.set(k, v)` when `!preserve_key`, zero Option wrap!
-            if meta.preserve_key {
-                let orig_id = key.preserve_orig.unwrap_or(key.primary);
+            if meta.preserve_key() {
+                let orig_id = key.preserve_orig().unwrap_or_else(|| key.primary_val());
                 let orig_expr = self.expr_of(orig_id)?;
                 let (e_stmt, e_id) = self.temp(jsast::method_call(
                     recv.clone(),
@@ -784,7 +797,7 @@ impl<'a> JsCx<'a> {
                     )],
                 ));
             } else {
-                let stored = if val_is_indirect || meta.unboxed_values {
+                let stored = if val_is_indirect || meta.unboxed_values() {
                     val_expr
                 } else {
                     jsast::array(vec![val_expr])
@@ -809,8 +822,8 @@ impl<'a> JsCx<'a> {
         let (res_stmt, res_name) = self.temp_let(none_e);
         prelude.push(res_stmt);
 
-        if meta.preserve_key {
-            let orig_id = key.preserve_orig.unwrap_or(key.primary);
+        if meta.preserve_key() {
+            let orig_id = key.preserve_orig().unwrap_or_else(|| key.primary_val());
             let orig_expr = self.expr_of(orig_id)?;
             let (old_stmt, old_id) = self.temp(jsast::index(e_id.clone(), jsast::num(0)));
             let some_e = self.emit_option_some(opt_ty, old_id)?;
@@ -830,7 +843,7 @@ impl<'a> JsCx<'a> {
                     jsast::assign_stmt(AssignTarget::ident(res_name.clone()), some_e),
                 ],
             ));
-        } else if val_is_indirect || meta.unboxed_values {
+        } else if val_is_indirect || meta.unboxed_values() {
             let some_e = self.emit_option_some(opt_ty, e_id.clone())?;
             prelude.push(jsast::expr_stmt(jsast::method_call(
                 recv,
@@ -872,15 +885,19 @@ impl<'a> JsCx<'a> {
         op: &Op,
         meta: NativeMapMeta,
         map: ValueId,
-        key: &NativeMapKey,
+        key: NativeMapKey,
         mut prelude: Vec<Stmt>,
     ) -> Res<Lowered> {
         let recv = self.native_map_recv(map)?;
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-        if meta.kind.is_tier1() {
+        if let Some((key_kind, _)) = meta.tier1_key() {
             let call = shim_call(
-                tier1_put_helper(meta.tier1_key_code),
-                vec![recv, key_expr, jsast::num(-1)],
+                tier1_put_helper(key_kind),
+                vec![
+                    recv,
+                    key_expr,
+                    jsast::num(f64::from(Tier1ValKind::None.code())),
+                ],
             );
             if op.result.is_none() {
                 prelude.push(jsast::expr_stmt(call));
@@ -919,14 +936,14 @@ impl<'a> JsCx<'a> {
         op: &Op,
         meta: NativeMapMeta,
         map: ValueId,
-        key: &NativeMapKey,
+        key: NativeMapKey,
         mut prelude: Vec<Stmt>,
     ) -> Res<Lowered> {
         let recv = self.native_map_recv(map)?;
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
-        if meta.kind.is_set() {
-            if meta.kind.is_tier1() {
-                let call = shim_call(tier1_del_helper(meta.tier1_key_code), vec![recv, key_expr]);
+        if meta.is_set() {
+            if let Some((key_kind, _)) = meta.tier1_key() {
+                let call = shim_call(tier1_del_helper(key_kind), vec![recv, key_expr]);
                 if op.result.is_none() {
                     prelude.push(jsast::expr_stmt(call));
                     Ok(Lowered::Done(prelude))
@@ -945,10 +962,10 @@ impl<'a> JsCx<'a> {
                     Ok(Lowered::Value(prelude, call))
                 }
             }
-        } else if meta.kind.is_tier1() {
+        } else if let Some(layout) = meta.tier1_layout() {
             let recv_ref = self.bind_if_complex(recv, &mut prelude);
             let call = shim_call(
-                tier1_del_helper(meta.tier1_key_code),
+                tier1_del_helper(layout.key),
                 vec![recv_ref.clone(), key_expr],
             );
             let Some(res) = op.result else {
@@ -975,7 +992,7 @@ impl<'a> JsCx<'a> {
                 ));
                 let some_e = self.emit_option_some(opt_ty, v_id)?;
                 let mut body = vec![v_stmt];
-                if meta.tier1_val_code == 8 {
+                if layout.val.is_js_array() {
                     body.push(jsast::assign_stmt(
                         AssignTarget::Index(
                             Box::new(jsast::member(recv_ref, "v")),
@@ -1017,7 +1034,7 @@ impl<'a> JsCx<'a> {
             let none_e = self.emit_option_none(opt_ty)?;
             let (res_stmt, res_name) = self.temp_let(none_e);
             prelude.push(res_stmt);
-            let unwrapped = if (val_is_indirect && !meta.preserve_key) || meta.unboxed_values {
+            let unwrapped = if (val_is_indirect && !meta.preserve_key()) || meta.unboxed_values() {
                 e_id.clone()
             } else {
                 jsast::index(e_id.clone(), jsast::num(0))

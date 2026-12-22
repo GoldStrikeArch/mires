@@ -316,6 +316,10 @@ define_runtime_knobs! {
 pub const DEVTOOLS_FORMATTERS_MEMBER: &str = ShimHelper::InstallDevtoolsFormatters.js_name();
 
 /// Code-generation and specialization options for emitted runtime shims.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public runtime bundle options with orthogonal minification, elision, and devtools flags"
+)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeBundleOptions {
     /// Strip comments, mangle internal bindings, prune dead branches, and minify whitespace.

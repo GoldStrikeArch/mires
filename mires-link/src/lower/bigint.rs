@@ -221,7 +221,7 @@ fn link_item<const N: usize>(
     let name = JsName::new(name.to_owned());
     let refs: BTreeSet<JsName> = refs.into_iter().map(JsName::new).collect();
     let (js, mappings) =
-        jsast::render_item_mapped(&decl, kind, &debug_path, None, &[], opts.comments, opts);
+        jsast::render_item_mapped(&decl, kind, &debug_path, None, &[], opts.comments(), opts);
     LinkItem {
         name,
         kind,
@@ -343,7 +343,7 @@ impl Hoist<'_> {
     fn assign_target(&mut self, target: &mut jsast::AssignTarget, guarded: bool) -> bool {
         match target {
             jsast::AssignTarget::Ident(_) => guarded,
-            jsast::AssignTarget::Member(object, _) => self.expr(object, guarded),
+            jsast::AssignTarget::Member { object, .. } => self.expr(object, guarded),
             jsast::AssignTarget::Index(object, index) => {
                 let guarded = self.expr(object, guarded);
                 self.expr(index, guarded)
@@ -547,7 +547,7 @@ mod tests {
         );
         let printed = jsast::stmt_to_string_styled_for_target(
             &decl,
-            jsast::Style::Compact,
+            jsast::Style::compact(),
             crate::opts::EcmaTarget::Es2018,
         );
         // The first constant is guarded and everything after it is bare; the arrow is another
@@ -564,7 +564,7 @@ mod tests {
         hoist(&mut decl, &names(), &mut BTreeSet::new());
         jsast::stmt_to_string_styled_for_target(
             &decl,
-            jsast::Style::Compact,
+            jsast::Style::compact(),
             crate::opts::EcmaTarget::Es2018,
         )
     }

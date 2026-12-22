@@ -4,7 +4,9 @@ use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     AssertMessage, BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp,
 };
-use mires_object::jir::types::{AdtKind, EnumRepr, FloatWidth, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, EnumRepr, FloatWidth, TypeKind, TypeTable, VariantIdx, WireEnumRepr,
+};
 
 use super::heap::{field_count, pointee_type, Heap, HeapSlot};
 use super::value::{FloatVal, IntRange, IntWidth, OpaqueKind, Value};
@@ -16,7 +18,7 @@ fn int_kind(ty: TypeId, table: &TypeTable) -> Option<(bool, IntWidth)> {
         return Some((int.signed, int.width));
     }
     match table.enum_repr(ty) {
-        Some(EnumRepr::Number { width, signed }) => Some((signed, width)),
+        Some(EnumRepr::Wire(WireEnumRepr::Number { width, signed })) => Some((signed, width)),
         _ => None,
     }
 }
@@ -53,7 +55,7 @@ pub fn scalar(bits: u128, ty: TypeId, table: &TypeTable) -> Result<Value, Trap> 
                     AdtKind::Opaque => 1,
                 };
                 let mut fields = vec![Value::Unit; count.max(1)];
-                fields[inner.field as usize] = field;
+                fields[inner.field.as_usize()] = field;
                 return Ok(Value::Aggregate {
                     ty,
                     variant: 0,
@@ -65,7 +67,7 @@ pub fn scalar(bits: u128, ty: TypeId, table: &TypeTable) -> Result<Value, Trap> 
                 .ok_or(Trap::Ub("scalar constant names no variant of the enum"))?;
             Ok(Value::Aggregate {
                 ty,
-                variant,
+                variant: variant.as_u32(),
                 fields: Vec::new(),
             })
         }
@@ -99,7 +101,7 @@ pub fn zero_sized(ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
                 })
             }
             AdtKind::Enum { variants, .. } => {
-                for (idx, variant) in variants.iter().enumerate() {
+                for (idx, variant) in variants.iter_enumerated() {
                     let mut built = Vec::with_capacity(variant.fields.len());
                     let mut inhabited = true;
                     for field in &variant.fields {
@@ -115,7 +117,7 @@ pub fn zero_sized(ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
                     if inhabited {
                         return Ok(Value::Aggregate {
                             ty,
-                            variant: idx as u32,
+                            variant: idx.as_u32(),
                             fields: built,
                         });
                     }
@@ -174,14 +176,14 @@ pub fn const_tree(
         let value = const_tree(tree, inner.ty, table, interns)?;
         let count = field_count(ty, 0, table)
             .ok_or(Trap::Malformed("transparent constant without fields"))?;
-        if inner.field as usize >= count {
+        if inner.field.as_usize() >= count {
             return Err(Trap::Malformed(
                 "transparent constant names a missing field",
             ));
         }
         let mut fields = Vec::with_capacity(count);
         for index in 0..count {
-            fields.push(if index == inner.field as usize {
+            fields.push(if index == inner.field.as_usize() {
                 value.clone()
             } else {
                 let field_ty = super::heap::field_type(ty, Some(0), index as u32, table)
@@ -249,9 +251,8 @@ pub fn const_tree(
             })
         }
         ConstTree::Variant { variant, fields } => {
-            let variants = table.variants(ty);
-            let field_types: Vec<TypeId> = variants
-                .get(*variant as usize)
+            let field_types: Vec<TypeId> = table
+                .variant(ty, *variant)
                 .ok_or(Trap::Malformed("variant constant names a missing variant"))?
                 .fields
                 .iter()
@@ -264,7 +265,7 @@ pub fn const_tree(
             }
             Ok(Value::Aggregate {
                 ty,
-                variant: *variant,
+                variant: variant.as_u32(),
                 fields: fields
                     .iter()
                     .zip(field_types)
@@ -540,7 +541,7 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
                 ))?;
             Ok(Value::Aggregate {
                 ty: result_ty,
-                variant,
+                variant: variant.as_u32(),
                 fields: Vec::new(),
             })
         }
@@ -601,7 +602,7 @@ pub fn cast(
                 Value::Bool(b) => u128::from(*b),
                 Value::Char(c) => u128::from(u32::from(*c)),
                 Value::Aggregate { ty, variant, .. } => {
-                    match table.logical_discriminant(*ty, *variant) {
+                    match table.logical_discriminant(*ty, VariantIdx(*variant)) {
                         Some(discr) => discr as u128,
                         None => return Err(Trap::Ub("cast of an enum with a missing variant")),
                     }
@@ -790,9 +791,9 @@ fn unsize_or_identity(
 /// The logical discriminant of an aggregate, as an integer of `result_ty`.
 pub fn discriminant(v: &Value, result_ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
     let discr = match v {
-        Value::Aggregate { ty, variant, .. } => {
-            table.logical_discriminant(*ty, *variant).unwrap_or(0)
-        }
+        Value::Aggregate { ty, variant, .. } => table
+            .logical_discriminant(*ty, VariantIdx(*variant))
+            .unwrap_or(0),
         _ => 0,
     };
     let (signed, width) = int_kind(result_ty, table)

@@ -15,8 +15,8 @@ use crate::opts::{EcmaTarget, Opts};
 
 use super::exclusions::ProgramExclusions;
 use super::{
-    build_synthesized_link_item_for, par_chunks, par_for_each_lowered_mut, LocalBindingState,
-    LoweredEntry, LoweredEntryMut, LoweredRow,
+    build_synthesized_link_item_for, par_chunks, par_for_each_lowered_mut, HoistProgramState,
+    HoistRow, HoistSkippedSummary, LocalBindingState, LoweredEntry,
 };
 
 /// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
@@ -620,7 +620,7 @@ fn classify_node(
             }
         }
         (Expr::Object(entries), ProjStep::Prop(prop)) => {
-            match entries.iter().rev().find(|(k, _)| k == prop) {
+            match entries.iter().rev().find(|(k, _)| k.as_str() == prop) {
                 Some((_, val)) => classify_node(val, rest, allow_bigint, const_env),
                 None => PathKind::Invalid,
             }
@@ -1279,7 +1279,7 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
                     self.bad = true;
                 }
             }
-            AssignTarget::Member(obj, _) => {
+            AssignTarget::Member { object: obj, .. } => {
                 if self.is_mutated_table_base(obj) {
                     self.bad = true;
                     return;
@@ -1623,16 +1623,17 @@ pub(super) fn wrap_typed_num_array(expr: Expr, min_len: usize) -> Expr {
 
 /// Removes any candidate identifier referenced by a non-lowered live item (e.g. baseline fallback
 /// JS) from `retain_fn`.
-pub(super) fn disqualify_non_lowered_refs(
+pub(super) fn disqualify_non_lowered_refs<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
-    lowered: &[LoweredRow],
+    lowered: &[R],
     live: &BTreeSet<JsName>,
     mut retain: impl FnMut(&mut dyn FnMut(&str) -> bool),
 ) {
     let lowered_ok: BTreeSet<&JsName> = lowered
         .iter()
-        .map(LoweredEntry::from_row)
-        .filter_map(|entry| entry.item().map(|_| entry.name))
+        .map(HoistRow::entry)
+        .filter(|entry| entry.is_lowered_ok())
+        .map(LoweredEntry::name)
         .collect();
     for item in table.values() {
         if !live.contains(&item.name) || lowered_ok.contains(&item.name) {
@@ -1651,11 +1652,21 @@ pub(super) type FnTableAliasCollector =
 /// `cands` whose uses across other lowered items are not strictly read-only `T[idx]` / `T.length`
 /// (plus optional verified read-only local alias assignments `alias = T` when `aliases_for_fn` is
 /// supplied).
-pub(super) fn filter_readonly_array_items(
-    lowered: &[LoweredRow],
+pub(super) fn filter_readonly_array_items<R: HoistRow>(
+    lowered: &[R],
     cands: &mut BTreeSet<String>,
     aliases_for_fn: Option<FnTableAliasCollector>,
+    skipped: Option<&HoistSkippedSummary>,
 ) {
+    if let Some(skipped) = skipped {
+        for bound in skipped
+            .live_bound_idents
+            .iter()
+            .chain(skipped.dead_bound_idents.iter())
+        {
+            cands.remove(bound);
+        }
+    }
     if cands.is_empty() {
         return;
     }
@@ -1715,7 +1726,7 @@ pub(super) fn filter_readonly_array_items(
             }
             match target {
                 AssignTarget::Ident(id) => self.disqualify(id),
-                AssignTarget::Member(obj, _) => self.visit_expr(obj),
+                AssignTarget::Member { object: obj, .. } => self.visit_expr(obj),
                 AssignTarget::Index(obj, idx) => {
                     self.visit_expr(obj);
                     self.visit_expr(idx);
@@ -1770,15 +1781,15 @@ pub(super) fn filter_readonly_array_items(
             if disqualified.len() == cand_snapshot.len() {
                 break;
             }
-            let entry = LoweredEntry::from_row(row);
-            let item_name = entry.name;
+            let entry = row.entry();
+            let item_name = entry.name();
             let Some(item) = entry.item() else { continue };
             if cand_snapshot.contains(item_name.as_str()) {
                 // Skip scanning the candidate's own top-level declaration.
                 continue;
             }
             if let (Some(collect_aliases), Stmt::FunctionDecl { name, params, body }) =
-                (aliases_for_fn, &item.decl)
+                (aliases_for_fn, item.decl)
             {
                 if cand_snapshot.contains(name) {
                     disqualified.insert(name.clone());
@@ -1801,7 +1812,7 @@ pub(super) fn filter_readonly_array_items(
                     aliases: &empty_aliases,
                     disqualified: &mut disqualified,
                 };
-                checker.visit_stmt(&item.decl);
+                checker.visit_stmt(item.decl);
             }
         }
         disqualified
@@ -1816,16 +1827,17 @@ pub(super) fn filter_readonly_array_items(
 /// Upgrades internal read-only top-level integer static array items (`let T = [int, ...]` with
 /// `len >= 4` whose only uses across all live items are read-only `T[idx]` / `T.length`) to
 /// `const T = new <TypedArray>([...])` when `opts.is_optimized()`.
-pub(super) fn upgrade_readonly_static_int_arrays(
+pub(super) fn upgrade_readonly_static_int_arrays<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
+    lowered: &mut [R],
     live: &BTreeSet<JsName>,
     exclusions: &ProgramExclusions,
+    skipped: Option<&HoistSkippedSummary>,
 ) {
     let mut cands: BTreeSet<String> = BTreeSet::new();
     for row in lowered.iter() {
-        let entry = LoweredEntry::from_row(row);
-        let item_name = entry.name;
+        let entry = row.entry();
+        let item_name = entry.name();
         let Some(item) = entry.item() else { continue };
         if !live.contains(item_name) {
             continue;
@@ -1836,7 +1848,7 @@ pub(super) fn upgrade_readonly_static_int_arrays(
         {
             continue;
         }
-        let arr_opt = match &item.decl {
+        let arr_opt = match item.decl {
             Stmt::Let(n, Some(Expr::Array(elems))) | Stmt::Const(n, Expr::Array(elems))
                 if n == item_name.as_str() =>
             {
@@ -1856,29 +1868,28 @@ pub(super) fn upgrade_readonly_static_int_arrays(
     }
 
     disqualify_non_lowered_refs(table, lowered, live, |keep| cands.retain(|c| keep(c)));
-    filter_readonly_array_items(lowered, &mut cands, None);
+    filter_readonly_array_items(lowered, &mut cands, None, skipped);
     if cands.is_empty() {
         return;
     }
 
     for row in lowered.iter_mut() {
-        let mut entry = LoweredEntryMut::from_row(row);
-        let item_name = entry.name;
+        let Some((item_name, mut item)) = row.entry_mut() else {
+            continue;
+        };
         if !cands.contains(item_name.as_str()) {
             continue;
         }
-        let Some(item) = entry.item_mut() else {
-            continue;
-        };
-        let decl = std::mem::replace(&mut item.decl, Stmt::Comment(String::new()));
+        let decl_mut = item.decl.edit_mut();
+        let decl = std::mem::replace(decl_mut, Stmt::Comment(String::new()));
         let upgraded = match decl {
             Stmt::Let(n, Some(arr)) | Stmt::Const(n, arr) => {
                 Stmt::Const(n, wrap_typed_num_array(arr, 4))
             }
             other => other,
         };
-        item.decl = upgraded;
-        item.refs = super::super::compile::refs_of(&item.decl, item_name);
+        *decl_mut = upgraded;
+        *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
     }
 }
 
@@ -2395,15 +2406,23 @@ fn match_slice_const_ref<'a>(
 /// strictly inside `{ $b: <cand>, $o: 0, $l: <len> }` read-only slice literals (never bare, never
 /// shadowed, never mutated, never with `$o != 0` or mismatched `$l`), recording deterministic
 /// first-encounter use order for pool packing.
-fn verify_slice_only_const_uses(
-    lowered: &[LoweredRow],
+fn verify_slice_only_const_uses<R: HoistRow>(
+    lowered: &[R],
     live: &BTreeSet<JsName>,
     cand_lens: &BTreeMap<String, usize>,
+    skipped: Option<&HoistSkippedSummary>,
 ) -> BTreeMap<String, SliceUseState> {
     let mut states: BTreeMap<String, SliceUseState> = cand_lens
         .keys()
         .map(|k| (k.clone(), SliceUseState::new()))
         .collect();
+    if let Some(skipped) = skipped {
+        for bound in &skipped.live_bound_idents {
+            if let Some(state) = states.get_mut(bound.as_str()) {
+                state.disqualify();
+            }
+        }
+    }
     if states.is_empty() {
         return states;
     }
@@ -2485,15 +2504,15 @@ fn verify_slice_only_const_uses(
         in_assign_target: false,
     };
     for row in lowered {
-        let entry = LoweredEntry::from_row(row);
-        if !live.contains(entry.name) || cand_lens.contains_key(entry.name.as_str()) {
+        let entry = row.entry();
+        if !live.contains(entry.name()) || cand_lens.contains_key(entry.name().as_str()) {
             continue;
         }
         let Some(item) = entry.item() else { continue };
         // Visit every live non-candidate item (not only those whose free `refs` mention a
         // candidate) so lexical shadowing of a candidate name inside any item disqualifies it
         // cleanly and prevents `SlicePoolRewriter` from ever rewriting a shadowed local binding.
-        scanner.visit_stmt(&item.decl);
+        scanner.visit_stmt(item.decl);
     }
 
     states
@@ -2504,19 +2523,21 @@ fn verify_slice_only_const_uses(
 /// `$msb$h*` backing arrays (`len >= 32`).
 ///
 /// Returns `true` if any `__rt.*` compact decoder call was introduced.
-pub(super) fn compact_const_tables(
-    table: &BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
-    defined: &BTreeSet<JsName>,
-    live: &BTreeSet<JsName>,
-    exclusions: &ProgramExclusions,
-    mutated_idents: &BTreeSet<String>,
+pub(super) fn compact_const_tables<R: HoistRow>(
+    lowered: &mut [R],
+    state: &HoistProgramState<'_>,
     opts: &Opts,
+    skipped: Option<&HoistSkippedSummary>,
 ) -> bool {
-    let ecma_target = opts.ecma_target;
+    let table = &*state.table;
+    let defined = &*state.defined;
+    let live = &*state.live;
+    let exclusions = state.exclusions;
+    let mutated_idents = state.mutated_idents;
+    let ecma_target = opts.ecma_target();
     let uint8_shadowed = defined.contains("Uint8Array");
     let promote_small_u8_ta =
-        opts.profile == Some(mires_object::opts::Profile::ReleaseSpeed) && !uint8_shadowed;
+        opts.profile() == Some(mires_object::opts::Profile::ReleaseSpeed) && !uint8_shadowed;
 
     // 1. Identify unpooled proven-`u8` (`$msb$h*`) slice-only backing arrays whose every
     //    occurrence across the program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`:
@@ -2527,8 +2548,8 @@ pub(super) fn compact_const_tables(
     let mut slice_u8_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut speed_u8_ta_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for row in lowered.iter() {
-        let entry = LoweredEntry::from_row(row);
-        let name = entry.name;
+        let entry = row.entry();
+        let name = entry.name();
         if !live.contains(name)
             || !name
                 .as_str()
@@ -2549,7 +2570,7 @@ pub(super) fn compact_const_tables(
         {
             continue;
         }
-        let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
+        let Stmt::Const(decl_name, Expr::Array(elems)) = item.decl else {
             continue;
         };
         if decl_name != name.as_str() {
@@ -2588,7 +2609,7 @@ pub(super) fn compact_const_tables(
             .chain(speed_u8_ta_cands.iter())
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
-        let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
+        let states = verify_slice_only_const_uses(lowered, live, &cand_lens, skipped);
         slice_u8_cands.retain(|k, _| {
             matches!(
                 states.get(k),
@@ -2606,18 +2627,16 @@ pub(super) fn compact_const_tables(
     // 2. Compact every eligible immutable `Stmt::Const` / `Stmt::Let` in `lowered`.
     let mut used_rt = false;
     for row in lowered.iter_mut() {
-        let mut entry = LoweredEntryMut::from_row(row);
-        let name = entry.name;
+        let Some((name, mut item)) = row.entry_mut() else {
+            continue;
+        };
         if !live.contains(name) {
             continue;
         }
-        let Some(item) = entry.item_mut() else {
-            continue;
-        };
         if let Some(bytes) = slice_u8_cands.remove(name.as_str()) {
             let init = CompactTablePlan::HexU8(bytes).into_expr();
-            item.decl = Stmt::Const(name.as_str().to_owned(), init);
-            item.refs = super::super::compile::refs_of(&item.decl, name);
+            *item.decl.edit_mut() = Stmt::Const(name.as_str().to_owned(), init);
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), name);
             used_rt = true;
             continue;
         }
@@ -2627,11 +2646,11 @@ pub(super) fn compact_const_tables(
                 .map(|b| jsast::num(f64::from(b)))
                 .collect();
             let init = jsast::new(jsast::id("Uint8Array"), vec![jsast::array(elems)]);
-            item.decl = Stmt::Const(name.as_str().to_owned(), init);
-            item.refs = super::super::compile::refs_of(&item.decl, name);
+            *item.decl.edit_mut() = Stmt::Const(name.as_str().to_owned(), init);
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), name);
             continue;
         }
-        let is_top_const_or_let = match &item.decl {
+        let is_top_const_or_let = match item.decl.as_stmt() {
             Stmt::Const(n, _) | Stmt::Let(n, Some(_)) => n == name.as_str(),
             _ => false,
         };
@@ -2651,8 +2670,11 @@ pub(super) fn compact_const_tables(
         if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
             continue;
         }
-        if compact_const_stmt(&mut item.decl, ecma_target, !uint8_shadowed) {
-            item.refs = super::super::compile::refs_of(&item.decl, name);
+        if item
+            .decl
+            .edit_if_changed(|decl| compact_const_stmt(decl, ecma_target, !uint8_shadowed))
+        {
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), name);
             used_rt = true;
         }
     }
@@ -2682,11 +2704,11 @@ pub(super) struct SlicePoolOutcome {
     pub(super) used_rt_helper: bool,
 }
 
-fn pick_fresh_pool_name(
+fn pick_fresh_pool_name<R: HoistRow>(
     base: &str,
     table: &BTreeMap<JsName, LinkItem>,
     defined: &BTreeSet<JsName>,
-    lowered: &[LoweredRow],
+    lowered: &[R],
     using_items: &[usize],
 ) -> JsName {
     for suffix in 0usize.. {
@@ -2700,9 +2722,10 @@ fn pick_fresh_pool_name(
         }
         let target = BTreeSet::from([candidate.as_str().to_owned()]);
         let shadowed = using_items.iter().any(|&idx| {
-            LoweredEntry::from_row(&lowered[idx])
+            lowered[idx]
+                .entry()
                 .item()
-                .is_some_and(|item| !collect_bound_idents_in_set(&item.decl, &target).is_empty())
+                .is_some_and(|item| !collect_bound_idents_in_set(item.decl, &target).is_empty())
         });
         if !shadowed {
             return candidate;
@@ -2711,8 +2734,8 @@ fn pick_fresh_pool_name(
     unreachable!("unbounded pool suffix search always finds a fresh name")
 }
 
-fn rewrite_pooled_slice_refs(
-    lowered: &mut [LoweredRow],
+fn rewrite_pooled_slice_refs<R: HoistRow>(
+    lowered: &mut [R],
     rewrites: &BTreeMap<String, (JsName, usize)>,
 ) {
     struct SlicePoolRewriter<'a> {
@@ -2741,7 +2764,7 @@ fn rewrite_pooled_slice_refs(
         }
     }
 
-    par_for_each_lowered_mut(lowered, |item_name, lowered_item| {
+    par_for_each_lowered_mut(lowered, |item_name, mut lowered_item| {
         if rewrites.contains_key(item_name.as_str()) {
             return;
         }
@@ -2752,13 +2775,17 @@ fn rewrite_pooled_slice_refs(
         {
             return;
         }
-        let mut rw = SlicePoolRewriter {
-            rewrites,
-            changed: false,
-        };
-        rw.visit_stmt_mut(&mut lowered_item.decl);
-        if rw.changed {
-            lowered_item.refs = super::super::compile::refs_of(&lowered_item.decl, item_name);
+        let changed = lowered_item.decl.edit_if_changed(|decl| {
+            let mut rw = SlicePoolRewriter {
+                rewrites,
+                changed: false,
+            };
+            rw.visit_stmt_mut(decl);
+            rw.changed
+        });
+        if changed {
+            *lowered_item.refs =
+                super::super::compile::refs_of(lowered_item.decl.as_stmt(), item_name);
         }
     });
 }
@@ -2773,20 +2800,18 @@ fn rewrite_pooled_slice_refs(
 ///   preserving exact `Array.isArray` and element semantics.
 ///
 /// Disabled on chunked builds so chunk-specific constants are never pulled into the shared chunk.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "whole-program slice pooling reads/updates table, lowered items, live/defined/const sets, exclusions, and opts"
-)]
-pub(super) fn pool_small_slice_consts(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
-    defined: &mut BTreeSet<JsName>,
-    live: &mut BTreeSet<JsName>,
-    const_items: &mut BTreeSet<String>,
-    exclusions: &ProgramExclusions,
-    mutated_idents: &BTreeSet<String>,
+pub(super) fn pool_small_slice_consts<R: HoistRow>(
+    lowered: &mut [R],
+    state: &mut HoistProgramState<'_>,
     opts: &Opts,
+    skipped: Option<&HoistSkippedSummary>,
 ) -> SlicePoolOutcome {
+    let table = &mut *state.table;
+    let defined = &mut *state.defined;
+    let live = &mut *state.live;
+    let const_items = &mut *state.const_items;
+    let exclusions = state.exclusions;
+    let mutated_idents = state.mutated_idents;
     if super::super::is_chunked(opts, table) {
         return SlicePoolOutcome {
             added_any: false,
@@ -2796,8 +2821,8 @@ pub(super) fn pool_small_slice_consts(
 
     let mut cands: BTreeMap<String, SliceCandidateElems> = BTreeMap::new();
     for row in lowered.iter() {
-        let entry = LoweredEntry::from_row(row);
-        let name = entry.name;
+        let entry = row.entry();
+        let name = entry.name();
         if !live.contains(name) || !defined.contains(name) {
             continue;
         }
@@ -2814,7 +2839,7 @@ pub(super) fn pool_small_slice_consts(
         {
             continue;
         }
-        let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
+        let Stmt::Const(decl_name, Expr::Array(elems)) = item.decl else {
             continue;
         };
         if decl_name != name.as_str() || elems.is_empty() || elems.len() > SLICE_POOL_MAX_ELEMS {
@@ -2862,7 +2887,7 @@ pub(super) fn pool_small_slice_consts(
 
     let cand_lens: BTreeMap<String, usize> =
         cands.iter().map(|(k, v)| (k.clone(), v.len())).collect();
-    let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
+    let states = verify_slice_only_const_uses(lowered, live, &cand_lens, skipped);
 
     let mut byte_eligible: Vec<(usize, String, Vec<u8>)> = Vec::new();
     let mut int_eligible: Vec<(usize, String, Vec<i64>)> = Vec::new();
@@ -2907,8 +2932,8 @@ pub(super) fn pool_small_slice_consts(
         .iter()
         .enumerate()
         .filter_map(|(idx, row)| {
-            let entry = LoweredEntry::from_row(row);
-            if !live.contains(entry.name) || pooled_names.contains(entry.name.as_str()) {
+            let entry = row.entry();
+            if !live.contains(entry.name()) || pooled_names.contains(entry.name().as_str()) {
                 return None;
             }
             let item = entry.item()?;
@@ -3548,7 +3573,7 @@ impl KnownTaGuardFolder<'_> {
     fn fold_assign_target(&mut self, target: &mut AssignTarget) {
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(obj, _) => self.fold_expr(obj),
+            AssignTarget::Member { object: obj, .. } => self.fold_expr(obj),
             AssignTarget::Index(obj, idx) => {
                 self.fold_expr(obj);
                 self.fold_expr(idx);
@@ -3744,22 +3769,23 @@ impl KnownTaGuardFolder<'_> {
 /// exact-length checks over immutable, non-exported top-level `TypedArray` bindings (such as
 /// readonly static `Uint8Array` LUTs compacted via `__rt.hex_u8` or `new Uint8Array([...])`) and
 /// their flow-sensitive local aliases.
-pub(super) fn fold_known_typed_array_guards(
-    table: &BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
-    defined: &BTreeSet<JsName>,
-    live: &BTreeSet<JsName>,
-    exclusions: &ProgramExclusions,
-    mutated_idents: &BTreeSet<String>,
+pub(super) fn fold_known_typed_array_guards<R: HoistRow>(
+    lowered: &mut [R],
+    state: &HoistProgramState<'_>,
 ) {
+    let table = &*state.table;
+    let defined = &*state.defined;
+    let live = &*state.live;
+    let exclusions = state.exclusions;
+    let mutated_idents = state.mutated_idents;
     if defined.contains("ArrayBuffer") {
         return;
     }
 
     let mut known_tas: BTreeMap<String, (&'static str, usize)> = BTreeMap::new();
     for row in lowered.iter() {
-        let entry = LoweredEntry::from_row(row);
-        let name = entry.name;
+        let entry = row.entry();
+        let name = entry.name();
         if !live.contains(name) {
             continue;
         }
@@ -3777,7 +3803,7 @@ pub(super) fn fold_known_typed_array_guards(
         if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
             continue;
         }
-        let init = match &item.decl {
+        let init = match item.decl {
             Stmt::Const(n, init) | Stmt::Let(n, Some(init)) if n == name.as_str() => init,
             _ => continue,
         };
@@ -3789,42 +3815,45 @@ pub(super) fn fold_known_typed_array_guards(
         return;
     }
 
-    par_for_each_lowered_mut(lowered, |item_name, item| {
+    par_for_each_lowered_mut(lowered, |item_name, mut item| {
         if !live.contains(item_name) {
             return;
         }
         if !item.refs.iter().any(|r| known_tas.contains_key(r.as_str())) {
             return;
         }
-        let Stmt::FunctionDecl {
-            name: fn_name,
-            params,
-            body,
-        } = &mut item.decl
-        else {
-            return;
-        };
-        if stmts_have_raw(body) {
-            return;
-        }
-        let bound = collect_bound_idents(fn_name, params, body);
-        if bound.contains("ArrayBuffer") {
-            return;
-        }
-        let mut all_written = BTreeSet::new();
-        let mut closure_written = BTreeSet::new();
-        collect_written_and_closure_written_stmts(body, &mut all_written, &mut closure_written);
-        let mut folder = KnownTaGuardFolder {
-            known_tas: &known_tas,
-            defined,
-            bound: &bound,
-            closure_written: &closure_written,
-            local_ta: BTreeMap::new(),
-            changed: false,
-        };
-        folder.fold_stmts(body);
-        if folder.changed {
-            item.refs = super::super::compile::refs_of(&item.decl, item_name);
+        let changed = item.decl.edit_if_changed(|decl| {
+            let Stmt::FunctionDecl {
+                name: fn_name,
+                params,
+                body,
+            } = decl
+            else {
+                return false;
+            };
+            if stmts_have_raw(body) {
+                return false;
+            }
+            let bound = collect_bound_idents(fn_name, params, body);
+            if bound.contains("ArrayBuffer") {
+                return false;
+            }
+            let mut all_written = BTreeSet::new();
+            let mut closure_written = BTreeSet::new();
+            collect_written_and_closure_written_stmts(body, &mut all_written, &mut closure_written);
+            let mut folder = KnownTaGuardFolder {
+                known_tas: &known_tas,
+                defined,
+                bound: &bound,
+                closure_written: &closure_written,
+                local_ta: BTreeMap::new(),
+                changed: false,
+            };
+            folder.fold_stmts(body);
+            folder.changed
+        });
+        if changed {
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
         }
     });
 }

@@ -28,8 +28,8 @@ use super::param_bounds::find_counted_push_loop_details;
 use super::preconditions::is_allowed_inner_idx_vec_op;
 use super::{
     adt_def_of, holder_vec_fields, is_empty_vec_val, is_unsigned_index_ty, is_unsigned_vec_ty,
-    mask_bits, peel_copy_move_local, propagate_cell_borrows, slice_elem_def, vec_elem_def,
-    vec_ref_elem_def, width_max, ArenaFieldKind, ArenaHandle, ReturnArenaIndex,
+    peel_copy_move_local, propagate_cell_borrows, slice_elem_def, vec_elem_def, vec_ref_elem_def,
+    width_max, ArenaFieldKind, ArenaHandle, ReturnArenaIndex,
 };
 
 /// Arena argument passed to an ordinary direct call returning an index.
@@ -911,12 +911,12 @@ impl<'a> ArenaContextBuilder<'a> {
             let c = self.canon[v];
             let (db, di) = self.defs[c]?;
             match self.func.blocks[db].op(di)?.kind {
-                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                OpKind::Const(ConstTree::Scalar { bits, width }) => {
                     let max = self
                         .types
                         .int_info(self.types.peeled(self.func.values[c].ty))
                         .map_or(u128::MAX, |(_, w)| width_max(w));
-                    Some(mask_bits(bits, bytes).min(max))
+                    Some(width.truncate(bits).min(max))
                 }
                 _ => None,
             }
@@ -2123,14 +2123,14 @@ impl ValueClassifier<'_> {
 
         // 3. Constant scalar?
         if let Some((db, di)) = self.ctx.defs[cv] {
-            if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+            if let Some(OpKind::Const(ConstTree::Scalar { bits, width })) =
                 self.func.blocks[db].op(di).map(|op| &op.kind)
             {
                 let max = self
                     .types
                     .int_info(self.types.peeled(self.func.values[cv].ty))
                     .map_or(u128::MAX, |(_, w)| width_max(w));
-                return ValueArenaClass::Const(mask_bits(*bits, *bytes).min(max));
+                return ValueArenaClass::Const(width.truncate(*bits).min(max));
             }
         }
 

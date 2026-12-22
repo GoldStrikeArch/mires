@@ -8,7 +8,7 @@ use crate::jsast::{self, Expr, Stmt, Visit};
 use crate::jslex::{self, TokenKind};
 
 use super::tag_encode::collect_boundary_exclusions;
-use super::{par_chunks, LoweredEntry, LoweredRow};
+use super::{par_chunks, HoistRow, LoweredEntry};
 
 pub(super) struct ProgramExclusions {
     pub(super) raw_tokens: BTreeSet<String>,
@@ -233,24 +233,22 @@ fn collect_raw_from_stmt(
     V { tokens, strings }.visit_stmt(stmt);
 }
 
-pub(super) fn collect_program_exclusions(
+pub(super) fn collect_program_exclusions<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
-    lowered: &[LoweredRow],
+    lowered: &[R],
     live: &BTreeSet<JsName>,
 ) -> ProgramExclusions {
     let lowered_ok: BTreeSet<&JsName> = lowered
         .iter()
-        .map(LoweredEntry::from_row)
-        .filter_map(|entry| entry.item().map(|_| entry.name))
+        .map(HoistRow::entry)
+        .filter(|entry| entry.is_lowered_ok())
+        .map(LoweredEntry::name)
         .collect();
     let lowered_dts: BTreeSet<&JsName> = lowered
         .iter()
-        .map(LoweredEntry::from_row)
-        .filter_map(|entry| {
-            entry
-                .item()
-                .and_then(|item| item.dts.as_ref().map(|_| entry.name))
-        })
+        .map(HoistRow::entry)
+        .filter(|entry| entry.has_dts())
+        .map(LoweredEntry::name)
         .collect();
 
     let mut raw_tokens = BTreeSet::new();
@@ -284,8 +282,8 @@ pub(super) fn collect_program_exclusions(
                 let mut tokens = BTreeSet::new();
                 let mut strings = BTreeSet::new();
                 for row in &lowered[range.clone()] {
-                    if let Some(item) = LoweredEntry::from_row(row).item() {
-                        collect_raw_from_stmt(&item.decl, &mut tokens, &mut strings);
+                    if let Some(item) = row.entry().item() {
+                        collect_raw_from_stmt(item.decl, &mut tokens, &mut strings);
                     }
                 }
                 (tokens, strings)

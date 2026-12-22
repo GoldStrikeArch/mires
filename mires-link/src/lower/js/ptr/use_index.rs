@@ -88,8 +88,8 @@ impl<'a> JsCx<'a> {
         let direct_ref_copy_eligible = {
             let heap = env.heap();
             heap.is_unregistered_typed_heap()
-                && !env.byte_views.raw_byte_derefs()
-                && env.byte_views.elide_scale_scalar()
+                && !env.plans.byte_views.raw_byte_derefs()
+                && env.plans.byte_views.elide_scale_scalar()
         };
         let direct_ref_copy_set = direct_ref_copy_eligible.then(|| {
             &*self.state.direct_ref_copy_casts.get_or_insert_with(|| {
@@ -97,7 +97,7 @@ impl<'a> JsCx<'a> {
                     env.func,
                     env.table,
                     env.interns,
-                    env.pod_flat,
+                    env.plans.pod_flat,
                 )
             })
         });
@@ -346,7 +346,7 @@ impl<'a> JsCx<'a> {
         {
             return false;
         }
-        if !self.byte_views.elide_scale_scalar()
+        if !self.plans.byte_views.elide_scale_scalar()
             && self.table.is_indirect(to_peeled)
             && matches!(
                 self.classify_pod_byte_dag(from_peeled),
@@ -760,7 +760,7 @@ impl<'a> LowerEnv<'a> {
         match callee {
             RCallee::Runtime { member, .. } => self.interns.str(*member) == Some("dealloc"),
             RCallee::Direct { item, link_name } => {
-                if self.items.get(item).is_some_and(|e| {
+                if self.plans.items.get(item).is_some_and(|e| {
                     matches!(
                         e.standard,
                         Some(StandardOperation::TypedDealloc | StandardOperation::TypedDeallocRaw)
@@ -800,8 +800,10 @@ impl<'a> LowerEnv<'a> {
             };
             let from_form = table
                 .get(table.peeled(*from))
-                .and_then(|d| d.js.pointer_form);
-            let to_form = table.get(table.peeled(*to)).and_then(|d| d.js.pointer_form);
+                .and_then(|d| d.js.pointer_form());
+            let to_form = table
+                .get(table.peeled(*to))
+                .and_then(|d| d.js.pointer_form());
             if !matches!(from_form, Some(PointerForm::Slot | PointerForm::FatSlice))
                 || !matches!(to_form, Some(PointerForm::Slot | PointerForm::FatSlice))
             {
@@ -837,9 +839,10 @@ impl<'a> LowerEnv<'a> {
                         } => {
                             let from_form = table
                                 .get(table.peeled(*from))
-                                .and_then(|d| d.js.pointer_form);
-                            let to_form =
-                                table.get(table.peeled(*to)).and_then(|d| d.js.pointer_form);
+                                .and_then(|d| d.js.pointer_form());
+                            let to_form = table
+                                .get(table.peeled(*to))
+                                .and_then(|d| d.js.pointer_form());
                             if !matches!(from_form, Some(PointerForm::Slot | PointerForm::FatSlice))
                                 || !matches!(
                                     to_form,
@@ -1241,7 +1244,10 @@ impl<'a> LowerEnv<'a> {
         let mut keys = Vec::new();
         for _ in 0..super::cast::CAST_DEPTH {
             if self.pod_flat_layout(current).is_some()
-                || self.soa.is_some_and(|s| s.get(table, current).is_some())
+                || self
+                    .plans
+                    .soa
+                    .is_some_and(|s| s.get(table, current).is_some())
             {
                 return None;
             }
@@ -1269,9 +1275,9 @@ impl<'a> LowerEnv<'a> {
                 TypeKind::Tuple(elems)
                 | TypeKind::Closure { upvars: elems, .. }
                 | TypeKind::CoroutineClosure { upvars: elems, .. }
-                    if desc.js.fields.len() == elems.len() =>
+                    if desc.js.positional_fields().len() == elems.len() =>
                 {
-                    desc.js.fields.as_slice()
+                    desc.js.positional_fields()
                 }
                 _ => return None,
             };
@@ -1414,7 +1420,7 @@ impl<'a> LowerEnv<'a> {
         let seed_pt = table.peeled(seed_pt_raw);
         let def_block = self.def_loc(result).map(|(b, _)| RBlockId(b));
         let non_arith_zst = self.non_arith_zst_erasers();
-        let erased_facts = match self.erased_cast_info {
+        let erased_facts = match self.plans.erased_cast_info {
             super::super::ErasedCastInfo::Facts(facts) if facts.has_safe_erased_adts() => {
                 Some(facts)
             }
@@ -1896,13 +1902,9 @@ impl<'a> LowerEnv<'a> {
                     PtrUseSite::EdgeArg(param) => queue.push(param),
                     PtrUseSite::Escape => return Offset0CastMode::None,
                     PtrUseSite::Op(op) => match &op.kind {
-                        OpKind::Copy(_) | OpKind::Move(_) => {
-                            let Some(r) = op.result else {
-                                return Offset0CastMode::None;
-                            };
-                            queue.push(r);
-                        }
-                        OpKind::Cast {
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Cast {
                             kind: CastKind::Subtype,
                             ..
                         } => {
@@ -2035,7 +2037,11 @@ impl<'a> LowerEnv<'a> {
                                     Proj::Downcast { .. } => {}
                                     Proj::Field { field, ty } => {
                                         if table
-                                            .field(cur_ty, None, *field)
+                                            .field(
+                                                cur_ty,
+                                                None,
+                                                mires_object::jir::types::FieldIdx(*field),
+                                            )
                                             .is_some_and(|f| f.key == FieldKey::Transparent)
                                         {
                                             cur_ty = *ty;
@@ -2290,7 +2296,7 @@ impl<'a> LowerEnv<'a> {
             };
             if let Some(writes) = self
                 .heap()
-                .addr_free_ref_params
+                .addr_free_ref_params()
                 .lookup_offset0_only(primary, slot_idx)
             {
                 return Some(writes);
@@ -2299,7 +2305,7 @@ impl<'a> LowerEnv<'a> {
                 if let Some(source) = self.abi_plan().and_then(|abi| abi.clones().get(retarget)) {
                     return self
                         .heap()
-                        .addr_free_ref_params
+                        .addr_free_ref_params()
                         .lookup_offset0_only(source.as_str(), slot_idx);
                 }
             }
@@ -2550,7 +2556,11 @@ pub(super) fn classify_raw_view_after_deref(
             }
             Proj::Field { field, ty } => {
                 if table
-                    .field(cur_ty, cur_variant, *field)
+                    .field(
+                        cur_ty,
+                        cur_variant.map(mires_object::jir::types::VariantIdx),
+                        mires_object::jir::types::FieldIdx(*field),
+                    )
                     .is_some_and(|f| f.key == FieldKey::Transparent)
                 {
                     cur_ty = *ty;

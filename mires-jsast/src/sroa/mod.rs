@@ -68,11 +68,9 @@ pub fn optimize_jir_for_speed_tracked(
         _ => return (decl, false),
     };
 
-    let mut may_pod = presence.has_uninit_local
-        && presence.has_single_slot_array_init
-        && presence.has_pod_init_slot;
-    let mut may_alias = presence.has_uninit_local && presence.has_alias_cand;
-    let mut may_split = presence.has_uninit_local && presence.has_split_literal_assign;
+    let mut may_pod = presence.may_pod();
+    let mut may_alias = presence.may_alias();
+    let mut may_split = presence.may_split();
 
     if !may_pod && !may_alias && !may_split {
         return (decl, false);
@@ -80,7 +78,7 @@ pub fn optimize_jir_for_speed_tracked(
 
     let mut rewritten = decl;
 
-    let mut try_cache = TryCatchOpaqueCache::from_has_try_catch(presence.has_try_catch);
+    let mut try_cache = TryCatchOpaqueCache::from_has_try_catch(presence.has_try_catch());
     let mut best = BestState::Initial;
     let mut cur_in_loop: Option<u64> = None;
     let mut any_accepted = false;
@@ -346,36 +344,69 @@ fn is_pod_init_slot_call(callee: &Expr) -> bool {
     )
 }
 
-/// Exact zero-allocation structural pre-scan for all SROA sub-passes on a `Stmt::FunctionDecl`.
+/// Exact zero-allocation structural pre-scan bitset for all SROA sub-passes on a
+/// `Stmt::FunctionDecl`.
 #[derive(Clone, Copy, Debug, Default)]
-struct SroaPresence {
-    has_uninit_local: bool,
-    has_single_slot_array_init: bool,
-    has_pod_init_slot: bool,
-    has_try_catch: bool,
-    has_alias_cand: bool,
-    has_split_literal_assign: bool,
-}
+struct SroaPresence(u8);
 
 impl SroaPresence {
+    const UNINIT_LOCAL: u8 = 1 << 0;
+    const SINGLE_SLOT_ARRAY_INIT: u8 = 1 << 1;
+    const POD_INIT_SLOT: u8 = 1 << 2;
+    const TRY_CATCH: u8 = 1 << 3;
+    const ALIAS_CAND: u8 = 1 << 4;
+    const SPLIT_LITERAL_ASSIGN: u8 = 1 << 5;
+
+    #[inline]
+    fn mark(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    const fn has_try_catch(self) -> bool {
+        self.has(Self::TRY_CATCH)
+    }
+
+    #[inline]
+    const fn may_pod(self) -> bool {
+        self.has(Self::UNINIT_LOCAL)
+            && self.has(Self::SINGLE_SLOT_ARRAY_INIT)
+            && self.has(Self::POD_INIT_SLOT)
+    }
+
+    #[inline]
+    const fn may_alias(self) -> bool {
+        self.has(Self::UNINIT_LOCAL) && self.has(Self::ALIAS_CAND)
+    }
+
+    #[inline]
+    const fn may_split(self) -> bool {
+        self.has(Self::UNINIT_LOCAL) && self.has(Self::SPLIT_LITERAL_ASSIGN)
+    }
+
     fn scan_fn(params: &[String], body: &[Stmt]) -> Self {
         let mut p = Self::default();
         for stmt in body {
             match stmt {
-                Stmt::Let(_, None) => p.has_uninit_local = true,
+                Stmt::Let(_, None) => p.mark(Self::UNINIT_LOCAL),
                 Stmt::Let(n, Some(init)) => {
                     if !params.contains(n) && is_single_slot_array_init(init) {
-                        p.has_single_slot_array_init = true;
+                        p.mark(Self::SINGLE_SLOT_ARRAY_INIT);
                     }
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
                         match init {
-                            None => p.has_uninit_local = true,
+                            None => p.mark(Self::UNINIT_LOCAL),
                             Some(init)
                                 if !params.contains(n) && is_single_slot_array_init(init) =>
                             {
-                                p.has_single_slot_array_init = true;
+                                p.mark(Self::SINGLE_SLOT_ARRAY_INIT);
                             }
                             _ => {}
                         }
@@ -390,12 +421,13 @@ impl SroaPresence {
         impl Scan<'_> {
             #[inline]
             fn all_known(&self) -> bool {
-                let p = &*self.0;
-                p.has_try_catch
-                    && (!p.has_uninit_local
-                        || (p.has_alias_cand
-                            && p.has_split_literal_assign
-                            && (!p.has_single_slot_array_init || p.has_pod_init_slot)))
+                let p = *self.0;
+                p.has(SroaPresence::TRY_CATCH)
+                    && (!p.has(SroaPresence::UNINIT_LOCAL)
+                        || (p.has(SroaPresence::ALIAS_CAND)
+                            && p.has(SroaPresence::SPLIT_LITERAL_ASSIGN)
+                            && (!p.has(SroaPresence::SINGLE_SLOT_ARRAY_INIT)
+                                || p.has(SroaPresence::POD_INIT_SLOT))))
             }
         }
 
@@ -405,29 +437,29 @@ impl SroaPresence {
             fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
                 match stmt {
                     Stmt::TryCatch { .. } => {
-                        self.0.has_try_catch = true;
+                        self.0.mark(SroaPresence::TRY_CATCH);
                         if self.all_known() {
                             return ControlFlow::Break(());
                         }
                     }
                     Stmt::Let(_, Some(init)) | Stmt::Const(_, init)
-                        if self.0.has_uninit_local
-                            && !self.0.has_alias_cand
+                        if self.0.has(SroaPresence::UNINIT_LOCAL)
+                            && !self.0.has(SroaPresence::ALIAS_CAND)
                             && is_fixed_path(init) =>
                     {
-                        self.0.has_alias_cand = true;
+                        self.0.mark(SroaPresence::ALIAS_CAND);
                         if self.all_known() {
                             return ControlFlow::Break(());
                         }
                     }
                     Stmt::Lets(decls)
-                        if self.0.has_uninit_local
-                            && !self.0.has_alias_cand
+                        if self.0.has(SroaPresence::UNINIT_LOCAL)
+                            && !self.0.has(SroaPresence::ALIAS_CAND)
                             && decls
                                 .iter()
                                 .any(|(_, init)| init.as_ref().is_some_and(is_fixed_path)) =>
                     {
-                        self.0.has_alias_cand = true;
+                        self.0.mark(SroaPresence::ALIAS_CAND);
                         if self.all_known() {
                             return ControlFlow::Break(());
                         }
@@ -439,24 +471,28 @@ impl SroaPresence {
 
             fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
                 match expr {
-                    Expr::Assign(AssignTarget::Ident(_), rhs) if self.0.has_uninit_local => {
-                        if !self.0.has_alias_cand && is_fixed_path(rhs) {
-                            self.0.has_alias_cand = true;
+                    Expr::Assign(AssignTarget::Ident(_), rhs)
+                        if self.0.has(SroaPresence::UNINIT_LOCAL) =>
+                    {
+                        if !self.0.has(SroaPresence::ALIAS_CAND) && is_fixed_path(rhs) {
+                            self.0.mark(SroaPresence::ALIAS_CAND);
                         }
-                        if !self.0.has_split_literal_assign && is_split_literal_rhs(rhs) {
-                            self.0.has_split_literal_assign = true;
+                        if !self.0.has(SroaPresence::SPLIT_LITERAL_ASSIGN)
+                            && is_split_literal_rhs(rhs)
+                        {
+                            self.0.mark(SroaPresence::SPLIT_LITERAL_ASSIGN);
                         }
                         if self.all_known() {
                             return ControlFlow::Break(());
                         }
                     }
                     Expr::Call(callee, _) => {
-                        if self.0.has_uninit_local
-                            && self.0.has_single_slot_array_init
-                            && !self.0.has_pod_init_slot
+                        if self.0.has(SroaPresence::UNINIT_LOCAL)
+                            && self.0.has(SroaPresence::SINGLE_SLOT_ARRAY_INIT)
+                            && !self.0.has(SroaPresence::POD_INIT_SLOT)
                             && is_pod_init_slot_call(callee)
                         {
-                            self.0.has_pod_init_slot = true;
+                            self.0.mark(SroaPresence::POD_INIT_SLOT);
                         }
                         if self.all_known() {
                             return ControlFlow::Break(());
@@ -474,10 +510,7 @@ impl SroaPresence {
 
     #[cfg(test)]
     const fn has_any_candidate(self) -> bool {
-        self.has_uninit_local
-            && (self.has_alias_cand
-                || self.has_split_literal_assign
-                || (self.has_single_slot_array_init && self.has_pod_init_slot))
+        self.may_alias() || self.may_split() || self.may_pod()
     }
 }
 

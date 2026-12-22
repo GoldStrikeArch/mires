@@ -504,7 +504,9 @@ impl<'a> JsCx<'a> {
                     SentinelOkPayload::Zst | SentinelOkPayload::Single { .. } => {
                         let is_err_box = matches!(
                             self.table.enum_repr(self.table.peeled(shape.ty)),
-                            Some(mires_object::jir::types::EnumRepr::ErrBox { .. })
+                            Some(mires_object::jir::types::EnumRepr::Specialized(
+                                mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                            ))
                         );
                         if is_err_box {
                             out.push(jsast::assign_stmt(
@@ -716,12 +718,10 @@ impl<'a> JsCx<'a> {
             if matches!(field.key, mires_object::jir::types::FieldKey::Transparent) {
                 continue;
             }
-            let key = match field.key {
-                mires_object::jir::types::FieldKey::Name(id) => {
-                    self.interns.str(id).unwrap_or("").to_owned()
-                }
-                mires_object::jir::types::FieldKey::Index(i) => i.to_string(),
-                mires_object::jir::types::FieldKey::Transparent => unreachable!(),
+            let key = match self.field_key(field.key, OpClass::Call)? {
+                super::super::ResolvedFieldKey::Name(name) => name.to_owned(),
+                super::super::ResolvedFieldKey::Index(i) => i.to_string(),
+                super::super::ResolvedFieldKey::Transparent => unreachable!(),
             };
             let expr = if active_field == Some(fi as u32) {
                 payload.take().unwrap_or_else(jsast::undefined)
@@ -779,12 +779,14 @@ impl<'a> JsCx<'a> {
                 }
             }
             OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
-                if *variant == shape.ok_variant {
+                if variant.as_u32() == shape.ok_variant {
                     let expr = match shape.ok_payload.field() {
                         Some(fi) => {
-                            let Some(fdesc) =
-                                self.table.field(shape.ty, Some(shape.ok_variant), fi)
-                            else {
+                            let Some(fdesc) = self.table.field(
+                                shape.ty,
+                                Some(mires_object::jir::types::VariantIdx(shape.ok_variant)),
+                                mires_object::jir::types::FieldIdx(fi),
+                            ) else {
                                 return Err(decline(
                                     OpClass::Constant,
                                     "sentinel result constant ok field descriptor missing",
@@ -795,7 +797,7 @@ impl<'a> JsCx<'a> {
                         None => None,
                     };
                     Ok((true, expr))
-                } else if *variant == shape.err_variant {
+                } else if variant.as_u32() == shape.err_variant {
                     let expr = match shape.err_field {
                         Some((fi, fty)) => Some(self.const_expr(&fields[fi as usize], fty)?),
                         None => None,
@@ -1036,6 +1038,31 @@ impl<'a> JsCx<'a> {
         })
     }
 
+    fn guard_not_sentinel(&mut self, expr: Expr, se: &Expr, detail: &str) -> Expr {
+        if !dynamic_witness::enabled() || matches!(expr, Expr::Undefined) {
+            return expr;
+        }
+        let (val_expr, bind_opt) = if matches!(expr, Expr::Ident(_)) {
+            (expr, None)
+        } else {
+            let tmp = self.alloc_temp();
+            let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), expr);
+            (jsast::id(tmp), Some(assign))
+        };
+        let check = dynamic_witness::js_shadow_abort_expr(
+            WitnessPass::AbiFlat,
+            detail,
+            jsast::binary(BinOp::StrictNe, val_expr.clone(), se.clone()),
+        );
+        let mut seq = Vec::with_capacity(3);
+        if let Some(bind) = bind_opt {
+            seq.push(bind);
+        }
+        seq.push(check);
+        seq.push(val_expr);
+        jsast::seq(seq)
+    }
+
     /// Emits `return` for a callee returning `SentinelResultShape`.
     pub(super) fn emit_sentinel_return(
         &mut self,
@@ -1049,38 +1076,14 @@ impl<'a> JsCx<'a> {
                 "sentinel result return missing sentinel error binding",
             ));
         };
-        let guard_not_sentinel = |cx: &mut Self, expr: Expr, detail: &str| -> Expr {
-            if !dynamic_witness::enabled() || matches!(expr, Expr::Undefined) {
-                return expr;
-            }
-            let (val_expr, bind_opt) = if matches!(expr, Expr::Ident(_)) {
-                (expr, None)
-            } else {
-                let tmp = cx.alloc_temp();
-                let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), expr);
-                (jsast::id(tmp), Some(assign))
-            };
-            let check = dynamic_witness::js_shadow_abort_expr(
-                WitnessPass::AbiFlat,
-                detail,
-                jsast::binary(BinOp::StrictNe, val_expr.clone(), se.clone()),
-            );
-            let mut seq = Vec::with_capacity(3);
-            if let Some(bind) = bind_opt {
-                seq.push(bind);
-            }
-            seq.push(check);
-            seq.push(val_expr);
-            jsast::seq(seq)
-        };
         match pending {
             super::super::PendingSentinelReturn::OkSingle(expr) => {
                 if matches!(expr, Expr::Undefined) {
                     Ok(jsast::ret_void())
                 } else {
-                    let checked = guard_not_sentinel(
-                        self,
+                    let checked = self.guard_not_sentinel(
                         expr,
+                        &se,
                         "sentinel Ok payload collided with error sentinel",
                     );
                     Ok(jsast::ret(checked))
@@ -1111,9 +1114,9 @@ impl<'a> JsCx<'a> {
                     )
                 {
                     let lane0 = std::mem::replace(&mut lanes[0], Expr::Undefined);
-                    lanes[0] = guard_not_sentinel(
-                        self,
+                    lanes[0] = self.guard_not_sentinel(
                         lane0,
+                        &se,
                         "multi-lane sentinel Ok lane0 collided with error sentinel",
                     );
                 }
@@ -1194,11 +1197,23 @@ impl<'a> JsCx<'a> {
                 let ok_key = shape
                     .ok_payload
                     .field()
-                    .and_then(|f| self.table.field(shape.ty, Some(shape.ok_variant), f))
+                    .and_then(|f| {
+                        self.table.field(
+                            shape.ty,
+                            Some(mires_object::jir::types::VariantIdx(shape.ok_variant)),
+                            mires_object::jir::types::FieldIdx(f),
+                        )
+                    })
                     .map(|fd| fd.key);
                 let err_key = shape
                     .err_field
-                    .and_then(|(f, _)| self.table.field(shape.ty, Some(shape.err_variant), f))
+                    .and_then(|(f, _)| {
+                        self.table.field(
+                            shape.ty,
+                            Some(mires_object::jir::types::VariantIdx(shape.err_variant)),
+                            mires_object::jir::types::FieldIdx(f),
+                        )
+                    })
                     .map(|fd| fd.key);
                 let mut read_names = if is_err_ctor.is_some() {
                     Vec::new()
@@ -1235,9 +1250,9 @@ impl<'a> JsCx<'a> {
                     (SentinelOkPayload::Zst, _) | (_, None) => jsast::undefined(),
                     (SentinelOkPayload::Single { .. }, Some(key)) => {
                         let raw_ok = value::field_expr(self.interns, v, key);
-                        guard_not_sentinel(
-                            self,
+                        self.guard_not_sentinel(
                             raw_ok,
+                            &se,
                             "canonical sentinel Ok payload collided with error sentinel",
                         )
                     }
@@ -1268,9 +1283,9 @@ impl<'a> JsCx<'a> {
                             )
                         {
                             let lane0 = std::mem::replace(&mut lanes[0], Expr::Undefined);
-                            lanes[0] = guard_not_sentinel(
-                                self,
+                            lanes[0] = self.guard_not_sentinel(
                                 lane0,
+                                &se,
                                 "canonical multi-lane sentinel Ok lane0 collided with error sentinel",
                             );
                         }
@@ -1312,7 +1327,8 @@ impl<'a> JsCx<'a> {
             .and_then(|r| r.sentinel())
             .is_some_and(|s| s.err_field.is_some());
         let se_name = self
-            .active_abi
+            .phase
+            .abi()
             .and_then(crate::lower::ActiveAbi::sentinel_err_name)
             .map(mires_object::item::JsName::as_str)
             .map(str::to_owned);
@@ -1601,19 +1617,20 @@ impl<'a> JsCx<'a> {
                 }
             }
             OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
-                if *variant == shape.none_variant {
+                if variant.as_u32() == shape.none_variant {
                     Ok((false, None))
-                } else if *variant == shape.some_variant {
+                } else if variant.as_u32() == shape.some_variant {
                     let Some(payload_tree) = fields.get(shape.some_field as usize) else {
                         return Err(decline(
                             OpClass::Constant,
                             "niche product constant payload field out of range",
                         ));
                     };
-                    let Some(field_desc) =
-                        self.table
-                            .field(shape.ty, Some(shape.some_variant), shape.some_field)
-                    else {
+                    let Some(field_desc) = self.table.field(
+                        shape.ty,
+                        Some(mires_object::jir::types::VariantIdx(shape.some_variant)),
+                        mires_object::jir::types::FieldIdx(shape.some_field),
+                    ) else {
                         return Err(decline(
                             OpClass::Constant,
                             "niche product constant payload descriptor missing",
@@ -2044,9 +2061,9 @@ impl<'a> JsCx<'a> {
                 }
             }
             OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
-                if *variant == shape.none_variant {
+                if variant.as_u32() == shape.none_variant {
                     Ok(None)
-                } else if *variant == shape.some_variant {
+                } else if variant.as_u32() == shape.some_variant {
                     let Some(ref_tree) = fields.get(shape.some_field as usize) else {
                         return Err(decline(
                             OpClass::Constant,

@@ -193,7 +193,7 @@ pub fn mul_pair(
         discard_i32_effect(stmts, a.hi);
         return FreshPair::settled(I64PairExpr::new(Int32Expr::zero(), hi));
     }
-    if cx.opts.is_optimized() && cx.opts.profile != Some(Profile::ReleaseSize) {
+    if cx.opts.is_optimized() && cx.opts.profile() != Some(Profile::ReleaseSize) {
         return FreshPair::settled(inline_mul_pair(cx, stmts, a, b));
     }
     let call = jsast::call(
@@ -410,7 +410,7 @@ pub fn div_rem_pair(
             if !signed
                 && bhi == 0
                 && cx.opts.is_optimized()
-                && cx.opts.profile != Some(Profile::ReleaseSize)
+                && cx.opts.profile() != Some(Profile::ReleaseSize)
             {
                 let v = blo as u32;
                 if (2..=2_097_152).contains(&v) {
@@ -579,7 +579,7 @@ pub fn div_rem_both_pair(
             if !signed
                 && bhi == 0
                 && cx.opts.is_optimized()
-                && cx.opts.profile != Some(Profile::ReleaseSize)
+                && cx.opts.profile() != Some(Profile::ReleaseSize)
             {
                 let v = blo as u32;
                 if (2..=2_097_152).contains(&v) {

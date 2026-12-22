@@ -101,7 +101,7 @@ pub(super) fn write_item(out: &mut String, jir: &LinkJir) {
             element_glue: None,
             native_string_enabled: false,
             native_vec_enabled: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
             utf16_str_enabled: false,
         };
         match semantic_ops::validate(&cx) {
@@ -241,7 +241,11 @@ pub(super) fn write_item(out: &mut String, jir: &LinkJir) {
             ("layout", descriptor.map(|ty| format!("{:?}", ty.layout))),
             (
                 "observations",
-                descriptor.map(|ty| format!("{:?}", ty.adt_meta())),
+                descriptor.map(|ty| match (ty.struct_meta(), ty.enum_meta()) {
+                    (Some(meta), _) => format!("{meta:?}"),
+                    (_, Some(meta)) => format!("{meta:?}"),
+                    (None, None) => "None".to_owned(),
+                }),
             ),
         ] {
             out.push(',');
@@ -271,7 +275,7 @@ mod tests {
         write_registry(&mut registry, &crate::opts::Opts::default());
         let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
         let rows = registry.as_array().unwrap();
-        assert_eq!(rows.len(), 253);
+        assert_eq!(rows.len(), 261);
         assert_eq!(
             rows.iter()
                 .filter(|row| row["native_lowering"] == true)

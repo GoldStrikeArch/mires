@@ -22,6 +22,54 @@ use crate::plan::names::NamePool;
 use super::plan::{func_targets_entry, refuses, FuncEntry, PartitionIndex, PlannedAbi};
 use super::shapes::{FlatParam, FlatParamKind, FlatSig, LaneComponent, ProductNode};
 
+/// Chunking and single-chunk specialization options for [`ZeroOffsetContext`].
+///
+/// Makes `chunked` mutually exclusive with single-chunk constant pooling and mixed-caller cloning.
+#[derive(Clone, Copy)]
+pub(super) enum ZeroOffsetLayoutMode {
+    /// Multi-chunk bundle: constant slice pooling and mixed-caller cloning are both disabled.
+    Chunked,
+    /// Single-chunk bundle with independent pooling and mixed-clone switches.
+    SingleChunk {
+        /// True when Stage 6 `hoist_consts::pool_small_slice_consts` may pack `1..=SLICE_POOL_MAX_ELEMS`
+        /// constant arrays into a shared pool buffer at non-zero `$o`, invalidating `off === 0` on
+        /// small constant slices.
+        slice_pooling_possible: bool,
+        /// True under `ReleaseSpeed` to clone hot mixed-caller slice callees for sites
+        /// that provably pass `off === 0`.
+        allow_mixed_clones: bool,
+    },
+}
+
+impl ZeroOffsetLayoutMode {
+    #[inline]
+    const fn is_chunked(self) -> bool {
+        matches!(self, Self::Chunked)
+    }
+
+    #[inline]
+    const fn slice_pooling_possible(self) -> bool {
+        matches!(
+            self,
+            Self::SingleChunk {
+                slice_pooling_possible: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    const fn allow_mixed_clones(self) -> bool {
+        matches!(
+            self,
+            Self::SingleChunk {
+                allow_mixed_clones: true,
+                ..
+            }
+        )
+    }
+}
+
 /// Read-only program context passed into [`specialize_zero_offset_slices`].
 pub(super) struct ZeroOffsetContext<'a, F> {
     pub index: &'a PartitionIndex<'a>,
@@ -30,15 +78,8 @@ pub(super) struct ZeroOffsetContext<'a, F> {
     pub non_call_named: &'a BTreeSet<ItemId>,
     pub ineligible: &'a BTreeSet<ItemId>,
     pub pinned_by_tracked_caller: &'a BTreeSet<ItemId>,
-    pub chunked: bool,
     pub native_vec_enabled: bool,
-    /// True when Stage 6 `hoist_consts::pool_small_slice_consts` may pack `1..=SLICE_POOL_MAX_ELEMS`
-    /// constant arrays into a shared pool buffer at non-zero `$o`, invalidating `off === 0` on
-    /// small constant slices.
-    pub slice_pooling_possible: bool,
-    /// True under `ReleaseSpeed` (non-chunked) to clone hot mixed-caller slice callees for sites
-    /// that provably pass `off === 0`.
-    pub allow_mixed_clones: bool,
+    pub layout: ZeroOffsetLayoutMode,
 }
 
 /// Identifies one slice position eligible for whole-program zero-offset (`off === 0`)
@@ -219,7 +260,7 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
     solve_zero_offset_fixpoint(&collected.bodies, &mut param_zero, &mut ret_zero);
     apply_zero_offset_results(&collected, &param_zero, &ret_zero, ctx.funcs, plan);
 
-    if ctx.allow_mixed_clones && !ctx.chunked {
+    if ctx.layout.allow_mixed_clones() {
         clone_mixed_zero_offset_slices(
             &ctx,
             &mut collected,
@@ -236,7 +277,7 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'_, F>,
     plan: &PlannedAbi,
 ) -> Option<LookupSet<ItemId>> {
-    if ctx.chunked {
+    if ctx.layout.is_chunked() {
         return None;
     }
     let entries: Vec<(&FuncEntry<'_>, &Func)> = ctx
@@ -619,9 +660,9 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     let excluded = ctx.excluded;
     let ineligible = ctx.ineligible;
     let pinned_by_tracked_caller = ctx.pinned_by_tracked_caller;
-    let chunked = ctx.chunked;
+    let chunked = ctx.layout.is_chunked();
     let native_vec_enabled = ctx.native_vec_enabled;
-    let slice_pooling_possible = ctx.slice_pooling_possible;
+    let slice_pooling_possible = ctx.layout.slice_pooling_possible();
     let run_one = |item: &BodyWorkItem<'a, '_>| {
         collect_one_body(
             item,
@@ -1421,7 +1462,7 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
                 synth_id,
                 true,
                 ctx.native_vec_enabled,
-                ctx.slice_pooling_possible,
+                ctx.layout.slice_pooling_possible(),
                 RetZeroMode::Disallowed,
                 func,
                 types,

@@ -1113,11 +1113,14 @@ mod tests {
                 jsast::num(1),
                 jsast::string("a"),
                 jsast::boolean(true),
-                Expr::Object(vec![("k".to_owned(), Expr::Null)]),
+                Expr::Object(vec![(jsast::PropKey::from_raw("k"), Expr::Null)]),
             ])),
             jsast::expr_stmt(Expr::Object(vec![
-                ("x".to_owned(), jsast::num(2)),
-                ("y".to_owned(), jsast::array(vec![Expr::Undefined])),
+                (jsast::PropKey::from_raw("x"), jsast::num(2)),
+                (
+                    jsast::PropKey::from_raw("y"),
+                    jsast::array(vec![Expr::Undefined]),
+                ),
             ])),
             jsast::let_(
                 "unused_arr",
@@ -1125,11 +1128,11 @@ mod tests {
             ),
             jsast::let_(
                 "unused_obj",
-                Expr::Object(vec![("a".to_owned(), jsast::string("ok"))]),
+                Expr::Object(vec![(jsast::PropKey::from_raw("a"), jsast::string("ok"))]),
             ),
             jsast::expr_stmt(jsast::array(vec![jsast::call(jsast::id("effect"), vec![])])),
             jsast::expr_stmt(Expr::Object(vec![(
-                "v".to_owned(),
+                jsast::PropKey::from_raw("v"),
                 jsast::id("possibly_unbound"),
             )])),
             jsast::ret(jsast::num(0)),

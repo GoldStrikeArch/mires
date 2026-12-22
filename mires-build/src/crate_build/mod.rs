@@ -175,6 +175,53 @@ pub(super) fn profile_from_env(profile: Option<&str>) -> Profile {
     }
 }
 
+/// Environment-based build-skip triggers (`cargo clippy` / `rust-analyzer`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SkipTriggers {
+    pub(super) on_clippy: bool,
+    pub(super) on_rust_analyzer: bool,
+}
+
+impl SkipTriggers {
+    fn should_skip_build(self, skip_env: &SkipEnv) -> bool {
+        if let Some(explicit) = parse_env_bool(skip_env.skip_build.as_deref()) {
+            return explicit;
+        }
+        if self.on_clippy
+            && (skip_env.cargo_cfg_clippy.is_some()
+                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "clippy-driver")
+                || wrapper_matches(skip_env.rustc_wrapper.as_deref(), "clippy-driver"))
+        {
+            return true;
+        }
+        if self.on_rust_analyzer
+            && (env_var_enabled(skip_env.rust_analyzer_internals.as_deref())
+                || env_var_enabled(skip_env.ra_proc_macro_client.as_deref())
+                || wrapper_contains(skip_env.rustc_wrapper.as_deref(), "rust-analyzer")
+                || wrapper_contains(skip_env.rustc_workspace_wrapper.as_deref(), "rust-analyzer"))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn rerun_directives(self) -> Vec<String> {
+        let mut directives = vec![format!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}")];
+        if self.on_clippy {
+            directives.push("cargo:rerun-if-env-changed=CARGO_CFG_CLIPPY".to_owned());
+        }
+        if self.on_rust_analyzer {
+            directives.push("cargo:rerun-if-env-changed=RUST_ANALYZER_INTERNALS".to_owned());
+            directives.push("cargo:rerun-if-env-changed=RA_PROC_MACRO_CLIENT".to_owned());
+        }
+        if self.on_clippy || self.on_rust_analyzer {
+            directives.push("cargo:rerun-if-env-changed=RUSTC_WRAPPER".to_owned());
+            directives.push("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER".to_owned());
+        }
+        directives
+    }
+}
+
 /// Shared configuration embedded by both [`Crate`] and [`SingleFile`].
 #[derive(Debug, Clone)]
 pub(super) struct CommonBuildSpec {
@@ -193,8 +240,7 @@ pub(super) struct CommonBuildSpec {
     pub(super) toolchain_root: Option<PathBuf>,
     pub(super) auto_install: bool,
     pub(super) optional: bool,
-    pub(super) skip_on_clippy: bool,
-    pub(super) skip_on_rust_analyzer: bool,
+    pub(super) skip: SkipTriggers,
     pub(super) cfgs: Vec<String>,
     pub(super) shim_module: Option<String>,
     pub(super) extra_args: Vec<OsString>,
@@ -218,8 +264,7 @@ impl Default for CommonBuildSpec {
             toolchain_root: None,
             auto_install: false,
             optional: false,
-            skip_on_clippy: false,
-            skip_on_rust_analyzer: false,
+            skip: SkipTriggers::default(),
             cfgs: Vec::new(),
             shim_module: None,
             extra_args: Vec::new(),
@@ -244,41 +289,11 @@ impl CommonBuildSpec {
     }
 
     fn should_skip_build(&self, skip_env: &SkipEnv) -> bool {
-        if let Some(explicit) = parse_env_bool(skip_env.skip_build.as_deref()) {
-            return explicit;
-        }
-        if self.skip_on_clippy
-            && (skip_env.cargo_cfg_clippy.is_some()
-                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "clippy-driver")
-                || wrapper_matches(skip_env.rustc_wrapper.as_deref(), "clippy-driver"))
-        {
-            return true;
-        }
-        if self.skip_on_rust_analyzer
-            && (env_var_enabled(skip_env.rust_analyzer_internals.as_deref())
-                || env_var_enabled(skip_env.ra_proc_macro_client.as_deref())
-                || wrapper_contains(skip_env.rustc_wrapper.as_deref(), "rust-analyzer")
-                || wrapper_contains(skip_env.rustc_workspace_wrapper.as_deref(), "rust-analyzer"))
-        {
-            return true;
-        }
-        false
+        self.skip.should_skip_build(skip_env)
     }
 
     pub(super) fn skip_env_rerun_directives(&self) -> Vec<String> {
-        let mut directives = vec![format!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}")];
-        if self.skip_on_clippy {
-            directives.push("cargo:rerun-if-env-changed=CARGO_CFG_CLIPPY".to_owned());
-        }
-        if self.skip_on_rust_analyzer {
-            directives.push("cargo:rerun-if-env-changed=RUST_ANALYZER_INTERNALS".to_owned());
-            directives.push("cargo:rerun-if-env-changed=RA_PROC_MACRO_CLIENT".to_owned());
-        }
-        if self.skip_on_clippy || self.skip_on_rust_analyzer {
-            directives.push("cargo:rerun-if-env-changed=RUSTC_WRAPPER".to_owned());
-            directives.push("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER".to_owned());
-        }
-        directives
+        self.skip.rerun_directives()
     }
 
     pub(super) fn resolve_toolchain_root(&self) -> Option<PathBuf> {
@@ -671,7 +686,7 @@ macro_rules! delegate_common_setters {
         /// `1`/`true` always skips, while `0`/`false` forces a full build.
         #[must_use]
         pub fn skip_on_clippy(mut self, on: bool) -> Self {
-            self.common.skip_on_clippy = on;
+            self.common.skip.on_clippy = on;
             self
         }
 
@@ -684,7 +699,7 @@ macro_rules! delegate_common_setters {
         /// `1`/`true` always skips, while `0`/`false` forces a full build.
         #[must_use]
         pub fn skip_on_rust_analyzer(mut self, on: bool) -> Self {
-            self.common.skip_on_rust_analyzer = on;
+            self.common.skip.on_rust_analyzer = on;
             self
         }
 

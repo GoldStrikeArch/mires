@@ -9,7 +9,7 @@ mod identity_tests {
         Operand, OperandKind, Place, Rvalue, Signature, Statement, StatementKind, Terminator,
         Unwind,
     };
-    use crate::jir::types::TypeId;
+    use crate::jir::types::{IntWidth, TypeId};
     use crate::object::ItemKind;
 
     const I32: TypeId = TypeId(3);
@@ -42,7 +42,10 @@ mod identity_tests {
     fn scalar(bits: u128) -> Operand {
         Operand {
             ty: I32,
-            kind: OperandKind::Constant(Constant::Scalar { bits, bytes: 4 }),
+            kind: OperandKind::Constant(Constant::Scalar {
+                bits,
+                width: IntWidth::W32,
+            }),
         }
     }
 

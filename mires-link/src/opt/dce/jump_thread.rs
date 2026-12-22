@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use mires_object::index_vec::IndexVec;
 
-use crate::jir::repr::{BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueId};
+use crate::jir::repr::{
+    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
+};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
@@ -39,7 +41,7 @@ use super::{CfgCache, CfgMutation, OpPresence, RoundCache};
 /// One merge is processed per iteration, because localizing rewrites the arms other candidates
 /// may share; the scan restarts until nothing threads.
 pub(super) fn thread_variant_switches(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     witnesses: &mut Vec<ClosedWitness>,
     cfg: &mut CfgCache,
@@ -81,7 +83,7 @@ fn term_edge_args(term: &RTerm, edge: usize) -> Option<&[ValueId]> {
 /// One threading step: finds the first merge block with a threadable edge, localizes its values,
 /// and retargets every threadable edge. Reports whether it did anything.
 pub(super) fn thread_one_merge(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     witnesses: &mut Vec<ClosedWitness>,
     cfg: &mut CfgCache,
@@ -139,7 +141,9 @@ pub(super) fn thread_one_merge(
                     threadable.push((pred_id, edge, 0));
                     continue;
                 }
-                let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
+                let Some(discr) = table
+                    .logical_discriminant(table.peeled(ty), crate::jir::types::VariantIdx(variant))
+                else {
                     continue;
                 };
                 threadable.push((pred_id, edge, discr));
@@ -205,7 +209,7 @@ pub(super) fn thread_one_merge(
         for (pred, edge, target, args) in retargets {
             let mut args = Some(args);
             let mut idx = 0usize;
-            func.blocks[pred].term.edges_mut(|t, a| {
+            func.term_mut(pred).edges_mut(|t, a| {
                 if idx == edge {
                     *t = target;
                     if let Some(new_args) = args.take() {
@@ -256,7 +260,7 @@ fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(u
 /// the arm gains a parameter, every edge from the merge into it passes the value, and the uses it
 /// dominates read the parameter. A use of the discriminant itself, or one no arm covers, refuses
 /// the merge (the caller skips it). Reports whether the merge is threadable afterwards.
-fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache) -> bool {
+fn localize_merge_values(func: &mut FuncMut<'_>, merge_id: RBlockId, cfg: &mut CfgCache) -> bool {
     let discr = func.blocks[merge_id]
         .plain_ops
         .first()
@@ -324,6 +328,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
     }
 
     // One fresh parameter per (arm, value) pair, in deterministic order.
+    let func = func.raw_mut();
     let mut needed: BTreeMap<(RBlockId, ValueId), ValueId> = BTreeMap::new();
     for ((_, used), &arm) in use_blocks.iter().zip(&covering) {
         for &v in used {
@@ -380,7 +385,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
 /// materialization it exists to remove), and only on a parameter every use of which is a
 /// `Field` naming the same downcast variant.
 pub(super) fn split_payload_merges(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
     cache: &mut RoundCache,
@@ -648,7 +653,8 @@ fn plan_payload_merge_edges(
         if table.transparent_field(arg_ty).is_some() {
             return None;
         }
-        let discr = table.logical_discriminant(table.peeled(arg_ty), variant)?;
+        let discr = table
+            .logical_discriminant(table.peeled(arg_ty), crate::jir::types::VariantIdx(variant))?;
         let width = table
             .int_info(*scrut_ty)
             .map_or(16, |(_, bits)| (bits / 8) as u8);
@@ -797,7 +803,7 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) -> CfgMuta
 /// One splitting step: finds the first splittable merge parameter and rewrites it. Reports
 /// whether it did anything.
 fn split_one_payload_merge(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
     cache: &mut RoundCache,
@@ -811,7 +817,7 @@ fn split_one_payload_merge(
         };
         plan
     };
-    let changed = cfg.record(apply_payload_merge_split(func, plan));
+    let changed = cfg.record(apply_payload_merge_split(func.raw_mut(), plan));
     if changed {
         cache.record_ops(
             true,
@@ -827,6 +833,15 @@ fn split_one_payload_merge(
 /// defined only in a deleted block keep their slot in `Func::values`: an SSA value with no
 /// definition site is only an error where it is used, and nothing uses these.
 pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> CfgMutation {
+    let (mutation, _) = FuncMut::track(func, |fm| remove_unreachable_blocks_tracked(fm, cfg));
+    mutation
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for unreachable-block pruning.
+pub(super) fn remove_unreachable_blocks_tracked(
+    func: &mut FuncMut<'_>,
+    cfg: &CfgCache,
+) -> CfgMutation {
     let n_blocks = func.blocks.len();
     if n_blocks <= 1 {
         return CfgMutation::Unchanged;
@@ -863,8 +878,9 @@ pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> CfgM
             next += 1;
         }
     }
+    let blocks = func.blocks_mut();
     let mut kept = Vec::with_capacity(next as usize);
-    for (index, mut block) in std::mem::take(&mut func.blocks).into_iter().enumerate() {
+    for (index, mut block) in std::mem::take(blocks).into_iter().enumerate() {
         let block_id = RBlockId(index as u32);
         if !seen[block_id] {
             continue;
@@ -875,6 +891,6 @@ pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> CfgM
         });
         kept.push(block);
     }
-    func.blocks = kept.into();
+    *blocks = kept.into();
     CfgMutation::CfgChanged
 }

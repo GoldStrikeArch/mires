@@ -10,7 +10,7 @@ use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    CellId, Func, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
+    CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, StandardOperation,
@@ -25,6 +25,39 @@ use super::callbacks::{
 };
 use super::common::*;
 use super::MAX_RO_AUDIT_STATES;
+
+/// Program-level tables shared by [`is_read_only_vec_arr_js`].
+#[derive(Clone, Copy)]
+pub(super) struct VecArrAuditEnv<'a> {
+    pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    pub(super) live: &'a BTreeSet<JsName>,
+    pub(super) items: &'a ItemIndex,
+    pub(super) heap: Option<&'a HeapPlan>,
+}
+
+/// Program-level tables shared by [`are_read_only_gc_values`].
+#[derive(Clone, Copy)]
+pub(super) struct ReadOnlyAuditEnv<'a> {
+    pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    pub(super) live: &'a BTreeSet<JsName>,
+    pub(super) items: &'a ItemIndex,
+    pub(super) render_pure: &'a BTreeSet<JsName>,
+    pub(super) heap: Option<&'a HeapPlan>,
+}
+
+impl<'a> ReadOnlyAuditEnv<'a> {
+    fn vec_arr_env(self) -> VecArrAuditEnv<'a> {
+        VecArrAuditEnv {
+            table: self.table,
+            funcs: self.funcs,
+            live: self.live,
+            items: self.items,
+            heap: self.heap,
+        }
+    }
+}
 
 pub(super) fn is_read_only_std_op(op: StandardOperation) -> bool {
     matches!(
@@ -183,8 +216,8 @@ pub(super) fn is_effectively_noop_drop(
     !ty_effectively_needs_drop(
         &interns.types,
         pty,
-        h.native_string_enabled,
-        h.native_vec_enabled && !h.non_rc_raw_alloc_reachable,
+        h.native_string_enabled(),
+        h.native_vec_enabled() && !h.non_rc_raw_alloc_reachable(),
     )
 }
 
@@ -262,529 +295,595 @@ pub(super) fn traces_to_fresh_objlit(
     None
 }
 
-/// Fail-closed forward audit proving a `HostIntrinsic::VecArr` result (which aliases `v.buf`
-/// zero-copy via `__rt.nv_to_arr(v)`) flows strictly into read-only React JSX element creation
-/// (`ObjLit` / `ArrLit` / `PropSet` on fresh `ObjLit` -> `jsx`/`jsxs`/`jsxDEV`/`createElement`)
-/// and never escapes to any mutating JS method, arbitrary extern call, or exported boundary.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fail-closed interprocedural forward check on zero-copy VecArr JS array aliases"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares live program tables, du_cache, and ItemIndex with are_read_only_gc_values"
-)]
-pub(super) fn is_read_only_vec_arr_js(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
-    items: &ItemIndex,
-    du_cache: &mut BTreeMap<JsName, DefsAndUses>,
-    heap: Option<&HeapPlan>,
-    start_fn: &JsName,
-    start_val: ValueId,
-) -> bool {
+#[derive(Clone, Copy)]
+struct OpSite<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    bi: RBlockId,
+    oi: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VecArrState {
+    fname: JsName,
+    val: ValueId,
+    path: SmallFieldPath,
+    is_props_obj: bool,
+    stack: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VecArrCellState {
+    fname: JsName,
+    cell: CellId,
+    path: SmallFieldPath,
+    is_props_obj: bool,
+    stack: u32,
+}
+
+struct VecArrJsAnalyzer<'a> {
+    env: VecArrAuditEnv<'a>,
+    du_cache: &'a mut BTreeMap<JsName, DefsAndUses>,
+    stacks: CallStackPool,
+    visited: BTreeSet<VecArrState>,
+    visited_cells: BTreeSet<VecArrCellState>,
+    work: Vec<VecArrState>,
+}
+
+impl<'a> VecArrJsAnalyzer<'a> {
     const MAX_VEC_ARR_STATES: usize = 128;
-    let mut stacks = CallStackPool::new();
-    // `(fname, val, field_path, is_props_obj, stack)`
-    let mut visited: BTreeSet<(JsName, ValueId, SmallFieldPath, bool, u32)> = BTreeSet::new();
-    let mut visited_cells: BTreeSet<(JsName, CellId, SmallFieldPath, bool, u32)> = BTreeSet::new();
-    let mut work: Vec<(JsName, ValueId, SmallFieldPath, bool, u32)> = Vec::new();
-    let seed = (
-        start_fn.clone(),
-        start_val,
-        SmallFieldPath::empty(),
-        false,
-        CallStackPool::EMPTY,
-    );
-    visited.insert(seed.clone());
-    work.push(seed);
 
-    while let Some((fname, val, path, is_props_obj, stack)) = work.pop() {
-        if visited.len() > MAX_VEC_ARR_STATES {
-            return false;
-        }
-        let (Some(Ok(func)), Some(interns)) = (
-            funcs.get(&fname),
-            table.get(&fname).and_then(|it| it.jir.interns()),
-        ) else {
-            return false;
+    fn new(
+        env: VecArrAuditEnv<'a>,
+        du_cache: &'a mut BTreeMap<JsName, DefsAndUses>,
+        start_fn: &JsName,
+        start_val: ValueId,
+    ) -> Self {
+        let seed = VecArrState {
+            fname: start_fn.clone(),
+            val: start_val,
+            path: SmallFieldPath::empty(),
+            is_props_obj: false,
+            stack: CallStackPool::EMPTY,
         };
-        let types = &interns.types;
-        let du = du_cache
-            .entry(fname.clone())
-            .or_insert_with(|| build_defs_and_uses(func));
+        let mut visited = BTreeSet::new();
+        visited.insert(seed.clone());
+        Self {
+            env,
+            du_cache,
+            stacks: CallStackPool::new(),
+            visited,
+            visited_cells: BTreeSet::new(),
+            work: vec![seed],
+        }
+    }
 
-        if du.term_uses[val] {
-            for block in &func.blocks {
-                match &block.term {
-                    RTerm::Return(Some(rv)) if *rv == val => {
-                        if let Some((frame, parent_stack)) = stacks.pop(stack) {
-                            if let Some(call_res) = frame.call_res {
-                                let st = (
-                                    frame.caller_fn.clone(),
-                                    call_res,
-                                    path,
-                                    is_props_obj,
-                                    parent_stack,
-                                );
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            continue;
-                        }
-                        let Some(item) = table.get(&fname) else {
-                            return false;
-                        };
-                        if !matches!(item.linkage, Linkage::Internal) {
-                            return false;
-                        }
-                        for other_name in live {
-                            let Some(other_item) = table.get(other_name) else {
-                                continue;
-                            };
-                            if other_item.kind != ItemKind::Fn {
-                                if other_item.refs.contains(&fname) {
-                                    return false;
-                                }
-                                continue;
-                            }
-                            let (Some(Ok(other_fn)), Some(other_interns)) =
-                                (funcs.get(other_name), other_item.jir.interns())
-                            else {
-                                if other_item.refs.contains(&fname) {
-                                    return false;
-                                }
-                                continue;
-                            };
-                            for ob in &other_fn.blocks {
-                                for oop in ob.all_ops() {
-                                    if let OpKind::Const(ConstTree::Global {
-                                        target: GlobalReference::Function(f),
-                                        ..
-                                    }) = &oop.kind
-                                    {
-                                        if other_interns.str(f.link_name) == Some(fname.as_str()) {
-                                            return false;
-                                        }
-                                    }
-                                    if let OpKind::Call {
-                                        callee: RCallee::Direct { link_name, .. },
-                                        semantic,
-                                        ..
-                                    } = &oop.kind
-                                    {
-                                        if other_interns.str(*link_name) == Some(fname.as_str()) {
-                                            if !matches!(semantic, CallSemantic::Ordinary) {
-                                                return false;
-                                            }
-                                            if let Some(call_res) = oop.result {
-                                                let st = (
-                                                    other_name.clone(),
-                                                    call_res,
-                                                    path,
-                                                    is_props_obj,
-                                                    CallStackPool::EMPTY,
-                                                );
-                                                if visited.insert(st.clone()) {
-                                                    work.push(st);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    RTerm::Throw(Some(rv)) if *rv == val => return false,
-                    _ => {}
-                }
-                let mut edge_ok = true;
-                block.term.for_each_target(|target| {
-                    for (pos, &arg) in target.args.iter().enumerate() {
-                        if arg == val {
-                            if let Some(&param) = func.blocks[target.block].params.get(pos) {
-                                let st = (fname.clone(), param, path, is_props_obj, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            } else {
-                                edge_ok = false;
-                            }
-                        }
-                    }
-                });
-                if !edge_ok {
+    fn enqueue(&mut self, st: VecArrState) {
+        if self.visited.insert(st.clone()) {
+            self.work.push(st);
+        }
+    }
+
+    fn enqueue_in_fn(
+        &mut self,
+        base: &VecArrState,
+        val: ValueId,
+        path: SmallFieldPath,
+        is_props_obj: bool,
+    ) {
+        self.enqueue(VecArrState {
+            fname: base.fname.clone(),
+            val,
+            path,
+            is_props_obj,
+            stack: base.stack,
+        });
+    }
+
+    fn run(&mut self) -> bool {
+        while let Some(st) = self.work.pop() {
+            if self.visited.len() > Self::MAX_VEC_ARR_STATES {
+                return false;
+            }
+            let (Some(Ok(func)), Some(interns)) = (
+                self.env.funcs.get(&st.fname),
+                self.env
+                    .table
+                    .get(&st.fname)
+                    .and_then(|it| it.jir.interns()),
+            ) else {
+                return false;
+            };
+            let (term_used, uses_copy) = {
+                let du = self
+                    .du_cache
+                    .entry(st.fname.clone())
+                    .or_insert_with(|| build_defs_and_uses(func));
+                (du.term_uses[st.val], du.uses[st.val].clone())
+            };
+            if term_used && !self.audit_terminator_uses(func, &st) {
+                return false;
+            }
+            for (bi, oi) in uses_copy {
+                let site = OpSite {
+                    func,
+                    interns,
+                    bi,
+                    oi,
+                };
+                if !self.audit_op_use(site, &st) {
                     return false;
                 }
             }
         }
+        true
+    }
 
-        let uses_copy: Vec<(RBlockId, usize)> = du.uses[val].clone();
-        for (bi, oi) in uses_copy {
-            let Some(op) = func.blocks[bi].op(oi) else {
-                return false;
-            };
-            match &op.kind {
-                OpKind::Copy(s) | OpKind::Move(s) if *s == val => {
-                    let Some(res) = op.result else { return false };
-                    let st = (fname.clone(), res, path, is_props_obj, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
-                    }
-                }
-                OpKind::CellStore { cell, v: value } if *value == val => {
-                    if !visited_cells.insert((fname.clone(), *cell, path, is_props_obj, stack)) {
+    fn audit_terminator_uses(&mut self, func: &Func, st: &VecArrState) -> bool {
+        for block in &func.blocks {
+            match &block.term {
+                RTerm::Return(Some(rv)) if *rv == st.val => {
+                    if let Some((frame, parent_stack)) = self.stacks.pop(st.stack) {
+                        if let Some(call_res) = frame.call_res {
+                            self.enqueue(VecArrState {
+                                fname: frame.caller_fn.clone(),
+                                val: call_res,
+                                path: st.path,
+                                is_props_obj: st.is_props_obj,
+                                stack: parent_stack,
+                            });
+                        }
                         continue;
                     }
-                    for cblk in &func.blocks {
-                        for cop in cblk.all_ops() {
-                            match &cop.kind {
-                                OpKind::CellAlloc(c) if *c == *cell => {}
-                                OpKind::CellStore { cell: c, v: cv } if *c == *cell => {
-                                    if *cv != val {
-                                        return false;
-                                    }
-                                }
-                                OpKind::CellLoad(c) if *c == *cell => {
-                                    let Some(res) = cop.result else { return false };
-                                    let st = (fname.clone(), res, path, is_props_obj, stack);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Cell(c),
-                                    path: proj,
-                                    mutable: false,
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(c),
-                                    path: proj,
-                                    mutable: false,
-                                } if *c == *cell => {
-                                    let Some(res) = cop.result else { return false };
-                                    match step_field_path_proj(types, func.cells[*c].ty, proj, path)
-                                    {
-                                        ProjStepResult::Matched(next_path) => {
-                                            let st = (
-                                                fname.clone(),
-                                                res,
-                                                next_path,
-                                                is_props_obj,
-                                                stack,
-                                            );
-                                            if visited.insert(st.clone()) {
-                                                work.push(st);
-                                            }
-                                        }
-                                        ProjStepResult::SiblingField => {}
-                                        ProjStepResult::SubFieldOfTarget
-                                        | ProjStepResult::Unsupported => return false,
-                                    }
-                                }
-                                OpKind::Drop {
-                                    root: Root::Cell(c),
-                                    path: drop_path,
-                                    glue,
-                                } if *c == *cell
-                                    && !is_effectively_noop_drop(
-                                        func,
-                                        interns,
-                                        funcs,
-                                        heap,
-                                        Root::Cell(*c),
-                                        drop_path,
-                                        glue,
-                                    ) =>
-                                {
-                                    return false;
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Cell(c),
-                                    mutable: true,
-                                    ..
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(c),
-                                    mutable: true,
-                                    ..
-                                } if *c == *cell => return false,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                OpKind::Aggregate { fields, .. } => {
-                    let Some(res) = op.result else { return false };
-                    let res_ty = func.values[res].ty;
-                    if let Some((f, _)) = single_non_zst_field(types, res_ty) {
-                        if fields.get(f as usize) == Some(&val) {
-                            let st = (fname.clone(), res, path, is_props_obj, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else {
-                        for (fi, &fv) in fields.iter().enumerate() {
-                            if fv == val {
-                                let Some(next_path) = path.push(fi as u32) else {
-                                    return false;
-                                };
-                                let st = (fname.clone(), res, next_path, is_props_obj, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        }
-                    }
-                }
-                OpKind::Field { base, field, .. } if *base == val => {
-                    let Some(res) = op.result else { return false };
-                    if let Some((sf, _)) = single_non_zst_field(types, func.values[*base].ty) {
-                        if sf == *field {
-                            let st = (fname.clone(), res, path, is_props_obj, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else if let Some((popped, expected)) = path.pop() {
-                        if expected == *field {
-                            let st = (fname.clone(), res, popped, is_props_obj, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else {
+                    if !self.audit_internal_return_callers(st) {
                         return false;
                     }
                 }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path: proj,
-                    mutable: false,
+                RTerm::Throw(Some(rv)) if *rv == st.val => return false,
+                _ => {}
+            }
+            let mut edge_ok = true;
+            block.term.for_each_target(|target| {
+                for (pos, &arg) in target.args.iter().enumerate() {
+                    if arg == st.val {
+                        if let Some(&param) = func.blocks[target.block].params.get(pos) {
+                            self.enqueue_in_fn(st, param, st.path, st.is_props_obj);
+                        } else {
+                            edge_ok = false;
+                        }
+                    }
                 }
-                | OpKind::RawView {
-                    root: Root::Value(v),
-                    path: proj,
-                    mutable: false,
-                } if *v == val => {
-                    let Some(res) = op.result else { return false };
-                    match step_field_path_proj(types, func.values[*v].ty, proj, path) {
-                        ProjStepResult::Matched(next_path) => {
-                            let st = (fname.clone(), res, next_path, is_props_obj, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
+            });
+            if !edge_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn audit_internal_return_callers(&mut self, st: &VecArrState) -> bool {
+        let Some(item) = self.env.table.get(&st.fname) else {
+            return false;
+        };
+        if !matches!(item.linkage, Linkage::Internal) {
+            return false;
+        }
+        for other_name in self.env.live {
+            let Some(other_item) = self.env.table.get(other_name) else {
+                continue;
+            };
+            if other_item.kind != ItemKind::Fn {
+                if other_item.refs.contains(&st.fname) {
+                    return false;
+                }
+                continue;
+            }
+            let (Some(Ok(other_fn)), Some(other_interns)) =
+                (self.env.funcs.get(other_name), other_item.jir.interns())
+            else {
+                if other_item.refs.contains(&st.fname) {
+                    return false;
+                }
+                continue;
+            };
+            for ob in &other_fn.blocks {
+                for oop in ob.all_ops() {
+                    if let OpKind::Const(ConstTree::Global {
+                        target: GlobalReference::Function(f),
+                        ..
+                    }) = &oop.kind
+                    {
+                        if other_interns.str(f.link_name) == Some(st.fname.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic,
+                        ..
+                    } = &oop.kind
+                    {
+                        if other_interns.str(*link_name) == Some(st.fname.as_str()) {
+                            if !matches!(semantic, CallSemantic::Ordinary) {
+                                return false;
+                            }
+                            if let Some(call_res) = oop.result {
+                                self.enqueue(VecArrState {
+                                    fname: other_name.clone(),
+                                    val: call_res,
+                                    path: st.path,
+                                    is_props_obj: st.is_props_obj,
+                                    stack: CallStackPool::EMPTY,
+                                });
                             }
                         }
-                        ProjStepResult::SiblingField => {}
-                        ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => {
-                            return false
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn audit_op_use(&mut self, site: OpSite<'_>, st: &VecArrState) -> bool {
+        let Some(op) = site.func.blocks[site.bi].op(site.oi) else {
+            return false;
+        };
+        let types = &site.interns.types;
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) if *s == st.val => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_props_obj);
+                true
+            }
+            OpKind::CellStore { cell, v: value } if *value == st.val => {
+                self.audit_cell_store(site, st, *cell)
+            }
+            OpKind::Aggregate { fields, .. } => {
+                let Some(res) = op.result else { return false };
+                let res_ty = site.func.values[res].ty;
+                if let Some((f, _)) = single_non_zst_field(types, res_ty) {
+                    if fields.get(f as usize) == Some(&st.val) {
+                        self.enqueue_in_fn(st, res, st.path, st.is_props_obj);
+                    }
+                } else {
+                    for (fi, &fv) in fields.iter().enumerate() {
+                        if fv == st.val {
+                            let Some(next_path) = st.path.push(fi as u32) else {
+                                return false;
+                            };
+                            self.enqueue_in_fn(st, res, next_path, st.is_props_obj);
                         }
                     }
                 }
-                OpKind::Deref(p) if *p == val => {
-                    let Some(res) = op.result else { return false };
-                    let st = (fname.clone(), res, path, is_props_obj, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
+                true
+            }
+            OpKind::Field { base, field, .. } if *base == st.val => {
+                let Some(res) = op.result else { return false };
+                if let Some((sf, _)) = single_non_zst_field(types, site.func.values[*base].ty) {
+                    if sf == *field {
+                        self.enqueue_in_fn(st, res, st.path, st.is_props_obj);
                     }
-                }
-                OpKind::Cast {
-                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
-                    v: s,
-                    to,
-                    ..
-                } if *s == val && !is_mut_ref_or_mut_ptr(types, *to) => {
-                    let Some(res) = op.result else { return false };
-                    let st = (fname.clone(), res, path, is_props_obj, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
+                    true
+                } else if let Some((popped, expected)) = st.path.pop() {
+                    if expected == *field {
+                        self.enqueue_in_fn(st, res, popped, st.is_props_obj);
                     }
+                    true
+                } else {
+                    false
                 }
-                OpKind::Drop {
-                    root,
-                    path: drop_path,
-                    glue,
-                } => {
-                    if !is_effectively_noop_drop(func, interns, funcs, heap, *root, drop_path, glue)
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: proj,
+                mutable: false,
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path: proj,
+                mutable: false,
+            } if *v == st.val => {
+                let Some(res) = op.result else { return false };
+                self.audit_shared_view(types, site.func.values[*v].ty, proj, res, st)
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                v: s,
+                to,
+                ..
+            } if *s == st.val && !is_mut_ref_or_mut_ptr(types, *to) => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_props_obj);
+                true
+            }
+            OpKind::Drop {
+                root,
+                path: drop_path,
+                glue,
+            } => is_effectively_noop_drop(
+                site.func,
+                site.interns,
+                self.env.funcs,
+                self.env.heap,
+                *root,
+                drop_path,
+                glue,
+            ),
+            OpKind::Discriminant(_) if st.path.is_empty() => true,
+            OpKind::Call { .. } => self.audit_call_op(site, st, op),
+            _ => false,
+        }
+    }
+
+    fn audit_shared_view(
+        &mut self,
+        types: &TypeTable,
+        base_ty: TypeId,
+        proj: &[Proj],
+        res: ValueId,
+        st: &VecArrState,
+    ) -> bool {
+        match step_field_path_proj(types, base_ty, proj, st.path) {
+            ProjStepResult::Matched(next_path) => {
+                self.enqueue_in_fn(st, res, next_path, st.is_props_obj);
+                true
+            }
+            ProjStepResult::SiblingField => true,
+            ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => false,
+        }
+    }
+
+    fn audit_cell_store(&mut self, site: OpSite<'_>, st: &VecArrState, cell: CellId) -> bool {
+        let cell_key = VecArrCellState {
+            fname: st.fname.clone(),
+            cell,
+            path: st.path,
+            is_props_obj: st.is_props_obj,
+            stack: st.stack,
+        };
+        if !self.visited_cells.insert(cell_key) {
+            return true;
+        }
+        let types = &site.interns.types;
+        for cblk in &site.func.blocks {
+            for cop in cblk.all_ops() {
+                match &cop.kind {
+                    OpKind::CellAlloc(c) if *c == cell => {}
+                    OpKind::CellStore { cell: c, v: cv } if *c == cell => {
+                        if *cv != st.val {
+                            return false;
+                        }
+                    }
+                    OpKind::CellLoad(c) if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        self.enqueue_in_fn(st, res, st.path, st.is_props_obj);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        mutable: false,
+                    } if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        if !self.audit_shared_view(types, site.func.cells[*c].ty, proj, res, st) {
+                            return false;
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        path: drop_path,
+                        glue,
+                    } if *c == cell
+                        && !is_effectively_noop_drop(
+                            site.func,
+                            site.interns,
+                            self.env.funcs,
+                            self.env.heap,
+                            Root::Cell(*c),
+                            drop_path,
+                            glue,
+                        ) =>
                     {
                         return false;
                     }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        mutable: true,
+                        ..
+                    } if *c == cell => return false,
+                    _ => {}
                 }
-                OpKind::Discriminant(_) if path.is_empty() => {}
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if let Some(intr) = call_host_intrinsic(op, interns) {
-                        match intr {
-                            HostIntrinsic::Erase | HostIntrinsic::Read
-                                if path.is_empty() && args.as_slice() == [val] =>
-                            {
-                                let Some(res) = op.result else { return false };
-                                let st = (fname.clone(), res, path, is_props_obj, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            HostIntrinsic::ObjLit if path.is_empty() => {
-                                if is_direct_react_element_objlit(op, func, interns, &du.defs, val)
-                                {
-                                    continue;
-                                }
-                                let Some(res) = op.result else { return false };
-                                let st = (fname.clone(), res, SmallFieldPath::empty(), true, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            HostIntrinsic::ArrLit if path.is_empty() => {
-                                let Some(res) = op.result else { return false };
-                                let st = (fname.clone(), res, SmallFieldPath::empty(), true, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            HostIntrinsic::PropSet if path.is_empty() && args.len() == 3 => {
-                                if is_props_obj && args[0] == val && args[2] != val {
-                                    // Setting another property on our fresh JSX props object.
-                                } else if args[2] == val && args[0] != val {
-                                    let Some(obj_root) =
-                                        traces_to_fresh_objlit(func, interns, du, args[0])
-                                    else {
-                                        return false;
-                                    };
-                                    let st = (
-                                        fname.clone(),
-                                        obj_root,
-                                        SmallFieldPath::empty(),
-                                        true,
-                                        stack,
-                                    );
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                } else {
-                                    return false;
-                                }
-                            }
-                            HostIntrinsic::BoxRef
-                                if args.len() == 2 && args[1] == val && args[0] != val =>
-                            {
-                                let Some(clos_fn) =
-                                    resolve_closure_fn_name(func.values[val].ty, interns, items)
-                                else {
-                                    return false;
-                                };
-                                let Some(Ok(cf)) = funcs.get(&clos_fn) else {
-                                    return false;
-                                };
-                                let Some(&p0) = cf.params().first() else {
-                                    return false;
-                                };
-                                let Some(next_stack) = stacks.push(
-                                    stack,
-                                    CallFrame {
-                                        caller_fn: fname.clone(),
-                                        call_bi: bi,
-                                        call_oi: oi,
-                                        call_res: op.result,
-                                    },
-                                ) else {
-                                    return false;
-                                };
-                                let st = (clos_fn, p0, path, is_props_obj, next_stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            _ => return false,
-                        }
-                        continue;
-                    }
-                    if path.is_empty() && is_jsx_element_creation_call(op, interns) {
-                        // React JSX elements treat `props` and `children` arrays as read-only.
-                        continue;
-                    }
-                    if !matches!(semantic, CallSemantic::Ordinary) {
-                        return false;
-                    }
-                    let RCallee::Direct { link_name, .. } = callee else {
-                        return false;
-                    };
-                    let Some(callee_s) = interns.str(*link_name) else {
-                        return false;
-                    };
-                    let callee_name = JsName::new(callee_s.to_owned());
-                    let Some(Ok(callee_fn)) = funcs.get(&callee_name) else {
-                        return false;
-                    };
-                    if is_empty_noop_fn(callee_fn) {
-                        continue;
-                    }
-                    let Some(next_stack) = stacks.push(
-                        stack,
-                        CallFrame {
-                            caller_fn: fname.clone(),
-                            call_bi: bi,
-                            call_oi: oi,
-                            call_res: op.result,
-                        },
-                    ) else {
-                        return false;
-                    };
-                    for (pos, &arg) in args.iter().enumerate() {
-                        if arg == val {
-                            let Some(&param) = callee_fn.params().get(pos) else {
-                                return false;
-                            };
-                            let st = (callee_name.clone(), param, path, is_props_obj, next_stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    }
-                }
-                _ => return false,
             }
         }
+        true
     }
-    true
+
+    fn audit_call_op(&mut self, site: OpSite<'_>, st: &VecArrState, op: &Op) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        if let Some(intr) = call_host_intrinsic(op, site.interns) {
+            return self.audit_host_intrinsic(site, st, op, intr);
+        }
+        if st.path.is_empty() && is_jsx_element_creation_call(op, site.interns) {
+            // React JSX elements treat `props` and `children` arrays as read-only.
+            return true;
+        }
+        if !matches!(semantic, CallSemantic::Ordinary) {
+            return false;
+        }
+        let RCallee::Direct { link_name, .. } = callee else {
+            return false;
+        };
+        let Some(callee_s) = site.interns.str(*link_name) else {
+            return false;
+        };
+        let callee_name = JsName::new(callee_s.to_owned());
+        let Some(Ok(callee_fn)) = self.env.funcs.get(&callee_name) else {
+            return false;
+        };
+        if is_empty_noop_fn(callee_fn) {
+            return true;
+        }
+        let Some(next_stack) = self.stacks.push(
+            st.stack,
+            CallFrame {
+                caller_fn: st.fname.clone(),
+                call_bi: site.bi,
+                call_oi: site.oi,
+                call_res: op.result,
+            },
+        ) else {
+            return false;
+        };
+        for (pos, &arg) in args.iter().enumerate() {
+            if arg == st.val {
+                let Some(&param) = callee_fn.params().get(pos) else {
+                    return false;
+                };
+                self.enqueue(VecArrState {
+                    fname: callee_name.clone(),
+                    val: param,
+                    path: st.path,
+                    is_props_obj: st.is_props_obj,
+                    stack: next_stack,
+                });
+            }
+        }
+        true
+    }
+
+    fn audit_host_intrinsic(
+        &mut self,
+        site: OpSite<'_>,
+        st: &VecArrState,
+        op: &Op,
+        intr: HostIntrinsic,
+    ) -> bool {
+        let OpKind::Call { args, .. } = &op.kind else {
+            return false;
+        };
+        match intr {
+            HostIntrinsic::Erase | HostIntrinsic::Read
+                if st.path.is_empty() && args.as_slice() == [st.val] =>
+            {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_props_obj);
+                true
+            }
+            HostIntrinsic::ObjLit if st.path.is_empty() => {
+                let is_direct = {
+                    let du = &self.du_cache[&st.fname];
+                    is_direct_react_element_objlit(op, site.func, site.interns, &du.defs, st.val)
+                };
+                if is_direct {
+                    return true;
+                }
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, SmallFieldPath::empty(), true);
+                true
+            }
+            HostIntrinsic::ArrLit if st.path.is_empty() => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, SmallFieldPath::empty(), true);
+                true
+            }
+            HostIntrinsic::PropSet if st.path.is_empty() && args.len() == 3 => {
+                if st.is_props_obj && args[0] == st.val && args[2] != st.val {
+                    // Setting another property on our fresh JSX props object.
+                    true
+                } else if args[2] == st.val && args[0] != st.val {
+                    let obj_root = {
+                        let du = &self.du_cache[&st.fname];
+                        traces_to_fresh_objlit(site.func, site.interns, du, args[0])
+                    };
+                    let Some(obj_root) = obj_root else {
+                        return false;
+                    };
+                    self.enqueue_in_fn(st, obj_root, SmallFieldPath::empty(), true);
+                    true
+                } else {
+                    false
+                }
+            }
+            HostIntrinsic::BoxRef if args.len() == 2 && args[1] == st.val && args[0] != st.val => {
+                let Some(clos_fn) = resolve_closure_fn_name(
+                    site.func.values[st.val].ty,
+                    site.interns,
+                    self.env.items,
+                ) else {
+                    return false;
+                };
+                let Some(Ok(cf)) = self.env.funcs.get(&clos_fn) else {
+                    return false;
+                };
+                let Some(&p0) = cf.params().first() else {
+                    return false;
+                };
+                let Some(next_stack) = self.stacks.push(
+                    st.stack,
+                    CallFrame {
+                        caller_fn: st.fname.clone(),
+                        call_bi: site.bi,
+                        call_oi: site.oi,
+                        call_res: op.result,
+                    },
+                ) else {
+                    return false;
+                };
+                self.enqueue(VecArrState {
+                    fname: clos_fn,
+                    val: p0,
+                    path: st.path,
+                    is_props_obj: st.is_props_obj,
+                    stack: next_stack,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Fail-closed forward audit proving a `HostIntrinsic::VecArr` result (which aliases `v.buf`
+/// zero-copy via `__rt.nv_to_arr(v)`) flows strictly into read-only React JSX element creation
+/// (`ObjLit` / `ArrLit` / `PropSet` on fresh `ObjLit` -> `jsx`/`jsxs`/`jsxDEV`/`createElement`)
+/// and never escapes to any mutating JS method, arbitrary extern call, or exported boundary.
+pub(super) fn is_read_only_vec_arr_js(
+    env: VecArrAuditEnv<'_>,
+    du_cache: &mut BTreeMap<JsName, DefsAndUses>,
+    start_fn: &JsName,
+    start_val: ValueId,
+) -> bool {
+    VecArrJsAnalyzer::new(env, du_cache, start_fn, start_val).run()
 }
 
 /// Fail-closed interprocedural read-only & no-observable-drop audit proving a deeply-`Freeze` GC
 /// aggregate/collection `out_val` (e.g., `Vec<Item>`) returned from a custom-hook memo site is
 /// never mutably borrowed, never mutated, never dropped with observable glue, and never escapes
 /// to an unanalyzed or exported boundary — making zero-copy `RawToJs`/`RawFromJs` caching sound.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "interprocedural read-only GC audit threads program tables, purity set, and HeapPlan"
-)]
 pub(super) fn is_read_only_gc_result(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
-    items: &ItemIndex,
-    render_pure: &BTreeSet<JsName>,
-    heap: Option<&HeapPlan>,
+    env: ReadOnlyAuditEnv<'_>,
     hook_name: &JsName,
     out_val: ValueId,
 ) -> bool {
     let empty_ignored = BTreeSet::new();
-    are_read_only_gc_values(
-        table,
-        funcs,
-        live,
-        items,
-        render_pure,
-        heap,
-        &[(hook_name.clone(), out_val, false)],
-        &empty_ignored,
-    )
+    are_read_only_gc_values(env, &[(hook_name.clone(), out_val, false)], &empty_ignored)
 }
 
 /// Whether `Transmute` converts between raw pointer / transparent raw-pointer newtypes
@@ -909,1020 +1008,988 @@ pub(super) fn audit_local_mut_container_borrow(
     saw_std_read_op.then_some(derived)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "interprocedural read-only use, cell, return-to-caller, intrinsic, VecArr, and drop audit for GC memo values"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "interprocedural audit threads program tables, purity set, optional HeapPlan, seeds, and ignored rewrite sites"
-)]
-pub(super) fn are_read_only_gc_values(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    live: &BTreeSet<JsName>,
-    items: &ItemIndex,
-    render_pure: &BTreeSet<JsName>,
-    heap: Option<&HeapPlan>,
-    seeds: &[(JsName, ValueId, bool)],
-    ignored_ops: &BTreeSet<(JsName, RBlockId, usize)>,
-) -> bool {
-    let mut du_cache: BTreeMap<JsName, DefsAndUses> = BTreeMap::new();
-    let mut stacks = CallStackPool::new();
-    // State: `(fn_name, val, field_path, is_shared_ref, stack_id)`.
-    // `is_shared_ref == true` means the value at `field_path` has already crossed an immutable
-    // `&T` borrow of the deeply-`Freeze` root value; mutating a *wrapper* around `&T` (such as
-    // `Cell<Option<Closure(&T)>>::take` in `memo_eval_probe`) cannot mutate `*(&T)`.
-    let mut visited: BTreeSet<(JsName, ValueId, SmallFieldPath, bool, u32)> = BTreeSet::new();
-    let mut visited_cells: BTreeSet<(JsName, CellId, SmallFieldPath, bool, u32)> = BTreeSet::new();
-    let mut work: Vec<(JsName, ValueId, SmallFieldPath, bool, u32)> = Vec::new();
-    for (fname, val, is_shared_ref) in seeds {
-        let seed = (
-            fname.clone(),
-            *val,
-            SmallFieldPath::empty(),
-            *is_shared_ref,
-            CallStackPool::EMPTY,
-        );
-        if visited.insert(seed.clone()) {
-            work.push(seed);
+/// Worklist state for [`ReadOnlyGcAnalyzer`].
+///
+/// `is_shared_ref == true` means the value at `path` has already crossed an immutable `&T`
+/// borrow of the deeply-`Freeze` root value; mutating a *wrapper* around `&T` (such as
+/// `Cell<Option<Closure(&T)>>::take` in `memo_eval_probe`) cannot mutate `*(&T)`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GcAuditState {
+    fname: JsName,
+    val: ValueId,
+    path: SmallFieldPath,
+    is_shared_ref: bool,
+    stack: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GcCellState {
+    fname: JsName,
+    cell: CellId,
+    path: SmallFieldPath,
+    is_shared_ref: bool,
+    stack: u32,
+}
+
+struct ReadOnlyGcAnalyzer<'a> {
+    env: ReadOnlyAuditEnv<'a>,
+    ignored_ops: &'a BTreeSet<(JsName, RBlockId, usize)>,
+    du_cache: BTreeMap<JsName, DefsAndUses>,
+    stacks: CallStackPool,
+    visited: BTreeSet<GcAuditState>,
+    visited_cells: BTreeSet<GcCellState>,
+    work: Vec<GcAuditState>,
+}
+
+impl<'a> ReadOnlyGcAnalyzer<'a> {
+    fn new(
+        env: ReadOnlyAuditEnv<'a>,
+        seeds: &[(JsName, ValueId, bool)],
+        ignored_ops: &'a BTreeSet<(JsName, RBlockId, usize)>,
+    ) -> Self {
+        let mut analyzer = Self {
+            env,
+            ignored_ops,
+            du_cache: BTreeMap::new(),
+            stacks: CallStackPool::new(),
+            visited: BTreeSet::new(),
+            visited_cells: BTreeSet::new(),
+            work: Vec::new(),
+        };
+        for (fname, val, is_shared_ref) in seeds {
+            analyzer.enqueue(GcAuditState {
+                fname: fname.clone(),
+                val: *val,
+                path: SmallFieldPath::empty(),
+                is_shared_ref: *is_shared_ref,
+                stack: CallStackPool::EMPTY,
+            });
+        }
+        analyzer
+    }
+
+    fn enqueue(&mut self, st: GcAuditState) {
+        if self.visited.insert(st.clone()) {
+            self.work.push(st);
         }
     }
 
-    while let Some((fname, val, path, is_shared_ref, stack)) = work.pop() {
-        if visited.len() > MAX_RO_AUDIT_STATES {
-            return false;
-        }
-        let (Some(Ok(func)), Some(interns)) = (
-            funcs.get(&fname),
-            table.get(&fname).and_then(|it| it.jir.interns()),
-        ) else {
-            return false;
-        };
-        let types = &interns.types;
-        if !du_cache.contains_key(&fname) {
-            du_cache.insert(fname.clone(), build_defs_and_uses(func));
-        }
+    fn enqueue_in_fn(
+        &mut self,
+        base: &GcAuditState,
+        val: ValueId,
+        path: SmallFieldPath,
+        is_shared_ref: bool,
+    ) {
+        self.enqueue(GcAuditState {
+            fname: base.fname.clone(),
+            val,
+            path,
+            is_shared_ref,
+            stack: base.stack,
+        });
+    }
 
-        let term_used = du_cache[&fname].term_uses[val];
-        if term_used {
-            for block in &func.blocks {
-                match &block.term {
-                    RTerm::Return(Some(rv)) if *rv == val => {
-                        if let Some((frame, parent_stack)) = stacks.pop(stack) {
-                            if let Some(call_res) = frame.call_res {
-                                let st = (
-                                    frame.caller_fn.clone(),
-                                    call_res,
-                                    path,
-                                    is_shared_ref,
-                                    parent_stack,
-                                );
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            continue;
-                        }
-                        let Some(item) = table.get(&fname) else {
-                            return false;
-                        };
-                        if !matches!(item.linkage, Linkage::Internal) {
-                            return false;
-                        }
-                        for other_name in live {
-                            let Some(other_item) = table.get(other_name) else {
-                                continue;
-                            };
-                            if other_item.kind != ItemKind::Fn {
-                                if other_item.refs.contains(&fname) {
-                                    return false;
-                                }
-                                continue;
-                            }
-                            let (Some(Ok(other_fn)), Some(other_interns)) =
-                                (funcs.get(other_name), other_item.jir.interns())
-                            else {
-                                if other_item.refs.contains(&fname) {
-                                    return false;
-                                }
-                                continue;
-                            };
-                            for ob in &other_fn.blocks {
-                                for oop in ob.all_ops() {
-                                    if let OpKind::Const(ConstTree::Global {
-                                        target: GlobalReference::Function(f),
-                                        ..
-                                    }) = &oop.kind
-                                    {
-                                        if other_interns.str(f.link_name) == Some(fname.as_str()) {
-                                            return false;
-                                        }
-                                    }
-                                    if let OpKind::Cast {
-                                        kind: CastKind::PointerCoercion | CastKind::Transmute,
-                                        from,
-                                        ..
-                                    } = &oop.kind
-                                    {
-                                        if resolve_closure_fn_name(*from, other_interns, items)
-                                            .as_ref()
-                                            == Some(&fname)
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                    if let OpKind::Call {
-                                        callee,
-                                        args,
-                                        semantic,
-                                        ..
-                                    } = &oop.kind
-                                    {
-                                        if let Some(intr) = call_host_intrinsic(oop, other_interns)
-                                        {
-                                            let specs = host_closure_arg_specs(intr, args.len());
-                                            for (pos, &a) in args.iter().enumerate() {
-                                                if resolve_closure_fn_name(
-                                                    other_fn.values[a].ty,
-                                                    other_interns,
-                                                    items,
-                                                )
-                                                .as_ref()
-                                                    == Some(&fname)
-                                                {
-                                                    let Some(spec) =
-                                                        specs.iter().find(|s| s.arg_idx == pos)
-                                                    else {
-                                                        return false;
-                                                    };
-                                                    match spec.ret_mode {
-                                                        HostClosureReturn::EscapesToJs => {
-                                                            return false;
-                                                        }
-                                                        HostClosureReturn::ToCallResult => {
-                                                            if let Some(call_res) = oop.result {
-                                                                let st = (
-                                                                    other_name.clone(),
-                                                                    call_res,
-                                                                    path,
-                                                                    is_shared_ref,
-                                                                    CallStackPool::EMPTY,
-                                                                );
-                                                                if visited.insert(st.clone()) {
-                                                                    work.push(st);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else if !matches!(semantic, CallSemantic::Ordinary)
-                                            && args.iter().any(|&a| {
-                                                resolve_closure_fn_name(
-                                                    other_fn.values[a].ty,
-                                                    other_interns,
-                                                    items,
-                                                )
-                                                .as_ref()
-                                                    == Some(&fname)
-                                            })
-                                        {
-                                            return false;
-                                        }
-                                        if let RCallee::Direct { link_name, .. } = callee {
-                                            if other_interns.str(*link_name) == Some(fname.as_str())
-                                            {
-                                                if !matches!(semantic, CallSemantic::Ordinary) {
-                                                    return false;
-                                                }
-                                                if let Some(call_res) = oop.result {
-                                                    let st = (
-                                                        other_name.clone(),
-                                                        call_res,
-                                                        path,
-                                                        is_shared_ref,
-                                                        CallStackPool::EMPTY,
-                                                    );
-                                                    if visited.insert(st.clone()) {
-                                                        work.push(st);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    RTerm::Throw(Some(rv)) if *rv == val => return false,
-                    _ => {}
+    fn run(&mut self) -> bool {
+        while let Some(st) = self.work.pop() {
+            if self.visited.len() > MAX_RO_AUDIT_STATES {
+                return false;
+            }
+            let (Some(Ok(func)), Some(interns)) = (
+                self.env.funcs.get(&st.fname),
+                self.env
+                    .table
+                    .get(&st.fname)
+                    .and_then(|it| it.jir.interns()),
+            ) else {
+                return false;
+            };
+            let (term_used, uses_copy) = {
+                let du = self
+                    .du_cache
+                    .entry(st.fname.clone())
+                    .or_insert_with(|| build_defs_and_uses(func));
+                (du.term_uses[st.val], du.uses[st.val].clone())
+            };
+            if term_used && !self.audit_terminator_uses(func, &st) {
+                return false;
+            }
+            for (bi, oi) in uses_copy {
+                if self.ignored_ops.contains(&(st.fname.clone(), bi, oi)) {
+                    continue;
                 }
-                let mut edge_ok = true;
-                block.term.for_each_target(|target| {
-                    for (pos, &arg) in target.args.iter().enumerate() {
-                        if arg == val {
-                            if let Some(&param) = func.blocks[target.block].params.get(pos) {
-                                let st = (fname.clone(), param, path, is_shared_ref, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            } else {
-                                edge_ok = false;
-                            }
-                        }
-                    }
-                });
-                if !edge_ok {
+                let site = OpSite {
+                    func,
+                    interns,
+                    bi,
+                    oi,
+                };
+                if !self.audit_op_use(site, &st) {
                     return false;
                 }
             }
         }
+        true
+    }
 
-        let uses_copy: Vec<(RBlockId, usize)> = du_cache[&fname].uses[val].clone();
-        for (bi, oi) in uses_copy {
-            if ignored_ops.contains(&(fname.clone(), bi, oi)) {
+    fn audit_terminator_uses(&mut self, func: &Func, st: &GcAuditState) -> bool {
+        for block in &func.blocks {
+            match &block.term {
+                RTerm::Return(Some(rv)) if *rv == st.val => {
+                    if let Some((frame, parent_stack)) = self.stacks.pop(st.stack) {
+                        if let Some(call_res) = frame.call_res {
+                            self.enqueue(GcAuditState {
+                                fname: frame.caller_fn.clone(),
+                                val: call_res,
+                                path: st.path,
+                                is_shared_ref: st.is_shared_ref,
+                                stack: parent_stack,
+                            });
+                        }
+                        continue;
+                    }
+                    if !self.audit_internal_return_callers(st) {
+                        return false;
+                    }
+                }
+                RTerm::Throw(Some(rv)) if *rv == st.val => return false,
+                _ => {}
+            }
+            let mut edge_ok = true;
+            block.term.for_each_target(|target| {
+                for (pos, &arg) in target.args.iter().enumerate() {
+                    if arg == st.val {
+                        if let Some(&param) = func.blocks[target.block].params.get(pos) {
+                            self.enqueue_in_fn(st, param, st.path, st.is_shared_ref);
+                        } else {
+                            edge_ok = false;
+                        }
+                    }
+                }
+            });
+            if !edge_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn audit_internal_return_callers(&mut self, st: &GcAuditState) -> bool {
+        let Some(item) = self.env.table.get(&st.fname) else {
+            return false;
+        };
+        if !matches!(item.linkage, Linkage::Internal) {
+            return false;
+        }
+        for other_name in self.env.live {
+            let Some(other_item) = self.env.table.get(other_name) else {
+                continue;
+            };
+            if other_item.kind != ItemKind::Fn {
+                if other_item.refs.contains(&st.fname) {
+                    return false;
+                }
                 continue;
             }
-            let Some(op) = func.blocks[bi].op(oi) else {
-                return false;
+            let (Some(Ok(other_fn)), Some(other_interns)) =
+                (self.env.funcs.get(other_name), other_item.jir.interns())
+            else {
+                if other_item.refs.contains(&st.fname) {
+                    return false;
+                }
+                continue;
             };
-            match &op.kind {
-                OpKind::Copy(s) | OpKind::Move(s) if *s == val => {
-                    let Some(res) = op.result else { return false };
-                    let st = (fname.clone(), res, path, is_shared_ref, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
-                    }
-                }
-                OpKind::SliceView { ptr, len } => {
-                    if *ptr == val {
-                        if !path.is_empty() {
-                            return false;
-                        }
-                        let Some(res) = op.result else { return false };
-                        if is_mut_ref_or_mut_ptr(types, func.values[res].ty) && !is_shared_ref {
-                            return false;
-                        }
-                        let st = (
-                            fname.clone(),
-                            res,
-                            SmallFieldPath::empty(),
-                            is_shared_ref,
-                            stack,
-                        );
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    } else if *len != val || !path.is_empty() {
+            for ob in &other_fn.blocks {
+                for oop in ob.all_ops() {
+                    if !self.audit_return_caller_op(other_name, other_fn, other_interns, oop, st) {
                         return false;
                     }
                 }
-                OpKind::Unary {
-                    op: UnaryOp::PtrMetadata,
-                    v,
-                    ..
-                } if *v == val && (path.is_empty() || is_shared_ref) => {}
-                OpKind::Binary {
-                    op: BinaryOp::Offset,
-                    l,
-                    ..
-                } if *l == val && path.is_empty() => {
-                    let Some(res) = op.result else { return false };
-                    let st = (fname.clone(), res, path, is_shared_ref, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
-                    }
-                }
-                OpKind::Binary {
-                    op:
-                        BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge,
-                    ..
-                } if path.is_empty() => {}
-                OpKind::Intrinsic { name, args, .. } => {
-                    let Some(iname) = interns.str(*name) else {
+            }
+        }
+        true
+    }
+
+    fn audit_return_caller_op(
+        &mut self,
+        other_name: &JsName,
+        other_fn: &Func,
+        other_interns: &Interns,
+        oop: &Op,
+        st: &GcAuditState,
+    ) -> bool {
+        if let OpKind::Const(ConstTree::Global {
+            target: GlobalReference::Function(f),
+            ..
+        }) = &oop.kind
+        {
+            if other_interns.str(f.link_name) == Some(st.fname.as_str()) {
+                return false;
+            }
+        }
+        if let OpKind::Cast {
+            kind: CastKind::PointerCoercion | CastKind::Transmute,
+            from,
+            ..
+        } = &oop.kind
+        {
+            if resolve_closure_fn_name(*from, other_interns, self.env.items).as_ref()
+                == Some(&st.fname)
+            {
+                return false;
+            }
+        }
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &oop.kind
+        else {
+            return true;
+        };
+        if let Some(intr) = call_host_intrinsic(oop, other_interns) {
+            let specs = host_closure_arg_specs(intr, args.len());
+            for (pos, &a) in args.iter().enumerate() {
+                if resolve_closure_fn_name(other_fn.values[a].ty, other_interns, self.env.items)
+                    .as_ref()
+                    == Some(&st.fname)
+                {
+                    let Some(spec) = specs.iter().find(|s| s.arg_idx == pos) else {
                         return false;
                     };
-                    match iname {
-                        "copy_nonoverlapping" | "copy"
-                            if args.len() >= 3
-                                && args[0] == val
-                                && args[1] != val
-                                && is_shared_ref
-                                && path.is_empty() => {}
-                        "offset" | "arith_offset"
-                            if args.len() >= 2 && args[0] == val && path.is_empty() =>
-                        {
-                            let Some(res) = op.result else { return false };
-                            let st = (fname.clone(), res, path, is_shared_ref, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                        "compare_bytes"
-                        | "raw_eq"
-                        | "ptr_offset_from"
-                        | "ptr_offset_from_unsigned"
-                            if path.is_empty() => {}
-                        "assume"
-                        | "assert_inhabited"
-                        | "assert_zero_valid"
-                        | "assert_mem_uninitialized_valid" => {}
-                        "read_via_copy" if args.len() == 1 && args[0] == val && path.is_empty() => {
-                            let Some(res) = op.result else { return false };
-                            let res_ty = func.values[res].ty;
-                            if !types.is_zst(res_ty) && !is_strict_eq_dep_ty(types, res_ty) {
-                                let st =
-                                    (fname.clone(), res, SmallFieldPath::empty(), false, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-                OpKind::StoreThrough { ptr, v }
-                    if is_shared_ref && !path.is_empty() && *ptr == val && *v != val => {}
-                OpKind::CellStore { cell, v: value } if *value == val => {
-                    if !visited_cells.insert((fname.clone(), *cell, path, is_shared_ref, stack)) {
-                        continue;
-                    }
-                    let wrapper_only_mut_ok = is_shared_ref && !path.is_empty();
-                    let du = &du_cache[&fname];
-                    for cblk in &func.blocks {
-                        for cop in cblk.all_ops() {
-                            match &cop.kind {
-                                OpKind::CellAlloc(c) if *c == *cell => {}
-                                // Overwriting a local stack cell replaces its binding without
-                                // mutating any payload previously stored in `c`; every load,
-                                // borrow, and drop of `c` is audited below.
-                                OpKind::CellStore { cell: c, .. } if *c == *cell => {}
-                                OpKind::CellLoad(c) if *c == *cell => {
-                                    let Some(res) = cop.result else { return false };
-                                    let st = (fname.clone(), res, path, is_shared_ref, stack);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Cell(c),
-                                    path: proj,
-                                    mutable: false,
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(c),
-                                    path: proj,
-                                    mutable: false,
-                                } if *c == *cell => {
-                                    let Some(res) = cop.result else { return false };
-                                    if path.is_empty() {
-                                        let st = (
-                                            fname.clone(),
-                                            res,
-                                            SmallFieldPath::empty(),
-                                            true,
-                                            stack,
-                                        );
-                                        if visited.insert(st.clone()) {
-                                            work.push(st);
-                                        }
-                                    } else {
-                                        match step_field_path_proj(
-                                            types,
-                                            func.cells[*c].ty,
-                                            proj,
-                                            path,
-                                        ) {
-                                            ProjStepResult::Matched(next_path) => {
-                                                let next_shared =
-                                                    is_shared_ref || next_path.is_empty();
-                                                let st = (
-                                                    fname.clone(),
-                                                    res,
-                                                    next_path,
-                                                    next_shared,
-                                                    stack,
-                                                );
-                                                if visited.insert(st.clone()) {
-                                                    work.push(st);
-                                                }
-                                            }
-                                            ProjStepResult::SubFieldOfTarget => {
-                                                let st = (
-                                                    fname.clone(),
-                                                    res,
-                                                    SmallFieldPath::empty(),
-                                                    true,
-                                                    stack,
-                                                );
-                                                if visited.insert(st.clone()) {
-                                                    work.push(st);
-                                                }
-                                            }
-                                            ProjStepResult::SiblingField => {}
-                                            ProjStepResult::Unsupported => return false,
-                                        }
-                                    }
-                                }
-                                OpKind::BorrowView {
-                                    root: Root::Cell(c),
-                                    path: proj,
-                                    mutable: true,
-                                }
-                                | OpKind::RawView {
-                                    root: Root::Cell(c),
-                                    path: proj,
-                                    mutable: true,
-                                } if *c == *cell => {
-                                    let Some(res) = cop.result else { return false };
-                                    if !path.is_empty() {
-                                        match step_field_path_proj(
-                                            types,
-                                            func.cells[*c].ty,
-                                            proj,
-                                            path,
-                                        ) {
-                                            ProjStepResult::Matched(next_path)
-                                                if wrapper_only_mut_ok || !next_path.is_empty() =>
-                                            {
-                                                let st = (
-                                                    fname.clone(),
-                                                    res,
-                                                    next_path,
-                                                    is_shared_ref,
-                                                    stack,
-                                                );
-                                                if visited.insert(st.clone()) {
-                                                    work.push(st);
-                                                }
-                                            }
-                                            ProjStepResult::SiblingField => {}
-                                            _ if is_only_passed_to_noop_fn(
-                                                func, interns, funcs, du, res,
-                                            ) => {}
-                                            _ => return false,
-                                        }
-                                    } else if let Some(derived) = audit_local_mut_container_borrow(
-                                        func, interns, funcs, du, res,
-                                    ) {
-                                        for (dv, dshared) in derived {
-                                            let st = (
-                                                fname.clone(),
-                                                dv,
-                                                SmallFieldPath::empty(),
-                                                dshared,
-                                                stack,
-                                            );
-                                            if visited.insert(st.clone()) {
-                                                work.push(st);
-                                            }
-                                        }
-                                    } else if !is_only_passed_to_noop_fn(
-                                        func, interns, funcs, du, res,
-                                    ) {
-                                        return false;
-                                    }
-                                }
-                                OpKind::Drop {
-                                    root: Root::Cell(c),
-                                    path: drop_path,
-                                    glue,
-                                } if *c == *cell
-                                    && !is_effectively_noop_drop(
-                                        func,
-                                        interns,
-                                        funcs,
-                                        heap,
-                                        Root::Cell(*c),
-                                        drop_path,
-                                        glue,
-                                    ) =>
-                                {
-                                    let next_path = if drop_path.is_empty() {
-                                        path
-                                    } else {
-                                        match step_field_path_proj(
-                                            types,
-                                            func.cells[*c].ty,
-                                            drop_path,
-                                            path,
-                                        ) {
-                                            ProjStepResult::Matched(np) => np,
-                                            ProjStepResult::SiblingField => continue,
-                                            ProjStepResult::SubFieldOfTarget
-                                            | ProjStepResult::Unsupported => return false,
-                                        }
-                                    };
-                                    let DropGlue::Direct(target) = glue else {
-                                        return false;
-                                    };
-                                    let Some(dname_s) = interns.str(target.link_name) else {
-                                        return false;
-                                    };
-                                    let dname = JsName::new(dname_s.to_owned());
-                                    let Some(Ok(df)) = funcs.get(&dname) else {
-                                        return false;
-                                    };
-                                    let Some(&p0) = df.params().first() else {
-                                        return false;
-                                    };
-                                    let Some(next_stack) = stacks.push(
-                                        stack,
-                                        CallFrame {
-                                            caller_fn: fname.clone(),
-                                            call_bi: bi,
-                                            call_oi: oi,
-                                            call_res: None,
-                                        },
-                                    ) else {
-                                        return false;
-                                    };
-                                    let st = (dname, p0, next_path, is_shared_ref, next_stack);
-                                    if visited.insert(st.clone()) {
-                                        work.push(st);
-                                    }
-                                }
-                                _ => {}
+                    match spec.ret_mode {
+                        HostClosureReturn::EscapesToJs => return false,
+                        HostClosureReturn::ToCallResult => {
+                            if let Some(call_res) = oop.result {
+                                self.enqueue(GcAuditState {
+                                    fname: other_name.clone(),
+                                    val: call_res,
+                                    path: st.path,
+                                    is_shared_ref: st.is_shared_ref,
+                                    stack: CallStackPool::EMPTY,
+                                });
                             }
                         }
                     }
                 }
-                OpKind::Aggregate { fields, .. } => {
-                    let Some(res) = op.result else { return false };
-                    let res_ty = func.values[res].ty;
-                    if let Some((f, _)) = single_non_zst_field(types, res_ty) {
-                        if fields.get(f as usize) == Some(&val) {
-                            let st = (fname.clone(), res, path, is_shared_ref, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else {
-                        for (fi, &fv) in fields.iter().enumerate() {
-                            if fv == val {
-                                let Some(next_path) = path.push(fi as u32) else {
-                                    return false;
-                                };
-                                let st = (fname.clone(), res, next_path, is_shared_ref, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                        }
-                    }
+            }
+        } else if !matches!(semantic, CallSemantic::Ordinary)
+            && args.iter().any(|&a| {
+                resolve_closure_fn_name(other_fn.values[a].ty, other_interns, self.env.items)
+                    .as_ref()
+                    == Some(&st.fname)
+            })
+        {
+            return false;
+        }
+        if let RCallee::Direct { link_name, .. } = callee {
+            if other_interns.str(*link_name) == Some(st.fname.as_str()) {
+                if !matches!(semantic, CallSemantic::Ordinary) {
+                    return false;
                 }
-                OpKind::Field { base, field, .. } if *base == val => {
-                    let Some(res) = op.result else { return false };
-                    let res_ty = func.values[res].ty;
-                    if types.is_zst(res_ty) {
-                        continue;
-                    }
-                    if let Some((sf, _)) = single_non_zst_field(types, func.values[*base].ty) {
-                        if sf == *field && (!path.is_empty() || !is_strict_eq_dep_ty(types, res_ty))
-                        {
-                            let st = (fname.clone(), res, path, is_shared_ref, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else if let Some((popped, expected)) = path.pop() {
-                        if expected == *field {
-                            let st = (fname.clone(), res, popped, is_shared_ref, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else if !is_strict_eq_dep_ty(types, res_ty) {
-                        let st = (
-                            fname.clone(),
-                            res,
-                            SmallFieldPath::empty(),
-                            is_shared_ref,
-                            stack,
-                        );
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
+                if let Some(call_res) = oop.result {
+                    self.enqueue(GcAuditState {
+                        fname: other_name.clone(),
+                        val: call_res,
+                        path: st.path,
+                        is_shared_ref: st.is_shared_ref,
+                        stack: CallStackPool::EMPTY,
+                    });
                 }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path: proj,
-                    mutable: false,
-                }
-                | OpKind::RawView {
-                    root: Root::Value(v),
-                    path: proj,
-                    mutable: false,
-                } if *v == val => {
-                    let Some(res) = op.result else { return false };
-                    if path.is_empty() {
-                        let st = (fname.clone(), res, SmallFieldPath::empty(), true, stack);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    } else {
-                        match step_field_path_proj(types, func.values[*v].ty, proj, path) {
-                            ProjStepResult::Matched(next_path) => {
-                                let next_shared = is_shared_ref || next_path.is_empty();
-                                let st = (fname.clone(), res, next_path, next_shared, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            ProjStepResult::SubFieldOfTarget => {
-                                let st = (fname.clone(), res, SmallFieldPath::empty(), true, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            ProjStepResult::SiblingField => {}
-                            ProjStepResult::Unsupported => return false,
-                        }
-                    }
-                }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path: proj,
-                    mutable: true,
-                }
-                | OpKind::RawView {
-                    root: Root::Value(v),
-                    path: proj,
-                    mutable: true,
-                } if *v == val => {
-                    let Some(res) = op.result else { return false };
-                    let du = &du_cache[&fname];
-                    if !path.is_empty() {
-                        match step_field_path_proj(types, func.values[*v].ty, proj, path) {
-                            ProjStepResult::Matched(next_path)
-                                if is_shared_ref || !next_path.is_empty() =>
-                            {
-                                let st = (fname.clone(), res, next_path, is_shared_ref, stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                            }
-                            ProjStepResult::SiblingField => {}
-                            _ if is_only_passed_to_noop_fn(func, interns, funcs, du, res) => {}
-                            _ => return false,
-                        }
-                    } else if let Some(derived) =
-                        audit_local_mut_container_borrow(func, interns, funcs, du, res)
-                    {
-                        for (dv, dshared) in derived {
-                            let st = (fname.clone(), dv, SmallFieldPath::empty(), dshared, stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else if !is_only_passed_to_noop_fn(func, interns, funcs, du, res) {
-                        return false;
-                    }
-                }
-                OpKind::SetField {
-                    base,
-                    variant: None,
-                    field,
-                    v,
-                } if *base == val
-                    && *v != val
-                    && path.pop().is_some_and(|(_, expected)| expected != *field) => {}
-                OpKind::Deref(p) if *p == val => {
-                    let Some(res) = op.result else { return false };
-                    let res_ty = func.values[res].ty;
-                    if types.is_zst(res_ty) {
-                        continue;
-                    }
-                    if path.is_empty() {
-                        if !is_strict_eq_dep_ty(types, res_ty) {
-                            let st = (
-                                fname.clone(),
-                                res,
-                                SmallFieldPath::empty(),
-                                is_shared_ref,
-                                stack,
-                            );
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    } else {
-                        let st = (fname.clone(), res, path, is_shared_ref, stack);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
-                }
-                OpKind::Cast {
-                    kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
-                    v: s,
-                    from,
-                    to,
-                    ..
-                } if *s == val => {
-                    let from_is_raw_ptr = matches!(
-                        types.get(types.peeled(*from)).map(|d| &d.kind),
-                        Some(TypeKind::RawPointer { .. })
-                    );
-                    if is_mut_ref_or_mut_ptr(types, *to)
-                        && !(is_shared_ref && !path.is_empty())
-                        && !from_is_raw_ptr
-                    {
+            }
+        }
+        true
+    }
+
+    fn audit_op_use(&mut self, site: OpSite<'_>, st: &GcAuditState) -> bool {
+        let Some(op) = site.func.blocks[site.bi].op(site.oi) else {
+            return false;
+        };
+        let types = &site.interns.types;
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) if *s == st.val => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                true
+            }
+            OpKind::SliceView { ptr, len } => {
+                if *ptr == st.val {
+                    if !st.path.is_empty() {
                         return false;
                     }
                     let Some(res) = op.result else { return false };
-                    let st = (fname.clone(), res, path, is_shared_ref, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
+                    if is_mut_ref_or_mut_ptr(types, site.func.values[res].ty) && !st.is_shared_ref {
+                        return false;
                     }
+                    self.enqueue_in_fn(st, res, SmallFieldPath::empty(), st.is_shared_ref);
+                    true
+                } else {
+                    *len == st.val && st.path.is_empty()
                 }
-                OpKind::Cast {
-                    kind: CastKind::Transmute,
-                    v: s,
-                    from,
-                    to,
-                    ..
-                } if *s == val => {
-                    let Some(to_is_mut) = same_pointee_raw_ptr_transmute(types, *from, *to) else {
-                        return false;
-                    };
-                    let Some(res) = op.result else { return false };
-                    let next_shared = is_shared_ref && !to_is_mut;
-                    let st = (fname.clone(), res, path, next_shared, stack);
-                    if visited.insert(st.clone()) {
-                        work.push(st);
-                    }
+            }
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } if *v == st.val && (st.path.is_empty() || st.is_shared_ref) => true,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            } if *l == st.val && st.path.is_empty() => {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                true
+            }
+            OpKind::Binary {
+                op:
+                    BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge,
+                ..
+            } if st.path.is_empty() => true,
+            OpKind::Intrinsic { .. } => self.audit_intrinsic_op(site, st, op),
+            OpKind::StoreThrough { ptr, v }
+                if st.is_shared_ref && !st.path.is_empty() && *ptr == st.val && *v != st.val =>
+            {
+                true
+            }
+            OpKind::CellStore { cell, v: value } if *value == st.val => {
+                self.audit_cell_store(site, st, *cell)
+            }
+            OpKind::Aggregate { .. } | OpKind::Field { .. } => {
+                self.audit_aggregate_or_field(site, st, op)
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: proj,
+                mutable: false,
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path: proj,
+                mutable: false,
+            } if *v == st.val => {
+                let Some(res) = op.result else { return false };
+                self.audit_shared_view(types, site.func.values[*v].ty, proj, res, st)
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: proj,
+                mutable: true,
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path: proj,
+                mutable: true,
+            } if *v == st.val => {
+                let Some(res) = op.result else { return false };
+                self.audit_mut_view(site, site.func.values[*v].ty, proj, res, st)
+            }
+            OpKind::SetField {
+                base,
+                variant: None,
+                field,
+                v,
+            } if *base == st.val
+                && *v != st.val
+                && st
+                    .path
+                    .pop()
+                    .is_some_and(|(_, expected)| expected != *field) =>
+            {
+                true
+            }
+            OpKind::Deref(p) if *p == st.val => self.audit_deref(site, st, op),
+            OpKind::Cast { .. } => self.audit_cast(site, st, op),
+            OpKind::Drop {
+                root,
+                path: drop_path,
+                glue,
+            } => self.audit_drop_glue(site, *root, drop_path, glue, st),
+            OpKind::Discriminant(_) => true,
+            OpKind::Call { .. } => self.audit_call_op(site, st, op),
+            _ => false,
+        }
+    }
+
+    fn audit_intrinsic_op(&mut self, site: OpSite<'_>, st: &GcAuditState, op: &Op) -> bool {
+        let OpKind::Intrinsic { name, args, .. } = &op.kind else {
+            return false;
+        };
+        let Some(iname) = site.interns.str(*name) else {
+            return false;
+        };
+        let types = &site.interns.types;
+        match iname {
+            "copy_nonoverlapping" | "copy"
+                if args.len() >= 3
+                    && args[0] == st.val
+                    && args[1] != st.val
+                    && st.is_shared_ref
+                    && st.path.is_empty() =>
+            {
+                true
+            }
+            "offset" | "arith_offset"
+                if args.len() >= 2 && args[0] == st.val && st.path.is_empty() =>
+            {
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                true
+            }
+            "compare_bytes" | "raw_eq" | "ptr_offset_from" | "ptr_offset_from_unsigned"
+                if st.path.is_empty() =>
+            {
+                true
+            }
+            "assume"
+            | "assert_inhabited"
+            | "assert_zero_valid"
+            | "assert_mem_uninitialized_valid" => true,
+            "read_via_copy" if args.len() == 1 && args[0] == st.val && st.path.is_empty() => {
+                let Some(res) = op.result else { return false };
+                let res_ty = site.func.values[res].ty;
+                if !types.is_zst(res_ty) && !is_strict_eq_dep_ty(types, res_ty) {
+                    self.enqueue_in_fn(st, res, SmallFieldPath::empty(), false);
                 }
-                OpKind::Drop {
-                    root,
-                    path: drop_path,
-                    glue,
-                } => {
-                    if !is_effectively_noop_drop(func, interns, funcs, heap, *root, drop_path, glue)
-                    {
-                        let next_path = if drop_path.is_empty() {
-                            path
-                        } else {
-                            let base_ty = match *root {
-                                Root::Value(rv) => func.values[rv].ty,
-                                Root::Cell(rc) => func.cells[rc].ty,
-                            };
-                            match step_field_path_proj(types, base_ty, drop_path, path) {
-                                ProjStepResult::Matched(np) => np,
-                                ProjStepResult::SiblingField => continue,
-                                ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => {
-                                    return false
-                                }
-                            }
-                        };
-                        let DropGlue::Direct(target) = glue else {
-                            return false;
-                        };
-                        let Some(dname_s) = interns.str(target.link_name) else {
-                            return false;
-                        };
-                        let dname = JsName::new(dname_s.to_owned());
-                        let Some(Ok(df)) = funcs.get(&dname) else {
-                            return false;
-                        };
-                        let Some(&p0) = df.params().first() else {
-                            return false;
-                        };
-                        let Some(next_stack) = stacks.push(
-                            stack,
-                            CallFrame {
-                                caller_fn: fname.clone(),
-                                call_bi: bi,
-                                call_oi: oi,
-                                call_res: None,
-                            },
-                        ) else {
-                            return false;
-                        };
-                        let st = (dname, p0, next_path, is_shared_ref, next_stack);
-                        if visited.insert(st.clone()) {
-                            work.push(st);
-                        }
-                    }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn audit_shared_view(
+        &mut self,
+        types: &TypeTable,
+        base_ty: TypeId,
+        proj: &[Proj],
+        res: ValueId,
+        st: &GcAuditState,
+    ) -> bool {
+        if st.path.is_empty() {
+            self.enqueue_in_fn(st, res, SmallFieldPath::empty(), true);
+            return true;
+        }
+        match step_field_path_proj(types, base_ty, proj, st.path) {
+            ProjStepResult::Matched(next_path) => {
+                let next_shared = st.is_shared_ref || next_path.is_empty();
+                self.enqueue_in_fn(st, res, next_path, next_shared);
+                true
+            }
+            ProjStepResult::SubFieldOfTarget => {
+                self.enqueue_in_fn(st, res, SmallFieldPath::empty(), true);
+                true
+            }
+            ProjStepResult::SiblingField => true,
+            ProjStepResult::Unsupported => false,
+        }
+    }
+
+    fn audit_mut_view(
+        &mut self,
+        site: OpSite<'_>,
+        base_ty: TypeId,
+        proj: &[Proj],
+        res: ValueId,
+        st: &GcAuditState,
+    ) -> bool {
+        let types = &site.interns.types;
+        if !st.path.is_empty() {
+            match step_field_path_proj(types, base_ty, proj, st.path) {
+                ProjStepResult::Matched(next_path) if st.is_shared_ref || !next_path.is_empty() => {
+                    self.enqueue_in_fn(st, res, next_path, st.is_shared_ref);
+                    true
                 }
-                OpKind::Discriminant(_) => {}
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if let Some(intr) = call_host_intrinsic(op, interns) {
-                        match intr {
-                            HostIntrinsic::BoxRef if args.len() == 2 && args[1] == val => {
-                                let Some(clos_fn) =
-                                    resolve_closure_fn_name(func.values[val].ty, interns, items)
-                                else {
-                                    return false;
-                                };
-                                let Some(Ok(cf)) = funcs.get(&clos_fn) else {
-                                    return false;
-                                };
-                                let Some(&p0) = cf.params().first() else {
-                                    return false;
-                                };
-                                let Some(next_stack) = stacks.push(
-                                    stack,
-                                    CallFrame {
-                                        caller_fn: fname.clone(),
-                                        call_bi: bi,
-                                        call_oi: oi,
-                                        call_res: op.result,
-                                    },
-                                ) else {
-                                    return false;
-                                };
-                                let st = (clos_fn, p0, path, is_shared_ref, next_stack);
-                                if visited.insert(st.clone()) {
-                                    work.push(st);
-                                }
-                                continue;
-                            }
-                            HostIntrinsic::VecArr
-                                if path.is_empty() && args.as_slice() == [val] =>
-                            {
-                                let Some(res) = op.result else { return false };
-                                if !is_read_only_vec_arr_js(
-                                    table,
-                                    funcs,
-                                    live,
-                                    items,
-                                    &mut du_cache,
-                                    heap,
-                                    &fname,
-                                    res,
-                                ) {
-                                    return false;
-                                }
-                                continue;
-                            }
-                            HostIntrinsic::PropGet
-                                if path.is_empty()
-                                    && args.len() == 2
-                                    && args[0] == val
-                                    && is_host_handle_like(types, func.values[val].ty) =>
-                            {
-                                if let Some(res) = op.result {
-                                    if !is_strict_eq_dep_ty(types, func.values[res].ty) {
-                                        let st = (
-                                            fname.clone(),
-                                            res,
-                                            SmallFieldPath::empty(),
-                                            false,
-                                            stack,
-                                        );
-                                        if visited.insert(st.clone()) {
-                                            work.push(st);
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            _ => return false,
-                        }
-                    }
-                    if path.is_empty() && is_host_handle_like(types, func.values[val].ty) {
-                        if let Some(desc) = decode_extern_desc(op, interns) {
-                            if matches!(
-                                desc.op,
-                                JsOp::Get { .. } | JsOp::Index { .. } | JsOp::Has { .. }
-                            ) {
-                                if let Some(res) = op.result {
-                                    if !is_strict_eq_dep_ty(types, func.values[res].ty) {
-                                        let st = (
-                                            fname.clone(),
-                                            res,
-                                            SmallFieldPath::empty(),
-                                            false,
-                                            stack,
-                                        );
-                                        if visited.insert(st.clone()) {
-                                            work.push(st);
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    if let CallSemantic::Standard(std_op) = semantic {
-                        if path.is_empty()
-                            && is_read_only_std_op(*std_op)
-                            && !is_mut_ref_or_mut_ptr(types, func.values[val].ty)
-                        {
-                            continue;
-                        }
-                        if matches!(
-                            std_op,
-                            StandardOperation::VecDrop
-                                | StandardOperation::StringDrop
-                                | StandardOperation::BTreeMapDrop
-                                | StandardOperation::BoxDrop
-                        ) {
-                            if let RCallee::Direct { link_name, .. } = callee {
-                                if interns
-                                    .str(*link_name)
-                                    .and_then(|s| funcs.get(s))
-                                    .is_some_and(|r| r.as_ref().is_ok_and(|f| is_empty_noop_fn(f)))
-                                {
-                                    continue;
-                                }
-                            }
-                            if let Some(h) = heap {
-                                let drop_target_ty = types
-                                    .pointee(func.values[val].ty)
-                                    .unwrap_or(func.values[val].ty);
-                                if !ty_effectively_needs_drop(
-                                    types,
-                                    drop_target_ty,
-                                    h.native_string_enabled,
-                                    h.native_vec_enabled && !h.non_rc_raw_alloc_reachable,
-                                ) {
-                                    continue;
-                                }
-                            }
-                        }
-                        return false;
-                    }
-                    if !matches!(semantic, CallSemantic::Ordinary) {
-                        return false;
-                    }
-                    let RCallee::Direct { link_name, .. } = callee else {
-                        return false;
-                    };
-                    let Some(callee_s) = interns.str(*link_name) else {
-                        return false;
-                    };
-                    let callee_name = JsName::new(callee_s.to_owned());
-                    let (Some(Ok(callee_fn)), Some(callee_interns)) = (
-                        funcs.get(&callee_name),
-                        table.get(&callee_name).and_then(|it| it.jir.interns()),
-                    ) else {
-                        return false;
-                    };
-                    if is_empty_noop_fn(callee_fn) {
-                        continue;
-                    }
-                    // Require `is_shared_ref` before shortcutting via `render_pure`: an owned
-                    // `Vec<T>` passed by value to a render-pure callee (`fn f(mut v: Vec<T>)`)
-                    // may mutate its own parameter buffer, so owned values must be audited inside
-                    // the callee body.
-                    if is_shared_ref
-                        && path.is_empty()
-                        && render_pure.contains(&callee_name)
-                        && !contains_reference(&callee_interns.types, callee_fn.sig.result, 3)
-                        && args.iter().enumerate().all(|(pos, &a)| {
-                            a != val
-                                || callee_fn.params().get(pos).is_some_and(|&p| {
-                                    !contains_mut_ref_or_mut_ptr(
-                                        &callee_interns.types,
-                                        callee_fn.values[p].ty,
-                                        3,
-                                    )
-                                })
-                        })
-                    {
-                        continue;
-                    }
-                    let Some(next_stack) = stacks.push(
-                        stack,
-                        CallFrame {
-                            caller_fn: fname.clone(),
-                            call_bi: bi,
-                            call_oi: oi,
-                            call_res: op.result,
-                        },
-                    ) else {
-                        return false;
-                    };
-                    for (pos, &arg) in args.iter().enumerate() {
-                        if arg == val {
-                            let Some(&param) = callee_fn.params().get(pos) else {
-                                return false;
-                            };
-                            let st = (callee_name.clone(), param, path, is_shared_ref, next_stack);
-                            if visited.insert(st.clone()) {
-                                work.push(st);
-                            }
-                        }
-                    }
+                ProjStepResult::SiblingField => true,
+                _ => {
+                    let du = &self.du_cache[&st.fname];
+                    is_only_passed_to_noop_fn(site.func, site.interns, self.env.funcs, du, res)
                 }
-                _ => return false,
+            }
+        } else {
+            let derived = {
+                let du = &self.du_cache[&st.fname];
+                audit_local_mut_container_borrow(site.func, site.interns, self.env.funcs, du, res)
+            };
+            if let Some(derived) = derived {
+                for (dv, dshared) in derived {
+                    self.enqueue_in_fn(st, dv, SmallFieldPath::empty(), dshared);
+                }
+                true
+            } else {
+                let du = &self.du_cache[&st.fname];
+                is_only_passed_to_noop_fn(site.func, site.interns, self.env.funcs, du, res)
             }
         }
     }
 
-    true
+    fn audit_drop_glue(
+        &mut self,
+        site: OpSite<'_>,
+        root: Root,
+        drop_path: &[Proj],
+        glue: &DropGlue,
+        st: &GcAuditState,
+    ) -> bool {
+        if is_effectively_noop_drop(
+            site.func,
+            site.interns,
+            self.env.funcs,
+            self.env.heap,
+            root,
+            drop_path,
+            glue,
+        ) {
+            return true;
+        }
+        let next_path = if drop_path.is_empty() {
+            st.path
+        } else {
+            let base_ty = match root {
+                Root::Value(rv) => site.func.values[rv].ty,
+                Root::Cell(rc) => site.func.cells[rc].ty,
+            };
+            match step_field_path_proj(&site.interns.types, base_ty, drop_path, st.path) {
+                ProjStepResult::Matched(np) => np,
+                ProjStepResult::SiblingField => return true,
+                ProjStepResult::SubFieldOfTarget | ProjStepResult::Unsupported => return false,
+            }
+        };
+        let DropGlue::Direct(target) = glue else {
+            return false;
+        };
+        let Some(dname_s) = site.interns.str(target.link_name) else {
+            return false;
+        };
+        let dname = JsName::new(dname_s.to_owned());
+        let Some(Ok(df)) = self.env.funcs.get(&dname) else {
+            return false;
+        };
+        let Some(&p0) = df.params().first() else {
+            return false;
+        };
+        let Some(next_stack) = self.stacks.push(
+            st.stack,
+            CallFrame {
+                caller_fn: st.fname.clone(),
+                call_bi: site.bi,
+                call_oi: site.oi,
+                call_res: None,
+            },
+        ) else {
+            return false;
+        };
+        self.enqueue(GcAuditState {
+            fname: dname,
+            val: p0,
+            path: next_path,
+            is_shared_ref: st.is_shared_ref,
+            stack: next_stack,
+        });
+        true
+    }
+
+    fn audit_cell_store(&mut self, site: OpSite<'_>, st: &GcAuditState, cell: CellId) -> bool {
+        let cell_key = GcCellState {
+            fname: st.fname.clone(),
+            cell,
+            path: st.path,
+            is_shared_ref: st.is_shared_ref,
+            stack: st.stack,
+        };
+        if !self.visited_cells.insert(cell_key) {
+            return true;
+        }
+        let types = &site.interns.types;
+        for cblk in &site.func.blocks {
+            for cop in cblk.all_ops() {
+                match &cop.kind {
+                    // Overwriting a local stack cell replaces its binding without mutating any
+                    // payload previously stored in `c`; every load, borrow, and drop of `c` is
+                    // audited below.
+                    OpKind::CellAlloc(c) | OpKind::CellStore { cell: c, .. } if *c == cell => {}
+                    OpKind::CellLoad(c) if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        mutable: false,
+                    } if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        if !self.audit_shared_view(types, site.func.cells[*c].ty, proj, res, st) {
+                            return false;
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        mutable: true,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path: proj,
+                        mutable: true,
+                    } if *c == cell => {
+                        let Some(res) = cop.result else { return false };
+                        if !self.audit_mut_view(site, site.func.cells[*c].ty, proj, res, st) {
+                            return false;
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        path: drop_path,
+                        glue,
+                    } if *c == cell => {
+                        if !self.audit_drop_glue(site, Root::Cell(*c), drop_path, glue, st) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn audit_aggregate_or_field(&mut self, site: OpSite<'_>, st: &GcAuditState, op: &Op) -> bool {
+        let types = &site.interns.types;
+        match &op.kind {
+            OpKind::Aggregate { fields, .. } => {
+                let Some(res) = op.result else { return false };
+                let res_ty = site.func.values[res].ty;
+                if let Some((f, _)) = single_non_zst_field(types, res_ty) {
+                    if fields.get(f as usize) == Some(&st.val) {
+                        self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                    }
+                } else {
+                    for (fi, &fv) in fields.iter().enumerate() {
+                        if fv == st.val {
+                            let Some(next_path) = st.path.push(fi as u32) else {
+                                return false;
+                            };
+                            self.enqueue_in_fn(st, res, next_path, st.is_shared_ref);
+                        }
+                    }
+                }
+                true
+            }
+            OpKind::Field { base, field, .. } if *base == st.val => {
+                let Some(res) = op.result else { return false };
+                let res_ty = site.func.values[res].ty;
+                if types.is_zst(res_ty) {
+                    return true;
+                }
+                if let Some((sf, _)) = single_non_zst_field(types, site.func.values[*base].ty) {
+                    if sf == *field && (!st.path.is_empty() || !is_strict_eq_dep_ty(types, res_ty))
+                    {
+                        self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                    }
+                } else if let Some((popped, expected)) = st.path.pop() {
+                    if expected == *field {
+                        self.enqueue_in_fn(st, res, popped, st.is_shared_ref);
+                    }
+                } else if !is_strict_eq_dep_ty(types, res_ty) {
+                    self.enqueue_in_fn(st, res, SmallFieldPath::empty(), st.is_shared_ref);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn audit_deref(&mut self, site: OpSite<'_>, st: &GcAuditState, op: &Op) -> bool {
+        let Some(res) = op.result else { return false };
+        let types = &site.interns.types;
+        let res_ty = site.func.values[res].ty;
+        if types.is_zst(res_ty) {
+            return true;
+        }
+        if st.path.is_empty() {
+            if !is_strict_eq_dep_ty(types, res_ty) {
+                self.enqueue_in_fn(st, res, SmallFieldPath::empty(), st.is_shared_ref);
+            }
+        } else {
+            self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+        }
+        true
+    }
+
+    fn audit_cast(&mut self, site: OpSite<'_>, st: &GcAuditState, op: &Op) -> bool {
+        let types = &site.interns.types;
+        match &op.kind {
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                v: s,
+                from,
+                to,
+                ..
+            } if *s == st.val => {
+                let from_is_raw_ptr = matches!(
+                    types.get(types.peeled(*from)).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { .. })
+                );
+                if is_mut_ref_or_mut_ptr(types, *to)
+                    && !(st.is_shared_ref && !st.path.is_empty())
+                    && !from_is_raw_ptr
+                {
+                    return false;
+                }
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_shared_ref);
+                true
+            }
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from,
+                to,
+                ..
+            } if *s == st.val => {
+                let Some(to_is_mut) = same_pointee_raw_ptr_transmute(types, *from, *to) else {
+                    return false;
+                };
+                let Some(res) = op.result else { return false };
+                self.enqueue_in_fn(st, res, st.path, st.is_shared_ref && !to_is_mut);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn audit_call_op(&mut self, site: OpSite<'_>, st: &GcAuditState, op: &Op) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        let types = &site.interns.types;
+        if let Some(intr) = call_host_intrinsic(op, site.interns) {
+            return self.audit_call_host_intrinsic(site, st, op, intr);
+        }
+        if st.path.is_empty() && is_host_handle_like(types, site.func.values[st.val].ty) {
+            if let Some(desc) = decode_extern_desc(op, site.interns) {
+                if matches!(
+                    desc.op,
+                    JsOp::Get { .. } | JsOp::Index { .. } | JsOp::Has { .. }
+                ) {
+                    if let Some(res) = op.result {
+                        if !is_strict_eq_dep_ty(types, site.func.values[res].ty) {
+                            self.enqueue_in_fn(st, res, SmallFieldPath::empty(), false);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        if let CallSemantic::Standard(std_op) = semantic {
+            return self.audit_standard_call(site, st, callee, *std_op);
+        }
+        if !matches!(semantic, CallSemantic::Ordinary) {
+            return false;
+        }
+        let RCallee::Direct { link_name, .. } = callee else {
+            return false;
+        };
+        let Some(callee_s) = site.interns.str(*link_name) else {
+            return false;
+        };
+        let callee_name = JsName::new(callee_s.to_owned());
+        let (Some(Ok(callee_fn)), Some(callee_interns)) = (
+            self.env.funcs.get(&callee_name),
+            self.env
+                .table
+                .get(&callee_name)
+                .and_then(|it| it.jir.interns()),
+        ) else {
+            return false;
+        };
+        if is_empty_noop_fn(callee_fn) {
+            return true;
+        }
+        // Require `is_shared_ref` before shortcutting via `render_pure`: an owned `Vec<T>` passed
+        // by value to a render-pure callee (`fn f(mut v: Vec<T>)`) may mutate its own parameter
+        // buffer, so owned values must be audited inside the callee body.
+        if st.is_shared_ref
+            && st.path.is_empty()
+            && self.env.render_pure.contains(&callee_name)
+            && !contains_reference(&callee_interns.types, callee_fn.sig.result, 3)
+            && args.iter().enumerate().all(|(pos, &a)| {
+                a != st.val
+                    || callee_fn.params().get(pos).is_some_and(|&p| {
+                        !contains_mut_ref_or_mut_ptr(
+                            &callee_interns.types,
+                            callee_fn.values[p].ty,
+                            3,
+                        )
+                    })
+            })
+        {
+            return true;
+        }
+        let Some(next_stack) = self.stacks.push(
+            st.stack,
+            CallFrame {
+                caller_fn: st.fname.clone(),
+                call_bi: site.bi,
+                call_oi: site.oi,
+                call_res: op.result,
+            },
+        ) else {
+            return false;
+        };
+        for (pos, &arg) in args.iter().enumerate() {
+            if arg == st.val {
+                let Some(&param) = callee_fn.params().get(pos) else {
+                    return false;
+                };
+                self.enqueue(GcAuditState {
+                    fname: callee_name.clone(),
+                    val: param,
+                    path: st.path,
+                    is_shared_ref: st.is_shared_ref,
+                    stack: next_stack,
+                });
+            }
+        }
+        true
+    }
+
+    fn audit_call_host_intrinsic(
+        &mut self,
+        site: OpSite<'_>,
+        st: &GcAuditState,
+        op: &Op,
+        intr: HostIntrinsic,
+    ) -> bool {
+        let OpKind::Call { args, .. } = &op.kind else {
+            return false;
+        };
+        let types = &site.interns.types;
+        match intr {
+            HostIntrinsic::BoxRef if args.len() == 2 && args[1] == st.val => {
+                let Some(clos_fn) = resolve_closure_fn_name(
+                    site.func.values[st.val].ty,
+                    site.interns,
+                    self.env.items,
+                ) else {
+                    return false;
+                };
+                let Some(Ok(cf)) = self.env.funcs.get(&clos_fn) else {
+                    return false;
+                };
+                let Some(&p0) = cf.params().first() else {
+                    return false;
+                };
+                let Some(next_stack) = self.stacks.push(
+                    st.stack,
+                    CallFrame {
+                        caller_fn: st.fname.clone(),
+                        call_bi: site.bi,
+                        call_oi: site.oi,
+                        call_res: op.result,
+                    },
+                ) else {
+                    return false;
+                };
+                self.enqueue(GcAuditState {
+                    fname: clos_fn,
+                    val: p0,
+                    path: st.path,
+                    is_shared_ref: st.is_shared_ref,
+                    stack: next_stack,
+                });
+                true
+            }
+            HostIntrinsic::VecArr if st.path.is_empty() && args.as_slice() == [st.val] => {
+                let Some(res) = op.result else { return false };
+                is_read_only_vec_arr_js(self.env.vec_arr_env(), &mut self.du_cache, &st.fname, res)
+            }
+            HostIntrinsic::PropGet
+                if st.path.is_empty()
+                    && args.len() == 2
+                    && args[0] == st.val
+                    && is_host_handle_like(types, site.func.values[st.val].ty) =>
+            {
+                if let Some(res) = op.result {
+                    if !is_strict_eq_dep_ty(types, site.func.values[res].ty) {
+                        self.enqueue_in_fn(st, res, SmallFieldPath::empty(), false);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn audit_standard_call(
+        &self,
+        site: OpSite<'_>,
+        st: &GcAuditState,
+        callee: &RCallee,
+        std_op: StandardOperation,
+    ) -> bool {
+        let types = &site.interns.types;
+        if st.path.is_empty()
+            && is_read_only_std_op(std_op)
+            && !is_mut_ref_or_mut_ptr(types, site.func.values[st.val].ty)
+        {
+            return true;
+        }
+        if matches!(
+            std_op,
+            StandardOperation::VecDrop
+                | StandardOperation::StringDrop
+                | StandardOperation::BTreeMapDrop
+                | StandardOperation::BoxDrop
+        ) {
+            if let RCallee::Direct { link_name, .. } = callee {
+                if site
+                    .interns
+                    .str(*link_name)
+                    .and_then(|s| self.env.funcs.get(s))
+                    .is_some_and(|r| r.as_ref().is_ok_and(|f| is_empty_noop_fn(f)))
+                {
+                    return true;
+                }
+            }
+            if let Some(h) = self.env.heap {
+                let drop_target_ty = types
+                    .pointee(site.func.values[st.val].ty)
+                    .unwrap_or(site.func.values[st.val].ty);
+                if !ty_effectively_needs_drop(
+                    types,
+                    drop_target_ty,
+                    h.native_string_enabled(),
+                    h.native_vec_enabled() && !h.non_rc_raw_alloc_reachable(),
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(super) fn are_read_only_gc_values(
+    env: ReadOnlyAuditEnv<'_>,
+    seeds: &[(JsName, ValueId, bool)],
+    ignored_ops: &BTreeSet<(JsName, RBlockId, usize)>,
+) -> bool {
+    ReadOnlyGcAnalyzer::new(env, seeds, ignored_ops).run()
 }

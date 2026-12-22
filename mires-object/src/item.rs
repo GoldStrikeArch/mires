@@ -1468,18 +1468,22 @@ mod tests {
             Some(&thin),
             "equal duplicate thin summaries survive"
         );
+        let stale_thin = thin.clone().with_format(thin.format() + 1);
         duplicate
             .jir
             .summary_mut()
-            .and_then(ItemSummary::thin_mut)
-            .expect("a thin summary")
-            .format += 1;
+            .expect("a summary")
+            .set_thin(Some(stale_thin));
+        assert!(duplicate
+            .jir
+            .summary()
+            .is_some_and(|summary| summary.thin().is_none() && summary.raw_thin().is_some()));
         item.merge_thin_summary(&duplicate);
         assert!(
             item.jir
                 .summary()
                 .is_some_and(|summary| summary.thin().is_none()),
-            "thin summary disagreement fails closed"
+            "thin summary disagreement or stale format fails closed"
         );
     }
 
@@ -1625,6 +1629,11 @@ mod tests {
         const I32: TypeId = TypeId(3);
 
         fn i32_descriptor() -> TypeDescriptor {
+            let mut js = JsFacts::plain(I32);
+            js.shape = JsShape::Int(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            });
             TypeDescriptor {
                 id: I32,
                 name: None,
@@ -1633,22 +1642,7 @@ mod tests {
                     width: IntWidth::W32,
                 },
                 layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-                js: JsFacts {
-                    int: Some(IntFacts {
-                        signed: true,
-                        width: IntWidth::W32,
-                    }),
-                    is_indirect: false,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: I32,
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
-                },
+                js,
             }
         }
 
@@ -1707,7 +1701,7 @@ mod tests {
                                     ty: I32,
                                     kind: OperandKind::Constant(Constant::Scalar {
                                         bits: 1,
-                                        bytes: 4,
+                                        width: IntWidth::W32,
                                     }),
                                 },
                             },

@@ -1065,7 +1065,7 @@ fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<Strin
     let mut file_lit = String::new();
     let encoded = crate::lower::bstr::byte_string(file);
     write_quoted_bstr(&mut file_lit, &encoded);
-    let file_expr = if keys.file_is_mut_str || em.input().fat_str {
+    let file_expr = if keys.file_is_mut_str || em.input().str_repr.is_fat() {
         em.rt_call(ShimHelper::BstrBytes, &file_lit)
     } else {
         file_lit

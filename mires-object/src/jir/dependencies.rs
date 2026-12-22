@@ -199,6 +199,7 @@ mod tests {
 
     use crate::index_vec::IndexVec;
     use crate::jir::origin::CallerLocation;
+    use crate::jir::types::VariantIdx;
 
     fn fn_body(blocks: Vec<BasicBlock>) -> Body {
         Body::Function(FnBody {
@@ -259,7 +260,7 @@ mod tests {
                     global(1),
                     global(1),
                     ConstTree::Variant {
-                        variant: 0,
+                        variant: VariantIdx(0),
                         fields: vec![ConstTree::Global {
                             target: GlobalReference::Static(StaticRef {
                                 definition: item(2).item.definition,

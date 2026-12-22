@@ -9,7 +9,9 @@ use mires_object::index_vec::Idx;
 use mires_object::jir::interns::{FullInternsCheckpoint, InternsCheckpoint};
 
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
-use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
+use crate::jir::origin::{
+    CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
+};
 use crate::jir::repr::{
     Func, OpKind, OpMut, PreAbi, Proj, RAssertMessage, RCallee, RTerm, ThrowingOpMut, VerifiedFunc,
 };
@@ -19,13 +21,12 @@ use crate::jir::semantic::{
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{
     AdtKind, CoroutineDesc, ExportFieldDefault, ExportFieldPolicy, ExportSchema, FieldDescriptor,
-    FieldKey, JsFacts, SigAbi, SigDescriptor, SpecializedEnumRepr, TypeDescriptor, TypeId,
+    FieldKey, JsFacts, JsShape, SigAbi, SigDescriptor, SpecializedEnumRepr, TypeDescriptor, TypeId,
     TypeKind, TypeTable, VariantDescriptor,
 };
 use crate::ptr_key::InternsKey;
 use mires_object::object::Header;
 
-use super::super::observed_carriers;
 use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
 use super::InlineDecline;
 
@@ -508,7 +509,7 @@ impl<'a> InternsView<'a> {
             matches!(
                 &desc.kind,
                 TypeKind::Adt {
-                    kind: AdtKind::Struct { name, fields },
+                    kind: AdtKind::Struct { name, fields, .. },
                     ..
                 } if fields.len() >= 3 && self.str(*name) == Some("Location")
             )
@@ -596,55 +597,145 @@ pub(crate) struct PreImportedCallee {
     pub origins: Option<OriginTable>,
 }
 
-const ORIGIN_TEMPLATE_OOB: OriginId = OriginId(u32::MAX - 1);
-const ORIGIN_TEMPLATE_MAX: OriginId = OriginId(u32::MAX);
-
-/// Pre-imported, origin-compacted callee body cached across multiple call sites of the same
-/// caller so repeated splices (and speed-mode bisection retries) instantiate in
-/// `O(|body| + |live_origins|)` without repeating `Interns` remapping or type verification.
-pub(super) struct PreparedCalleeTemplate {
-    pub(super) body: Func,
-    live_origins: Option<Vec<Origin>>,
-    pub(super) assert_msgs: Vec<RAssertMessage>,
-    pub(super) cross_universe: bool,
+/// Explicit origin marker inside a pre-imported [`TemplateFunc`], replacing raw `OriginId`
+/// sentinel values (`u32::MAX - 1` / `u32::MAX`) so sentinel collisions are structurally
+/// impossible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TemplateOrigin {
+    /// Index into the template's compacted live callee origin table.
+    Live(u32),
+    /// Callee carried `OriginId(u32::MAX)` (invalid/missing origin): falls back to the call-site
+    /// origin when the caller has origins, or remains `OriginId(u32::MAX)` when empty.
+    Invalid,
+    /// Callee carried a non-`u32::MAX` out-of-range origin: falls back to the call-site origin
+    /// when the caller has origins, or declines with [`InlineDecline::OriginInvalid`] when empty.
+    OutOfBounds,
 }
 
-impl PreparedCalleeTemplate {
-    pub(super) fn instantiate(
-        &self,
-        caller: &mut WorkMeta<'_>,
-        call: OriginId,
-    ) -> Res<(Func, bool)> {
+/// Compacted callee [`Origin`] whose `inline_stack` entries are typed [`TemplateOrigin`]s.
+#[derive(Clone, Debug)]
+pub(super) struct TemplateOriginEntry {
+    source: Option<SourceFactId>,
+    inline_stack: Vec<TemplateOrigin>,
+    local_name: Option<StrId>,
+    kind: OriginKind,
+}
+
+/// Typed per-item origin table carried by a [`TemplateFunc`] so uninstantiated templates never
+/// overload [`OriginId`] with magic sentinel constants.
+#[derive(Clone, Debug)]
+pub(super) enum TemplateOrigins {
+    /// Neither caller nor callee carries an `OriginTable`; instantiation stamps the call-site
+    /// [`OriginId`] everywhere.
+    SiteOnly,
+    /// Both caller and callee carry `OriginTable`s; instantiation appends `entries` onto the
+    /// caller's `OriginTable` and resolves each value, cell, and op origin from its typed slot.
+    Table {
+        entries: Vec<TemplateOriginEntry>,
+        value_origins: Vec<TemplateOrigin>,
+        cell_origins: Vec<TemplateOrigin>,
+        op_origins: Vec<TemplateOrigin>,
+    },
+}
+
+/// Pre-imported callee [`Func`] paired with its typed [`TemplateOrigins`].
+///
+/// Keeping `body` private prevents uninstantiated template bodies from being spliced before
+/// [`Self::instantiate`] resolves every [`TemplateOrigin`] against a concrete call site.
+pub(super) struct TemplateFunc {
+    body: Func,
+    origins: TemplateOrigins,
+}
+
+impl TemplateFunc {
+    fn new(body: Func, origins: TemplateOrigins) -> Self {
+        Self { body, origins }
+    }
+
+    /// Collects non-optional `Assert` messages and marks `CallerLocation::None` calls as
+    /// `NotTracked` inside a non-`#[track_caller]` template without altering value/cell/op counts.
+    fn finalize_non_track_caller(
+        &mut self,
+        is_optional_assert: impl Fn(&OpKind) -> bool,
+        assert_msgs: &mut Vec<RAssertMessage>,
+    ) {
+        for block in &mut self.body.blocks {
+            for mut op in block.all_ops_mut() {
+                if let OpKind::Assert { msg, .. } = &op.as_op().kind {
+                    if !is_optional_assert(&op.as_op().kind) {
+                        assert_msgs.push(msg.clone());
+                    }
+                }
+                if let Some(ThrowingOpMut::Call {
+                    track_caller: tc @ CallerLocation::None,
+                    ..
+                }) = op.as_throwing_mut()
+                {
+                    *tc = CallerLocation::NotTracked;
+                }
+            }
+        }
+    }
+
+    /// Materializes a fresh callee [`Func`] for `call`, appending any live callee origins onto
+    /// `caller_origins` atomically and resolving every [`TemplateOrigin`].
+    fn instantiate(&self, caller_origins: &mut Option<OriginRef<'_>>, call: OriginId) -> Res<Func> {
         let mut body = self.body.clone();
-        match (caller.origins.as_mut(), self.live_origins.as_deref()) {
-            (Some(caller_ref), Some(tpl_origins)) => {
+        match (caller_origins.as_mut(), &self.origins) {
+            (
+                Some(caller_ref),
+                TemplateOrigins::Table {
+                    entries,
+                    value_origins,
+                    cell_origins,
+                    op_origins,
+                },
+            ) => {
                 let caller_orig_len = caller_ref.origins.len();
-                let live_count = tpl_origins.len();
+                let live_count = entries.len();
                 if caller_orig_len.saturating_add(live_count) > 65536 {
                     return Err(InlineDecline::OriginBudget);
                 }
                 if live_count == 0 {
-                    remap_template_body_origins(&mut body, 0, caller_orig_len, call)?;
+                    apply_template_body_origins(
+                        &mut body,
+                        value_origins,
+                        cell_origins,
+                        op_origins,
+                        caller_orig_len,
+                        call,
+                    )?;
                 } else {
                     let merged = caller_ref.make_mut();
                     merged.origins.reserve(live_count);
                     let res: Res<()> = (|| {
-                        for origin in tpl_origins {
-                            let mut cloned = origin.clone();
-                            for id in &mut cloned.inline_stack {
-                                *id = resolve_template_origin(
-                                    *id,
-                                    live_count,
+                        for entry in entries {
+                            let mut inline_stack = Vec::with_capacity(entry.inline_stack.len() + 1);
+                            for &slot in &entry.inline_stack {
+                                inline_stack.push(resolve_template_origin(
+                                    slot,
                                     caller_orig_len,
                                     call,
-                                )?;
+                                )?);
                             }
                             if (call.0 as usize) < caller_orig_len {
-                                cloned.inline_stack.push(call);
+                                inline_stack.push(call);
                             }
-                            merged.origins.push(cloned);
+                            merged.origins.push(Origin {
+                                source: entry.source,
+                                inline_stack,
+                                local_name: entry.local_name,
+                                kind: entry.kind,
+                            });
                         }
-                        remap_template_body_origins(&mut body, live_count, caller_orig_len, call)
+                        apply_template_body_origins(
+                            &mut body,
+                            value_origins,
+                            cell_origins,
+                            op_origins,
+                            caller_orig_len,
+                            call,
+                        )
                     })();
                     if res.is_err() {
                         merged.origins.truncate(caller_orig_len);
@@ -652,11 +743,39 @@ impl PreparedCalleeTemplate {
                     res?;
                 }
             }
-            (None, None) => {
+            (None, TemplateOrigins::SiteOnly) => {
                 set_body_origin_id(&mut body, call);
             }
             _ => return Err(InlineDecline::OriginUnavailable),
         }
+        Ok(body)
+    }
+}
+
+/// Pre-imported, origin-compacted callee body cached across multiple call sites of the same
+/// caller so repeated splices (and speed-mode bisection retries) instantiate in
+/// `O(|body| + |live_origins|)` without repeating `Interns` remapping or type verification.
+pub(super) struct PreparedCalleeTemplate {
+    template: TemplateFunc,
+    pub(super) assert_msgs: Vec<RAssertMessage>,
+    pub(super) cross_universe: bool,
+}
+
+impl PreparedCalleeTemplate {
+    pub(super) fn finalize_non_track_caller(
+        &mut self,
+        is_optional_assert: impl Fn(&OpKind) -> bool,
+    ) {
+        self.template
+            .finalize_non_track_caller(is_optional_assert, &mut self.assert_msgs);
+    }
+
+    pub(super) fn instantiate(
+        &self,
+        caller: &mut WorkMeta<'_>,
+        call: OriginId,
+    ) -> Res<(Func, bool)> {
+        let body = self.template.instantiate(&mut caller.origins, call)?;
         if self.cross_universe {
             caller.interns = Cow::Borrowed(caller.universe);
         }
@@ -997,7 +1116,7 @@ impl<'m> ScratchBackend<'_, '_, '_, 'm> {
         body: &Func,
     ) -> Res<PreparedCalleeTemplate> {
         let caller_orig_len = caller.origins.as_ref().map(|o| o.origins.len());
-        let mut live_origins = None;
+        let mut template_origins = TemplateOrigins::SiteOnly;
         let (body, cross_universe) = self.import_with_origin_mode(
             caller,
             provider,
@@ -1006,12 +1125,11 @@ impl<'m> ScratchBackend<'_, '_, '_, 'm> {
             body,
             OriginImportMode::Template {
                 caller_orig_len,
-                out_live_origins: &mut live_origins,
+                out_origins: &mut template_origins,
             },
         )?;
         Ok(PreparedCalleeTemplate {
-            body,
-            live_origins,
+            template: TemplateFunc::new(body, template_origins),
             assert_msgs: Vec::new(),
             cross_universe,
         })
@@ -1034,23 +1152,21 @@ impl<'m> ScratchBackend<'_, '_, '_, 'm> {
         let effective_delta = provider_delta.filter(|d| !d.is_empty());
         let same_base = std::ptr::eq(self.caller_base, source_base);
 
-        // True same-universe fast path: provider has no delta beyond `caller_base` (which is a
-        // prefix of any checked-out scratch table), so zero remapping or checkout is needed.
-        if same_base && effective_delta.is_none() {
-            let graph = self.caller_base_graph.get_or_insert_with(|| {
-                self.graph_cache
-                    .get_or_build(self.caller_base_key, self.caller_base)
-            });
-            graph.validate(self.caller_base, body, self.dense_scratch)?;
-            let mut body = body.clone();
-            apply_origin_import_mode(origin_mode, provider.origins, &mut body, |_| Ok(()))?;
-            return Ok((body, false));
-        }
-
-        let had_checked_out_before = self.checked_out.is_some();
-
         if same_base {
-            let delta = effective_delta.expect("checked Some above");
+            let Some(delta) = effective_delta else {
+                // True same-universe fast path: provider has no delta beyond `caller_base` (which
+                // is a prefix of any checked-out scratch table), so zero remapping or checkout is
+                // needed.
+                let graph = self.caller_base_graph.get_or_insert_with(|| {
+                    self.graph_cache
+                        .get_or_build(self.caller_base_key, self.caller_base)
+                });
+                graph.validate(self.caller_base, body, self.dense_scratch)?;
+                let mut body = body.clone();
+                apply_origin_import_mode(origin_mode, provider.origins, &mut body, |_| Ok(()))?;
+                return Ok((body, false));
+            };
+            let had_checked_out_before = self.checked_out.is_some();
             let source = InternsView::Delta {
                 base: source_base,
                 delta,
@@ -1136,6 +1252,7 @@ impl<'m> ScratchBackend<'_, '_, '_, 'm> {
             };
         }
 
+        let had_checked_out_before = self.checked_out.is_some();
         let caller_types_unmodified = self.caller_base_key.is_some()
             && self.checked_out.as_ref().is_none_or(|co| {
                 co.interns().types.len() == self.caller_base.types.len()
@@ -1162,33 +1279,32 @@ impl<'m> ScratchBackend<'_, '_, '_, 'm> {
         let skip_verified = cache_key.is_some_and(|(_, len)| len.is_under_budget());
         let has_any_verified = already_verified.is_some_and(|s| !s.is_empty())
             || base_already_verified.is_some_and(|s| !s.is_empty());
-        let verified_dense = if !skip_verified && has_any_verified {
-            let (source_uk, source_len) = cache_key.expect("checked Some via has_any_verified");
-            let hit = self
-                .last_source_graph
-                .as_ref()
-                .is_some_and(|(uk, len, _)| *uk == source_uk && *len == source_len);
-            if !hit {
-                let built = self.graph_cache.get_or_build(Some(source_uk), source_base);
-                self.last_source_graph = Some((source_uk, source_len, built));
-            }
-            self.last_source_graph
-                .as_ref()
-                .and_then(|(_, _, g)| match &**g {
-                    SameUnivGraph::Dense { adj, .. } => {
-                        let cur_stamp = self.dense_scratch.reset(adj.len());
-                        Some(VerifiedDenseSkip {
-                            source_graph: g,
-                            dense_scratch: self.dense_scratch,
-                            cur_stamp,
-                            visited: 0,
-                        })
-                    }
-                    SameUnivGraph::UnderBudget { .. } => None,
-                })
-        } else {
-            None
-        };
+        let verified_dense = cache_key
+            .filter(|_| !skip_verified && has_any_verified)
+            .and_then(|(source_uk, source_len)| {
+                let hit = self
+                    .last_source_graph
+                    .as_ref()
+                    .is_some_and(|(uk, len, _)| *uk == source_uk && *len == source_len);
+                if !hit {
+                    let built = self.graph_cache.get_or_build(Some(source_uk), source_base);
+                    self.last_source_graph = Some((source_uk, source_len, built));
+                }
+                self.last_source_graph
+                    .as_ref()
+                    .and_then(|(_, _, g)| match &**g {
+                        SameUnivGraph::Dense { adj, .. } => {
+                            let cur_stamp = self.dense_scratch.reset(adj.len());
+                            Some(VerifiedDenseSkip {
+                                source_graph: g,
+                                dense_scratch: self.dense_scratch,
+                                cur_stamp,
+                                visited: 0,
+                            })
+                        }
+                        SameUnivGraph::UnderBudget { .. } => None,
+                    })
+            });
         let mut mark: Option<InternsCheckpoint> = None;
         let result = run_remap_import_in_place(
             source,
@@ -1629,7 +1745,7 @@ impl<'m> InternsPool<'m> {
         body: &Func,
     ) -> Res<PreparedCalleeTemplate> {
         let caller_orig_len = caller.origins.as_ref().map(|o| o.origins.len());
-        let mut live_origins = None;
+        let mut template_origins = TemplateOrigins::SiteOnly;
         let (body, cross_universe) = self.import_with_origin_mode(
             caller,
             provider,
@@ -1637,12 +1753,11 @@ impl<'m> InternsPool<'m> {
             body,
             OriginImportMode::Template {
                 caller_orig_len,
-                out_live_origins: &mut live_origins,
+                out_origins: &mut template_origins,
             },
         )?;
         Ok(PreparedCalleeTemplate {
-            body,
-            live_origins,
+            template: TemplateFunc::new(body, template_origins),
             assert_msgs: Vec::new(),
             cross_universe,
         })
@@ -1692,17 +1807,15 @@ impl<'m> InternsPool<'m> {
             let source_interns = Self::interns_from_ref(&self.universes, provider);
             let source = InternsView::Full(source_interns);
             let already_verified = cross_key.and_then(|k| self.cross_univ_verified.get(&k));
-            let source_graph =
-                if !skip_verified && already_verified.is_some_and(|set| !set.is_empty()) {
-                    let (_, source_uk, _) = cross_key.expect("checked Some via already_verified");
-                    Some(Self::get_or_build_same_univ_graph(
+            let source_graph = cross_key
+                .filter(|_| !skip_verified && already_verified.is_some_and(|set| !set.is_empty()))
+                .map(|(_, source_uk, _)| {
+                    Self::get_or_build_same_univ_graph(
                         &mut self.same_univ_cache,
                         Some(source_uk),
                         source_interns,
-                    ))
-                } else {
-                    None
-                };
+                    )
+                });
             let verified_dense = source_graph.as_deref().and_then(|g| match g {
                 SameUnivGraph::Dense { adj, .. } => {
                     let cur_stamp = self.dense_scratch.reset(adj.len());
@@ -1948,9 +2061,8 @@ fn apply_delta_to_target(
         let remapped_func = if func_needs_delta_remap(func.as_func(), &mapper)? {
             let mut body = func.as_func().clone();
             remap_func(&mut mapper, &mut body)?;
-            let carriers = observed_carriers(&body);
             Some(
-                body.into_verified_carriers::<PreAbi>(&target.types, carriers)
+                body.into_verified_carriers_with_interns::<PreAbi>(target, func.carrier_policy())
                     .map_err(|_| InlineDecline::SpliceInvalid)?,
             )
         } else {
@@ -2036,7 +2148,7 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                 OpKind::NativeMap(op) => {
                     push(op.meta.map_ty);
                     push(op.meta.key_ty);
-                    if let Some(v) = op.meta.val_ty {
+                    if let Some(v) = op.meta.val_ty() {
                         push(v);
                     }
                 }
@@ -2123,13 +2235,13 @@ fn for_each_type_child(
         | TypeKind::Foreign(_) => {}
     }
     push(ty.js.peeled);
-    for field in [ty.js.transparent, ty.js.unsized_tail]
+    for field in [ty.js.transparent, ty.js.unsized_tail()]
         .into_iter()
         .flatten()
     {
         push(field.ty);
     }
-    for field in &ty.js.fields {
+    for field in ty.js.positional_fields() {
         push(field.ty);
     }
     Ok(())
@@ -2287,51 +2399,69 @@ fn set_body_origin_id(body: &mut Func, call: OriginId) {
 }
 
 #[inline]
-fn tag_template_origin(id: OriginId, live_ids: &[u32]) -> OriginId {
+fn classify_template_origin(id: OriginId, live_ids: &[u32]) -> TemplateOrigin {
     if let Ok(pos) = live_ids.binary_search(&id.0) {
-        OriginId(pos as u32)
+        TemplateOrigin::Live(pos as u32)
     } else if id.0 == u32::MAX {
-        ORIGIN_TEMPLATE_MAX
+        TemplateOrigin::Invalid
     } else {
-        ORIGIN_TEMPLATE_OOB
+        TemplateOrigin::OutOfBounds
     }
 }
 
 #[inline]
 fn resolve_template_origin(
-    tag: OriginId,
-    live_count: usize,
+    origin: TemplateOrigin,
     caller_orig_len: usize,
     call: OriginId,
 ) -> Res<OriginId> {
-    if (tag.0 as usize) < live_count {
-        Ok(OriginId(caller_orig_len as u32 + tag.0))
-    } else if (call.0 as usize) < caller_orig_len {
-        Ok(call)
-    } else if caller_orig_len > 0 {
-        Ok(OriginId(0))
-    } else if tag == ORIGIN_TEMPLATE_MAX {
-        Ok(ORIGIN_TEMPLATE_MAX)
-    } else {
-        Err(InlineDecline::OriginInvalid)
+    match origin {
+        TemplateOrigin::Live(pos) => Ok(OriginId(caller_orig_len as u32 + pos)),
+        TemplateOrigin::Invalid => {
+            if (call.0 as usize) < caller_orig_len {
+                Ok(call)
+            } else if caller_orig_len > 0 {
+                Ok(OriginId(0))
+            } else {
+                Ok(OriginId(u32::MAX))
+            }
+        }
+        TemplateOrigin::OutOfBounds => {
+            if (call.0 as usize) < caller_orig_len {
+                Ok(call)
+            } else if caller_orig_len > 0 {
+                Ok(OriginId(0))
+            } else {
+                Err(InlineDecline::OriginInvalid)
+            }
+        }
     }
 }
 
-fn remap_template_body_origins(
+fn apply_template_body_origins(
     body: &mut Func,
-    live_count: usize,
+    value_origins: &[TemplateOrigin],
+    cell_origins: &[TemplateOrigin],
+    op_origins: &[TemplateOrigin],
     caller_orig_len: usize,
     call: OriginId,
 ) -> Res<()> {
-    for def in &mut body.values {
-        def.origin = resolve_template_origin(def.origin, live_count, caller_orig_len, call)?;
+    debug_assert_eq!(body.values.len(), value_origins.len());
+    debug_assert_eq!(body.cells.len(), cell_origins.len());
+    for (def, &slot) in body.values.iter_mut().zip(value_origins) {
+        def.origin = resolve_template_origin(slot, caller_orig_len, call)?;
     }
-    for cell in &mut body.cells {
-        cell.origin = resolve_template_origin(cell.origin, live_count, caller_orig_len, call)?;
+    for (cell, &slot) in body.cells.iter_mut().zip(cell_origins) {
+        cell.origin = resolve_template_origin(slot, caller_orig_len, call)?;
     }
+    let mut op_iter = op_origins.iter();
     for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
-        *op.origin_mut() = resolve_template_origin(op.origin(), live_count, caller_orig_len, call)?;
+        let Some(&slot) = op_iter.next() else {
+            return Err(InlineDecline::OriginInvalid);
+        };
+        *op.origin_mut() = resolve_template_origin(slot, caller_orig_len, call)?;
     }
+    debug_assert!(op_iter.next().is_none());
     Ok(())
 }
 
@@ -2342,7 +2472,7 @@ enum OriginImportMode<'c, 'o> {
     },
     Template {
         caller_orig_len: Option<usize>,
-        out_live_origins: &'c mut Option<Vec<Origin>>,
+        out_origins: &'c mut TemplateOrigins,
     },
 }
 
@@ -2359,7 +2489,7 @@ fn apply_origin_import_mode(
         } => append_origins_with(caller_origins, callee, body, call, remap_fields),
         OriginImportMode::Template {
             caller_orig_len,
-            out_live_origins,
+            out_origins,
         } => match (caller_orig_len, callee) {
             (Some(caller_len), Some(callee)) => {
                 let live_ids = collect_live_callee_origins(callee, body);
@@ -2367,43 +2497,60 @@ fn apply_origin_import_mode(
                 if caller_len.saturating_add(live_count) > 65536 {
                     return Err(InlineDecline::OriginBudget);
                 }
-                let mut live_origins = Vec::with_capacity(live_count);
+                let mut entries = Vec::with_capacity(live_count);
                 for &idx in &live_ids {
                     let mut origin: Origin = callee.origins[OriginId(idx)].clone();
                     remap_fields(&mut origin)?;
-                    for parent in &mut origin.inline_stack {
-                        *parent = tag_template_origin(*parent, &live_ids);
-                    }
-                    live_origins.push(origin);
+                    let inline_stack = origin
+                        .inline_stack
+                        .into_iter()
+                        .map(|parent| classify_template_origin(parent, &live_ids))
+                        .collect();
+                    entries.push(TemplateOriginEntry {
+                        source: origin.source,
+                        inline_stack,
+                        local_name: origin.local_name,
+                        kind: origin.kind,
+                    });
                 }
-                for def in &mut body.values {
-                    def.origin = tag_template_origin(def.origin, &live_ids);
-                }
-                for cell in &mut body.cells {
-                    cell.origin = tag_template_origin(cell.origin, &live_ids);
-                }
-                for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
-                    *op.origin_mut() = tag_template_origin(op.origin(), &live_ids);
-                }
+                let value_origins: Vec<TemplateOrigin> = body
+                    .values
+                    .iter()
+                    .map(|def| classify_template_origin(def.origin, &live_ids))
+                    .collect();
+                let cell_origins: Vec<TemplateOrigin> = body
+                    .cells
+                    .iter()
+                    .map(|cell| classify_template_origin(cell.origin, &live_ids))
+                    .collect();
+                let op_origins: Vec<TemplateOrigin> = body
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.all_ops())
+                    .map(|op| classify_template_origin(op.origin, &live_ids))
+                    .collect();
                 if caller_len == 0 && live_count == 0 {
                     // Preserve fail-fast `OriginInvalid` rollback semantics when an empty caller
                     // origin table encounters an out-of-range callee origin.
-                    let has_oob = body.values.iter().any(|d| d.origin == ORIGIN_TEMPLATE_OOB)
-                        || body.cells.iter().any(|c| c.origin == ORIGIN_TEMPLATE_OOB)
-                        || body
-                            .blocks
-                            .iter()
-                            .flat_map(|b| b.all_ops())
-                            .any(|o| o.origin == ORIGIN_TEMPLATE_OOB);
+                    let has_oob = value_origins
+                        .iter()
+                        .chain(cell_origins.iter())
+                        .chain(op_origins.iter())
+                        .any(|slot| matches!(slot, TemplateOrigin::OutOfBounds));
                     if has_oob {
                         return Err(InlineDecline::OriginInvalid);
                     }
                 }
-                *out_live_origins = Some(live_origins);
+                *out_origins = TemplateOrigins::Table {
+                    entries,
+                    value_origins,
+                    cell_origins,
+                    op_origins,
+                };
                 Ok(())
             }
             (None, None) => {
-                *out_live_origins = None;
+                *out_origins = TemplateOrigins::SiteOnly;
                 Ok(())
             }
             _ => Err(InlineDecline::OriginUnavailable),
@@ -2592,8 +2739,8 @@ fn type_desc_needs_delta_remap(desc: &TypeDescriptor, m: &DeltaIdMapper<'_>) -> 
     }
     match &desc.kind {
         TypeKind::Adt { kind, .. } => match kind {
-            AdtKind::Struct { name, fields } | AdtKind::Union { name, fields } => {
-                if m.str_changes(*name)? || fields_need_delta_remap(fields, m)? {
+            AdtKind::Struct { name, fields, .. } | AdtKind::Union { name, fields, .. } => {
+                if m.str_changes(*name)? || fields_need_delta_remap(fields.as_slice(), m)? {
                     return Ok(true);
                 }
             }
@@ -2601,7 +2748,8 @@ fn type_desc_needs_delta_remap(desc: &TypeDescriptor, m: &DeltaIdMapper<'_>) -> 
                 variants, tag_key, ..
             } => {
                 for variant in variants {
-                    if m.str_changes(variant.name)? || fields_need_delta_remap(&variant.fields, m)?
+                    if m.str_changes(variant.name)?
+                        || fields_need_delta_remap(variant.fields.as_slice(), m)?
                     {
                         return Ok(true);
                     }
@@ -2662,7 +2810,7 @@ fn type_desc_needs_delta_remap(desc: &TypeDescriptor, m: &DeltaIdMapper<'_>) -> 
         | TypeKind::Dynamic { .. }
         | TypeKind::Foreign(_) => {}
     }
-    fields_need_delta_remap(&desc.js.fields, m)
+    fields_need_delta_remap(desc.js.positional_fields(), m)
 }
 
 fn const_needs_delta_remap(value: &ConstTree, m: &DeltaIdMapper<'_>) -> Res<bool> {
@@ -3542,7 +3690,7 @@ fn variants_match(
             } = va;
             *logical_discr == vb.logical_discr
                 && strs_match(source, target, *name, vb.name)
-                && fields_match(source, target, fields, &vb.fields)
+                && fields_match(source, target, fields.as_slice(), vb.fields.as_slice())
         })
 }
 
@@ -3597,40 +3745,55 @@ fn adt_kinds_match(source: InternsView<'_>, target: &Interns, a: &AdtKind, b: &A
             AdtKind::Struct {
                 name: na,
                 fields: fa,
+                meta: ma,
             },
             AdtKind::Struct {
                 name: nb,
                 fields: fb,
+                meta: mb,
             },
-        )
-        | (
+        ) => {
+            ma == mb
+                && strs_match(source, target, *na, *nb)
+                && fields_match(source, target, fa.as_slice(), fb.as_slice())
+        }
+        (
             AdtKind::Union {
                 name: na,
                 fields: fa,
+                opaque: oa,
             },
             AdtKind::Union {
                 name: nb,
                 fields: fb,
+                opaque: ob,
             },
-        ) => strs_match(source, target, *na, *nb) && fields_match(source, target, fa, fb),
+        ) => {
+            oa == ob
+                && strs_match(source, target, *na, *nb)
+                && fields_match(source, target, fa.as_slice(), fb.as_slice())
+        }
         (
             AdtKind::Enum {
                 variants: va,
                 tag_layout: ta,
                 result_ok_variant: ra,
                 tag_key: ka,
+                meta: ma,
             },
             AdtKind::Enum {
                 variants: vb,
                 tag_layout: tb,
                 result_ok_variant: rb,
                 tag_key: kb,
+                meta: mb,
             },
         ) => {
             ta == tb
                 && ra == rb
+                && ma == mb
                 && opt_strs_match(source, target, *ka, *kb)
-                && variants_match(source, target, va, vb)
+                && variants_match(source, target, va.as_slice(), vb.as_slice())
         }
         (AdtKind::Opaque, AdtKind::Opaque) => true,
         _ => false,
@@ -3691,16 +3854,24 @@ fn type_kinds_match(source: InternsView<'_>, target: &Interns, a: &TypeKind, b: 
             TypeKind::Adt {
                 def: d1,
                 args: a1,
+                abi: abi1,
+                boundary: b1,
                 kind: k1,
-                meta: m1,
             },
             TypeKind::Adt {
                 def: d2,
                 args: a2,
+                abi: abi2,
+                boundary: b2,
                 kind: k2,
-                meta: m2,
             },
-        ) => d1 == d2 && a1 == a2 && m1 == m2 && adt_kinds_match(source, target, k1, k2),
+        ) => {
+            d1 == d2
+                && a1 == a2
+                && abi1 == abi2
+                && b1 == b2
+                && adt_kinds_match(source, target, k1, k2)
+        }
         (TypeKind::Opaque, _) => false,
         (
             TypeKind::FnDef {
@@ -3763,31 +3934,38 @@ fn type_kinds_match(source: InternsView<'_>, target: &Interns, a: &TypeKind, b: 
     }
 }
 
+fn js_shapes_match(source: InternsView<'_>, target: &Interns, a: &JsShape, b: &JsShape) -> bool {
+    match (a, b) {
+        (JsShape::Plain, JsShape::Plain) => true,
+        (JsShape::Int(ia), JsShape::Int(ib)) => ia == ib,
+        (JsShape::Pointer(pa), JsShape::Pointer(pb)) => pa == pb,
+        (JsShape::Enum(ea), JsShape::Enum(eb)) => ea == eb,
+        (JsShape::UnsizedTail(ta), JsShape::UnsizedTail(tb)) => ta == tb,
+        (JsShape::PositionalFields(fa), JsShape::PositionalFields(fb))
+        | (JsShape::Coroutine { upvar_fields: fa }, JsShape::Coroutine { upvar_fields: fb }) => {
+            fields_match(source, target, fa.as_slice(), fb.as_slice())
+        }
+        _ => false,
+    }
+}
+
 fn js_facts_match(source: InternsView<'_>, target: &Interns, a: &JsFacts, b: &JsFacts) -> bool {
     let JsFacts {
-        int,
         is_indirect,
         needs_clone,
         crosses_transparent_union,
         transparent,
         peeled,
-        unsized_tail,
-        enum_repr,
-        pointer_form,
         byte_element,
-        fields,
+        shape,
     } = a;
-    *int == b.int
-        && *is_indirect == b.is_indirect
+    *is_indirect == b.is_indirect
         && *needs_clone == b.needs_clone
         && *crosses_transparent_union == b.crosses_transparent_union
         && *transparent == b.transparent
         && *peeled == b.peeled
-        && *unsized_tail == b.unsized_tail
-        && *enum_repr == b.enum_repr
-        && *pointer_form == b.pointer_form
         && *byte_element == b.byte_element
-        && fields_match(source, target, fields, &b.fields)
+        && js_shapes_match(source, target, shape, &b.shape)
 }
 
 /// Zero-allocation read-only structural equivalence check between `source_ty` (in `source`) and
@@ -3815,12 +3993,12 @@ fn type_descriptor_matches_existing(
 }
 
 fn validate_export_schema_strs(source: InternsView<'_>, schema: &ExportSchema) -> Res<()> {
-    for &(_, name) in &schema.variant_names {
+    for &(_, name) in schema.variant_names() {
         if source.str(name).is_none() {
             return Err(InlineDecline::StringInvalid);
         }
     }
-    for &(_, _, policy) in &schema.fields {
+    for &(_, _, policy) in schema.fields() {
         match policy {
             ExportFieldPolicy::Omit { default_fn } => {
                 if let Some(d) = default_fn {
@@ -4060,7 +4238,7 @@ fn remap_func<M: IdRemapper>(m: &mut M, body: &mut Func) -> Res<()> {
                             OpKind::NativeMap(op) => {
                                 m.need_type(op.meta.map_ty);
                                 m.need_type(op.meta.key_ty);
-                                if let Some(v) = op.meta.val_ty {
+                                if let Some(v) = op.meta.val_ty() {
                                     m.need_type(v);
                                 }
                             }
@@ -4113,7 +4291,7 @@ fn remap_fields<M: IdRemapper>(m: &mut M, fields: &mut [FieldDescriptor]) -> Res
 fn remap_variants<M: IdRemapper>(m: &mut M, variants: &mut [VariantDescriptor]) -> Res<()> {
     for variant in variants {
         variant.name = m.map_str(variant.name)?;
-        remap_fields(m, &mut variant.fields)?;
+        remap_fields(m, variant.fields.as_mut_slice())?;
     }
     Ok(())
 }
@@ -4140,14 +4318,14 @@ fn remap_type_descriptor<M: IdRemapper>(m: &mut M, ty: &mut TypeDescriptor) -> R
                 m.need_type(*ty);
             }
             match kind {
-                AdtKind::Struct { name, fields } | AdtKind::Union { name, fields } => {
+                AdtKind::Struct { name, fields, .. } | AdtKind::Union { name, fields, .. } => {
                     *name = m.map_str(*name)?;
-                    remap_fields(m, fields)?;
+                    remap_fields(m, fields.as_mut_slice())?;
                 }
                 AdtKind::Enum {
                     variants, tag_key, ..
                 } => {
-                    remap_variants(m, variants)?;
+                    remap_variants(m, variants.as_mut_slice())?;
                     *tag_key = tag_key.map(|id| m.map_str(id)).transpose()?;
                 }
                 AdtKind::Opaque => {}
@@ -4192,24 +4370,26 @@ fn remap_type_descriptor<M: IdRemapper>(m: &mut M, ty: &mut TypeDescriptor) -> R
         | TypeKind::Foreign(_) => {}
     }
     m.need_type(ty.js.peeled);
-    for field in [ty.js.transparent, ty.js.unsized_tail]
+    for field in [ty.js.transparent, ty.js.unsized_tail()]
         .into_iter()
         .flatten()
     {
         m.need_type(field.ty);
     }
-    remap_fields(m, &mut ty.js.fields)?;
+    if let Some(fields) = ty.js.positional_fields_mut() {
+        remap_fields(m, fields.as_mut_slice())?;
+    }
     Ok(())
 }
 
 fn remap_export_schema<M: IdRemapper>(m: &mut M, schema: &ExportSchema) -> Res<ExportSchema> {
     let variant_names = schema
-        .variant_names
+        .variant_names()
         .iter()
         .map(|&(v_idx, name)| Ok((v_idx, m.map_str(name)?)))
         .collect::<Res<Vec<_>>>()?;
     let fields = schema
-        .fields
+        .fields()
         .iter()
         .map(|&(v_idx, f_idx, policy)| {
             let remapped = match policy {
@@ -4244,10 +4424,7 @@ fn remap_export_schema<M: IdRemapper>(m: &mut M, schema: &ExportSchema) -> Res<E
             Ok((v_idx, f_idx, remapped))
         })
         .collect::<Res<Vec<_>>>()?;
-    Ok(ExportSchema {
-        variant_names,
-        fields,
-    })
+    ExportSchema::try_new(variant_names, fields).map_err(|_| InlineDecline::TypeConflict)
 }
 
 #[cfg(test)]
@@ -4255,7 +4432,10 @@ mod tests {
     use super::*;
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
-    use crate::jir::types::{AdtMeta, EnumTagLayout, IntWidth, JsFacts, LayoutFacts};
+    use crate::jir::types::{
+        EnumMeta, EnumTagLayout, FieldIdx, IntWidth, JsFacts, LayoutFacts, NominalAbi,
+        PinnedBoundary, VariantIdx,
+    };
     use mires_object::index_vec::IndexVec;
     use mires_object::object::Header;
 
@@ -4280,19 +4460,7 @@ mod tests {
                 width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(ty),
         });
         ty
     }
@@ -4318,11 +4486,11 @@ mod tests {
             },
             link_name: def_link,
         };
-        let fields = vec![FieldDescriptor {
+        let fields = IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Name(f_name),
             ty: field_ty,
             offset: 0,
-        }];
+        }]);
         interns.intern_type(TypeDescriptor {
             id: ty,
             name: None,
@@ -4332,47 +4500,42 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![VariantDescriptor {
+                    variants: IndexVec::from(vec![VariantDescriptor {
                         name: v_name,
                         fields,
                         logical_discr: 0,
-                    }],
+                    }]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(ty)
             },
         });
         interns.intern_export_schema(
             ty,
-            ExportSchema {
-                variant_names: vec![(0, js_v)],
-                fields: vec![(
-                    0,
-                    0,
+            ExportSchema::try_new(
+                vec![(VariantIdx(0), js_v)],
+                vec![(
+                    VariantIdx(0),
+                    FieldIdx(0),
                     ExportFieldPolicy::Wire {
                         rename: Some(js_f),
                         default: ExportFieldDefault::Default(Some(default_fn)),
                         skip_if_none: false,
                     },
                 )],
-            },
+            )
+            .expect("valid test export schema"),
         );
         (ty, default_fn)
     }
@@ -4415,19 +4578,7 @@ mod tests {
             name: None,
             kind: TypeKind::Opaque,
             layout: LayoutFacts::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: opaque_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(opaque_ty),
         });
 
         let header = compatible_header();
@@ -4487,9 +4638,13 @@ mod tests {
         let remapped = finalized
             .export_schema(ev_ty)
             .expect("ev_ty schema present after import");
-        let v_id = remapped.variant_name(0).expect("variant 0 renamed");
+        let v_id = remapped
+            .variant_name(VariantIdx(0))
+            .expect("variant 0 renamed");
         assert_eq!(finalized.str(v_id), Some("resize-view"));
-        let field = remapped.field(0, 0).expect("field (0, 0) schema");
+        let field = remapped
+            .field(VariantIdx(0), FieldIdx(0))
+            .expect("field (0, 0) schema");
         assert_eq!(finalized.str(field.rename().unwrap()), Some("viewWidth"));
         assert!(field.is_default());
         assert!(!field.is_omit());
@@ -4530,9 +4685,9 @@ mod tests {
         provider.types.set_specialized_enum_repr(
             ev_ty,
             SpecializedEnumRepr::SentinelNiche {
-                none_variant: 0,
-                some_variant: 0,
-                some_field: 0,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(0),
+                some_field: FieldIdx(0),
             },
         );
         provider.types.set_sentinel_none(Some("$sn".to_owned()));
@@ -4766,19 +4921,7 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: prov_extra_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(prov_extra_ty),
         });
 
         let base_origins = OriginTable {
@@ -4844,7 +4987,10 @@ mod tests {
         let _p = fb.param(prov_extra_ty, OriginId(0));
         let c = fb.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 5,
+                width: IntWidth::W32,
+            }),
             prov_u32,
             OriginId(0),
         );
@@ -4911,19 +5057,7 @@ mod tests {
             name: None,
             kind: TypeKind::Char, // conflicts with TypeKind::Bool
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: prov_extra_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(prov_extra_ty),
         });
         let snapshot_before = conflict_interns.clone();
         conflict_pool
@@ -4978,19 +5112,7 @@ mod tests {
                 name: None,
                 kind: TypeKind::Bool,
                 layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-                js: JsFacts {
-                    int: None,
-                    is_indirect: false,
-                    needs_clone: false,
-                    crosses_transparent_union: false,
-                    transparent: None,
-                    peeled: TypeId(i),
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
-                    byte_element: false,
-                    fields: Vec::new(),
-                },
+                js: JsFacts::plain(TypeId(i)),
             });
         }
         let header = compatible_header();
@@ -5016,17 +5138,9 @@ mod tests {
             },
             layout: LayoutFacts::sized(2, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: extra_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(extra_ty)
             },
         });
         let delta = InternsDelta::extract_delta(&scratch, mark, &[]);
@@ -5505,19 +5619,7 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: conflict_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(conflict_ty),
         });
         let mut fb2 = FuncBuilder::new(
             ItemId {
@@ -5773,6 +5875,121 @@ mod tests {
         assert_eq!(
             tpl_pool.interns_of(&caller_meta),
             direct_pool.interns_of(&caller_meta)
+        );
+    }
+
+    #[test]
+    fn template_func_distinguishes_invalid_and_oob_origins_without_sentinel_collision() {
+        let mut interns = Interns::new();
+        let file = interns.intern_str("tpl_origins.rs");
+        let u32_ty = mk_u32(&mut interns, 1);
+        let fact = interns.intern_source_fact(SourceFact {
+            file,
+            line: 10,
+            col: 1,
+        });
+        let empty_origins = OriginTable {
+            origins: IndexVec::new(),
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+            item_path: file,
+            root: Some(fact),
+        };
+        let mut non_empty_origs = IndexVec::new();
+        non_empty_origs.push(Origin {
+            source: Some(fact),
+            inline_stack: Vec::new(),
+            local_name: None,
+            kind: OriginKind::Statement,
+        });
+        let non_empty_origins = OriginTable {
+            origins: non_empty_origs,
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+            item_path: file,
+            root: Some(fact),
+        };
+
+        // Callee contains both `OriginId(u32::MAX - 1)` (previously the OOB sentinel!) and
+        // `OriginId(u32::MAX)` (Invalid).
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 88,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![u32_ty],
+                result: u32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = fb.param(u32_ty, OriginId(u32::MAX));
+        let c = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Copy(p),
+            u32_ty,
+            OriginId(u32::MAX - 1),
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        let callee_body = fb.finish();
+
+        let header = compatible_header();
+        let empty_meta = Metadata {
+            universe: &interns,
+            interns: Cow::Borrowed(&interns),
+            origins: Some(Cow::Borrowed(&empty_origins)),
+            header: Some(&header),
+            summary: None,
+        };
+        let non_empty_meta = Metadata {
+            universe: &interns,
+            interns: Cow::Borrowed(&interns),
+            origins: Some(Cow::Borrowed(&non_empty_origins)),
+            header: Some(&header),
+            summary: None,
+        };
+
+        // Empty caller origin table rejects OOB `OriginId(u32::MAX - 1)` fail-fast during import.
+        let mut pool = InternsPool::new();
+        let mut empty_work = WorkMeta::from_metadata(&empty_meta);
+        assert_eq!(
+            pool.import_template(
+                &mut empty_work,
+                MetaRef::from_metadata(&empty_meta),
+                Some(InternsKey::of(empty_meta.universe)),
+                &callee_body,
+            )
+            .err(),
+            Some(InlineDecline::OriginInvalid)
+        );
+
+        // Non-empty caller origin table maps both `Invalid` and `OutOfBounds` to the call-site
+        // origin without sentinel corruption.
+        let mut non_empty_work = WorkMeta::from_metadata(&non_empty_meta);
+        let tpl = pool
+            .import_template(
+                &mut non_empty_work,
+                MetaRef::from_metadata(&empty_meta),
+                Some(InternsKey::of(empty_meta.universe)),
+                &callee_body,
+            )
+            .expect("template import into non-empty caller succeeds");
+        let (inst, cross) = tpl
+            .instantiate(&mut non_empty_work, OriginId(0))
+            .expect("instantiate ok");
+        assert!(!cross);
+        assert_eq!(inst.values[p].origin, OriginId(0));
+        assert_eq!(
+            inst.blocks[FuncBuilder::ENTRY].plain_ops[0].origin,
+            OriginId(0)
         );
     }
 }

@@ -20,9 +20,9 @@ use mires_object::jir::semantic::{
     Rvalue, Statement, StatementKind, StaticRef, StaticStep, Terminator, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntWidth, IteratorIdentity,
-    NominalAbi, PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr, TransparentField,
-    TypeDescriptor, TypeKind, TypeTable, WireEnumRepr,
+    AdtKind, BoundaryKind, FieldDescriptor, FieldIdx, FieldKey, IntWidth, IteratorIdentity,
+    NominalAbi, PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor,
+    TypeKind, TypeTable,
 };
 use mires_object::object::ItemKind;
 use mires_object::opts::DiscoverChunks;
@@ -46,13 +46,15 @@ use crate::plan::smi_fields::{
 };
 use crate::ptr_key::InternsKey;
 
-use super::analyze::single_non_zst_field_local;
+use super::analyze::{
+    select_enum_reprs_in, select_newtype_erasures_in, single_non_zst_field_local,
+};
 use super::apply::rewrite_subset_interns;
 use super::scan::{
     bits_to_flags, collect_interns_enum_key_shapes, collect_interns_map_entry_options,
     flags_to_bits, is_representation_opaque_runtime, reachable_mir_blocks,
-    ENUM_SHAPE_V0_SINGLE_IS_0, ENUM_SHAPE_V1_SINGLE_IS_0,
 };
+use super::universe::{apply_newtype_erasures_in, TypeLookup, TypeLookupMut, TypeUniverse};
 use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
@@ -747,7 +749,7 @@ pub fn build_drop_glue_by_ty(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<Typ
                 .jir
                 .summary()
                 .and_then(|s| s.thin())
-                .and_then(|t| t.drop_glue_ty)
+                .and_then(|t| t.drop_glue_ty())
                 .or_else(|| match item.jir.body()?.semantic() {
                     Some(BodySemantic::DropGlue { ty, .. }) => Some(ty),
                     _ => None,
@@ -896,6 +898,15 @@ struct PartitionScanner<'a, S, I, D> {
     pod_flat_reinterp_ops: BTreeSet<(PodReinterpKind, TypeId, TypeId)>,
     has_discovered_chunk: bool,
     taken_sentinel_names: BTreeSet<String>,
+}
+
+struct MirBodyScanCx<'a, 'b, 'c> {
+    item_is_offered: bool,
+    locals: &'b [Local],
+    local: &'b TypeTable,
+    interns: &'a Interns,
+    smi: &'b mut SmiFuncScanner<'c>,
+    ref_roots: &'b mut BTreeSet<TypeId>,
 }
 
 impl<'a, S, I, D> PartitionScanner<'a, S, I, D>
@@ -1231,30 +1242,22 @@ where
             let locals = &fn_body.locals;
             let blocks = &fn_body.blocks;
             let mut smi_fn = smi.for_function(local, locals.as_slice());
+            let mut scan_cx = MirBodyScanCx {
+                item_is_offered,
+                locals: locals.as_slice(),
+                local,
+                interns,
+                smi: &mut smi_fn,
+                ref_roots: &mut ref_roots,
+            };
             for (block_id, block) in blocks.iter_enumerated() {
                 if !reachable_blocks.contains(&block_id) {
                     continue;
                 }
                 for stmt in &block.statements {
-                    self.scan_stmt(
-                        stmt,
-                        item_is_offered,
-                        locals.as_slice(),
-                        local,
-                        interns,
-                        &mut smi_fn,
-                        &mut ref_roots,
-                    );
+                    self.scan_stmt(stmt, &mut scan_cx);
                 }
-                self.scan_terminator(
-                    &block.terminator,
-                    item_is_offered,
-                    locals.as_slice(),
-                    local,
-                    interns,
-                    &mut smi_fn,
-                    &mut ref_roots,
-                );
+                self.scan_terminator(&block.terminator, &mut scan_cx);
             }
         }
 
@@ -1278,20 +1281,13 @@ where
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "MIR statement scanner threads local tables, SmiFuncScanner, and referenced-type roots"
-    )]
-    fn scan_stmt(
-        &mut self,
-        stmt: &Statement,
-        item_is_offered: bool,
-        locals: &[Local],
-        local: &TypeTable,
-        interns: &'a Interns,
-        smi: &mut SmiFuncScanner<'_>,
-        ref_roots: &mut BTreeSet<TypeId>,
-    ) {
+    fn scan_stmt(&mut self, stmt: &Statement, cx: &mut MirBodyScanCx<'a, '_, '_>) {
+        let item_is_offered = cx.item_is_offered;
+        let locals = cx.locals;
+        let local = cx.local;
+        let interns = cx.interns;
+        let smi: &mut SmiFuncScanner<'_> = cx.smi;
+        let ref_roots: &mut BTreeSet<TypeId> = cx.ref_roots;
         match &stmt.kind {
             StatementKind::Assign {
                 destination: place,
@@ -1409,7 +1405,7 @@ where
                                             TypeKind::Slice(_)
                                                 | TypeKind::Str
                                                 | TypeKind::Dynamic { .. }
-                                        ) || d.js.unsized_tail.is_some()
+                                        ) || d.js.unsized_tail().is_some()
                                             || !d.layout.is_sized()
                                     });
                                     let pod_kind = if is_slice_view {
@@ -1486,20 +1482,13 @@ where
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "MIR terminator scanner threads local tables, SmiFuncScanner, and referenced-type roots"
-    )]
-    fn scan_terminator(
-        &mut self,
-        term: &Terminator,
-        item_is_offered: bool,
-        locals: &[Local],
-        local: &TypeTable,
-        interns: &'a Interns,
-        smi: &mut SmiFuncScanner<'_>,
-        ref_roots: &mut BTreeSet<TypeId>,
-    ) {
+    fn scan_terminator(&mut self, term: &Terminator, cx: &mut MirBodyScanCx<'a, '_, '_>) {
+        let item_is_offered = cx.item_is_offered;
+        let locals = cx.locals;
+        let local = cx.local;
+        let interns = cx.interns;
+        let smi: &mut SmiFuncScanner<'_> = cx.smi;
+        let ref_roots: &mut BTreeSet<TypeId> = cx.ref_roots;
         match term {
             Terminator::Switch { discriminant, .. } => {
                 self.scan_operand_consts(discriminant, local, interns, ref_roots);
@@ -2391,7 +2380,7 @@ where
                         ..
                     } = &desc.kind
                     {
-                        if let Some(v) = variants.get(*variant as usize) {
+                        if let Some(v) = variants.get(*variant) {
                             for (f, fd) in fields.iter().zip(&v.fields) {
                                 self.scan_const_tree(
                                     f,
@@ -2842,8 +2831,10 @@ fn check_needed_universe_completeness(
                 kind: AdtKind::Struct { fields, .. },
                 ..
             } => Some(fields.as_slice()),
-            TypeKind::Tuple(elems) if !elems.is_empty() && desc.js.fields.len() == elems.len() => {
-                Some(desc.js.fields.as_slice())
+            TypeKind::Tuple(elems)
+                if !elems.is_empty() && desc.js.positional_fields().len() == elems.len() =>
+            {
+                Some(desc.js.positional_fields())
             }
             _ => None,
         }
@@ -3107,91 +3098,6 @@ impl<'a> DenseTypeGraph<'a> {
         self.descs[idx as usize].as_ref()
     }
 
-    #[inline]
-    fn is_zst(&self, ty: TypeId) -> bool {
-        self.get(ty).is_some_and(|d| d.layout.is_zst())
-    }
-
-    fn peel(&self, mut ty: TypeId) -> TypeId {
-        let Some(first) = self.get(ty) else {
-            return ty;
-        };
-        if first.js.peeled == ty {
-            return ty;
-        }
-        let start = ty;
-        ty = first.js.peeled;
-        let Some(second) = self.get(ty) else {
-            return ty;
-        };
-        if second.js.peeled == ty {
-            return ty;
-        }
-        let mut seen = TypeCycleGuard::default();
-        seen.insert(start);
-        while seen.insert(ty) {
-            let Some(desc) = self.get(ty) else {
-                break;
-            };
-            if desc.js.peeled == ty {
-                break;
-            }
-            ty = desc.js.peeled;
-        }
-        ty
-    }
-
-    fn single_non_zst_field(&self, fields: &[FieldDescriptor]) -> Option<(u32, TypeId)> {
-        let mut found = None;
-        for (idx, field) in fields.iter().enumerate() {
-            if self.is_zst(field.ty) {
-                continue;
-            }
-            if found.is_some() {
-                return None;
-            }
-            found = Some((idx as u32, field.ty));
-        }
-        found
-    }
-
-    fn is_uninhabited(&self, ty: TypeId) -> bool {
-        self.is_uninhabited_at(ty, 0)
-    }
-
-    fn is_uninhabited_at(&self, ty: TypeId, depth: usize) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        let peeled = self.peel(ty);
-        match self.get(peeled).map(|d| &d.kind) {
-            Some(TypeKind::Never) => true,
-            Some(TypeKind::Pattern(base)) => self.is_uninhabited_at(*base, depth + 1),
-            Some(TypeKind::Tuple(elements)) => elements
-                .iter()
-                .any(|&e| self.is_uninhabited_at(e, depth + 1)),
-            Some(TypeKind::Array { element, length }) => {
-                *length > 0 && self.is_uninhabited_at(*element, depth + 1)
-            }
-            Some(TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            }) => fields
-                .iter()
-                .any(|f| self.is_uninhabited_at(f.ty, depth + 1)),
-            Some(TypeKind::Adt {
-                kind: AdtKind::Enum { variants, .. },
-                ..
-            }) => variants.iter().all(|variant| {
-                variant
-                    .fields
-                    .iter()
-                    .any(|f| self.is_uninhabited_at(f.ty, depth + 1))
-            }),
-            _ => false,
-        }
-    }
-
     /// Collects the `ChildTypeMode::Full` transitive closure of `roots` into a sorted `BTreeMap`
     /// subset for interoperating with `BTreeMap`-based planners without cloning all types.
     fn collect_subset_btree(
@@ -3285,11 +3191,6 @@ impl DenseAudit {
     #[inline]
     fn intersects_idx(&self, idx: u32, mask: u16) -> bool {
         (self.flags[idx as usize] & mask) != 0
-    }
-
-    #[inline]
-    fn has(&self, graph: &DenseTypeGraph<'_>, ty: TypeId, bit: u16) -> bool {
-        (self.flags_of(graph, ty) & bit) == bit
     }
 }
 
@@ -3436,6 +3337,33 @@ fn apply_static_path_for_pod_dense(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct MergedReprFlags(u8);
+
+impl MergedReprFlags {
+    const CONSERVATIVE_POD_FLAT: u8 = 1 << 0;
+    const ANY_DISCOVERED_CHUNK: u8 = 1 << 1;
+    const ANY_DEFERRED_SIG: u8 = 1 << 2;
+    const ANY_STATIC_PATHS: u8 = 1 << 3;
+
+    #[inline]
+    const fn has(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    fn set_if(&mut self, mask: u8, cond: bool) {
+        if cond {
+            self.0 |= mask;
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
 #[derive(Default)]
 struct MergedReprFacts<'a> {
     descriptors: LookupMap<TypeId, &'a TypeDescriptor>,
@@ -3450,15 +3378,12 @@ struct MergedReprFacts<'a> {
     deferred_const_aggregates: LookupSet<(TypeId, u32)>,
     map_entry_options: LookupSet<(TypeId, TypeId)>,
     map_stored_dest_tys: LookupSet<(bool, TypeId)>,
-    conservative_pod_flat: bool,
     pod_disqualified: LookupSet<TypeId>,
     pod_boundary_seeds: LookupSet<TypeId>,
     pod_reinterp_ops: LookupSet<(u8, TypeId, TypeId)>,
-    any_discovered_chunk: bool,
     taken_sentinel_names: BTreeSet<&'a str>,
     enum_key_shapes: LookupMap<TypeId, u8>,
-    any_deferred_sig: bool,
-    any_static_paths: bool,
+    flags: MergedReprFlags,
 }
 
 impl<'a> MergedReprFacts<'a> {
@@ -3492,15 +3417,16 @@ impl<'a> MergedReprFacts<'a> {
             deferred_const_aggregates: LookupSet::new(),
             map_entry_options: LookupSet::new(),
             map_stored_dest_tys: LookupSet::new(),
-            conservative_pod_flat: skip_pod_flat,
             pod_disqualified: LookupSet::new(),
             pod_boundary_seeds: LookupSet::new(),
             pod_reinterp_ops: LookupSet::new(),
-            any_discovered_chunk: false,
             taken_sentinel_names: BTreeSet::new(),
             enum_key_shapes: LookupMap::new(),
-            any_deferred_sig: false,
-            any_static_paths: false,
+            flags: if skip_pod_flat {
+                MergedReprFlags(MergedReprFlags::CONSERVATIVE_POD_FLAT)
+            } else {
+                MergedReprFlags::default()
+            },
         }
     }
 
@@ -3558,7 +3484,10 @@ impl<'a> MergedReprFacts<'a> {
         self.map_stored_dest_tys
             .extend(part.map_stored_dest_tys.iter().copied());
 
-        self.conservative_pod_flat |= part.conservative_pod_flat;
+        self.flags.set_if(
+            MergedReprFlags::CONSERVATIVE_POD_FLAT,
+            part.conservative_pod_flat,
+        );
         if !skip_pod_flat {
             self.pod_disqualified
                 .extend(part.pod_flat_disqualified.iter().copied());
@@ -3571,7 +3500,10 @@ impl<'a> MergedReprFacts<'a> {
             );
         }
 
-        self.any_discovered_chunk |= part.has_discovered_chunk;
+        self.flags.set_if(
+            MergedReprFlags::ANY_DISCOVERED_CHUNK,
+            part.has_discovered_chunk,
+        );
         self.taken_sentinel_names
             .extend(part.taken_sentinel_names.iter().map(String::as_str));
         for &(ty, shape) in &part.enum_key_shapes {
@@ -3584,9 +3516,14 @@ impl<'a> MergedReprFacts<'a> {
                 })
                 .or_insert(shape);
         }
-        self.any_deferred_sig |=
-            !part.deferred_sig_queries.is_empty() || !part.deferred_opaque_markers.is_empty();
-        self.any_static_paths |= !part.static_path_refs.is_empty();
+        self.flags.set_if(
+            MergedReprFlags::ANY_DEFERRED_SIG,
+            !part.deferred_sig_queries.is_empty() || !part.deferred_opaque_markers.is_empty(),
+        );
+        self.flags.set_if(
+            MergedReprFlags::ANY_STATIC_PATHS,
+            !part.static_path_refs.is_empty(),
+        );
     }
 
     fn merge_from(&mut self, other: Self, skip_pod_flat: bool) {
@@ -3636,14 +3573,13 @@ impl<'a> MergedReprFacts<'a> {
             .extend_from_set(other.map_entry_options);
         self.map_stored_dest_tys
             .extend_from_set(other.map_stored_dest_tys);
-        self.conservative_pod_flat |= other.conservative_pod_flat;
+        self.flags.merge(other.flags);
         if !skip_pod_flat {
             self.pod_boundary_seeds
                 .extend_from_set(other.pod_boundary_seeds);
             self.pod_reinterp_ops
                 .extend_from_set(other.pod_reinterp_ops);
         }
-        self.any_discovered_chunk |= other.any_discovered_chunk;
         self.taken_sentinel_names.extend(other.taken_sentinel_names);
         self.enum_key_shapes
             .merge_from(other.enum_key_shapes, |prev, shape| {
@@ -3651,8 +3587,6 @@ impl<'a> MergedReprFacts<'a> {
                     *prev = 0;
                 }
             });
-        self.any_deferred_sig |= other.any_deferred_sig;
-        self.any_static_paths |= other.any_static_paths;
     }
 }
 
@@ -3713,7 +3647,7 @@ fn option_ref_inner_pointee_dense(graph: &DenseTypeGraph<'_>, ty: TypeId) -> Opt
     else {
         return None;
     };
-    let some_field = variants.iter().find(|v| v.fields.len() == 1)?.fields[0].ty;
+    let some_field = variants.iter().find(|v| v.fields.len() == 1)?.fields[FieldIdx(0)].ty;
     let ref_desc = graph.get(graph.peel(some_field))?;
     match ref_desc.kind {
         TypeKind::Reference { pointee, .. } => Some(pointee),
@@ -3750,11 +3684,6 @@ fn apply_global_descriptor_pins_dense(graph: &DenseTypeGraph<'_>, audit: &mut De
                 ..
             } = &desc.kind
             {
-                for field in &desc.js.fields {
-                    audit.mark_direct(graph, field.ty, BIT_NEWTYPE_PINNED);
-                    let peeled = graph.peel(field.ty);
-                    audit.mark_direct(graph, peeled, BIT_NEWTYPE_PINNED);
-                }
                 for f in fields {
                     audit.mark_direct(graph, f.ty, BIT_NEWTYPE_PINNED);
                     let peeled = graph.peel(f.ty);
@@ -3929,7 +3858,7 @@ fn exclude_boundary_host_hashmap_entry_options_dense(
         let matches_val = args.first().is_some_and(|t| val_tys.contains(t))
             || variants
                 .iter()
-                .any(|v| v.fields.len() == 1 && val_tys.contains(&v.fields[0].ty));
+                .any(|v| v.fields.len() == 1 && val_tys.contains(&v.fields[FieldIdx(0)].ty));
         if matches_val {
             let peeled = graph.peel(graph.ids[idx]);
             audit.mark_direct(graph, peeled, BIT_UNLOWERED_REF);
@@ -3987,7 +3916,7 @@ fn select_split_i64_fields_dense(
             || desc.candidate().is_special_repr()
             || desc.js.transparent.is_some()
             || desc.js.crosses_transparent_union
-            || desc.js.unsized_tail.is_some()
+            || desc.js.unsized_tail().is_some()
             || !desc.layout.is_sized()
             || desc.layout.is_zst()
         {
@@ -4033,1171 +3962,127 @@ fn select_split_i64_fields_dense(
     out
 }
 
-fn select_newtype_erasures_dense(
-    graph: &DenseTypeGraph<'_>,
-    audit: &DenseAudit,
-    cast_pairs: &LookupSet<(TypeId, TypeId)>,
-) -> BTreeMap<TypeId, TransparentField> {
-    let mut cands: LookupMap<TypeId, TransparentField> = LookupMap::new();
-    let pinned_mask = BITS_ENUM_PINNED | BIT_NEWTYPE_PINNED;
+impl TypeLookup for DenseTypeGraph<'_> {
+    type Key = u32;
 
-    for idx in 0..graph.len() {
-        let id = graph.ids[idx];
-        let desc = graph.desc(idx as u32);
-        if audit.intersects_idx(idx as u32, pinned_mask)
-            || desc.abi() != NominalAbi::Rust
-            || desc.boundary() != PinnedBoundary::None
-            || desc.boundary_kind() != BoundaryKind::None
-            || desc.candidate().is_special_repr()
-            || desc.iterator() != IteratorIdentity::None
-            || desc.tag_key().is_some()
-            || !desc.layout.is_sized()
-            || desc.layout.is_zst()
-            || desc.js.transparent.is_some()
-            || desc.js.crosses_transparent_union
-            || desc.js.unsized_tail.is_some()
-        {
-            continue;
-        }
-        let TypeKind::Adt {
-            kind: AdtKind::Struct { fields, .. },
-            ..
-        } = &desc.kind
-        else {
-            continue;
-        };
-        let Some((field_idx, inner_ty)) = graph.single_non_zst_field(fields) else {
-            continue;
-        };
-        let Some(field_desc) = fields.get(field_idx as usize) else {
-            continue;
-        };
-        if field_desc.offset != 0 {
-            continue;
-        }
-        let Some(inner_desc) = graph.get(inner_ty) else {
-            continue;
-        };
-        if !inner_desc.layout.is_sized()
-            || inner_desc.layout.is_zst()
-            || desc.layout.size().is_none()
-            || desc.layout.size() != inner_desc.layout.size()
-            || matches!(
-                inner_desc.kind,
-                TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never
-            )
-            || graph.is_uninhabited(inner_ty)
-            || inner_desc.js.unsized_tail.is_some()
-            || inner_desc.js.crosses_transparent_union
-        {
-            continue;
-        }
-        cands.insert(
-            id,
-            TransparentField {
-                field: field_idx,
-                ty: inner_ty,
-            },
-        );
+    #[inline]
+    fn key_of(&self, ty: TypeId) -> Option<u32> {
+        self.idx_of(ty)
     }
 
-    if cands.is_empty() {
-        return BTreeMap::new();
+    #[inline]
+    fn type_id(&self, key: u32) -> TypeId {
+        self.ids[key as usize]
     }
 
-    let cyclic: Vec<TypeId> = cands
-        .sorted_keys()
-        .into_iter()
-        .filter(|&start| {
-            let mut cur = start;
-            let mut seen = TypeCycleGuard::default();
-            while seen.insert(cur) {
-                let next = if let Some(tf) = cands.get(&cur) {
-                    Some(tf.ty)
-                } else {
-                    graph.get(cur).and_then(transparent_step)
-                };
-                match next {
-                    Some(n) => cur = n,
-                    None => return false,
-                }
-            }
-            true
-        })
-        .collect();
-    for id in cyclic {
-        cands.remove(&id);
+    #[inline]
+    fn desc_by_key(&self, key: u32) -> &TypeDescriptor {
+        self.desc(key)
     }
 
-    if !cast_pairs.is_empty() && !cands.is_empty() {
-        let mut expanded_pairs: LookupSet<(TypeId, TypeId)> =
-            LookupSet::with_capacity(cast_pairs.len() * 2);
-        let mut pair_worklist: Vec<(TypeId, TypeId)> = Vec::with_capacity(cast_pairs.len());
-        for &(a, b) in cast_pairs.sorted_refs() {
-            if expanded_pairs.insert((a, b)) {
-                pair_worklist.push((a, b));
-            }
-        }
-        let single_non_zst_field_ty = |ty: TypeId| -> Option<TypeId> {
-            let desc = graph.get(ty)?;
-            let TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } = &desc.kind
-            else {
-                return None;
-            };
-            graph.single_non_zst_field(fields).map(|(_, inner)| inner)
-        };
-        while let Some((a, b)) = pair_worklist.pop() {
-            let a_p = graph.peel(a);
-            let b_p = graph.peel(b);
-            if (a_p, b_p) != (a, b) && expanded_pairs.insert((a_p, b_p)) {
-                pair_worklist.push((a_p, b_p));
-            }
-            let (Some(da), Some(db)) = (graph.get(a_p), graph.get(b_p)) else {
-                continue;
-            };
-            match (&da.kind, &db.kind) {
-                (
-                    TypeKind::Reference { pointee: pa, .. }
-                    | TypeKind::RawPointer { pointee: pa, .. },
-                    TypeKind::Reference { pointee: pb, .. }
-                    | TypeKind::RawPointer { pointee: pb, .. },
-                ) => {
-                    if expanded_pairs.insert((*pa, *pb)) {
-                        pair_worklist.push((*pa, *pb));
-                    }
-                }
-                (
-                    TypeKind::Adt {
-                        kind: AdtKind::Struct { fields: fa, .. },
-                        ..
-                    },
-                    TypeKind::Adt {
-                        kind: AdtKind::Struct { fields: fb, .. },
-                        ..
-                    },
-                ) => {
-                    if let Some(tail_tf) = db.js.unsized_tail {
-                        let tail_idx = tail_tf.field as usize;
-                        if let (Some(ta), Some(tb)) = (fa.get(tail_idx), fb.get(tail_idx)) {
-                            if expanded_pairs.insert((ta.ty, tb.ty)) {
-                                pair_worklist.push((ta.ty, tb.ty));
-                            }
-                        }
-                    } else if let Some(tail_tf) = da.js.unsized_tail {
-                        let tail_idx = tail_tf.field as usize;
-                        if let (Some(ta), Some(tb)) = (fa.get(tail_idx), fb.get(tail_idx)) {
-                            if expanded_pairs.insert((ta.ty, tb.ty)) {
-                                pair_worklist.push((ta.ty, tb.ty));
-                            }
-                        }
-                    }
-                    if let (Some(ia), Some(ib)) =
-                        (single_non_zst_field_ty(a_p), single_non_zst_field_ty(b_p))
-                    {
-                        if expanded_pairs.insert((ia, ib)) {
-                            pair_worklist.push((ia, ib));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let is_non_transparent_struct = |ty: TypeId| {
-            graph.get(ty).is_some_and(|d| {
-                d.js.transparent.is_none()
-                    && matches!(
-                        d.kind,
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { .. },
-                            ..
-                        }
-                    )
-            })
-        };
-        let active_pairs: Vec<(TypeId, TypeId)> = expanded_pairs
-            .into_sorted_vec()
-            .into_iter()
-            .filter(|&(a, b)| cands.contains_key(&a) || cands.contains_key(&b))
-            .collect();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &(a, b) in &active_pairs {
-                let a_erased = cands.contains_key(&a);
-                let b_erased = cands.contains_key(&b);
-                if a_erased && !b_erased && is_non_transparent_struct(b) {
-                    cands.remove(&a);
-                    changed = true;
-                } else if b_erased && !a_erased && is_non_transparent_struct(a) {
-                    cands.remove(&b);
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    cands.into_btree_map()
-}
-
-#[derive(Clone, Copy)]
-struct PeeledFactsCopy {
-    peeled: TypeId,
-    int: Option<mires_object::jir::types::IntFacts>,
-    is_indirect: bool,
-    needs_clone: bool,
-    enum_repr: Option<WireEnumRepr>,
-    pointer_form: Option<mires_object::jir::types::PointerForm>,
-    byte_element: bool,
-    unsized_tail: Option<TransparentField>,
-    crosses_transparent_union: bool,
-}
-
-impl PeeledFactsCopy {
-    fn from_desc(target: &TypeDescriptor) -> Self {
-        Self {
-            peeled: target.js.peeled,
-            int: target.js.int,
-            is_indirect: target.js.is_indirect,
-            needs_clone: target.js.needs_clone,
-            enum_repr: target.js.enum_repr,
-            pointer_form: target.js.pointer_form,
-            byte_element: target.js.byte_element,
-            unsized_tail: target.js.unsized_tail,
-            crosses_transparent_union: target.js.crosses_transparent_union,
-        }
-    }
-
-    fn apply_to(self, desc: &mut TypeDescriptor) {
-        let crosses_union = desc.js.crosses_transparent_union || self.crosses_transparent_union;
-        desc.js.peeled = self.peeled;
-        desc.js.int = self.int;
-        desc.js.is_indirect = if crosses_union {
-            false
-        } else {
-            self.is_indirect
-        };
-        desc.js.needs_clone = self.needs_clone;
-        desc.js.enum_repr = self.enum_repr;
-        desc.js.pointer_form = self.pointer_form;
-        desc.js.byte_element = self.byte_element;
-        desc.js.unsized_tail = self.unsized_tail;
-        desc.js.crosses_transparent_union = crosses_union;
-    }
-}
-
-fn apply_newtype_erasures_dense(
-    graph: &mut DenseTypeGraph<'_>,
-    erasures: &BTreeMap<TypeId, TransparentField>,
-) {
-    let mut ordered: Vec<(u32, TypeId, TransparentField)> = erasures
-        .iter()
-        .map(|(&id, &tf)| {
-            let mut cur = id;
-            let mut depth = 0u32;
-            let mut seen = TypeCycleGuard::default();
-            while seen.insert(cur) {
-                let next = erasures
-                    .get(&cur)
-                    .map(|t| t.ty)
-                    .or_else(|| graph.get(cur).and_then(transparent_step));
-                match next {
-                    Some(n) if n != cur => {
-                        depth += 1;
-                        cur = n;
-                    }
-                    _ => break,
-                }
-            }
-            (depth, id, tf)
-        })
-        .collect();
-    ordered.sort_by_key(|&(d, id, _)| (d, id));
-
-    for (_, id, tf) in ordered {
-        let target_peeled = graph.peel(tf.ty);
-        let Some(target_facts) = graph.get(target_peeled).map(PeeledFactsCopy::from_desc) else {
-            continue;
-        };
-        if let Some(idx) = graph.idx_of(id) {
-            let desc = graph.descs[idx as usize].to_mut();
-            desc.js.transparent = Some(tf);
-            target_facts.apply_to(desc);
-            if let Some(field) = desc.js.fields.get_mut(tf.field as usize) {
-                field.key = FieldKey::Transparent;
-            }
-            if let TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
-                ..
-            } = &mut desc.kind
-            {
-                if let Some(field) = fields.get_mut(tf.field as usize) {
-                    field.key = FieldKey::Transparent;
-                }
-            }
-        }
-    }
-
-    let wrapper_idxs: Vec<u32> = (0..graph.len())
-        .filter_map(|i| {
-            let d = graph.desc(i as u32);
-            (d.js.peeled != d.id).then_some(i as u32)
-        })
-        .collect();
-    for idx in wrapper_idxs {
-        let id = graph.ids[idx as usize];
-        let new_peeled = graph.peel(id);
-        if graph.desc(idx).js.peeled != new_peeled {
-            if let Some(target_facts) = graph.get(new_peeled).map(PeeledFactsCopy::from_desc) {
-                target_facts.apply_to(graph.descs[idx as usize].to_mut());
-            }
+    fn for_each_key(&self, mut f: impl FnMut(u32)) {
+        for idx in 0..self.len() {
+            f(idx as u32);
         }
     }
 }
 
-enum DensePassBCandidate {
-    Niche {
-        depth: u32,
-        idx: u32,
-        none_variant: u32,
-        some_variant: u32,
-        some_field: u32,
-        payload_ty: TypeId,
-        single_inhabited_untagged: bool,
-    },
-    ErrBox {
-        depth: u32,
-        idx: u32,
-        ok_variant: u32,
-        ok_field: u32,
-        ok_ty: TypeId,
-        err_variant: u32,
-        err_field: u32,
-    },
-}
-
-impl DensePassBCandidate {
-    const fn sort_key(&self) -> (u32, u32) {
-        match *self {
-            Self::Niche { depth, idx, .. } | Self::ErrBox { depth, idx, .. } => (depth, idx),
-        }
+impl TypeLookupMut for DenseTypeGraph<'_> {
+    #[inline]
+    fn desc_mut_by_key(&mut self, key: u32) -> &mut TypeDescriptor {
+        self.descs[key as usize].to_mut()
     }
 }
 
-fn transparent_enum_depth_dense(mut ty: TypeId, graph: &DenseTypeGraph<'_>) -> u32 {
-    let mut depth = 0u32;
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(ty) {
-        let Some(desc) = graph.get(ty) else {
-            break;
-        };
-        if let Some(next) = transparent_step(desc) {
-            depth += 1;
-            ty = next;
-            continue;
-        }
-        if let TypeKind::Adt {
-            kind: AdtKind::Enum { variants, .. },
-            ..
-        } = &desc.kind
-        {
-            if variants.len() == 2 {
-                let next = graph
-                    .single_non_zst_field(&variants[0].fields)
-                    .or_else(|| graph.single_non_zst_field(&variants[1].fields))
-                    .map(|(_, inner)| inner);
-                if let Some(inner) = next {
-                    depth += 1;
-                    ty = inner;
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-    depth
+/// ThinLTO dense [`TypeUniverse`] pairing [`DenseTypeGraph`] with [`DenseAudit`] for the shared
+/// newtype-erasure and enum-repr solvers in `super::analyze`.
+struct DenseTypeUniverse<'a, 'b> {
+    graph: &'a DenseTypeGraph<'b>,
+    audit: &'a DenseAudit,
 }
 
-#[inline]
-fn effective_repr_dense(
-    idx: u32,
-    desc: &TypeDescriptor,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> Option<EnumRepr> {
-    decisions[idx as usize]
-        .map(EnumRepr::from)
-        .or_else(|| desc.js.enum_repr.map(EnumRepr::from))
+impl TypeLookup for DenseTypeUniverse<'_, '_> {
+    type Key = u32;
+
+    #[inline]
+    fn key_of(&self, ty: TypeId) -> Option<u32> {
+        self.graph.idx_of(ty)
+    }
+
+    #[inline]
+    fn type_id(&self, key: u32) -> TypeId {
+        self.graph.ids[key as usize]
+    }
+
+    #[inline]
+    fn desc_by_key(&self, key: u32) -> &TypeDescriptor {
+        self.graph.desc(key)
+    }
+
+    fn for_each_key(&self, f: impl FnMut(u32)) {
+        self.graph.for_each_key(f);
+    }
 }
 
-fn may_inhabit_null_dense(
-    mut ty: TypeId,
-    graph: &DenseTypeGraph<'_>,
-    audit: &DenseAudit,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> bool {
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(ty) {
-        let Some(idx) = graph.idx_of(ty) else {
-            return true;
-        };
-        let desc = graph.desc(idx);
-        if desc.boundary() != PinnedBoundary::None {
-            return true;
-        }
-        if desc.js.transparent.is_some() && audit.has_idx(idx, BIT_HOST_BOUNDARY) {
-            return true;
-        }
-        if matches!(
-            desc.kind,
-            TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never
-        ) {
-            return true;
-        }
-        match decisions[idx as usize] {
-            Some(
-                SpecializedEnumRepr::NullNiche { .. } | SpecializedEnumRepr::SentinelNiche { .. },
-            ) => return true,
-            Some(SpecializedEnumRepr::ErrBox {
-                ok_variant,
-                ok_field,
-                ..
-            }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &desc.kind
-                else {
-                    return true;
-                };
-                let Some(ok_ty) = variants
-                    .get(ok_variant as usize)
-                    .and_then(|v| v.fields.get(ok_field as usize))
-                    .map(|f| f.ty)
-                else {
-                    return true;
-                };
-                ty = ok_ty;
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(next) = transparent_step(desc) {
-            ty = next;
-            continue;
-        }
-        return false;
-    }
-    true
-}
+impl TypeUniverse for DenseTypeUniverse<'_, '_> {
+    type DecisionMap = Vec<Option<SpecializedEnumRepr>>;
 
-fn payload_is_non_object_primitive_dense(
-    mut ty: TypeId,
-    graph: &DenseTypeGraph<'_>,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> bool {
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(ty) {
-        let Some(idx) = graph.idx_of(ty) else {
-            return false;
-        };
-        let desc = graph.desc(idx);
-        if let Some(next) = transparent_step(desc) {
-            ty = next;
-            continue;
-        }
-        if matches!(
-            effective_repr_dense(idx, desc, decisions),
-            Some(
-                EnumRepr::Number { .. }
-                    | EnumRepr::Tag { fieldless: true }
-                    | EnumRepr::IntTag { fieldless: true }
-            )
-        ) {
-            return true;
-        }
-        return !desc.js.is_indirect
-            && matches!(
-                desc.kind,
-                TypeKind::Bool
-                    | TypeKind::Char
-                    | TypeKind::Integer { .. }
-                    | TypeKind::Float(_)
-                    | TypeKind::Never
-                    | TypeKind::FnDef { .. }
-                    | TypeKind::FnPtr { .. }
-            );
-    }
-    false
-}
-
-fn may_inhabit_sentinel_none_dense(
-    mut ty: TypeId,
-    graph: &DenseTypeGraph<'_>,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> bool {
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(ty) {
-        let Some(idx) = graph.idx_of(ty) else {
-            return true;
-        };
-        let desc = graph.desc(idx);
-        if matches!(
-            desc.kind,
-            TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never
-        ) {
-            return true;
-        }
-        match effective_repr_dense(idx, desc, decisions) {
-            Some(EnumRepr::SentinelNiche { .. }) => return true,
-            Some(EnumRepr::NullNiche { some_variant, .. }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &desc.kind
-                else {
-                    return true;
-                };
-                let Some(payload_ty) = variants
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.first())
-                    .map(|f| f.ty)
-                else {
-                    return true;
-                };
-                ty = payload_ty;
-                continue;
-            }
-            Some(EnumRepr::ErrBox {
-                ok_variant,
-                ok_field,
-                ..
-            }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &desc.kind
-                else {
-                    return true;
-                };
-                let Some(ok_ty) = variants
-                    .get(ok_variant as usize)
-                    .and_then(|v| v.fields.get(ok_field as usize))
-                    .map(|f| f.ty)
-                else {
-                    return true;
-                };
-                ty = ok_ty;
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(next) = transparent_step(desc) {
-            ty = next;
-            continue;
-        }
-        return false;
-    }
-    true
-}
-
-fn may_inhabit_err_box_dense(
-    mut ty: TypeId,
-    graph: &DenseTypeGraph<'_>,
-    audit: &DenseAudit,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> bool {
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(ty) {
-        let Some(idx) = graph.idx_of(ty) else {
-            return true;
-        };
-        let desc = graph.desc(idx);
-        if desc.boundary() != PinnedBoundary::None {
-            return true;
-        }
-        if desc.js.transparent.is_some() && audit.has_idx(idx, BIT_HOST_BOUNDARY) {
-            return true;
-        }
-        if desc.js.crosses_transparent_union
-            || matches!(
-                desc.kind,
-                TypeKind::Opaque
-                    | TypeKind::Foreign(_)
-                    | TypeKind::Never
-                    | TypeKind::Adt {
-                        kind: AdtKind::Union { .. },
-                        ..
-                    }
-            )
-        {
-            return true;
-        }
-        match effective_repr_dense(idx, desc, decisions) {
-            Some(EnumRepr::ErrBox { .. }) => return true,
-            Some(EnumRepr::NullNiche { some_variant, .. }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &desc.kind
-                else {
-                    return true;
-                };
-                let Some(payload_ty) = variants
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.first())
-                    .map(|f| f.ty)
-                else {
-                    return true;
-                };
-                ty = payload_ty;
-                continue;
-            }
-            Some(EnumRepr::SentinelNiche {
-                some_variant,
-                some_field,
-                ..
-            }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &desc.kind
-                else {
-                    return true;
-                };
-                let Some(payload_ty) = variants
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.get(some_field as usize))
-                    .map(|f| f.ty)
-                else {
-                    return true;
-                };
-                ty = payload_ty;
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(next) = transparent_step(desc) {
-            ty = next;
-            continue;
-        }
-        return false;
-    }
-    true
-}
-
-fn ok_payload_is_monomorphic_for_err_box_dense(
-    mut ty: TypeId,
-    graph: &DenseTypeGraph<'_>,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> bool {
-    const MAX_DEPTH: usize = 32;
-    let mut seen = TypeCycleGuard::default();
-    let mut depth = 0usize;
-    while depth < MAX_DEPTH && seen.insert(ty) {
-        depth += 1;
-        let Some(idx) = graph.idx_of(ty) else {
-            return false;
-        };
-        let desc = graph.desc(idx);
-        if let Some(next) = transparent_step(desc) {
-            ty = next;
-            continue;
-        }
-        if desc.js.peeled != ty {
-            ty = desc.js.peeled;
-            continue;
-        }
-        match &desc.kind {
-            TypeKind::Opaque
-            | TypeKind::Foreign(_)
-            | TypeKind::Dynamic { .. }
-            | TypeKind::Coroutine(_)
-            | TypeKind::CoroutineClosure { .. }
-            | TypeKind::Adt {
-                kind: AdtKind::Union { .. } | AdtKind::Opaque,
-                ..
-            } => return false,
-            TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::Integer { .. }
-            | TypeKind::Float(_)
-            | TypeKind::Str
-            | TypeKind::Never
-            | TypeKind::Reference { .. }
-            | TypeKind::RawPointer { .. }
-            | TypeKind::Array { .. }
-            | TypeKind::Slice(_)
-            | TypeKind::Tuple(_)
-            | TypeKind::Closure { .. }
-            | TypeKind::FnDef { .. }
-            | TypeKind::FnPtr { .. }
-            | TypeKind::Adt {
-                kind: AdtKind::Struct { .. },
-                ..
-            } => return true,
-            TypeKind::Pattern(base) => {
-                ty = *base;
-                continue;
-            }
-            TypeKind::Adt {
-                kind: AdtKind::Enum { variants, .. },
-                ..
-            } => {
-                if desc.layout.is_zst() {
-                    return true;
-                }
-                match effective_repr_dense(idx, desc, decisions) {
-                    Some(
-                        EnumRepr::Number { .. }
-                        | EnumRepr::Tag { fieldless: true }
-                        | EnumRepr::IntTag { fieldless: true },
-                    ) => return true,
-                    Some(EnumRepr::NullNiche { some_variant, .. }) => {
-                        let Some(payload_ty) = variants
-                            .get(some_variant as usize)
-                            .and_then(|v| v.fields.first())
-                            .map(|f| f.ty)
-                        else {
-                            return false;
-                        };
-                        ty = payload_ty;
-                        continue;
-                    }
-                    Some(EnumRepr::SentinelNiche {
-                        some_variant,
-                        some_field,
-                        ..
-                    }) => {
-                        let Some(payload_ty) = variants
-                            .get(some_variant as usize)
-                            .and_then(|v| v.fields.get(some_field as usize))
-                            .map(|f| f.ty)
-                        else {
-                            return false;
-                        };
-                        ty = payload_ty;
-                        continue;
-                    }
-                    Some(EnumRepr::ErrBox {
-                        ok_variant,
-                        ok_field,
-                        ..
-                    }) => {
-                        let Some(ok_ty) = variants
-                            .get(ok_variant as usize)
-                            .and_then(|v| v.fields.get(ok_field as usize))
-                            .map(|f| f.ty)
-                        else {
-                            return false;
-                        };
-                        ty = ok_ty;
-                        continue;
-                    }
-                    Some(EnumRepr::State) => return false,
-                    Some(
-                        EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false },
-                    )
-                    | None => {
-                        let inhabited_count = variants
-                            .iter()
-                            .filter(|v| !v.fields.iter().any(|f| graph.is_uninhabited(f.ty)))
-                            .count();
-                        return inhabited_count <= 1;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn effective_direct_immutable_dense(
-    ty: TypeId,
-    graph: &DenseTypeGraph<'_>,
-    audit: &DenseAudit,
-    decisions: &[Option<SpecializedEnumRepr>],
-) -> bool {
-    let mut cur = ty;
-    let mut seen = TypeCycleGuard::default();
-    while seen.insert(cur) {
-        if audit.has(graph, cur, BIT_UNSAFE_CELL) {
-            return false;
-        }
-        let Some(idx) = graph.idx_of(cur) else {
-            return false;
-        };
-        let d = graph.desc(idx);
-        if d.layout.is_zst() {
-            return true;
-        }
-        if let Some(next) = transparent_step(d) {
-            cur = next;
-            continue;
-        }
-        match effective_repr_dense(idx, d, decisions) {
-            Some(EnumRepr::IntTag { fieldless: true }) => return true,
-            Some(EnumRepr::NullNiche { some_variant, .. }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &d.kind
-                else {
-                    return false;
-                };
-                let Some(f) = variants
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.first())
-                else {
-                    return false;
-                };
-                cur = f.ty;
-                continue;
-            }
-            Some(EnumRepr::SentinelNiche {
-                some_variant,
-                some_field,
-                ..
-            }) => {
-                let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &d.kind
-                else {
-                    return false;
-                };
-                let Some(f) = variants
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.get(some_field as usize))
-                else {
-                    return false;
-                };
-                cur = f.ty;
-                continue;
-            }
-            _ => {
-                return !d.js.is_indirect
-                    && !d.js.needs_clone
-                    && matches!(
-                        d.kind,
-                        TypeKind::Bool
-                            | TypeKind::Char
-                            | TypeKind::Integer { .. }
-                            | TypeKind::Float(_)
-                            | TypeKind::Never
-                            | TypeKind::Str
-                            | TypeKind::FnDef { .. }
-                            | TypeKind::FnPtr { .. }
-                            | TypeKind::Reference { mutable: false, .. }
-                    );
-            }
-        }
-    }
-    false
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "dense bottom-up Pass A/B enum selection mirrors select_enum_reprs_with_synthesized"
-)]
-fn select_enum_reprs_dense(
-    sentinel_candidate: Option<JsName>,
-    err_box_candidate: Option<JsName>,
-    enum_key_shapes: &LookupMap<TypeId, u8>,
-    graph: &DenseTypeGraph<'_>,
-    audit: &DenseAudit,
-) -> EnumReprPlan {
-    let n = graph.len();
-    let mut decisions: Vec<Option<SpecializedEnumRepr>> = vec![None; n];
-    let mut candidates: Vec<u32> = Vec::new();
-    let mut pass_b_candidates: Vec<DensePassBCandidate> = Vec::new();
-
-    for idx_usize in 0..n {
-        let idx = idx_usize as u32;
-        let desc = graph.desc(idx);
-        if audit.intersects_idx(idx, BITS_ENUM_PINNED)
-            || desc.abi() == NominalAbi::C
-            || desc.boundary() != PinnedBoundary::None
-            || desc.js.transparent.is_some()
-        {
-            continue;
-        }
-        let Some(WireEnumRepr::Tag { fieldless }) = desc.js.enum_repr else {
-            continue;
-        };
-        let TypeKind::Adt {
-            kind:
-                AdtKind::Enum {
-                    variants,
-                    tag_layout,
-                    ..
-                },
-            ..
-        } = &desc.kind
-        else {
-            continue;
-        };
-        if variants.len() < 2 {
-            continue;
-        }
-        let untagged = tag_layout.is_untagged();
-        let mut inhabited_count = 0usize;
-        let mut first_inhabited = 0usize;
-        for (v_idx, v) in variants.iter().enumerate() {
-            if !v.fields.iter().any(|f| graph.is_uninhabited(f.ty)) {
-                if inhabited_count == 0 {
-                    first_inhabited = v_idx;
-                }
-                inhabited_count += 1;
-            }
-        }
-        if inhabited_count == 1 {
-            if !fieldless && variants.len() == 2 {
-                let some_idx = first_inhabited;
-                let none_idx = 1 - some_idx;
-                if let Some((some_field, payload_ty)) =
-                    graph.single_non_zst_field(&variants[some_idx].fields)
-                {
-                    if !graph.is_zst(payload_ty) && !graph.is_uninhabited(payload_ty) {
-                        pass_b_candidates.push(DensePassBCandidate::Niche {
-                            depth: transparent_enum_depth_dense(payload_ty, graph),
-                            idx,
-                            none_variant: none_idx as u32,
-                            some_variant: some_idx as u32,
-                            some_field,
-                            payload_ty,
-                            single_inhabited_untagged: untagged,
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-        if untagged || inhabited_count < 2 {
-            continue;
-        }
-        candidates.push(idx);
+    #[inline]
+    fn is_enum_pinned(&self, key: u32) -> bool {
+        self.audit.intersects_idx(key, BITS_ENUM_PINNED)
     }
 
-    let mut remaining_tag_enums: Vec<(u32, bool)> = Vec::new();
-    for idx in candidates {
-        let desc = graph.desc(idx);
-        let Some(WireEnumRepr::Tag { fieldless }) = desc.js.enum_repr else {
-            continue;
-        };
-        let TypeKind::Adt {
-            kind:
-                AdtKind::Enum {
-                    variants,
-                    result_ok_variant,
-                    ..
-                },
-            ..
-        } = &desc.kind
-        else {
-            continue;
-        };
-        if !fieldless
-            && variants
-                .iter()
-                .all(|v| v.fields.iter().all(|f| graph.is_zst(f.ty)))
-        {
-            decisions[idx as usize] = Some(SpecializedEnumRepr::IntTag { fieldless: true });
-            continue;
-        }
-        if !fieldless && variants.len() == 2 {
-            let v0_zst = variants[0].fields.iter().all(|f| graph.is_zst(f.ty));
-            let v1_zst = variants[1].fields.iter().all(|f| graph.is_zst(f.ty));
-            let niche = if v0_zst {
-                graph
-                    .single_non_zst_field(&variants[1].fields)
-                    .map(|(some_field, payload_ty)| DensePassBCandidate::Niche {
-                        depth: transparent_enum_depth_dense(payload_ty, graph),
-                        idx,
-                        none_variant: 0,
-                        some_variant: 1,
-                        some_field,
-                        payload_ty,
-                        single_inhabited_untagged: false,
-                    })
-            } else if v1_zst {
-                graph
-                    .single_non_zst_field(&variants[0].fields)
-                    .map(|(some_field, payload_ty)| DensePassBCandidate::Niche {
-                        depth: transparent_enum_depth_dense(payload_ty, graph),
-                        idx,
-                        none_variant: 1,
-                        some_variant: 0,
-                        some_field,
-                        payload_ty,
-                        single_inhabited_untagged: false,
-                    })
-            } else {
-                None
-            };
-            if let Some(cand @ DensePassBCandidate::Niche { payload_ty, .. }) = niche {
-                if !graph.is_zst(payload_ty) && !graph.is_uninhabited(payload_ty) {
-                    pass_b_candidates.push(cand);
-                    continue;
-                }
-            }
-            if !v0_zst && !v1_zst && desc.tag_key().is_none() {
-                if let Some(ok_idx) = result_ok_variant.filter(|&v| v < 2) {
-                    let ok_i = ok_idx as usize;
-                    let err_i = 1 - ok_i;
-                    let err_key_bit = if err_i == 0 {
-                        ENUM_SHAPE_V0_SINGLE_IS_0
-                    } else {
-                        ENUM_SHAPE_V1_SINGLE_IS_0
-                    };
-                    let shape = enum_key_shapes
-                        .get(&graph.ids[idx as usize])
-                        .copied()
-                        .unwrap_or(0);
-                    if (shape & err_key_bit) != 0 {
-                        if let (Some((ok_field, ok_ty)), Some((err_field, err_ty))) = (
-                            graph.single_non_zst_field(&variants[ok_i].fields),
-                            graph.single_non_zst_field(&variants[err_i].fields),
-                        ) {
-                            if !graph.is_zst(ok_ty)
-                                && !graph.is_uninhabited(ok_ty)
-                                && !graph.is_zst(err_ty)
-                                && !graph.is_uninhabited(err_ty)
-                            {
-                                pass_b_candidates.push(DensePassBCandidate::ErrBox {
-                                    depth: transparent_enum_depth_dense(ok_ty, graph),
-                                    idx,
-                                    ok_variant: ok_idx,
-                                    ok_field,
-                                    ok_ty,
-                                    err_variant: err_i as u32,
-                                    err_field,
-                                });
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        remaining_tag_enums.push((idx, fieldless));
+    #[inline]
+    fn is_newtype_or_enum_pinned(&self, key: u32) -> bool {
+        self.audit
+            .intersects_idx(key, BITS_ENUM_PINNED | BIT_NEWTYPE_PINNED)
     }
 
-    // `idx` is monotonic with `TypeId`, so `(depth, idx)` matches `(depth, id)` identically.
-    pass_b_candidates.sort_by_key(DensePassBCandidate::sort_key);
-    let mut sentinel_count = 0usize;
-    let mut err_box_count = 0usize;
-    for cand in pass_b_candidates {
-        match cand {
-            DensePassBCandidate::Niche {
-                idx,
-                none_variant,
-                some_variant,
-                some_field,
-                payload_ty,
-                single_inhabited_untagged,
-                ..
-            } => {
-                let is_vtable_concrete = audit.has_idx(idx, BIT_VTABLE_CONCRETE);
-                if some_field == 0
-                    && !may_inhabit_null_dense(payload_ty, graph, audit, &decisions)
-                    && (!is_vtable_concrete
-                        || payload_is_non_object_primitive_dense(payload_ty, graph, &decisions))
-                {
-                    decisions[idx as usize] = Some(SpecializedEnumRepr::NullNiche {
-                        none_variant,
-                        some_variant,
-                    });
-                } else if !is_vtable_concrete
-                    && sentinel_candidate.is_some()
-                    && !may_inhabit_sentinel_none_dense(payload_ty, graph, &decisions)
-                {
-                    decisions[idx as usize] = Some(SpecializedEnumRepr::SentinelNiche {
-                        none_variant,
-                        some_variant,
-                        some_field,
-                    });
-                    sentinel_count += 1;
-                } else if !single_inhabited_untagged {
-                    remaining_tag_enums.push((idx, false));
-                }
-            }
-            DensePassBCandidate::ErrBox {
-                idx,
-                ok_variant,
-                ok_field,
-                ok_ty,
-                err_variant,
-                err_field,
-                ..
-            } => {
-                let is_vtable_concrete = audit.has_idx(idx, BIT_VTABLE_CONCRETE);
-                if !is_vtable_concrete
-                    && err_box_candidate.is_some()
-                    && !may_inhabit_err_box_dense(ok_ty, graph, audit, &decisions)
-                    && ok_payload_is_monomorphic_for_err_box_dense(ok_ty, graph, &decisions)
-                {
-                    decisions[idx as usize] = Some(SpecializedEnumRepr::ErrBox {
-                        ok_variant,
-                        ok_field,
-                        err_variant,
-                        err_field,
-                    });
-                    err_box_count += 1;
-                } else {
-                    remaining_tag_enums.push((idx, false));
-                }
+    #[inline]
+    fn is_vtable_concrete(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_VTABLE_CONCRETE)
+    }
+
+    #[inline]
+    fn is_host_boundary(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_HOST_BOUNDARY)
+    }
+
+    #[inline]
+    fn is_mutated(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_MUTATED)
+    }
+
+    #[inline]
+    fn is_unsafe_cell(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_UNSAFE_CELL)
+    }
+
+    fn new_decisions(&self) -> Self::DecisionMap {
+        vec![None; self.graph.len()]
+    }
+
+    #[inline]
+    fn decision_by_key(decisions: &Self::DecisionMap, key: u32) -> Option<SpecializedEnumRepr> {
+        decisions[key as usize]
+    }
+
+    #[inline]
+    fn set_decision(decisions: &mut Self::DecisionMap, key: u32, repr: SpecializedEnumRepr) {
+        decisions[key as usize] = Some(repr);
+    }
+
+    fn for_each_decision(
+        &self,
+        decisions: &Self::DecisionMap,
+        mut f: impl FnMut(u32, TypeId, SpecializedEnumRepr),
+    ) {
+        for (idx_usize, &repr_opt) in decisions.iter().enumerate() {
+            if let Some(repr) = repr_opt {
+                f(idx_usize as u32, self.graph.ids[idx_usize], repr);
             }
         }
     }
-
-    for (idx, fieldless) in remaining_tag_enums {
-        decisions[idx as usize] = Some(SpecializedEnumRepr::IntTag { fieldless });
-    }
-
-    let mut plan = EnumReprPlan::default();
-    if sentinel_count > 0 {
-        plan.sentinel_none = sentinel_candidate;
-    }
-    if err_box_count > 0 {
-        plan.err_box_ctor = err_box_candidate;
-    }
-    for (idx_usize, &repr_opt) in decisions.iter().enumerate() {
-        let Some(repr) = repr_opt else {
-            continue;
-        };
-        let id = graph.ids[idx_usize];
-        plan.decisions.insert(id, repr);
-        if matches!(
-            repr,
-            SpecializedEnumRepr::IntTag { fieldless: false } | SpecializedEnumRepr::ErrBox { .. }
-        ) && !audit.has_idx(idx_usize as u32, BIT_MUTATED)
-        {
-            let desc = graph.desc(idx_usize as u32);
-            if !desc.layout.needs_drop() && desc.tag_key().is_none() {
-                if let TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } = &desc.kind
-                {
-                    if variants.len() >= 2
-                        && variants.iter().all(|v| {
-                            v.fields.iter().all(|f| {
-                                graph.is_zst(f.ty)
-                                    || effective_direct_immutable_dense(
-                                        f.ty, graph, audit, &decisions,
-                                    )
-                            })
-                        })
-                    {
-                        plan.immutable_int_tag_enums.insert(id);
-                    }
-                }
-            }
-        }
-    }
-    plan
 }
 
 /// Merges per-partition [`PartitionReprFacts`] deterministically and solves the whole-program
@@ -5260,15 +4145,15 @@ pub fn solve_repr_plans_from_partition_facts(
             merged.deferred_const_aggregates,
             merged.map_entry_options,
             merged.map_stored_dest_tys,
-            merged.conservative_pod_flat,
+            merged.flags.has(MergedReprFlags::CONSERVATIVE_POD_FLAT),
             merged.pod_disqualified,
             merged.pod_boundary_seeds,
             merged.pod_reinterp_ops,
-            merged.any_discovered_chunk,
+            merged.flags.has(MergedReprFlags::ANY_DISCOVERED_CHUNK),
             taken_sentinel_names,
             merged.enum_key_shapes,
-            merged.any_deferred_sig,
-            merged.any_static_paths,
+            merged.flags.has(MergedReprFlags::ANY_DEFERRED_SIG),
+            merged.flags.has(MergedReprFlags::ANY_STATIC_PATHS),
         )
     });
 
@@ -5295,7 +4180,10 @@ pub fn solve_repr_plans_from_partition_facts(
             };
             if let Some(stored_ty) = stored_ty {
                 let peeled = graph.peel(stored_ty);
-                if graph.get(peeled).is_some_and(|d| d.js.enum_repr.is_some()) {
+                if graph
+                    .get(peeled)
+                    .is_some_and(|d| d.js.enum_repr().is_some())
+                {
                     audit.mark_direct(&graph, peeled, BIT_UNLOWERED_REF);
                 }
             }
@@ -5350,32 +4238,7 @@ pub fn solve_repr_plans_from_partition_facts(
 
         // Build static-path lookup maps once if any partition observed a `StaticField`/`StaticSlice`.
         let (static_defs, static_field_names) = if any_static_paths {
-            let mut defs: LookupMap<&str, TypeId> = LookupMap::new();
-            let mut fnames: LookupMap<TypeId, LookupMap<u32, &str>> = LookupMap::new();
-            for &part in facts {
-                for (name, ty) in &part.static_defs {
-                    defs.entry(name.as_str()).or_insert(*ty);
-                }
-                for (ty, fields) in &part.static_field_names {
-                    let entry = fnames.entry(*ty).or_default();
-                    for (idx, fname) in fields {
-                        entry.entry(*idx).or_insert(fname.as_str());
-                    }
-                }
-            }
-            for &part in facts {
-                for path_fact in &part.static_path_refs {
-                    apply_static_path_for_enum_dense(
-                        path_fact,
-                        &defs,
-                        &fnames,
-                        &graph,
-                        &mut audit,
-                        &mut closure_seeds,
-                    );
-                }
-            }
-            (defs, fnames)
+            build_and_apply_static_path_maps_dense(facts, &graph, &mut audit, &mut closure_seeds)
         } else {
             (LookupMap::new(), LookupMap::new())
         };
@@ -5408,16 +4271,22 @@ pub fn solve_repr_plans_from_partition_facts(
             select_smi_fields_via_subset(&graph, &audit, smi_high_bit_structs, smi_bad_fields);
 
         // 2. Newtype erasure selection and global descriptor update.
-        let newtype_erasures = select_newtype_erasures_dense(&graph, &audit, &cast_pairs);
+        let newtype_erasures = {
+            let universe = DenseTypeUniverse {
+                graph: &graph,
+                audit: &audit,
+            };
+            select_newtype_erasures_in(&universe, cast_pairs.sorted_refs().into_iter().copied())
+        };
         if !newtype_erasures.is_empty() {
-            apply_newtype_erasures_dense(&mut graph, &newtype_erasures);
+            apply_newtype_erasures_in(&mut graph, &newtype_erasures);
             smi_u32_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
             split_i64_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
         }
 
         // 3. Bottom-up enum representation selection with deterministic sentinel/ctor allocation.
         let is_chunked = !opts.chunks().is_empty()
-            || (!matches!(opts.module.discover_chunks, DiscoverChunks::Off)
+            || (!matches!(opts.module().discover_chunks(), DiscoverChunks::Off)
                 && any_discovered_chunk);
         let sentinel_candidate = (!is_chunked)
             .then(|| find_suffixed("$sn", &taken_sentinel_names))
@@ -5425,13 +4294,14 @@ pub fn solve_repr_plans_from_partition_facts(
         let err_box_candidate = (!is_chunked)
             .then(|| find_suffixed("$er", &taken_sentinel_names))
             .flatten();
-        let mut enum_plan = select_enum_reprs_dense(
-            sentinel_candidate,
-            err_box_candidate,
-            &enum_key_shapes,
-            &graph,
-            &audit,
-        );
+        let universe = DenseTypeUniverse {
+            graph: &graph,
+            audit: &audit,
+        };
+        let mut enum_plan =
+            select_enum_reprs_in(&universe, sentinel_candidate, err_box_candidate, |id| {
+                enum_key_shapes.get(&id).copied().unwrap_or(0)
+            });
         enum_plan.newtype_erasures = newtype_erasures;
         enum_plan.smi_u32_fields = smi_u32_fields;
         enum_plan.split_i64_fields = split_i64_fields;
@@ -5443,20 +4313,20 @@ pub fn solve_repr_plans_from_partition_facts(
         PodFlatPlan::default()
     } else {
         crate::profile::time("repr_solve.pod_flat", || {
-            solve_pod_flat_from_merged_dense(
+            solve_pod_flat_from_merged_dense(PodFlatDenseInputs {
                 facts,
-                &graph,
-                &audit,
-                &fn_sig_edges,
-                any_static_paths.then_some(StaticLookup {
+                graph: &graph,
+                enum_audit: &audit,
+                fn_sig_edges: &fn_sig_edges,
+                static_lookup: any_static_paths.then_some(StaticLookup {
                     defs: &static_defs,
                     field_names: &static_field_names,
                 }),
-                pod_disqualified,
-                pod_boundary_seeds,
+                pod_disqualified_raw: pod_disqualified,
+                pod_boundary_seeds_raw: pod_boundary_seeds,
                 extra_excluded,
-                pod_reinterp_ops,
-            )
+                pod_reinterp_ops_raw: pod_reinterp_ops,
+            })
         })
     };
 
@@ -5466,6 +4336,45 @@ pub fn solve_repr_plans_from_partition_facts(
 struct StaticLookup<'a> {
     defs: &'a LookupMap<&'a str, TypeId>,
     field_names: &'a LookupMap<TypeId, LookupMap<u32, &'a str>>,
+}
+
+type StaticPathMaps<'a> = (
+    LookupMap<&'a str, TypeId>,
+    LookupMap<TypeId, LookupMap<u32, &'a str>>,
+);
+
+fn build_and_apply_static_path_maps_dense<'a>(
+    facts: &'a [&'a PartitionReprFacts],
+    graph: &DenseTypeGraph<'_>,
+    audit: &mut DenseAudit,
+    closure_seeds: &mut LookupMap<TypeId, u16>,
+) -> StaticPathMaps<'a> {
+    let mut defs: LookupMap<&'a str, TypeId> = LookupMap::new();
+    let mut fnames: LookupMap<TypeId, LookupMap<u32, &'a str>> = LookupMap::new();
+    for &part in facts {
+        for (name, ty) in &part.static_defs {
+            defs.entry(name.as_str()).or_insert(*ty);
+        }
+        for (ty, fields) in &part.static_field_names {
+            let entry = fnames.entry(*ty).or_default();
+            for (idx, fname) in fields {
+                entry.entry(*idx).or_insert(fname.as_str());
+            }
+        }
+    }
+    for &part in facts {
+        for path_fact in &part.static_path_refs {
+            apply_static_path_for_enum_dense(
+                path_fact,
+                &defs,
+                &fnames,
+                graph,
+                audit,
+                closure_seeds,
+            );
+        }
+    }
+    (defs, fnames)
 }
 
 /// Conservative structural superset pre-filter mirroring `pod_flat::classify_all_structural` over
@@ -5481,7 +4390,7 @@ fn classify_pod_flat_superset_dense(graph: &DenseTypeGraph<'_>, audit: &DenseAud
         if desc.js.peeled != desc.id
             || desc.js.transparent.is_some()
             || desc.js.crosses_transparent_union
-            || desc.js.unsized_tail.is_some()
+            || desc.js.unsized_tail().is_some()
             || !desc.js.is_indirect
             || !desc.layout.is_sized()
             || desc.layout.is_zst()
@@ -5505,10 +4414,11 @@ fn classify_pod_flat_superset_dense(graph: &DenseTypeGraph<'_>, audit: &DenseAud
                 ..
             } => Some(fields.as_slice()),
             TypeKind::Tuple(elems) => {
-                if elems.is_empty() || desc.js.fields.len() != elems.len() {
+                let fields = desc.js.positional_fields();
+                if elems.is_empty() || fields.len() != elems.len() {
                     return None;
                 }
-                Some(desc.js.fields.as_slice())
+                Some(fields)
             }
             _ => None,
         }
@@ -5660,21 +4570,30 @@ fn classify_pod_flat_superset_dense(graph: &DenseTypeGraph<'_>, audit: &DenseAud
     state.into_iter().map(|s| s == 3).collect()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "post-newtype PodFlat solver threads merged dense graph, audit, and static path lookups"
-)]
-fn solve_pod_flat_from_merged_dense(
-    facts: &[&PartitionReprFacts],
-    graph: &DenseTypeGraph<'_>,
-    enum_audit: &DenseAudit,
-    fn_sig_edges: &DenseFnSigEdges,
-    static_lookup: Option<StaticLookup<'_>>,
+struct PodFlatDenseInputs<'a, 'g> {
+    facts: &'a [&'a PartitionReprFacts],
+    graph: &'a DenseTypeGraph<'g>,
+    enum_audit: &'a DenseAudit,
+    fn_sig_edges: &'a DenseFnSigEdges,
+    static_lookup: Option<StaticLookup<'a>>,
     pod_disqualified_raw: LookupSet<TypeId>,
     pod_boundary_seeds_raw: LookupSet<TypeId>,
-    extra_excluded: &BTreeSet<TypeId>,
+    extra_excluded: &'a BTreeSet<TypeId>,
     pod_reinterp_ops_raw: LookupSet<(u8, TypeId, TypeId)>,
-) -> PodFlatPlan {
+}
+
+fn solve_pod_flat_from_merged_dense(inputs: PodFlatDenseInputs<'_, '_>) -> PodFlatPlan {
+    let PodFlatDenseInputs {
+        facts,
+        graph,
+        enum_audit,
+        fn_sig_edges,
+        static_lookup,
+        pod_disqualified_raw,
+        pod_boundary_seeds_raw,
+        extra_excluded,
+        pod_reinterp_ops_raw,
+    } = inputs;
     let n = graph.len();
     let is_superset_cand = classify_pod_flat_superset_dense(graph, enum_audit);
     let any_superset = is_superset_cand.iter().any(|&b| b);
@@ -6065,8 +4984,8 @@ pub fn hash_partition_repr_slice(
                             some_variant,
                         } => {
                             hasher.write(&[2]);
-                            hasher.write(&none_variant.to_le_bytes());
-                            hasher.write(&some_variant.to_le_bytes());
+                            hasher.write(&none_variant.as_u32().to_le_bytes());
+                            hasher.write(&some_variant.as_u32().to_le_bytes());
                         }
                         SpecializedEnumRepr::SentinelNiche {
                             none_variant,
@@ -6075,9 +4994,9 @@ pub fn hash_partition_repr_slice(
                         } => {
                             uses_sentinel = true;
                             hasher.write(&[3]);
-                            hasher.write(&none_variant.to_le_bytes());
-                            hasher.write(&some_variant.to_le_bytes());
-                            hasher.write(&some_field.to_le_bytes());
+                            hasher.write(&none_variant.as_u32().to_le_bytes());
+                            hasher.write(&some_variant.as_u32().to_le_bytes());
+                            hasher.write(&some_field.as_u32().to_le_bytes());
                         }
                         SpecializedEnumRepr::ErrBox {
                             ok_variant,
@@ -6087,10 +5006,10 @@ pub fn hash_partition_repr_slice(
                         } => {
                             uses_err_box = true;
                             hasher.write(&[4]);
-                            hasher.write(&ok_variant.to_le_bytes());
-                            hasher.write(&ok_field.to_le_bytes());
-                            hasher.write(&err_variant.to_le_bytes());
-                            hasher.write(&err_field.to_le_bytes());
+                            hasher.write(&ok_variant.as_u32().to_le_bytes());
+                            hasher.write(&ok_field.as_u32().to_le_bytes());
+                            hasher.write(&err_variant.as_u32().to_le_bytes());
+                            hasher.write(&err_field.as_u32().to_le_bytes());
                         }
                     }
                 }
@@ -6102,7 +5021,7 @@ pub fn hash_partition_repr_slice(
                 if let Some(&tf) = enum_plan.newtype_erasures.get(&ty) {
                     hasher.write(&[2]);
                     hasher.write(&ty.0.to_le_bytes());
-                    hasher.write(&tf.field.to_le_bytes());
+                    hasher.write(&tf.field.as_u32().to_le_bytes());
                     hasher.write(&tf.ty.0.to_le_bytes());
                 }
             }
@@ -6213,10 +5132,6 @@ pub fn apply_enum_plan_to_subset(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "unit tests build multi-partition JIR fixtures inline"
-)]
 mod tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
@@ -6236,38 +5151,36 @@ mod tests {
     };
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, BoundaryKind, EnumRepr, EnumTagLayout, FieldDescriptor, FieldKey,
-        IntFacts, IntWidth, JsFacts, LayoutFacts, PinnedBoundary, PointerForm, SigAbi,
-        SigDescriptor, SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind,
-        VariantDescriptor, WireEnumRepr,
+        AdtKind, BoundaryKind, EnumBoundaryKind, EnumMeta, EnumRepr, EnumTagLayout,
+        FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, SigAbi, SigDescriptor, SpecializedEnumRepr,
+        StructBoundaryKind, StructMeta, TransparentField, TypeDescriptor, TypeKind,
+        VariantDescriptor, VariantIdx, WireEnumRepr,
     };
 
     use super::*;
     use crate::item::{ItemMap, LinkJir, Linkage};
     use crate::opts::{OptimizerConfig, Profile};
+    use crate::plan::enum_repr::scan::ENUM_SHAPE_V1_SINGLE_IS_0;
     use crate::plan::enum_repr::specialize_table;
 
     fn speed_opts() -> Opts {
-        Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        }
+        Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed))
+    }
+
+    #[derive(Default)]
+    struct TestStructAttrs {
+        abi: NominalAbi,
+        boundary: PinnedBoundary,
+        boundary_kind: StructBoundaryKind,
     }
 
     fn base_js(id: TypeId, is_indirect: bool) -> JsFacts {
         JsFacts {
-            int: None,
             is_indirect,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(id)
         }
     }
 
@@ -6283,7 +5196,7 @@ mod tests {
 
     fn int_desc(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
         let mut js = base_js(id, false);
-        js.int = Some(IntFacts { signed, width });
+        js.shape = JsShape::Int(IntFacts { signed, width });
         let bytes = u64::from(width.bits() / 8);
         TypeDescriptor {
             id,
@@ -6296,7 +5209,7 @@ mod tests {
 
     fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
         let mut js = base_js(id, false);
-        js.pointer_form = Some(form);
+        js.shape = JsShape::Pointer(form);
         TypeDescriptor {
             id,
             name: None,
@@ -6308,7 +5221,7 @@ mod tests {
 
     fn raw_ptr_desc(id: TypeId, pointee: TypeId) -> TypeDescriptor {
         let mut js = base_js(id, false);
-        js.pointer_form = Some(PointerForm::Thin);
+        js.shape = JsShape::Pointer(PointerForm::Thin);
         TypeDescriptor {
             id,
             name: None,
@@ -6342,7 +5255,12 @@ mod tests {
     ) -> TypeDescriptor {
         let mut js = base_js(id, true);
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let enum_boundary_kind = match boundary_kind {
+            BoundaryKind::Option => EnumBoundaryKind::Option,
+            BoundaryKind::Result => EnumBoundaryKind::Result,
+            _ => EnumBoundaryKind::None,
+        };
         TypeDescriptor {
             id,
             name: None,
@@ -6352,30 +5270,32 @@ mod tests {
                     local_hash: def_hash,
                 },
                 args: vec![payload_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: none_name,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: some_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0_name),
                                 ty: payload_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
-                },
-                meta: AdtMeta {
-                    boundary_kind,
-                    ..AdtMeta::default()
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: enum_boundary_kind,
+                    },
                 },
             },
             layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
@@ -6393,7 +5313,7 @@ mod tests {
     ) -> TypeDescriptor {
         let mut js = base_js(id, true);
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -6403,32 +5323,34 @@ mod tests {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v0_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0_name),
                                 ty: payload_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v1_name,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(f0_name),
                                 ty: payload_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
             js,
@@ -6442,10 +5364,9 @@ mod tests {
         args: Vec<TypeId>,
         fields: Vec<FieldDescriptor>,
         size: u64,
-        meta: AdtMeta,
+        attrs: TestStructAttrs,
     ) -> TypeDescriptor {
-        let mut js = base_js(id, true);
-        js.fields = fields.clone();
+        let js = base_js(id, true);
         TypeDescriptor {
             id,
             name: Some(name),
@@ -6455,20 +5376,24 @@ mod tests {
                     local_hash: def_hash,
                 },
                 args,
-                kind: AdtKind::Struct { name, fields },
-                meta,
+                abi: attrs.abi,
+                boundary: attrs.boundary,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta {
+                        boundary_kind: attrs.boundary_kind,
+                        ..StructMeta::default()
+                    },
+                },
             },
             layout: LayoutFacts::sized(size, NonZeroU64::new(1).unwrap()),
             js,
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "unit-test LinkItem fixture builder"
-    )]
-    fn make_fn_item(
-        name: &str,
+    struct TestFnSpec<'a> {
+        name: &'a str,
         item_hash: u64,
         interns: Arc<Interns>,
         args: Vec<TypeId>,
@@ -6476,7 +5401,19 @@ mod tests {
         locals: Vec<Local>,
         blocks: Vec<BasicBlock>,
         exported: bool,
-    ) -> LinkItem {
+    }
+
+    fn make_fn_item(spec: TestFnSpec<'_>) -> LinkItem {
+        let TestFnSpec {
+            name,
+            item_hash,
+            interns,
+            args,
+            result,
+            locals,
+            blocks,
+            exported,
+        } = spec;
         let js_name = JsName::new(name.to_owned());
         let item_id = ItemId {
             definition: DefinitionId {
@@ -6521,6 +5458,33 @@ mod tests {
             allocator_provider: Default::default(),
             jir,
         }
+    }
+
+    fn make_empty_fn_item(
+        name: &str,
+        item_hash: u64,
+        interns: Arc<Interns>,
+        args: Vec<TypeId>,
+        result: TypeId,
+        exported: bool,
+    ) -> LinkItem {
+        make_fn_item(TestFnSpec {
+            name,
+            item_hash,
+            interns,
+            args,
+            result,
+            locals: vec![Local {
+                role: LocalRole::Return,
+                ty: result,
+            }],
+            blocks: vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+            exported,
+        })
     }
 
     fn make_static_item(
@@ -6613,315 +5577,333 @@ mod tests {
         }
     }
 
-    #[test]
-    fn multi_partition_parity_matches_whole_program_specialize_table() {
-        // Shared primitive & domain TypeIds across 3 distinct CGU Interns (Partitions A, B, C).
-        let t_unit = TypeId(1);
-        let t_u32 = TypeId(2);
-        let t_opt_u32 = TypeId(3);
-        let t_opt_opt_u32 = TypeId(4);
-        let t_opt_unit = TypeId(5);
-        let t_imm_enum = TypeId(6);
-        let t_mut_enum = TypeId(7);
-        let t_ref_mut_enum = TypeId(8);
-        let t_newtype_ok = TypeId(9);
-        let t_newtype_cast = TypeId(10);
-        let t_non_transparent = TypeId(11);
-        let t_smi_node = TypeId(12);
-        let t_ref_smi_node = TypeId(13);
-        let t_exported_enum = TypeId(14);
-        let t_fn_ptr_export = TypeId(15);
-        let t_map_val_exp = TypeId(16);
-        let t_opt_map_val_exp = TypeId(17);
-        let t_host_map_exp = TypeId(18);
-        let t_map_entry_exp = TypeId(19);
-        let t_map_val_int = TypeId(20);
-        let t_opt_map_val_int = TypeId(21);
-        let t_host_map_int = TypeId(22);
-        let t_static_wrap = TypeId(23);
-        let t_static_holder = TypeId(24);
-        let t_ref_static_wrap = TypeId(25);
+    struct ParityIds;
+    impl ParityIds {
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const OPT_U32: TypeId = TypeId(3);
+        const OPT_OPT_U32: TypeId = TypeId(4);
+        const OPT_UNIT: TypeId = TypeId(5);
+        const IMM_ENUM: TypeId = TypeId(6);
+        const MUT_ENUM: TypeId = TypeId(7);
+        const REF_MUT_ENUM: TypeId = TypeId(8);
+        const NEWTYPE_OK: TypeId = TypeId(9);
+        const NEWTYPE_CAST: TypeId = TypeId(10);
+        const NON_TRANSPARENT: TypeId = TypeId(11);
+        const SMI_NODE: TypeId = TypeId(12);
+        const REF_SMI_NODE: TypeId = TypeId(13);
+        const EXPORTED_ENUM: TypeId = TypeId(14);
+        const FN_PTR_EXPORT: TypeId = TypeId(15);
+        const MAP_VAL_EXP: TypeId = TypeId(16);
+        const OPT_MAP_VAL_EXP: TypeId = TypeId(17);
+        const HOST_MAP_EXP: TypeId = TypeId(18);
+        const MAP_ENTRY_EXP: TypeId = TypeId(19);
+        const MAP_VAL_INT: TypeId = TypeId(20);
+        const OPT_MAP_VAL_INT: TypeId = TypeId(21);
+        const HOST_MAP_INT: TypeId = TypeId(22);
+        const STATIC_WRAP: TypeId = TypeId(23);
+        const STATIC_HOLDER: TypeId = TypeId(24);
+        const REF_STATIC_WRAP: TypeId = TypeId(25);
+    }
 
-        let build_base_interns = || {
-            let mut interns = Interns::new();
-            let s_none = interns.intern_str("None");
-            let s_some = interns.intern_str("Some");
-            let s_f0 = interns.intern_str("_0");
-            let s_a = interns.intern_str("a");
-            let s_b = interns.intern_str("b");
-            let s_value = interns.intern_str("value");
-            let s_wrap = interns.intern_str("Wrap");
-            let s_cast_wrap = interns.intern_str("CastWrap");
-            let s_pair = interns.intern_str("Pair");
-            let s_node = interns.intern_str("SmiNode");
-            let s_hmap = interns.intern_str("HostMap");
-            let s_mentry = interns.intern_str("MapEntry");
-            let s_swrap = interns.intern_str("StaticWrap");
-            let s_sholder = interns.intern_str("StaticHolder");
-            let s_inner = interns.intern_str("inner");
-            let s_v0 = interns.intern_str("A");
-            let s_v1 = interns.intern_str("B");
-
-            let sig_exp = interns.intern_sig(SigDescriptor {
-                inputs: vec![t_exported_enum],
-                output: t_unit,
-                abi: SigAbi::Rust,
-                track_caller: false,
-                unwind: false,
-            });
-            let fn_ptr_desc = TypeDescriptor {
-                id: t_fn_ptr_export,
-                name: None,
-                kind: TypeKind::FnPtr { sig: sig_exp },
-                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
-                js: base_js(t_fn_ptr_export, false),
-            };
-
-            for d in [
-                unit_desc(t_unit),
-                int_desc(t_u32, false, IntWidth::W32),
-                option_desc(
-                    t_opt_u32,
-                    101,
-                    t_u32,
-                    s_none,
-                    s_some,
-                    s_f0,
-                    BoundaryKind::Option,
-                ),
-                option_desc(
-                    t_opt_opt_u32,
-                    102,
-                    t_opt_u32,
-                    s_none,
-                    s_some,
-                    s_f0,
-                    BoundaryKind::Option,
-                ),
-                option_desc(
-                    t_opt_unit,
-                    103,
-                    t_unit,
-                    s_none,
-                    s_some,
-                    s_f0,
-                    BoundaryKind::Option,
-                ),
-                two_payload_enum_desc(t_imm_enum, 104, s_v0, s_v1, s_f0, t_u32),
-                two_payload_enum_desc(t_mut_enum, 105, s_v0, s_v1, s_f0, t_u32),
-                ref_desc(t_ref_mut_enum, t_mut_enum, true, PointerForm::Thin),
-                struct_desc(
-                    t_newtype_ok,
-                    106,
-                    s_wrap,
-                    Vec::new(),
-                    vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: t_u32,
-                        offset: 0,
-                    }],
-                    4,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_newtype_cast,
-                    107,
-                    s_cast_wrap,
-                    Vec::new(),
-                    vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: t_u32,
-                        offset: 0,
-                    }],
-                    4,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_non_transparent,
-                    108,
-                    s_pair,
-                    Vec::new(),
-                    vec![
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_a),
-                            ty: t_u32,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_b),
-                            ty: t_u32,
-                            offset: 4,
-                        },
-                    ],
-                    8,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_smi_node,
-                    109,
-                    s_node,
-                    Vec::new(),
-                    vec![
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_a),
-                            ty: t_u32,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_b),
-                            ty: t_u32,
-                            offset: 4,
-                        },
-                    ],
-                    8,
-                    AdtMeta::default(),
-                ),
-                ref_desc(t_ref_smi_node, t_smi_node, false, PointerForm::Thin),
-                option_desc(
-                    t_exported_enum,
-                    110,
-                    t_u32,
-                    s_none,
-                    s_some,
-                    s_f0,
-                    BoundaryKind::Option,
-                ),
-                fn_ptr_desc,
-                int_desc(t_map_val_exp, true, IntWidth::W32),
-                option_desc(
-                    t_opt_map_val_exp,
-                    111,
-                    t_map_val_exp,
-                    s_none,
-                    s_some,
-                    s_f0,
-                    BoundaryKind::Option,
-                ),
-                struct_desc(
-                    t_host_map_exp,
-                    112,
-                    s_hmap,
-                    vec![t_u32, t_map_val_exp],
-                    vec![FieldDescriptor {
-                        key: FieldKey::Name(s_value),
-                        ty: t_u32,
-                        offset: 0,
-                    }],
-                    4,
-                    AdtMeta {
-                        boundary_kind: BoundaryKind::HostHashMap,
-                        ..AdtMeta::default()
-                    },
-                ),
-                struct_desc(
-                    t_map_entry_exp,
-                    113,
-                    s_mentry,
-                    vec![t_map_val_exp],
-                    vec![FieldDescriptor {
-                        key: FieldKey::Name(s_value),
-                        ty: t_opt_map_val_exp,
-                        offset: 0,
-                    }],
-                    8,
-                    AdtMeta {
-                        boundary: PinnedBoundary::Host,
-                        ..AdtMeta::default()
-                    },
-                ),
-                int_desc(t_map_val_int, false, IntWidth::W16),
-                option_desc(
-                    t_opt_map_val_int,
-                    114,
-                    t_map_val_int,
-                    s_none,
-                    s_some,
-                    s_f0,
-                    BoundaryKind::Option,
-                ),
-                struct_desc(
-                    t_host_map_int,
-                    115,
-                    s_hmap,
-                    vec![t_u32, t_map_val_int],
-                    vec![FieldDescriptor {
-                        key: FieldKey::Name(s_value),
-                        ty: t_u32,
-                        offset: 0,
-                    }],
-                    4,
-                    AdtMeta {
-                        boundary_kind: BoundaryKind::HostHashMap,
-                        ..AdtMeta::default()
-                    },
-                ),
-                struct_desc(
-                    t_static_wrap,
-                    116,
-                    s_swrap,
-                    Vec::new(),
-                    vec![FieldDescriptor {
-                        key: FieldKey::Name(s_inner),
-                        ty: t_u32,
-                        offset: 0,
-                    }],
-                    4,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_static_holder,
-                    117,
-                    s_sholder,
-                    Vec::new(),
-                    vec![FieldDescriptor {
-                        key: FieldKey::Name(s_a),
-                        ty: t_static_wrap,
-                        offset: 0,
-                    }],
-                    4,
-                    AdtMeta::default(),
-                ),
-                ref_desc(t_ref_static_wrap, t_static_wrap, false, PointerForm::Thin),
-            ] {
-                interns.types.insert(d);
-            }
-            (interns, s_a)
+    fn insert_parity_core_types(
+        interns: &mut Interns,
+        s_none: StrId,
+        s_some: StrId,
+        s_f0: StrId,
+        s_a: StrId,
+        s_b: StrId,
+    ) {
+        let s_wrap = interns.intern_str("Wrap");
+        let s_cast_wrap = interns.intern_str("CastWrap");
+        let s_pair = interns.intern_str("Pair");
+        let s_node = interns.intern_str("SmiNode");
+        let s_v0 = interns.intern_str("A");
+        let s_v1 = interns.intern_str("B");
+        let sig_exp = interns.intern_sig(SigDescriptor {
+            inputs: vec![ParityIds::EXPORTED_ENUM],
+            output: ParityIds::UNIT,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let fn_ptr_desc = TypeDescriptor {
+            id: ParityIds::FN_PTR_EXPORT,
+            name: None,
+            kind: TypeKind::FnPtr { sig: sig_exp },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: base_js(ParityIds::FN_PTR_EXPORT, false),
         };
+        let u32_pair_fields = || {
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_a),
+                    ty: ParityIds::U32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_b),
+                    ty: ParityIds::U32,
+                    offset: 4,
+                },
+            ]
+        };
+        for d in [
+            unit_desc(ParityIds::UNIT),
+            int_desc(ParityIds::U32, false, IntWidth::W32),
+            option_desc(
+                ParityIds::OPT_U32,
+                101,
+                ParityIds::U32,
+                s_none,
+                s_some,
+                s_f0,
+                BoundaryKind::Option,
+            ),
+            option_desc(
+                ParityIds::OPT_OPT_U32,
+                102,
+                ParityIds::OPT_U32,
+                s_none,
+                s_some,
+                s_f0,
+                BoundaryKind::Option,
+            ),
+            option_desc(
+                ParityIds::OPT_UNIT,
+                103,
+                ParityIds::UNIT,
+                s_none,
+                s_some,
+                s_f0,
+                BoundaryKind::Option,
+            ),
+            two_payload_enum_desc(ParityIds::IMM_ENUM, 104, s_v0, s_v1, s_f0, ParityIds::U32),
+            two_payload_enum_desc(ParityIds::MUT_ENUM, 105, s_v0, s_v1, s_f0, ParityIds::U32),
+            ref_desc(
+                ParityIds::REF_MUT_ENUM,
+                ParityIds::MUT_ENUM,
+                true,
+                PointerForm::Thin,
+            ),
+            struct_desc(
+                ParityIds::NEWTYPE_OK,
+                106,
+                s_wrap,
+                Vec::new(),
+                vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: ParityIds::U32,
+                    offset: 0,
+                }],
+                4,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                ParityIds::NEWTYPE_CAST,
+                107,
+                s_cast_wrap,
+                Vec::new(),
+                vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: ParityIds::U32,
+                    offset: 0,
+                }],
+                4,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                ParityIds::NON_TRANSPARENT,
+                108,
+                s_pair,
+                Vec::new(),
+                u32_pair_fields(),
+                8,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                ParityIds::SMI_NODE,
+                109,
+                s_node,
+                Vec::new(),
+                u32_pair_fields(),
+                8,
+                TestStructAttrs::default(),
+            ),
+            ref_desc(
+                ParityIds::REF_SMI_NODE,
+                ParityIds::SMI_NODE,
+                false,
+                PointerForm::Thin,
+            ),
+            option_desc(
+                ParityIds::EXPORTED_ENUM,
+                110,
+                ParityIds::U32,
+                s_none,
+                s_some,
+                s_f0,
+                BoundaryKind::Option,
+            ),
+            fn_ptr_desc,
+        ] {
+            interns.types.insert(d);
+        }
+    }
 
-        // Partition A: builds SmiNode with u32::MAX, holds StaticHolder static, uses NullNiche/
-        // SentinelNiche/IntTag/Newtype/internal HostMap.
-        let (interns_a, _) = build_base_interns();
+    fn build_parity_base_interns() -> (Interns, StrId) {
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        insert_parity_core_types(&mut interns, s_none, s_some, s_f0, s_a, s_b);
+
+        let s_value = interns.intern_str("value");
+        let s_hmap = interns.intern_str("HostMap");
+        let s_mentry = interns.intern_str("MapEntry");
+        let s_swrap = interns.intern_str("StaticWrap");
+        let s_sholder = interns.intern_str("StaticHolder");
+        let s_inner = interns.intern_str("inner");
+        for d in [
+            int_desc(ParityIds::MAP_VAL_EXP, true, IntWidth::W32),
+            option_desc(
+                ParityIds::OPT_MAP_VAL_EXP,
+                111,
+                ParityIds::MAP_VAL_EXP,
+                s_none,
+                s_some,
+                s_f0,
+                BoundaryKind::Option,
+            ),
+            struct_desc(
+                ParityIds::HOST_MAP_EXP,
+                112,
+                s_hmap,
+                vec![ParityIds::U32, ParityIds::MAP_VAL_EXP],
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: ParityIds::U32,
+                    offset: 0,
+                }],
+                4,
+                TestStructAttrs {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..TestStructAttrs::default()
+                },
+            ),
+            struct_desc(
+                ParityIds::MAP_ENTRY_EXP,
+                113,
+                s_mentry,
+                vec![ParityIds::MAP_VAL_EXP],
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: ParityIds::OPT_MAP_VAL_EXP,
+                    offset: 0,
+                }],
+                8,
+                TestStructAttrs {
+                    boundary: PinnedBoundary::Host,
+                    ..TestStructAttrs::default()
+                },
+            ),
+            int_desc(ParityIds::MAP_VAL_INT, false, IntWidth::W16),
+            option_desc(
+                ParityIds::OPT_MAP_VAL_INT,
+                114,
+                ParityIds::MAP_VAL_INT,
+                s_none,
+                s_some,
+                s_f0,
+                BoundaryKind::Option,
+            ),
+            struct_desc(
+                ParityIds::HOST_MAP_INT,
+                115,
+                s_hmap,
+                vec![ParityIds::U32, ParityIds::MAP_VAL_INT],
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: ParityIds::U32,
+                    offset: 0,
+                }],
+                4,
+                TestStructAttrs {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..TestStructAttrs::default()
+                },
+            ),
+            struct_desc(
+                ParityIds::STATIC_WRAP,
+                116,
+                s_swrap,
+                Vec::new(),
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_inner),
+                    ty: ParityIds::U32,
+                    offset: 0,
+                }],
+                4,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                ParityIds::STATIC_HOLDER,
+                117,
+                s_sholder,
+                Vec::new(),
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_a),
+                    ty: ParityIds::STATIC_WRAP,
+                    offset: 0,
+                }],
+                4,
+                TestStructAttrs::default(),
+            ),
+            ref_desc(
+                ParityIds::REF_STATIC_WRAP,
+                ParityIds::STATIC_WRAP,
+                false,
+                PointerForm::Thin,
+            ),
+        ] {
+            interns.types.insert(d);
+        }
+        (interns, s_a)
+    }
+
+    fn build_parity_part_a_items() -> (LinkItem, LinkItem) {
+        let (interns_a, _) = build_parity_base_interns();
         let interns_a = Arc::new(interns_a);
-        let f_a = JsName::new("part_a_fn".to_owned());
-        let s_a_name = JsName::new("part_a_static".to_owned());
-        let item_a = make_fn_item(
-            "part_a_fn",
-            201,
-            interns_a.clone(),
-            vec![
-                t_opt_opt_u32,
-                t_opt_unit,
-                t_imm_enum,
-                t_newtype_ok,
-                t_host_map_int,
-                t_opt_map_val_int,
+        let item_a = make_fn_item(TestFnSpec {
+            name: "part_a_fn",
+            item_hash: 201,
+            interns: interns_a.clone(),
+            args: vec![
+                ParityIds::OPT_OPT_U32,
+                ParityIds::OPT_UNIT,
+                ParityIds::IMM_ENUM,
+                ParityIds::NEWTYPE_OK,
+                ParityIds::HOST_MAP_INT,
+                ParityIds::OPT_MAP_VAL_INT,
             ],
-            t_smi_node,
-            vec![
+            result: ParityIds::SMI_NODE,
+            locals: vec![
                 Local {
                     role: LocalRole::Return,
-                    ty: t_smi_node,
+                    ty: ParityIds::SMI_NODE,
                 },
                 Local {
                     role: LocalRole::Argument,
-                    ty: t_opt_opt_u32,
+                    ty: ParityIds::OPT_OPT_U32,
                 },
                 Local {
                     role: LocalRole::Temporary,
-                    ty: t_u32,
+                    ty: ParityIds::U32,
                 },
             ],
-            vec![BasicBlock {
+            blocks: vec![BasicBlock {
                 cleanup: false,
                 statements: vec![
                     Statement {
@@ -6929,13 +5911,13 @@ mod tests {
                             destination: Place {
                                 local: LocalId(2),
                                 projection: Vec::new(),
-                                ty: t_u32,
+                                ty: ParityIds::U32,
                             },
                             value: Rvalue::Use(Operand {
-                                ty: t_u32,
+                                ty: ParityIds::U32,
                                 kind: OperandKind::Constant(Constant::Scalar {
                                     bits: u128::from(u32::MAX),
-                                    bytes: 4,
+                                    width: IntWidth::W32,
                                 }),
                             }),
                         },
@@ -6945,7 +5927,7 @@ mod tests {
                             destination: Place {
                                 local: LocalId(0),
                                 projection: Vec::new(),
-                                ty: t_smi_node,
+                                ty: ParityIds::SMI_NODE,
                             },
                             value: Rvalue::Aggregate {
                                 kind: AggregateKind::Adt {
@@ -6953,24 +5935,24 @@ mod tests {
                                         crate_id: 1,
                                         local_hash: 109,
                                     },
-                                    variant: 0,
+                                    variant: VariantIdx(0),
                                     active_field: None,
                                 },
-                                result: t_smi_node,
+                                result: ParityIds::SMI_NODE,
                                 operands: vec![
                                     Operand {
-                                        ty: t_u32,
+                                        ty: ParityIds::U32,
                                         kind: OperandKind::Copy(Place {
                                             local: LocalId(2),
                                             projection: Vec::new(),
-                                            ty: t_u32,
+                                            ty: ParityIds::U32,
                                         }),
                                     },
                                     Operand {
-                                        ty: t_u32,
+                                        ty: ParityIds::U32,
                                         kind: OperandKind::Constant(Constant::Scalar {
                                             bits: 0,
-                                            bytes: 4,
+                                            width: IntWidth::W32,
                                         }),
                                     },
                                 ],
@@ -6980,62 +5962,65 @@ mod tests {
                 ],
                 terminator: Terminator::Return,
             }],
-            false,
-        );
+            exported: false,
+        });
         let item_static = make_static_item(
             "part_a_static",
             202,
             interns_a,
-            t_static_holder,
+            ParityIds::STATIC_HOLDER,
             ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![ConstTree::Scalar {
                 bits: 7,
-                bytes: 4,
+                width: IntWidth::W32,
             }])]),
         );
+        (item_a, item_static)
+    }
 
-        // Partition B: takes `&mut t_mut_enum`, takes `&node.b` (disqualifying Smi field 1),
-        // casts `t_newtype_cast -> t_non_transparent`, and reads `StaticField(part_a_static, .a)`.
-        let (mut interns_b, s_field_a) = build_base_interns();
+    fn build_parity_part_b_item() -> LinkItem {
+        let (mut interns_b, s_field_a) = build_parity_base_interns();
         let s_stat_link = interns_b.intern_str("part_a_static");
-        let interns_b = Arc::new(interns_b);
-        let f_b = JsName::new("part_b_fn".to_owned());
-        let item_b = make_fn_item(
-            "part_b_fn",
-            203,
-            interns_b,
-            vec![t_mut_enum, t_smi_node, t_newtype_cast],
-            t_ref_static_wrap,
-            vec![
+        make_fn_item(TestFnSpec {
+            name: "part_b_fn",
+            item_hash: 203,
+            interns: Arc::new(interns_b),
+            args: vec![
+                ParityIds::MUT_ENUM,
+                ParityIds::SMI_NODE,
+                ParityIds::NEWTYPE_CAST,
+            ],
+            result: ParityIds::REF_STATIC_WRAP,
+            locals: vec![
                 Local {
                     role: LocalRole::Return,
-                    ty: t_ref_static_wrap,
+                    ty: ParityIds::REF_STATIC_WRAP,
                 },
                 Local {
                     role: LocalRole::Argument,
-                    ty: t_mut_enum,
+                    ty: ParityIds::MUT_ENUM,
                 },
                 Local {
                     role: LocalRole::Argument,
-                    ty: t_smi_node,
+                    ty: ParityIds::SMI_NODE,
                 },
                 Local {
                     role: LocalRole::Argument,
-                    ty: t_newtype_cast,
+                    ty: ParityIds::NEWTYPE_CAST,
                 },
                 Local {
                     role: LocalRole::Temporary,
-                    ty: t_ref_mut_enum,
+                    ty: ParityIds::REF_MUT_ENUM,
                 },
                 Local {
                     role: LocalRole::Temporary,
-                    ty: t_ref_smi_node,
+                    ty: ParityIds::REF_SMI_NODE,
                 },
                 Local {
                     role: LocalRole::Temporary,
-                    ty: t_non_transparent,
+                    ty: ParityIds::NON_TRANSPARENT,
                 },
             ],
-            vec![BasicBlock {
+            blocks: vec![BasicBlock {
                 cleanup: false,
                 statements: vec![
                     Statement {
@@ -7043,13 +6028,13 @@ mod tests {
                             destination: Place {
                                 local: LocalId(4),
                                 projection: Vec::new(),
-                                ty: t_ref_mut_enum,
+                                ty: ParityIds::REF_MUT_ENUM,
                             },
                             value: Rvalue::Reference {
                                 place: Place {
                                     local: LocalId(1),
                                     projection: Vec::new(),
-                                    ty: t_mut_enum,
+                                    ty: ParityIds::MUT_ENUM,
                                 },
                                 kind: BorrowKind::Mutable,
                             },
@@ -7060,16 +6045,16 @@ mod tests {
                             destination: Place {
                                 local: LocalId(5),
                                 projection: Vec::new(),
-                                ty: t_ref_smi_node,
+                                ty: ParityIds::REF_SMI_NODE,
                             },
                             value: Rvalue::Reference {
                                 place: Place {
                                     local: LocalId(2),
                                     projection: vec![Projection::Field {
-                                        field: 1,
-                                        ty: t_u32,
+                                        field: FieldIdx(1),
+                                        ty: ParityIds::U32,
                                     }],
-                                    ty: t_u32,
+                                    ty: ParityIds::U32,
                                 },
                                 kind: BorrowKind::Shared,
                             },
@@ -7080,19 +6065,19 @@ mod tests {
                             destination: Place {
                                 local: LocalId(6),
                                 projection: Vec::new(),
-                                ty: t_non_transparent,
+                                ty: ParityIds::NON_TRANSPARENT,
                             },
                             value: Rvalue::Cast {
                                 kind: CastKind::Transmute,
                                 value: Operand {
-                                    ty: t_newtype_cast,
+                                    ty: ParityIds::NEWTYPE_CAST,
                                     kind: OperandKind::Copy(Place {
                                         local: LocalId(3),
                                         projection: Vec::new(),
-                                        ty: t_newtype_cast,
+                                        ty: ParityIds::NEWTYPE_CAST,
                                     }),
                                 },
-                                result: t_non_transparent,
+                                result: ParityIds::NON_TRANSPARENT,
                             },
                         },
                     },
@@ -7101,10 +6086,10 @@ mod tests {
                             destination: Place {
                                 local: LocalId(0),
                                 projection: Vec::new(),
-                                ty: t_ref_static_wrap,
+                                ty: ParityIds::REF_STATIC_WRAP,
                             },
                             value: Rvalue::Use(Operand {
-                                ty: t_ref_static_wrap,
+                                ty: ParityIds::REF_STATIC_WRAP,
                                 kind: OperandKind::Constant(Constant::Memory(
                                     ConstTree::StaticField {
                                         target: StaticRef {
@@ -7123,29 +6108,33 @@ mod tests {
                 ],
                 terminator: Terminator::Return,
             }],
-            false,
-        );
+            exported: false,
+        })
+    }
 
-        // Partition C: exported boundary item exposing `FnPtr(t_exported_enum -> ())` and
-        // `HostHashMap<u32, t_map_val_exp>`.
-        let (interns_c, _) = build_base_interns();
-        let interns_c = Arc::new(interns_c);
+    #[test]
+    fn multi_partition_parity_matches_whole_program_specialize_table() {
+        // Partition A: builds SmiNode with u32::MAX, holds StaticHolder static, uses NullNiche/
+        // SentinelNiche/IntTag/Newtype/internal HostMap.
+        let f_a = JsName::new("part_a_fn".to_owned());
+        let s_a_name = JsName::new("part_a_static".to_owned());
+        let (item_a, item_static) = build_parity_part_a_items();
+
+        // Partition B: takes `&mut MUT_ENUM`, takes `&node.b` (disqualifying Smi field 1),
+        // casts `NEWTYPE_CAST -> NON_TRANSPARENT`, and reads `StaticField(part_a_static, .a)`.
+        let f_b = JsName::new("part_b_fn".to_owned());
+        let item_b = build_parity_part_b_item();
+
+        // Partition C: exported boundary item exposing `FnPtr(EXPORTED_ENUM -> ())` and
+        // `HostHashMap<u32, MAP_VAL_EXP>`.
+        let (interns_c, _) = build_parity_base_interns();
         let f_c = JsName::new("part_c_export".to_owned());
-        let item_c = make_fn_item(
+        let item_c = make_empty_fn_item(
             "part_c_export",
             204,
-            interns_c,
-            vec![t_fn_ptr_export, t_host_map_exp],
-            t_unit,
-            vec![Local {
-                role: LocalRole::Return,
-                ty: t_unit,
-            }],
-            vec![BasicBlock {
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
+            Arc::new(interns_c),
+            vec![ParityIds::FN_PTR_EXPORT, ParityIds::HOST_MAP_EXP],
+            ParityIds::UNIT,
             true,
         );
 
@@ -7226,18 +6215,18 @@ mod tests {
 
         // Sanity-check every single optimization feature exercised by this fixture.
         assert_eq!(
-            part_plan.decisions.get(&t_opt_u32),
+            part_plan.decisions.get(&ParityIds::OPT_U32),
             Some(&SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1)
             })
         );
         assert_eq!(
-            part_plan.decisions.get(&t_opt_opt_u32),
+            part_plan.decisions.get(&ParityIds::OPT_OPT_U32),
             Some(&SpecializedEnumRepr::SentinelNiche {
-                none_variant: 0,
-                some_variant: 1,
-                some_field: 0,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
             })
         );
         assert_eq!(
@@ -7245,265 +6234,235 @@ mod tests {
             Some("$sn")
         );
         assert_eq!(
-            part_plan.decisions.get(&t_opt_unit),
+            part_plan.decisions.get(&ParityIds::OPT_UNIT),
             Some(&SpecializedEnumRepr::IntTag { fieldless: true })
         );
-        assert!(part_plan.immutable_int_tag_enums.contains(&t_imm_enum));
+        assert!(part_plan
+            .immutable_int_tag_enums
+            .contains(&ParityIds::IMM_ENUM));
         assert!(
-            !part_plan.immutable_int_tag_enums.contains(&t_mut_enum),
+            !part_plan
+                .immutable_int_tag_enums
+                .contains(&ParityIds::MUT_ENUM),
             "cross-partition &mut borrow in Partition B must disqualify deep immutability"
         );
         assert_eq!(
-            part_plan.newtype_erasures.get(&t_newtype_ok),
+            part_plan.newtype_erasures.get(&ParityIds::NEWTYPE_OK),
             Some(&TransparentField {
-                field: 0,
-                ty: t_u32
+                field: FieldIdx(0),
+                ty: ParityIds::U32
             })
         );
         assert!(
-            !part_plan.newtype_erasures.contains_key(&t_newtype_cast),
+            !part_plan
+                .newtype_erasures
+                .contains_key(&ParityIds::NEWTYPE_CAST),
             "cross-partition Transmute against non-transparent struct must block newtype erasure"
         );
         assert!(
-            !part_plan.newtype_erasures.contains_key(&t_static_holder),
+            !part_plan
+                .newtype_erasures
+                .contains_key(&ParityIds::STATIC_HOLDER),
             "cross-partition StaticField path must pin StaticHolder against newtype erasure"
         );
         assert!(
-            !part_plan.decisions.contains_key(&t_exported_enum),
+            !part_plan.decisions.contains_key(&ParityIds::EXPORTED_ENUM),
             "FnPtr signature edge under exported fn must protect t_exported_enum"
         );
         assert!(
-            !part_plan.decisions.contains_key(&t_opt_map_val_exp),
+            !part_plan
+                .decisions
+                .contains_key(&ParityIds::OPT_MAP_VAL_EXP),
             "exported HostHashMap in Partition C must exclude MapEntry's Option<V> in Partition A"
         );
         assert_eq!(
-            part_plan.decisions.get(&t_opt_map_val_int),
+            part_plan.decisions.get(&ParityIds::OPT_MAP_VAL_INT),
             Some(&SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1)
             }),
             "internal non-exported HostHashMap must keep full niche specialization"
         );
         assert_eq!(
             part_plan.smi_u32_fields,
-            BTreeSet::from([(t_smi_node, 0)]),
+            BTreeSet::from([(ParityIds::SMI_NODE, 0)]),
             "cross-partition &node.b must exclude field 1 while keeping field 0 as Smi"
         );
     }
 
-    #[test]
-    fn pod_flat_partition_facts_matches_pod_flat_analyze() {
-        let t_unit = TypeId(1);
-        let t_u8 = TypeId(2);
-        let t_arr2 = TypeId(3);
-        let t_inner2 = TypeId(4);
-        let t_outer4 = TypeId(5);
-        let t_bytes8 = TypeId(6);
-        let t_small4_reinterp = TypeId(7);
-        let t_small4_plain = TypeId(8);
-        let t_exported8 = TypeId(9);
-        let t_host8 = TypeId(10);
-        let t_ptr_small4 = TypeId(11);
-        let t_ptr_u8 = TypeId(12);
+    struct PodParityIds;
+    impl PodParityIds {
+        const UNIT: TypeId = TypeId(1);
+        const U8: TypeId = TypeId(2);
+        const ARR2: TypeId = TypeId(3);
+        const INNER2: TypeId = TypeId(4);
+        const OUTER4: TypeId = TypeId(5);
+        const BYTES8: TypeId = TypeId(6);
+        const SMALL4_REINTERP: TypeId = TypeId(7);
+        const SMALL4_PLAIN: TypeId = TypeId(8);
+        const EXPORTED8: TypeId = TypeId(9);
+        const HOST8: TypeId = TypeId(10);
+        const PTR_SMALL4: TypeId = TypeId(11);
+        const PTR_U8: TypeId = TypeId(12);
+    }
 
-        let build_interns = || {
-            let mut interns = Interns::new();
-            let s_f0 = interns.intern_str("f0");
-            let s_f1 = interns.intern_str("f1");
-            let s_f2 = interns.intern_str("f2");
-            let s_f3 = interns.intern_str("f3");
-            let s_f4 = interns.intern_str("f4");
-            let s_f5 = interns.intern_str("f5");
-            let s_f6 = interns.intern_str("f6");
-            let s_f7 = interns.intern_str("f7");
-            let s_inner = interns.intern_str("Inner2");
-            let s_outer = interns.intern_str("Outer4");
-            let s_b8 = interns.intern_str("Bytes8");
-            let s_s4r = interns.intern_str("Small4Reinterp");
-            let s_s4p = interns.intern_str("Small4Plain");
-            let s_e8 = interns.intern_str("Exported8");
-            let s_h8 = interns.intern_str("Host8");
-            let s_rt = interns.intern_str("some_rt");
+    fn build_pod_parity_interns() -> (Arc<Interns>, StrId) {
+        let mut interns = Interns::new();
+        let field_names: Vec<StrId> = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"]
+            .into_iter()
+            .map(|n| interns.intern_str(n))
+            .collect();
+        let s_inner = interns.intern_str("Inner2");
+        let s_outer = interns.intern_str("Outer4");
+        let s_b8 = interns.intern_str("Bytes8");
+        let s_s4r = interns.intern_str("Small4Reinterp");
+        let s_s4p = interns.intern_str("Small4Plain");
+        let s_e8 = interns.intern_str("Exported8");
+        let s_h8 = interns.intern_str("Host8");
+        let s_rt = interns.intern_str("some_rt");
 
-            let eight_u8 = vec![
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f0),
-                    ty: t_u8,
-                    offset: 0,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f1),
-                    ty: t_u8,
-                    offset: 1,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f2),
-                    ty: t_u8,
-                    offset: 2,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f3),
-                    ty: t_u8,
-                    offset: 3,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f4),
-                    ty: t_u8,
-                    offset: 4,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f5),
-                    ty: t_u8,
-                    offset: 5,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f6),
-                    ty: t_u8,
-                    offset: 6,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Name(s_f7),
-                    ty: t_u8,
-                    offset: 7,
-                },
-            ];
-            let four_u8 = eight_u8[..4].to_vec();
-            let two_u8 = eight_u8[..2].to_vec();
+        let eight_u8: Vec<FieldDescriptor> = field_names
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| FieldDescriptor {
+                key: FieldKey::Name(s),
+                ty: PodParityIds::U8,
+                offset: i as u64,
+            })
+            .collect();
+        let four_u8 = eight_u8[..4].to_vec();
+        let two_u8 = eight_u8[..2].to_vec();
 
-            for d in [
-                unit_desc(t_unit),
-                int_desc(t_u8, false, IntWidth::W8),
-                array_desc(t_arr2, t_u8, 2, 2),
-                struct_desc(
-                    t_inner2,
-                    301,
-                    s_inner,
-                    Vec::new(),
-                    two_u8,
-                    2,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_outer4,
-                    302,
-                    s_outer,
-                    Vec::new(),
-                    vec![
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_f0),
-                            ty: t_inner2,
-                            offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_f1),
-                            ty: t_arr2,
-                            offset: 2,
-                        },
-                    ],
-                    4,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_bytes8,
-                    303,
-                    s_b8,
-                    Vec::new(),
-                    eight_u8.clone(),
-                    8,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_small4_reinterp,
-                    304,
-                    s_s4r,
-                    Vec::new(),
-                    four_u8.clone(),
-                    4,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_small4_plain,
-                    305,
-                    s_s4p,
-                    Vec::new(),
-                    four_u8,
-                    4,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_exported8,
-                    306,
-                    s_e8,
-                    Vec::new(),
-                    eight_u8.clone(),
-                    8,
-                    AdtMeta::default(),
-                ),
-                struct_desc(
-                    t_host8,
-                    307,
-                    s_h8,
-                    Vec::new(),
-                    eight_u8,
-                    8,
-                    AdtMeta::default(),
-                ),
-                raw_ptr_desc(t_ptr_small4, t_small4_reinterp),
-                raw_ptr_desc(t_ptr_u8, t_u8),
-            ] {
-                interns.types.insert(d);
-            }
-            (Arc::new(interns), s_rt)
-        };
+        for d in [
+            unit_desc(PodParityIds::UNIT),
+            int_desc(PodParityIds::U8, false, IntWidth::W8),
+            array_desc(PodParityIds::ARR2, PodParityIds::U8, 2, 2),
+            struct_desc(
+                PodParityIds::INNER2,
+                301,
+                s_inner,
+                Vec::new(),
+                two_u8,
+                2,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                PodParityIds::OUTER4,
+                302,
+                s_outer,
+                Vec::new(),
+                vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(field_names[0]),
+                        ty: PodParityIds::INNER2,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(field_names[1]),
+                        ty: PodParityIds::ARR2,
+                        offset: 2,
+                    },
+                ],
+                4,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                PodParityIds::BYTES8,
+                303,
+                s_b8,
+                Vec::new(),
+                eight_u8.clone(),
+                8,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                PodParityIds::SMALL4_REINTERP,
+                304,
+                s_s4r,
+                Vec::new(),
+                four_u8.clone(),
+                4,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                PodParityIds::SMALL4_PLAIN,
+                305,
+                s_s4p,
+                Vec::new(),
+                four_u8,
+                4,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                PodParityIds::EXPORTED8,
+                306,
+                s_e8,
+                Vec::new(),
+                eight_u8.clone(),
+                8,
+                TestStructAttrs::default(),
+            ),
+            struct_desc(
+                PodParityIds::HOST8,
+                307,
+                s_h8,
+                Vec::new(),
+                eight_u8,
+                8,
+                TestStructAttrs::default(),
+            ),
+            raw_ptr_desc(PodParityIds::PTR_SMALL4, PodParityIds::SMALL4_REINTERP),
+            raw_ptr_desc(PodParityIds::PTR_U8, PodParityIds::U8),
+        ] {
+            interns.types.insert(d);
+        }
+        (Arc::new(interns), s_rt)
+    }
 
-        let (interns_a, _) = build_interns();
-        let (interns_b, s_rt_b) = build_interns();
+    fn build_pod_parity_mir_table() -> (BTreeMap<JsName, LinkItem>, [JsName; 3], StrId) {
+        let (interns_a, _) = build_pod_parity_interns();
+        let (interns_b, s_rt_b) = build_pod_parity_interns();
 
         let f_a = JsName::new("pod_a".to_owned());
-        let item_a = make_fn_item(
+        let item_a = make_empty_fn_item(
             "pod_a",
             310,
             interns_a,
-            vec![t_outer4, t_bytes8, t_small4_plain],
-            t_unit,
-            vec![Local {
-                role: LocalRole::Return,
-                ty: t_unit,
-            }],
-            vec![BasicBlock {
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
+            vec![
+                PodParityIds::OUTER4,
+                PodParityIds::BYTES8,
+                PodParityIds::SMALL4_PLAIN,
+            ],
+            PodParityIds::UNIT,
             false,
         );
 
         let f_b = JsName::new("pod_b".to_owned());
-        let item_b = make_fn_item(
-            "pod_b",
-            311,
-            interns_b.clone(),
-            vec![t_ptr_small4, t_host8],
-            t_unit,
-            vec![
+        let item_b = make_fn_item(TestFnSpec {
+            name: "pod_b",
+            item_hash: 311,
+            interns: interns_b.clone(),
+            args: vec![PodParityIds::PTR_SMALL4, PodParityIds::HOST8],
+            result: PodParityIds::UNIT,
+            locals: vec![
                 Local {
                     role: LocalRole::Return,
-                    ty: t_unit,
+                    ty: PodParityIds::UNIT,
                 },
                 Local {
                     role: LocalRole::Argument,
-                    ty: t_ptr_small4,
+                    ty: PodParityIds::PTR_SMALL4,
                 },
                 Local {
                     role: LocalRole::Argument,
-                    ty: t_host8,
+                    ty: PodParityIds::HOST8,
                 },
                 Local {
                     role: LocalRole::Temporary,
-                    ty: t_ptr_u8,
+                    ty: PodParityIds::PTR_U8,
                 },
             ],
-            vec![
+            blocks: vec![
                 BasicBlock {
                     cleanup: false,
                     statements: vec![Statement {
@@ -7511,19 +6470,19 @@ mod tests {
                             destination: Place {
                                 local: LocalId(3),
                                 projection: Vec::new(),
-                                ty: t_ptr_u8,
+                                ty: PodParityIds::PTR_U8,
                             },
                             value: Rvalue::Cast {
                                 kind: CastKind::PtrToPtr,
                                 value: Operand {
-                                    ty: t_ptr_small4,
+                                    ty: PodParityIds::PTR_SMALL4,
                                     kind: OperandKind::Copy(Place {
                                         local: LocalId(1),
                                         projection: Vec::new(),
-                                        ty: t_ptr_small4,
+                                        ty: PodParityIds::PTR_SMALL4,
                                     }),
                                 },
-                                result: t_ptr_u8,
+                                result: PodParityIds::PTR_U8,
                             },
                         },
                     }],
@@ -7533,17 +6492,17 @@ mod tests {
                             sysroot: true,
                         },
                         arguments: vec![Operand {
-                            ty: t_host8,
+                            ty: PodParityIds::HOST8,
                             kind: OperandKind::Copy(Place {
                                 local: LocalId(2),
                                 projection: Vec::new(),
-                                ty: t_host8,
+                                ty: PodParityIds::HOST8,
                             }),
                         }],
                         destination: Place {
                             local: LocalId(0),
                             projection: Vec::new(),
-                            ty: t_unit,
+                            ty: PodParityIds::UNIT,
                         },
                         target: Some(BlockId(1)),
                         unwind: mires_object::jir::semantic::Unwind::Continue,
@@ -7557,113 +6516,138 @@ mod tests {
                     terminator: Terminator::Return,
                 },
             ],
-            false,
-        );
+            exported: false,
+        });
 
         let f_exp = JsName::new("pod_exp".to_owned());
-        let item_exp = make_fn_item(
+        let item_exp = make_empty_fn_item(
             "pod_exp",
             312,
             interns_b,
-            vec![t_exported8],
-            t_unit,
-            vec![Local {
-                role: LocalRole::Return,
-                ty: t_unit,
-            }],
-            vec![BasicBlock {
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
+            vec![PodParityIds::EXPORTED8],
+            PodParityIds::UNIT,
             true,
         );
-
-        // Equivalent post-SSA Funcs for whole-program `PodFlatPlan::analyze`.
-        let mk_func =
-            |item_hash: u64, args: Vec<TypeId>, values: Vec<TypeId>, ops: Vec<Op>| -> Func {
-                let mut fvals = IndexVec::new();
-                for ty in values {
-                    fvals.push(ValueDef {
-                        ty,
-                        origin: OriginId(0),
-                        carrier: Carrier::Baseline,
-                    });
-                }
-                let params: Vec<ValueId> = (0..args.len() as u32).map(ValueId).collect();
-                let mut blocks = IndexVec::new();
-                blocks.push(RBlock {
-                    params,
-                    plain_ops: ops,
-                    term: RTerm::Return(None),
-                });
-                Func {
-                    item: ItemId {
-                        definition: DefinitionId {
-                            crate_id: 1,
-                            local_hash: item_hash,
-                        },
-                        instantiation: 0,
-                    },
-                    sig: Signature {
-                        arguments: args,
-                        result: t_unit,
-                        abi: AbiSignature::default(),
-                    },
-                    values: fvals,
-                    cells: IndexVec::new(),
-                    blocks,
-                }
-            };
-
-        let func_a = mk_func(
-            310,
-            vec![t_outer4, t_bytes8, t_small4_plain],
-            vec![t_outer4, t_bytes8, t_small4_plain],
-            Vec::new(),
-        );
-        let func_b = mk_func(
-            311,
-            vec![t_ptr_small4, t_host8],
-            vec![t_ptr_small4, t_host8, t_ptr_u8, t_unit],
-            vec![
-                Op {
-                    result: Some(ValueId(2)),
-                    origin: OriginId(0),
-                    kind: OpKind::Cast {
-                        kind: CastKind::PtrToPtr,
-                        v: ValueId(0),
-                        from: t_ptr_small4,
-                        to: t_ptr_u8,
-                    },
-                },
-                Op {
-                    result: Some(ValueId(3)),
-                    origin: OriginId(0),
-                    kind: OpKind::Call {
-                        callee: RCallee::Runtime {
-                            member: s_rt_b,
-                            sysroot: true,
-                        },
-                        args: vec![ValueId(1)],
-                        semantic: CallSemantic::Ordinary,
-                        track_caller: mires_object::jir::origin::CallerLocation::None,
-                    },
-                },
-            ],
-        );
-        let func_exp = mk_func(312, vec![t_exported8], vec![t_exported8], Vec::new());
 
         let mut table = BTreeMap::new();
         table.insert(f_a.clone(), item_a);
         table.insert(f_b.clone(), item_b);
         table.insert(f_exp.clone(), item_exp);
+        (table, [f_a, f_b, f_exp], s_rt_b)
+    }
 
-        let mut funcs: BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> =
-            BTreeMap::new();
-        funcs.insert(f_a.clone(), Ok(func_a));
-        funcs.insert(f_b.clone(), Ok(func_b));
-        funcs.insert(f_exp.clone(), Ok(func_exp));
+    fn build_pod_parity_ssa_funcs(
+        names: &[JsName; 3],
+        s_rt_b: StrId,
+    ) -> BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> {
+        let mk_func = |item_hash: u64, args: Vec<TypeId>, values: Vec<TypeId>, ops: Vec<Op>| {
+            let mut fvals = IndexVec::new();
+            for ty in values {
+                fvals.push(ValueDef {
+                    ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+            }
+            let params: Vec<ValueId> = (0..args.len() as u32).map(ValueId).collect();
+            let mut blocks = IndexVec::new();
+            blocks.push(RBlock {
+                params,
+                plain_ops: ops,
+                term: RTerm::Return(None),
+            });
+            Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: item_hash,
+                    },
+                    instantiation: 0,
+                },
+                sig: Signature {
+                    arguments: args,
+                    result: PodParityIds::UNIT,
+                    abi: AbiSignature::default(),
+                },
+                values: fvals,
+                cells: IndexVec::new(),
+                blocks,
+            }
+        };
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            names[0].clone(),
+            Ok(mk_func(
+                310,
+                vec![
+                    PodParityIds::OUTER4,
+                    PodParityIds::BYTES8,
+                    PodParityIds::SMALL4_PLAIN,
+                ],
+                vec![
+                    PodParityIds::OUTER4,
+                    PodParityIds::BYTES8,
+                    PodParityIds::SMALL4_PLAIN,
+                ],
+                Vec::new(),
+            )),
+        );
+        funcs.insert(
+            names[1].clone(),
+            Ok(mk_func(
+                311,
+                vec![PodParityIds::PTR_SMALL4, PodParityIds::HOST8],
+                vec![
+                    PodParityIds::PTR_SMALL4,
+                    PodParityIds::HOST8,
+                    PodParityIds::PTR_U8,
+                    PodParityIds::UNIT,
+                ],
+                vec![
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: PodParityIds::PTR_SMALL4,
+                            to: PodParityIds::PTR_U8,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Runtime {
+                                member: s_rt_b,
+                                sysroot: true,
+                            },
+                            args: vec![ValueId(1)],
+                            semantic: CallSemantic::Ordinary,
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                        },
+                    },
+                ],
+            )),
+        );
+        funcs.insert(
+            names[2].clone(),
+            Ok(mk_func(
+                312,
+                vec![PodParityIds::EXPORTED8],
+                vec![PodParityIds::EXPORTED8],
+                Vec::new(),
+            )),
+        );
+        funcs
+    }
+
+    #[test]
+    fn pod_flat_partition_facts_matches_pod_flat_analyze() {
+        let (table, names, s_rt_b) = build_pod_parity_mir_table();
+        let funcs = build_pod_parity_ssa_funcs(&names, s_rt_b);
+        let [f_a, f_b, f_exp] = names;
 
         let live: BTreeSet<JsName> = [f_a.clone(), f_b.clone(), f_exp.clone()]
             .into_iter()
@@ -7702,7 +6686,12 @@ mod tests {
         let selected: BTreeSet<TypeId> = part_pod.types().collect();
         assert_eq!(
             selected,
-            BTreeSet::from([t_inner2, t_outer4, t_bytes8, t_small4_reinterp])
+            BTreeSet::from([
+                PodParityIds::INNER2,
+                PodParityIds::OUTER4,
+                PodParityIds::BYTES8,
+                PodParityIds::SMALL4_REINTERP,
+            ])
         );
 
         // Fail-closed check: any opaque item sets `conservative_pod_flat` and clears PodFlatPlan.
@@ -7882,43 +6871,11 @@ mod tests {
         let mut table1 = BTreeMap::new();
         table1.insert(
             f_a.clone(),
-            make_fn_item(
-                "fn_a",
-                410,
-                shared.clone(),
-                vec![t_opt_a],
-                t_unit,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: t_unit,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
-                false,
-            ),
+            make_empty_fn_item("fn_a", 410, shared.clone(), vec![t_opt_a], t_unit, false),
         );
         table1.insert(
             f_b.clone(),
-            make_fn_item(
-                "fn_b",
-                411,
-                shared.clone(),
-                vec![t_opt_b],
-                t_unit,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: t_unit,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
-                false,
-            ),
+            make_empty_fn_item("fn_b", 411, shared.clone(), vec![t_opt_b], t_unit, false),
         );
         let offered: BTreeSet<&str> = [f_a.as_str(), f_b.as_str()].into_iter().collect();
         let ids1 = build_items_by_id(&table1);
@@ -7948,21 +6905,12 @@ mod tests {
         let mut table2 = table1.clone();
         table2.insert(
             f_b.clone(),
-            make_fn_item(
+            make_empty_fn_item(
                 "fn_b",
                 411,
                 shared.clone(),
                 vec![t_opt_b, t_opt_opt_b],
                 t_unit,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: t_unit,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
                 true,
             ),
         );
@@ -7990,23 +6938,7 @@ mod tests {
         let mut table3 = table1.clone();
         table3.insert(
             f_a.clone(),
-            make_fn_item(
-                "fn_a",
-                410,
-                shared,
-                vec![t_opt_opt_a],
-                t_unit,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: t_unit,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
-                false,
-            ),
+            make_empty_fn_item("fn_a", 410, shared, vec![t_opt_opt_a], t_unit, false),
         );
         let fa3 = scan_partition_repr_facts(
             &table3,
@@ -8073,7 +7005,7 @@ mod tests {
                         offset: 0,
                     }],
                     4,
-                    AdtMeta::default(),
+                    TestStructAttrs::default(),
                 ),
             ] {
                 interns.types.insert(d);
@@ -8090,17 +7022,17 @@ mod tests {
         let interns_b = build_interns();
 
         let mk_wrap_const_fn = |name: &str, hash: u64, interns: Arc<Interns>| {
-            make_fn_item(
+            make_fn_item(TestFnSpec {
                 name,
-                hash,
+                item_hash: hash,
                 interns,
-                vec![t_opt_u32, t_ref_opt],
-                t_wrap,
-                vec![Local {
+                args: vec![t_opt_u32, t_ref_opt],
+                result: t_wrap,
+                locals: vec![Local {
                     role: LocalRole::Return,
                     ty: t_wrap,
                 }],
-                vec![BasicBlock {
+                blocks: vec![BasicBlock {
                     cleanup: false,
                     statements: vec![Statement {
                         kind: StatementKind::Assign {
@@ -8114,7 +7046,7 @@ mod tests {
                                 kind: OperandKind::Constant(Constant::Memory(
                                     ConstTree::Aggregate(vec![ConstTree::Scalar {
                                         bits: 42,
-                                        bytes: 4,
+                                        width: IntWidth::W32,
                                     }]),
                                 )),
                             }),
@@ -8122,8 +7054,8 @@ mod tests {
                     }],
                     terminator: Terminator::Return,
                 }],
-                false,
-            )
+                exported: false,
+            })
         };
 
         let f_a1 = JsName::new("fn_a1".to_owned());
@@ -8201,7 +7133,7 @@ mod tests {
                 .unwrap()
                 .types
                 .enum_repr(t_opt_u32),
-            Some(EnumRepr::Tag { fieldless: false })
+            Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
         );
         assert_eq!(subset_table[&f_a2].jir.body(), Some(&orig_a2_body));
         assert_eq!(
@@ -8211,7 +7143,7 @@ mod tests {
                 .unwrap()
                 .types
                 .enum_repr(t_opt_u32),
-            Some(EnumRepr::Tag { fieldless: false })
+            Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
         );
         assert_eq!(subset_table[&f_b].jir.body(), Some(&orig_b_body));
         assert_eq!(t_unit, TypeId(1));
@@ -8267,31 +7199,15 @@ mod tests {
             let name = format!("f_{idx:03}");
             let js_name = JsName::new(name.clone());
             let item = if idx == 0 {
-                make_fn_item(
-                    &name,
-                    700 + idx,
-                    shared.clone(),
-                    vec![t_exp],
-                    t_unit,
-                    vec![Local {
-                        role: LocalRole::Return,
-                        ty: t_unit,
-                    }],
-                    vec![BasicBlock {
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Return,
-                    }],
-                    true,
-                )
+                make_empty_fn_item(&name, 700 + idx, shared.clone(), vec![t_exp], t_unit, true)
             } else if idx == 175 {
-                make_fn_item(
-                    &name,
-                    700 + idx,
-                    shared.clone(),
-                    vec![t_mut],
-                    t_unit,
-                    vec![
+                make_fn_item(TestFnSpec {
+                    name: &name,
+                    item_hash: 700 + idx,
+                    interns: shared.clone(),
+                    args: vec![t_mut],
+                    result: t_unit,
+                    locals: vec![
                         Local {
                             role: LocalRole::Return,
                             ty: t_unit,
@@ -8305,7 +7221,7 @@ mod tests {
                             ty: t_ref_mut,
                         },
                     ],
-                    vec![BasicBlock {
+                    blocks: vec![BasicBlock {
                         cleanup: false,
                         statements: vec![Statement {
                             kind: StatementKind::Assign {
@@ -8326,24 +7242,15 @@ mod tests {
                         }],
                         terminator: Terminator::Return,
                     }],
-                    false,
-                )
+                    exported: false,
+                })
             } else {
-                make_fn_item(
+                make_empty_fn_item(
                     &name,
                     700 + idx,
                     shared.clone(),
                     vec![t_opt, t_imm],
                     t_unit,
-                    vec![Local {
-                        role: LocalRole::Return,
-                        ty: t_unit,
-                    }],
-                    vec![BasicBlock {
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Return,
-                    }],
                     false,
                 )
             };
@@ -8451,13 +7358,13 @@ mod tests {
             instantiation: t_closure.0,
         };
 
-        let caller_item = make_fn_item(
-            "caller_a",
-            820,
-            interns_a,
-            vec![t_closure],
-            t_unit,
-            vec![
+        let caller_item = make_fn_item(TestFnSpec {
+            name: "caller_a",
+            item_hash: 820,
+            interns: interns_a,
+            args: vec![t_closure],
+            result: t_unit,
+            locals: vec![
                 Local {
                     role: LocalRole::Return,
                     ty: t_unit,
@@ -8467,7 +7374,7 @@ mod tests {
                     ty: t_closure,
                 },
             ],
-            vec![
+            blocks: vec![
                 BasicBlock {
                     cleanup: false,
                     statements: Vec::new(),
@@ -8514,8 +7421,8 @@ mod tests {
                     terminator: Terminator::Return,
                 },
             ],
-            false,
-        );
+            exported: false,
+        });
 
         let closure_body = Body::Function(FnBody {
             item: closure_item_id,
@@ -8608,8 +7515,8 @@ mod tests {
         assert_eq!(
             part_plan.decisions.get(&t_captured_opt),
             Some(&SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1)
             }),
             "opaque host closure's captured enum must stay specialized"
         );
@@ -8619,31 +7526,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dead_cgu_descriptors_and_flags_are_pruned_while_preserving_map_entry_options() {
+    struct DeadCguIds;
+    impl DeadCguIds {
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const LIVE_OPT: TypeId = TypeId(3);
+        const MAP_VAL_LIVE: TypeId = TypeId(4);
+        const OPT_MAP_VAL_LIVE: TypeId = TypeId(5);
+        const HOST_MAP_LIVE: TypeId = TypeId(6);
+        const MAP_ENTRY_LIVE: TypeId = TypeId(7);
+        const DEAD_U16: TypeId = TypeId(100);
+        const DEAD_OPT: TypeId = TypeId(101);
+        const DEAD_REPR_C: TypeId = TypeId(102);
+        const DEAD_UNSAFE_CELL: TypeId = TypeId(103);
+        const DEAD_FN_PTR: TypeId = TypeId(104);
+        const DEAD_FN_ARG: TypeId = TypeId(105);
+        const DEAD_MAP_VAL: TypeId = TypeId(106);
+        const DEAD_OPT_MAP_VAL: TypeId = TypeId(107);
+        const DEAD_MAP_ENTRY: TypeId = TypeId(108);
+        const DEAD_EXPORT_SCHEMA: TypeId = TypeId(109);
+        const DEAD_INCOMPLETE: TypeId = TypeId(110);
+        const DEAD_MISSING_CHILD: TypeId = TypeId(111);
+    }
+
+    fn build_dead_cgu_interns() -> Arc<Interns> {
         use mires_object::jir::types::{ExportSchema, NominalAbi};
-
-        let t_unit = TypeId(1);
-        let t_u32 = TypeId(2);
-        let t_live_opt = TypeId(3);
-        let t_map_val_live = TypeId(4);
-        let t_opt_map_val_live = TypeId(5);
-        let t_host_map_live = TypeId(6);
-        let t_map_entry_live = TypeId(7);
-
-        // Dead CGU types from sibling/unreachable items sharing the same `Interns`.
-        let t_dead_u16 = TypeId(100);
-        let t_dead_opt = TypeId(101);
-        let t_dead_repr_c = TypeId(102);
-        let t_dead_unsafe_cell = TypeId(103);
-        let t_dead_fn_ptr = TypeId(104);
-        let t_dead_fn_arg = TypeId(105);
-        let t_dead_map_val = TypeId(106);
-        let t_dead_opt_map_val = TypeId(107);
-        let t_dead_map_entry = TypeId(108);
-        let t_dead_export_schema = TypeId(109);
-        let t_dead_incomplete = TypeId(110);
-        let t_dead_missing_child = TypeId(111);
 
         let mut interns = Interns::new();
         let s_none = interns.intern_str("None");
@@ -8658,213 +7565,183 @@ mod tests {
         let s_incomp = interns.intern_str("DeadIncomplete");
 
         let dead_sig = interns.intern_sig(SigDescriptor {
-            inputs: vec![t_dead_fn_arg],
-            output: t_unit,
+            inputs: vec![DeadCguIds::DEAD_FN_ARG],
+            output: DeadCguIds::UNIT,
             abi: SigAbi::Rust,
             track_caller: false,
             unwind: false,
         });
 
+        let single_val_field = |ty: TypeId| {
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_value),
+                ty,
+                offset: 0,
+            }]
+        };
         for d in [
-            unit_desc(t_unit),
-            int_desc(t_u32, false, IntWidth::W32),
+            unit_desc(DeadCguIds::UNIT),
+            int_desc(DeadCguIds::U32, false, IntWidth::W32),
             option_desc(
-                t_live_opt,
+                DeadCguIds::LIVE_OPT,
                 901,
-                t_u32,
+                DeadCguIds::U32,
                 s_none,
                 s_some,
                 s_f0,
                 BoundaryKind::Option,
             ),
-            int_desc(t_map_val_live, true, IntWidth::W32),
+            int_desc(DeadCguIds::MAP_VAL_LIVE, true, IntWidth::W32),
             option_desc(
-                t_opt_map_val_live,
+                DeadCguIds::OPT_MAP_VAL_LIVE,
                 902,
-                t_map_val_live,
+                DeadCguIds::MAP_VAL_LIVE,
                 s_none,
                 s_some,
                 s_f0,
                 BoundaryKind::Option,
             ),
             struct_desc(
-                t_host_map_live,
+                DeadCguIds::HOST_MAP_LIVE,
                 903,
                 s_hmap,
-                vec![t_u32, t_map_val_live],
-                vec![FieldDescriptor {
-                    key: FieldKey::Name(s_value),
-                    ty: t_u32,
-                    offset: 0,
-                }],
+                vec![DeadCguIds::U32, DeadCguIds::MAP_VAL_LIVE],
+                single_val_field(DeadCguIds::U32),
                 4,
-                AdtMeta {
-                    boundary_kind: BoundaryKind::HostHashMap,
-                    ..AdtMeta::default()
+                TestStructAttrs {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..TestStructAttrs::default()
                 },
             ),
             struct_desc(
-                t_map_entry_live,
+                DeadCguIds::MAP_ENTRY_LIVE,
                 904,
                 s_mentry,
-                vec![t_map_val_live],
-                vec![FieldDescriptor {
-                    key: FieldKey::Name(s_value),
-                    ty: t_opt_map_val_live,
-                    offset: 0,
-                }],
+                vec![DeadCguIds::MAP_VAL_LIVE],
+                single_val_field(DeadCguIds::OPT_MAP_VAL_LIVE),
                 8,
-                AdtMeta {
+                TestStructAttrs {
                     boundary: PinnedBoundary::Host,
-                    ..AdtMeta::default()
+                    ..TestStructAttrs::default()
                 },
             ),
-            // Dead types
-            int_desc(t_dead_u16, false, IntWidth::W16),
+            // Dead types from sibling/unreachable items sharing the same `Interns`.
+            int_desc(DeadCguIds::DEAD_U16, false, IntWidth::W16),
             option_desc(
-                t_dead_opt,
+                DeadCguIds::DEAD_OPT,
                 910,
-                t_dead_u16,
+                DeadCguIds::DEAD_U16,
                 s_none,
                 s_some,
                 s_f0,
                 BoundaryKind::Option,
             ),
             struct_desc(
-                t_dead_repr_c,
+                DeadCguIds::DEAD_REPR_C,
                 911,
                 s_repr_c,
                 Vec::new(),
                 vec![FieldDescriptor {
                     key: FieldKey::Index(0),
-                    ty: t_dead_u16,
+                    ty: DeadCguIds::DEAD_U16,
                     offset: 0,
                 }],
                 2,
-                AdtMeta {
+                TestStructAttrs {
                     abi: NominalAbi::C,
-                    ..AdtMeta::default()
+                    ..TestStructAttrs::default()
                 },
             ),
             struct_desc(
-                t_dead_unsafe_cell,
+                DeadCguIds::DEAD_UNSAFE_CELL,
                 912,
                 s_ucell,
-                vec![t_dead_u16],
-                vec![FieldDescriptor {
-                    key: FieldKey::Name(s_value),
-                    ty: t_dead_u16,
-                    offset: 0,
-                }],
+                vec![DeadCguIds::DEAD_U16],
+                single_val_field(DeadCguIds::DEAD_U16),
                 2,
-                AdtMeta::default(),
+                TestStructAttrs::default(),
             ),
-            int_desc(t_dead_fn_arg, true, IntWidth::W16),
+            int_desc(DeadCguIds::DEAD_FN_ARG, true, IntWidth::W16),
             TypeDescriptor {
-                id: t_dead_fn_ptr,
+                id: DeadCguIds::DEAD_FN_PTR,
                 name: None,
                 kind: TypeKind::FnPtr { sig: dead_sig },
                 layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
-                js: base_js(t_dead_fn_ptr, false),
+                js: base_js(DeadCguIds::DEAD_FN_PTR, false),
             },
-            int_desc(t_dead_map_val, false, IntWidth::W8),
+            int_desc(DeadCguIds::DEAD_MAP_VAL, false, IntWidth::W8),
             option_desc(
-                t_dead_opt_map_val,
+                DeadCguIds::DEAD_OPT_MAP_VAL,
                 913,
-                t_dead_map_val,
+                DeadCguIds::DEAD_MAP_VAL,
                 s_none,
                 s_some,
                 s_f0,
                 BoundaryKind::Option,
             ),
             struct_desc(
-                t_dead_map_entry,
+                DeadCguIds::DEAD_MAP_ENTRY,
                 914,
                 s_mentry,
-                vec![t_dead_map_val],
-                vec![FieldDescriptor {
-                    key: FieldKey::Name(s_value),
-                    ty: t_dead_opt_map_val,
-                    offset: 0,
-                }],
+                vec![DeadCguIds::DEAD_MAP_VAL],
+                single_val_field(DeadCguIds::DEAD_OPT_MAP_VAL),
                 4,
-                AdtMeta {
+                TestStructAttrs {
                     boundary: PinnedBoundary::Host,
-                    ..AdtMeta::default()
+                    ..TestStructAttrs::default()
                 },
             ),
             struct_desc(
-                t_dead_export_schema,
+                DeadCguIds::DEAD_EXPORT_SCHEMA,
                 915,
                 s_exp,
                 Vec::new(),
-                vec![FieldDescriptor {
-                    key: FieldKey::Name(s_value),
-                    ty: t_dead_u16,
-                    offset: 0,
-                }],
+                single_val_field(DeadCguIds::DEAD_U16),
                 2,
-                AdtMeta::default(),
+                TestStructAttrs::default(),
             ),
             struct_desc(
-                t_dead_incomplete,
+                DeadCguIds::DEAD_INCOMPLETE,
                 916,
                 s_incomp,
                 Vec::new(),
-                vec![FieldDescriptor {
-                    key: FieldKey::Name(s_value),
-                    ty: t_dead_missing_child,
-                    offset: 0,
-                }],
+                single_val_field(DeadCguIds::DEAD_MISSING_CHILD),
                 4,
-                AdtMeta::default(),
+                TestStructAttrs::default(),
             ),
         ] {
             interns.types.insert(d);
         }
-        interns.intern_export_schema(t_dead_export_schema, ExportSchema::default());
-        let shared = Arc::new(interns);
+        interns.intern_export_schema(DeadCguIds::DEAD_EXPORT_SCHEMA, ExportSchema::empty());
+        Arc::new(interns)
+    }
+
+    #[test]
+    fn dead_cgu_descriptors_and_flags_are_pruned_while_preserving_map_entry_options() {
+        let shared = build_dead_cgu_interns();
 
         let f_live = JsName::new("live_fn".to_owned());
         let f_exp = JsName::new("exp_map_fn".to_owned());
         let mut table = BTreeMap::new();
         table.insert(
             f_live.clone(),
-            make_fn_item(
+            make_empty_fn_item(
                 "live_fn",
                 920,
                 shared.clone(),
-                vec![t_live_opt],
-                t_unit,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: t_unit,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
+                vec![DeadCguIds::LIVE_OPT],
+                DeadCguIds::UNIT,
                 false,
             ),
         );
         table.insert(
             f_exp.clone(),
-            make_fn_item(
+            make_empty_fn_item(
                 "exp_map_fn",
                 921,
                 shared,
-                vec![t_host_map_live],
-                t_unit,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: t_unit,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
+                vec![DeadCguIds::HOST_MAP_LIVE],
+                DeadCguIds::UNIT,
                 true,
             ),
         );
@@ -8885,7 +7762,7 @@ mod tests {
         let live_desc_ids: BTreeSet<TypeId> = facts_live.descriptors.iter().map(|d| d.id).collect();
         assert_eq!(
             live_desc_ids,
-            BTreeSet::from([t_unit, t_u32, t_live_opt]),
+            BTreeSet::from([DeadCguIds::UNIT, DeadCguIds::U32, DeadCguIds::LIVE_OPT]),
             "live partition must prune every unrelated CGU descriptor"
         );
         assert!(facts_live.direct_flags.is_empty());
@@ -8907,40 +7784,42 @@ mod tests {
         assert_eq!(
             exp_desc_ids,
             BTreeSet::from([
-                t_unit,
-                t_u32,
-                t_map_val_live,
-                t_opt_map_val_live,
-                t_host_map_live,
+                DeadCguIds::UNIT,
+                DeadCguIds::U32,
+                DeadCguIds::MAP_VAL_LIVE,
+                DeadCguIds::OPT_MAP_VAL_LIVE,
+                DeadCguIds::HOST_MAP_LIVE,
             ]),
             "MapEntry<V>'s Option<V> must be retained when V is reachable, while dead CGU types stay pruned"
         );
         assert_eq!(
             facts_exp.map_entry_options,
-            vec![(t_map_val_live, t_opt_map_val_live)]
+            vec![(DeadCguIds::MAP_VAL_LIVE, DeadCguIds::OPT_MAP_VAL_LIVE)]
         );
         assert!(facts_exp.fn_sig_edges.is_empty());
         assert!(facts_exp.pod_flat_disqualified.is_empty());
-        assert!(facts_exp.pod_flat_boundary_seeds.contains(&t_host_map_live));
+        assert!(facts_exp
+            .pod_flat_boundary_seeds
+            .contains(&DeadCguIds::HOST_MAP_LIVE));
         assert!(!facts_exp
             .pod_flat_boundary_seeds
-            .contains(&t_dead_export_schema));
+            .contains(&DeadCguIds::DEAD_EXPORT_SCHEMA));
 
-        // Verify global solve keeps `t_live_opt` specialized and excludes `t_opt_map_val_live`.
+        // Verify global solve keeps `LIVE_OPT` specialized and excludes `OPT_MAP_VAL_LIVE`.
         let (plan, _) = solve_repr_plans_from_partition_facts(
             &[&facts_live, &facts_exp],
             &BTreeSet::new(),
             &opts,
         );
         assert_eq!(
-            plan.decisions.get(&t_live_opt),
+            plan.decisions.get(&DeadCguIds::LIVE_OPT),
             Some(&SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
             })
         );
-        assert!(!plan.decisions.contains_key(&t_opt_map_val_live));
-        assert!(!plan.decisions.contains_key(&t_dead_opt));
+        assert!(!plan.decisions.contains_key(&DeadCguIds::OPT_MAP_VAL_LIVE));
+        assert!(!plan.decisions.contains_key(&DeadCguIds::DEAD_OPT));
     }
 
     #[test]
@@ -8987,7 +7866,7 @@ mod tests {
                 offset: 0,
             }],
             4,
-            AdtMeta::default(),
+            TestStructAttrs::default(),
         ));
         interns.types.insert(struct_desc(
             t_ok,
@@ -9000,7 +7879,7 @@ mod tests {
                 offset: 0,
             }],
             1,
-            AdtMeta::default(),
+            TestStructAttrs::default(),
         ));
         interns.types.insert(struct_desc(
             t_bad,
@@ -9013,7 +7892,7 @@ mod tests {
                 offset: 0,
             }],
             4,
-            AdtMeta::default(),
+            TestStructAttrs::default(),
         ));
         // Add 32 unrelated descriptors so sparse path (`needed.len() * 4 < descriptors.len()`) triggers.
         for i in 0..32u64 {
@@ -9028,7 +7907,7 @@ mod tests {
                     offset: 0,
                 }],
                 1,
-                AdtMeta::default(),
+                TestStructAttrs::default(),
             ));
         }
 
@@ -9051,17 +7930,17 @@ mod tests {
             let p_interns = Arc::new(interns.clone());
             let name = format!("par_part_{p:02}");
             let js_name = JsName::new(name.clone());
-            let item = make_fn_item(
-                &name,
-                2000 + p,
-                p_interns,
-                vec![t_opt, t_wrap],
-                t_unit,
-                vec![Local {
+            let item = make_fn_item(TestFnSpec {
+                name: &name,
+                item_hash: 2000 + p,
+                interns: p_interns,
+                args: vec![t_opt, t_wrap],
+                result: t_unit,
+                locals: vec![Local {
                     role: LocalRole::Return,
                     ty: t_unit,
                 }],
-                vec![BasicBlock {
+                blocks: vec![BasicBlock {
                     cleanup: false,
                     statements: vec![Statement {
                         kind: StatementKind::Assign {
@@ -9075,7 +7954,7 @@ mod tests {
                                 kind: OperandKind::Constant(Constant::Memory(
                                     ConstTree::Aggregate(vec![ConstTree::Scalar {
                                         bits: u128::from(p),
-                                        bytes: 4,
+                                        width: IntWidth::W32,
                                     }]),
                                 )),
                             }),
@@ -9083,8 +7962,8 @@ mod tests {
                     }],
                     terminator: Terminator::Return,
                 }],
-                false,
-            );
+                exported: false,
+            });
             table.insert(js_name.clone(), item);
             reachable.push(js_name.clone());
             partitions.push(vec![js_name]);
@@ -9141,30 +8020,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_box_markers_and_callback_drop_preserve_int_tag_and_fail_closed() {
-        use mires_object::jir::semantic::DropGlueLoop;
-        use mires_object::jir::types::DropKind;
+    struct HostBoxIds;
+    impl HostBoxIds {
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const JS: TypeId = TypeId(3);
+        const HANDLE: TypeId = TypeId(4);
+        const BOX_ENUM: TypeId = TypeId(10);
+        const CAP_ENUM: TypeId = TypeId(11);
+        const EXP_ENUM: TypeId = TypeId(12);
+        const UNOFF_BOX_ENUM: TypeId = TypeId(13);
+        const CB_OK_ENUM: TypeId = TypeId(14);
+        const CB_BAD_ENUM: TypeId = TypeId(15);
+        const RAW_ENUM: TypeId = TypeId(16);
+        const HOSTBOX_BOX: TypeId = TypeId(20);
+        const HOSTBOX_EXP: TypeId = TypeId(21);
+        const HOSTBOX_UNOFF: TypeId = TypeId(22);
+        const PHANTOM_EXP: TypeId = TypeId(23);
+        const REF_BOX_ENUM: TypeId = TypeId(24);
+        const CL_BOXREF: TypeId = TypeId(30);
+        const CL_CB_OK: TypeId = TypeId(31);
+        const CL_CB_BAD: TypeId = TypeId(32);
+    }
 
-        let t_unit = TypeId(1);
-        let t_u32 = TypeId(2);
-        let t_js = TypeId(3);
-        let t_handle = TypeId(4);
-        let t_box_enum = TypeId(10);
-        let t_cap_enum = TypeId(11);
-        let t_exp_enum = TypeId(12);
-        let t_unoff_box_enum = TypeId(13);
-        let t_cb_ok_enum = TypeId(14);
-        let t_cb_bad_enum = TypeId(15);
-        let t_raw_enum = TypeId(16);
-        let t_hostbox_box = TypeId(20);
-        let t_hostbox_exp = TypeId(21);
-        let t_hostbox_unoff = TypeId(22);
-        let t_phantom_exp = TypeId(23);
-        let t_ref_box_enum = TypeId(24);
-        let t_cl_boxref = TypeId(30);
-        let t_cl_cb_ok = TypeId(31);
-        let t_cl_cb_bad = TypeId(32);
+    struct HostBoxMarkerStrs {
+        boxnew: StrId,
+        boxref: StrId,
+        cb1: StrId,
+        rawtojs: StrId,
+    }
+
+    fn build_host_box_interns() -> (Arc<Interns>, HostBoxMarkerStrs) {
+        use mires_object::jir::types::DropKind;
 
         let mut interns = Interns::new();
         let s_v0 = interns.intern_str("Alpha");
@@ -9173,27 +8060,27 @@ mod tests {
         let s_handle = interns.intern_str("HostHandle");
         let s_phantom = interns.intern_str("PhantomData");
         let s_hostbox = interns.intern_str("HostBox");
-        let s_boxnew = interns.intern_str("mires.host.boxnew");
-        let s_boxref = interns.intern_str("mires.host.boxref");
-        let s_cb1 = interns.intern_str("mires.host.callback1");
-        let s_rawtojs = interns.intern_str("mires.host.rawtojs");
-
-        let d_js = int_desc(t_js, false, IntWidth::W32);
+        let markers = HostBoxMarkerStrs {
+            boxnew: interns.intern_str("mires.host.boxnew"),
+            boxref: interns.intern_str("mires.host.boxref"),
+            cb1: interns.intern_str("mires.host.callback1"),
+            rawtojs: interns.intern_str("mires.host.rawtojs"),
+        };
 
         let mut d_handle = struct_desc(
-            t_handle,
+            HostBoxIds::HANDLE,
             900,
             s_handle,
             Vec::new(),
             vec![FieldDescriptor {
                 key: FieldKey::Index(0),
-                ty: t_u32,
+                ty: HostBoxIds::U32,
                 offset: 0,
             }],
             4,
-            AdtMeta {
+            TestStructAttrs {
                 boundary: PinnedBoundary::Host,
-                ..AdtMeta::default()
+                ..TestStructAttrs::default()
             },
         );
         d_handle.js.is_indirect = false;
@@ -9201,7 +8088,7 @@ mod tests {
         let mk_hostbox = |id: TypeId, def_hash: u64, inner: TypeId, phantom: Option<TypeId>| {
             let mut fields = vec![FieldDescriptor {
                 key: FieldKey::Index(0),
-                ty: t_handle,
+                ty: HostBoxIds::HANDLE,
                 offset: 0,
             }];
             if let Some(p) = phantom {
@@ -9218,17 +8105,17 @@ mod tests {
                 vec![inner],
                 fields,
                 4,
-                AdtMeta {
+                TestStructAttrs {
                     boundary: PinnedBoundary::Host,
-                    boundary_kind: BoundaryKind::HostBox,
-                    ..AdtMeta::default()
+                    boundary_kind: StructBoundaryKind::HostBox,
+                    ..TestStructAttrs::default()
                 },
             );
             d.js.transparent = Some(TransparentField {
-                field: 0,
-                ty: t_handle,
+                field: FieldIdx(0),
+                ty: HostBoxIds::HANDLE,
             });
-            d.js.peeled = t_handle;
+            d.js.peeled = HostBoxIds::HANDLE;
             d
         };
 
@@ -9253,44 +8140,99 @@ mod tests {
             }
         };
 
-        let mut d_unoff_box_enum =
-            two_payload_enum_desc(t_unoff_box_enum, 913, s_v0, s_v1, s_f0, t_u32);
+        let mut d_unoff_box_enum = two_payload_enum_desc(
+            HostBoxIds::UNOFF_BOX_ENUM,
+            913,
+            s_v0,
+            s_v1,
+            s_f0,
+            HostBoxIds::U32,
+        );
         d_unoff_box_enum.layout.drop = DropKind::Own;
 
-        let d_phantom_exp = struct_desc(
-            t_phantom_exp,
-            923,
-            s_phantom,
-            vec![t_exp_enum],
-            Vec::new(),
-            0,
-            AdtMeta::default(),
-        );
-
         for d in [
-            unit_desc(t_unit),
-            int_desc(t_u32, false, IntWidth::W32),
-            d_js,
+            unit_desc(HostBoxIds::UNIT),
+            int_desc(HostBoxIds::U32, false, IntWidth::W32),
+            int_desc(HostBoxIds::JS, false, IntWidth::W32),
             d_handle,
-            two_payload_enum_desc(t_box_enum, 910, s_v0, s_v1, s_f0, t_u32),
-            two_payload_enum_desc(t_cap_enum, 911, s_v0, s_v1, s_f0, t_u32),
-            two_payload_enum_desc(t_exp_enum, 912, s_v0, s_v1, s_f0, t_u32),
+            two_payload_enum_desc(HostBoxIds::BOX_ENUM, 910, s_v0, s_v1, s_f0, HostBoxIds::U32),
+            two_payload_enum_desc(HostBoxIds::CAP_ENUM, 911, s_v0, s_v1, s_f0, HostBoxIds::U32),
+            two_payload_enum_desc(HostBoxIds::EXP_ENUM, 912, s_v0, s_v1, s_f0, HostBoxIds::U32),
             d_unoff_box_enum,
-            two_payload_enum_desc(t_cb_ok_enum, 914, s_v0, s_v1, s_f0, t_u32),
-            two_payload_enum_desc(t_cb_bad_enum, 915, s_v0, s_v1, s_f0, t_u32),
-            two_payload_enum_desc(t_raw_enum, 916, s_v0, s_v1, s_f0, t_u32),
-            d_phantom_exp,
-            mk_hostbox(t_hostbox_box, 920, t_box_enum, None),
-            mk_hostbox(t_hostbox_exp, 921, t_exp_enum, Some(t_phantom_exp)),
-            mk_hostbox(t_hostbox_unoff, 922, t_unoff_box_enum, None),
-            ref_desc(t_ref_box_enum, t_box_enum, false, PointerForm::Thin),
-            mk_closure(t_cl_boxref, 930, vec![t_cap_enum], false),
-            mk_closure(t_cl_cb_ok, 931, vec![t_cb_ok_enum], true),
-            mk_closure(t_cl_cb_bad, 932, vec![t_cb_bad_enum], true),
+            two_payload_enum_desc(
+                HostBoxIds::CB_OK_ENUM,
+                914,
+                s_v0,
+                s_v1,
+                s_f0,
+                HostBoxIds::U32,
+            ),
+            two_payload_enum_desc(
+                HostBoxIds::CB_BAD_ENUM,
+                915,
+                s_v0,
+                s_v1,
+                s_f0,
+                HostBoxIds::U32,
+            ),
+            two_payload_enum_desc(HostBoxIds::RAW_ENUM, 916, s_v0, s_v1, s_f0, HostBoxIds::U32),
+            struct_desc(
+                HostBoxIds::PHANTOM_EXP,
+                923,
+                s_phantom,
+                vec![HostBoxIds::EXP_ENUM],
+                Vec::new(),
+                0,
+                TestStructAttrs::default(),
+            ),
+            mk_hostbox(HostBoxIds::HOSTBOX_BOX, 920, HostBoxIds::BOX_ENUM, None),
+            mk_hostbox(
+                HostBoxIds::HOSTBOX_EXP,
+                921,
+                HostBoxIds::EXP_ENUM,
+                Some(HostBoxIds::PHANTOM_EXP),
+            ),
+            mk_hostbox(
+                HostBoxIds::HOSTBOX_UNOFF,
+                922,
+                HostBoxIds::UNOFF_BOX_ENUM,
+                None,
+            ),
+            ref_desc(
+                HostBoxIds::REF_BOX_ENUM,
+                HostBoxIds::BOX_ENUM,
+                false,
+                PointerForm::Thin,
+            ),
+            mk_closure(
+                HostBoxIds::CL_BOXREF,
+                930,
+                vec![HostBoxIds::CAP_ENUM],
+                false,
+            ),
+            mk_closure(
+                HostBoxIds::CL_CB_OK,
+                931,
+                vec![HostBoxIds::CB_OK_ENUM],
+                true,
+            ),
+            mk_closure(
+                HostBoxIds::CL_CB_BAD,
+                932,
+                vec![HostBoxIds::CB_BAD_ENUM],
+                true,
+            ),
         ] {
             interns.types.insert(d);
         }
-        let shared = Arc::new(interns);
+        (Arc::new(interns), markers)
+    }
+
+    fn build_host_box_items(
+        shared: &Arc<Interns>,
+        markers: HostBoxMarkerStrs,
+    ) -> [(&'static str, LinkItem); 8] {
+        use mires_object::jir::semantic::DropGlueLoop;
 
         let mk_marker = |idx: u32, section: StrId, args: Vec<TypeId>, dest: TypeId| BasicBlock {
             cleanup: false,
@@ -9342,23 +8284,7 @@ mod tests {
                           args: Vec<TypeId>,
                           result: TypeId,
                           semantic: BodySemantic| {
-            let mut item = make_fn_item(
-                name,
-                def_hash,
-                shared.clone(),
-                args,
-                result,
-                vec![Local {
-                    role: LocalRole::Return,
-                    ty: result,
-                }],
-                vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }],
-                false,
-            );
+            let mut item = make_empty_fn_item(name, def_hash, shared.clone(), args, result, false);
             let id = ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
@@ -9375,50 +8301,61 @@ mod tests {
             item
         };
 
-        let caller = make_fn_item(
-            "caller_hostbox",
-            950,
-            shared.clone(),
-            Vec::new(),
-            t_unit,
-            vec![Local {
+        let caller = make_fn_item(TestFnSpec {
+            name: "caller_hostbox",
+            item_hash: 950,
+            interns: shared.clone(),
+            args: Vec::new(),
+            result: HostBoxIds::UNIT,
+            locals: vec![Local {
                 role: LocalRole::Return,
-                ty: t_unit,
+                ty: HostBoxIds::UNIT,
             }],
-            vec![
-                mk_marker(0, s_boxnew, vec![t_box_enum], t_hostbox_box),
-                mk_marker(1, s_boxref, vec![t_hostbox_box, t_cl_boxref], t_u32),
-                mk_marker(2, s_boxnew, vec![t_unoff_box_enum], t_hostbox_unoff),
-                mk_marker(3, s_cb1, vec![t_cl_cb_ok], t_js),
-                mk_marker(4, s_cb1, vec![t_cl_cb_bad], t_js),
-                mk_marker(5, s_rawtojs, vec![t_raw_enum], t_js),
+            blocks: vec![
+                mk_marker(
+                    0,
+                    markers.boxnew,
+                    vec![HostBoxIds::BOX_ENUM],
+                    HostBoxIds::HOSTBOX_BOX,
+                ),
+                mk_marker(
+                    1,
+                    markers.boxref,
+                    vec![HostBoxIds::HOSTBOX_BOX, HostBoxIds::CL_BOXREF],
+                    HostBoxIds::U32,
+                ),
+                mk_marker(
+                    2,
+                    markers.boxnew,
+                    vec![HostBoxIds::UNOFF_BOX_ENUM],
+                    HostBoxIds::HOSTBOX_UNOFF,
+                ),
+                mk_marker(3, markers.cb1, vec![HostBoxIds::CL_CB_OK], HostBoxIds::JS),
+                mk_marker(4, markers.cb1, vec![HostBoxIds::CL_CB_BAD], HostBoxIds::JS),
+                mk_marker(
+                    5,
+                    markers.rawtojs,
+                    vec![HostBoxIds::RAW_ENUM],
+                    HostBoxIds::JS,
+                ),
                 BasicBlock {
                     cleanup: false,
                     statements: Vec::new(),
                     terminator: Terminator::Return,
                 },
             ],
-            false,
-        );
-        let exported_box_fn = make_fn_item(
+            exported: false,
+        });
+        let exported_box_fn = make_empty_fn_item(
             "exported_hostbox",
             951,
             shared.clone(),
-            vec![t_hostbox_exp],
-            t_hostbox_exp,
-            vec![Local {
-                role: LocalRole::Return,
-                ty: t_hostbox_exp,
-            }],
-            vec![BasicBlock {
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
+            vec![HostBoxIds::HOSTBOX_EXP],
+            HostBoxIds::HOSTBOX_EXP,
             true,
         );
 
-        let all_items = [
+        [
             ("caller_hostbox", caller),
             ("exported_hostbox", exported_box_fn),
             (
@@ -9426,9 +8363,9 @@ mod tests {
                 mk_inst_fn(
                     "cl_boxref_fn",
                     930,
-                    t_cl_boxref.0,
-                    vec![t_cl_boxref, t_ref_box_enum],
-                    t_u32,
+                    HostBoxIds::CL_BOXREF.0,
+                    vec![HostBoxIds::CL_BOXREF, HostBoxIds::REF_BOX_ENUM],
+                    HostBoxIds::U32,
                     BodySemantic::Ordinary,
                 ),
             ),
@@ -9437,9 +8374,9 @@ mod tests {
                 mk_inst_fn(
                     "cl_cb_ok_fn",
                     931,
-                    t_cl_cb_ok.0,
-                    vec![t_cl_cb_ok, t_js],
-                    t_js,
+                    HostBoxIds::CL_CB_OK.0,
+                    vec![HostBoxIds::CL_CB_OK, HostBoxIds::JS],
+                    HostBoxIds::JS,
                     BodySemantic::Ordinary,
                 ),
             ),
@@ -9448,11 +8385,11 @@ mod tests {
                 mk_inst_fn(
                     "drop_cb_ok",
                     941,
-                    t_cl_cb_ok.0,
-                    vec![t_cl_cb_ok],
-                    t_unit,
+                    HostBoxIds::CL_CB_OK.0,
+                    vec![HostBoxIds::CL_CB_OK],
+                    HostBoxIds::UNIT,
                     BodySemantic::DropGlue {
-                        ty: t_cl_cb_ok,
+                        ty: HostBoxIds::CL_CB_OK,
                         loop_bound: DropGlueLoop::General,
                     },
                 ),
@@ -9462,9 +8399,9 @@ mod tests {
                 mk_inst_fn(
                     "cl_cb_bad_fn",
                     932,
-                    t_cl_cb_bad.0,
-                    vec![t_cl_cb_bad, t_js],
-                    t_js,
+                    HostBoxIds::CL_CB_BAD.0,
+                    vec![HostBoxIds::CL_CB_BAD, HostBoxIds::JS],
+                    HostBoxIds::JS,
                     BodySemantic::Ordinary,
                 ),
             ),
@@ -9473,11 +8410,11 @@ mod tests {
                 mk_inst_fn(
                     "drop_cb_bad",
                     942,
-                    t_cl_cb_bad.0,
-                    vec![t_cl_cb_bad],
-                    t_unit,
+                    HostBoxIds::CL_CB_BAD.0,
+                    vec![HostBoxIds::CL_CB_BAD],
+                    HostBoxIds::UNIT,
                     BodySemantic::DropGlue {
-                        ty: t_cl_cb_bad,
+                        ty: HostBoxIds::CL_CB_BAD,
                         loop_bound: DropGlueLoop::General,
                     },
                 ),
@@ -9487,16 +8424,22 @@ mod tests {
                 mk_inst_fn(
                     "drop_unoff_box",
                     943,
-                    t_unoff_box_enum.0,
-                    vec![t_unoff_box_enum],
-                    t_unit,
+                    HostBoxIds::UNOFF_BOX_ENUM.0,
+                    vec![HostBoxIds::UNOFF_BOX_ENUM],
+                    HostBoxIds::UNIT,
                     BodySemantic::DropGlue {
-                        ty: t_unoff_box_enum,
+                        ty: HostBoxIds::UNOFF_BOX_ENUM,
                         loop_bound: DropGlueLoop::General,
                     },
                 ),
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn host_box_markers_and_callback_drop_preserve_int_tag_and_fail_closed() {
+        let (shared, markers) = build_host_box_interns();
+        let all_items = build_host_box_items(&shared, markers);
 
         let mut table = BTreeMap::new();
         let mut reachable = Vec::new();
@@ -9528,35 +8471,37 @@ mod tests {
 
         let int_tag = Some(&SpecializedEnumRepr::IntTag { fieldless: false });
         assert_eq!(
-            part_plan.decisions.get(&t_box_enum),
+            part_plan.decisions.get(&HostBoxIds::BOX_ENUM),
             int_tag,
             "HostBox::new boxed enum must retain IntTag"
         );
         assert_eq!(
-            part_plan.decisions.get(&t_cap_enum),
+            part_plan.decisions.get(&HostBoxIds::CAP_ENUM),
             int_tag,
             "HostBox::with_ref_fn closure-captured enum must retain IntTag"
         );
         assert_eq!(
-            part_plan.decisions.get(&t_exp_enum),
+            part_plan.decisions.get(&HostBoxIds::EXP_ENUM),
             int_tag,
             "exported HostBox<T> must not transitively taint T with EXPORTED/HOST_BOUNDARY"
         );
         assert_eq!(
-            part_plan.decisions.get(&t_cb_ok_enum),
+            part_plan.decisions.get(&HostBoxIds::CB_OK_ENUM),
             int_tag,
             "Callback1 closure with offered drop glue must keep captured enum IntTag"
         );
         assert!(
-            !part_plan.decisions.contains_key(&t_unoff_box_enum),
+            !part_plan
+                .decisions
+                .contains_key(&HostBoxIds::UNOFF_BOX_ENUM),
             "HostBox::new with unoffered drop glue must fail closed and pin T"
         );
         assert!(
-            !part_plan.decisions.contains_key(&t_cb_bad_enum),
+            !part_plan.decisions.contains_key(&HostBoxIds::CB_BAD_ENUM),
             "Callback1 with unoffered drop glue must fail closed and pin captured enum"
         );
         assert!(
-            !part_plan.decisions.contains_key(&t_raw_enum),
+            !part_plan.decisions.contains_key(&HostBoxIds::RAW_ENUM),
             "mires.host.rawtojs must NOT be treated as repr-opaque and must pin its argument"
         );
     }

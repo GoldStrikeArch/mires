@@ -4,7 +4,7 @@
 mod byte_view;
 mod i128;
 mod i64;
-mod native_map;
+pub(super) mod native_map;
 mod ops;
 pub(in crate::lower::js) mod places;
 mod sentinel;
@@ -520,7 +520,7 @@ impl<'a> JsCx<'a> {
     pub(super) fn payload_into(&mut self, payload: &BlockPayload, out: &mut Vec<Stmt>) -> Res<()> {
         self.state.mul128_u16_halves.clear();
         let start_len = out.len();
-        let emit_locs = self.emit_locs;
+        let emit_locs = self.emit_locs();
         let mut last: Option<Loc> = None;
         if let BlockPayload::Block { id, op_count, .. } = *payload {
             if self.is_eliminated_sentinel_return_block(id) {
@@ -593,7 +593,7 @@ impl<'a> JsCx<'a> {
                         shim_call(ShimHelper::IsAbort, vec![jsast::id(binding)]),
                         vec![jsast::throw(jsast::id(binding))],
                     )];
-                    if self.track_panic_unwind {
+                    if self.plans.track_panic_unwind {
                         handler.push(jsast::expr_stmt(shim_call(
                             ShimHelper::UnwindEnter,
                             vec![jsast::id(binding)],
@@ -746,7 +746,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if self.has_i64_values {
+        if self.has_i64_values() {
             let dst_is_i64 = match copy.dst {
                 CopyOperand::Value(v) => self.is_i64_pair_value(v),
                 CopyOperand::Temp(_) => false,
@@ -778,7 +778,7 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
         }
-        if self.has_i128_limbs {
+        if self.has_i128_limbs() {
             let dst_is_i128 =
                 matches!(copy.dst, CopyOperand::Value(v) if self.is_i128_limbs_value(v));
             let temp_from_i128 = matches!(copy.dst, CopyOperand::Temp(_))
@@ -1139,7 +1139,7 @@ impl<'a> JsCx<'a> {
 
     /// The `Loc` of a block's terminator, through the origin table's terminator row.
     fn term_loc(&self, block: RBlockId) -> Option<Loc> {
-        if !self.emit_locs {
+        if !self.emit_locs() {
             return None;
         }
         let origins = self.origins?;

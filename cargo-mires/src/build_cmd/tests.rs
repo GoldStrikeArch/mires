@@ -1,0 +1,1809 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mires_config::{
+    Artifact, ArtifactManifest, BuildJsonOutput, EnvKnob, JsonChunkInfo, Sha256Hex, IPC_JSON_SCHEMA,
+};
+
+use crate::cli::{CfgSpec, MessageFormat, OutputFormat, PanicMode, Profile, RuntimeDelivery};
+use crate::metadata::{
+    self, BuildMode, ChunkPlan, PackageContext, ResolvedBuildConfig, SelectedTarget,
+};
+use crate::sysroot::{self, ToolchainInfo};
+use crate::util::target_rustflags_env_name;
+
+use super::compile::extract_artifact_from_cargo_messages;
+use super::fingerprint::{
+    compute_build_fp, compute_link_fp, default_cargo_incremental, default_getrandom_backend_cfg,
+    resolve_codegen_units_with_override, resolve_default_cache_dir, DEFAULT_DEV_CODEGEN_UNITS,
+    DEFAULT_RELEASE_CODEGEN_UNITS,
+};
+use super::manifest::{
+    extract_external_imports, extract_published_chunks, locate_raw_artifact, merge_dep_files,
+};
+use super::plan::{build_emit_args, build_link_args};
+use super::publish::{external_shim_relative_path, publish_artifacts};
+use super::source_map::{rewrite_source_map_for_publish, rewrite_source_mapping_url};
+use super::*;
+use crate::cli::DiscoverChunks;
+use crate::metadata::ReleaseProfile;
+use mires_config::{ArtifactKind, ChunkSpec, Entry, EntryKind, ARTIFACT_SCHEMA};
+
+fn zero_sha() -> Sha256Hex {
+    Sha256Hex::parse(&"0".repeat(64)).unwrap()
+}
+
+fn test_artifact(kind: ArtifactKind, bytes: u64, sha256: Sha256Hex) -> Artifact {
+    Artifact {
+        kind,
+        bytes,
+        sha256,
+        imports: BTreeMap::new(),
+        source_map: None,
+        declarations: None,
+        items: BTreeSet::new(),
+        exports: BTreeSet::new(),
+        runtime: None,
+    }
+}
+
+fn test_entry(kind: EntryKind, program: &str) -> Entry {
+    Entry {
+        kind,
+        program: program.to_owned(),
+        roots: BTreeMap::new(),
+    }
+}
+
+fn test_manifest(
+    entries: BTreeMap<String, Entry>,
+    artifacts: BTreeMap<String, Artifact>,
+) -> ArtifactManifest {
+    ArtifactManifest {
+        schema: ARTIFACT_SCHEMA,
+        object_format: 1,
+        jir_schema: 1,
+        semantic_policy: "default".to_owned(),
+        syntax_ceiling: "latest".to_owned(),
+        entries,
+        artifacts,
+        react: None,
+    }
+}
+
+#[test]
+fn rewrites_trailing_source_mapping_url_preserving_body_and_newline() {
+    let js = "\
+const msg = \"//# sourceMappingURL=literal_in_string.map\";
+export function add(a, b) { return a + b; }
+//# sourceMappingURL=my_crate.wasm.map
+";
+    let rewritten = rewrite_source_mapping_url(js, "my_crate.mjs.map");
+    assert!(rewritten.contains("literal_in_string.map"));
+    assert!(rewritten.ends_with("//# sourceMappingURL=my_crate.mjs.map\n"));
+    assert!(!rewritten.contains("my_crate.wasm.map"));
+}
+
+#[test]
+fn rewrites_source_mapping_url_without_trailing_newline_and_leaves_absent_comment_alone() {
+    let no_nl = "export const x = 1;\n//# sourceMappingURL=app-1234.wasm.map";
+    assert_eq!(
+        rewrite_source_mapping_url(no_nl, "app.mjs.map"),
+        "export const x = 1;\n//# sourceMappingURL=app.mjs.map"
+    );
+
+    let no_comment = "export const x = 1;\n";
+    assert_eq!(
+        rewrite_source_mapping_url(no_comment, "app.mjs.map"),
+        no_comment
+    );
+}
+
+#[test]
+fn rewrites_file_field_inside_source_map_json() {
+    let raw = r#"{"version":3,"file":"my_crate.wasm","sources":["src/lib.rs","/Users/dev/.cargo/registry/src/index/foo/src/lib.rs","C:\\Users\\dev\\.cargo\\registry\\src\\index\\bar\\src\\lib.rs"],"sourcesContent":["fn a() {}"],"mappings":"AAAA"}"#;
+    let ws = PathBuf::from("ws");
+    let out_dir = ws.join("target").join("mires");
+    let updated = rewrite_source_map_for_publish(raw, "my_crate.mjs", &out_dir, &ws, true).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(parsed["version"], 3);
+    assert_eq!(parsed["file"], "my_crate.mjs");
+    assert_eq!(
+        parsed["sources"],
+        serde_json::json!([
+            "../../src/lib.rs",
+            "cargo://foo/src/lib.rs",
+            "cargo://bar/src/lib.rs"
+        ])
+    );
+    assert!(parsed.get("sourcesContent").is_none());
+    assert_eq!(parsed["mappings"], "AAAA");
+}
+
+#[test]
+fn extracts_cdylib_and_bin_artifacts_from_cargo_json_messages() {
+    let stream = concat!(
+        "{\"reason\":\"compiler-artifact\",\"package_id\":\"dep 0.1.0\",\"target\":{\"name\":\"dep\",\"kind\":[\"rlib\"]},\"filenames\":[\"/t/deps/libdep.rlib\"],\"executable\":null}\n",
+        "{\"reason\":\"compiler-artifact\",\"package_id\":\"app 0.1.0\",\"target\":{\"name\":\"app\",\"kind\":[\"cdylib\"]},\"filenames\":[\"/t/mires32-unwind/release/app.wasm\"],\"executable\":null}\n",
+        "{\"reason\":\"build-finished\",\"success\":true}\n"
+    );
+
+    let found = extract_artifact_from_cargo_messages(
+        stream,
+        "app 0.1.0",
+        &SelectedTarget::Lib {
+            name: "app".to_owned(),
+        },
+    );
+    assert_eq!(
+        found,
+        Some(PathBuf::from("/t/mires32-unwind/release/app.wasm"))
+    );
+
+    let bin_stream = "{\"reason\":\"compiler-artifact\",\"package_id\":\"cli 0.1.0\",\"target\":{\"name\":\"my-cli\",\"kind\":[\"bin\"]},\"filenames\":[\"/t/my-cli.wasm\"],\"executable\":\"/t/my-cli.wasm\"}\n";
+    let bin_found = extract_artifact_from_cargo_messages(
+        bin_stream,
+        "cli 0.1.0",
+        &SelectedTarget::Bin {
+            name: "my-cli".to_owned(),
+        },
+    );
+    assert_eq!(bin_found, Some(PathBuf::from("/t/my-cli.wasm")));
+}
+
+#[test]
+fn computes_cargo_target_rustflags_env_var_name() {
+    assert_eq!(
+        target_rustflags_env_name("mires32-unwind"),
+        "CARGO_TARGET_MIRES32_UNWIND_RUSTFLAGS"
+    );
+    assert_eq!(
+        target_rustflags_env_name("wasm32-unknown-unknown"),
+        "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS"
+    );
+}
+
+#[test]
+fn locates_hyphenated_binary_raw_artifact_in_deps_on_cached_builds() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!("cargo-mires-raw-{}-{nanos}", std::process::id()));
+    let deps = root.join("deps");
+    fs::create_dir_all(&deps).unwrap();
+
+    let body = b"export function main() {}\n";
+    let uplifted = root.join("my-app.wasm");
+    let bare_dep = deps.join("my_app-deadbeef");
+    let wasm_dep = deps.join("my_app-deadbeef.wasm");
+    fs::write(&uplifted, body).unwrap();
+    fs::write(&bare_dep, body).unwrap();
+    fs::write(deps.join("my_app-deadbeef.map"), "{}").unwrap();
+    fs::write(&wasm_dep, body).unwrap();
+
+    let located = locate_raw_artifact(&uplifted, None, body);
+    assert_eq!(located, bare_dep);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn locates_raw_artifact_in_cargo_build_unit_out_dir_on_cached_builds() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "cargo-mires-raw-build-dir-{}-{nanos}",
+        std::process::id()
+    ));
+    let stale_out = root
+        .join("build")
+        .join("my-app")
+        .join("1111111111111111")
+        .join("out");
+    let active_out = root
+        .join("build")
+        .join("my-app")
+        .join("2222222222222222")
+        .join("out");
+    fs::create_dir_all(&stale_out).unwrap();
+    fs::create_dir_all(&active_out).unwrap();
+
+    let body = b"export function main() { return 2; }\n";
+    let stale_body = b"export function main() { return 1; }\n";
+    let uplifted = root.join("my-app.wasm");
+    let stale_raw = stale_out.join("my_app");
+    let active_raw = active_out.join("my_app");
+    let active_wasm = active_out.join("my_app.wasm");
+
+    fs::write(&uplifted, body).unwrap();
+    fs::write(&stale_raw, stale_body).unwrap();
+    fs::write(stale_out.join("my_app.map"), "{}").unwrap();
+    fs::write(&active_raw, body).unwrap();
+    fs::write(active_out.join("my_app.map"), "{}").unwrap();
+    fs::write(&active_wasm, body).unwrap();
+
+    let located = locate_raw_artifact(&uplifted, None, body);
+    assert_eq!(located, active_raw);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn sample_context(out_dir: PathBuf) -> PackageContext {
+    PackageContext {
+        workspace_root: PathBuf::from("/ws"),
+        target_directory: PathBuf::from("/ws/target"),
+        package: metadata::PackageInfo {
+            id: "demo 0.1.0".to_owned(),
+            name: "demo".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: None,
+            license: None,
+            repository: None,
+            homepage: None,
+            keywords: Vec::new(),
+            readme: None,
+            edition: "2021".to_owned(),
+            manifest_path: PathBuf::from("/ws/demo/Cargo.toml"),
+            manifest_dir: PathBuf::from("/ws/demo"),
+        },
+        target: SelectedTarget::Lib {
+            name: "demo".to_owned(),
+        },
+        config: ResolvedBuildConfig {
+            mode: BuildMode::Dev {
+                cargo_release: false,
+                dev_esm: false,
+            },
+            ecma_target: crate::cli::EcmaTarget::Latest,
+            format: OutputFormat::Esm,
+            runtime: RuntimeDelivery::Inline,
+            dts: true,
+            source_map: true,
+            boundary_checks: true,
+            use_client: false,
+            npm: None,
+            panic: PanicMode::Unwind,
+            panic_fmt: crate::cli::PanicFmt::Full,
+            out_dir,
+            chunks: ChunkPlan::Enabled {
+                chunks: Vec::new(),
+                discover: DiscoverChunks::Auto,
+                shared_chunk: None,
+            },
+            cfgs: Vec::new(),
+            reexport: Vec::new(),
+            message_format: MessageFormat::Human,
+        },
+        dep_files: Vec::new(),
+    }
+}
+
+#[test]
+fn build_link_args_emits_discover_chunks_roles_shared_and_shim_module() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+    ctx.config.runtime = RuntimeDelivery::External {
+        shim_module: "custom-runtime".to_owned(),
+    };
+    ctx.config.chunks = ChunkPlan::Enabled {
+        chunks: vec![
+            ChunkSpec {
+                name: "app".to_owned(),
+                entry: "boot".to_owned(),
+            },
+            ChunkSpec {
+                name: "counter".to_owned(),
+                entry: "mount_counter".to_owned(),
+            },
+        ],
+        discover: DiscoverChunks::On,
+        shared_chunk: Some("common".to_owned()),
+    };
+
+    let args = build_link_args(&ctx);
+    assert!(args.contains(&"js-discover-chunks=on".to_owned()));
+    assert!(args.contains(&"js-shim-module=custom-runtime".to_owned()));
+    assert!(args.contains(&"js-chunk=app:boot".to_owned()));
+    assert!(args.contains(&"js-chunk=counter:mount_counter".to_owned()));
+    assert!(args.contains(&"js-chunk-shared=common".to_owned()));
+
+    ctx.config.chunks = ChunkPlan::Disabled;
+    let disabled_args = build_link_args(&ctx);
+    assert!(disabled_args.contains(&"js-discover-chunks=off".to_owned()));
+    assert!(!disabled_args.iter().any(|a| a.starts_with("js-chunk=")));
+    assert!(!disabled_args
+        .iter()
+        .any(|a| a.starts_with("js-chunk-shared=")));
+}
+
+#[test]
+fn build_link_args_emits_debug_names_only_on_release_builds() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+    ctx.config.mode = BuildMode::resolve(Profile::Dev, false, false, true);
+    assert!(!build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+    ctx.config.mode = BuildMode::Release {
+        profile: ReleaseProfile::Speed,
+        debug_names: false,
+    };
+    assert!(!build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+    ctx.config.mode = BuildMode::Release {
+        profile: ReleaseProfile::Speed,
+        debug_names: true,
+    };
+    assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+    ctx.config.mode = BuildMode::Release {
+        profile: ReleaseProfile::Size,
+        debug_names: true,
+    };
+    assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+    ctx.config.mode = BuildMode::Release {
+        profile: ReleaseProfile::Fast,
+        debug_names: true,
+    };
+    assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+    ctx.config.mode = BuildMode::Release {
+        profile: ReleaseProfile::Fast,
+        debug_names: false,
+    };
+    assert!(!build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+}
+
+#[test]
+fn build_link_args_emits_boundary_checks_by_config_and_reexport_crates() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+    ctx.config.mode = BuildMode::Dev {
+        cargo_release: false,
+        dev_esm: false,
+    };
+    ctx.config.reexport = vec!["shared_models".to_owned(), "ui_kit".to_owned()];
+
+    let dev_args = build_link_args(&ctx);
+    assert!(dev_args.contains(&"js-boundary-checks=on".to_owned()));
+    assert!(!dev_args.contains(&"js-boundary-checks=off".to_owned()));
+    assert!(dev_args.contains(&"js-reexport-crate=shared_models".to_owned()));
+    assert!(dev_args.contains(&"js-reexport-crate=ui_kit".to_owned()));
+
+    // Defaults to `on` in release profiles as well unless explicitly disabled.
+    for profile in [
+        ReleaseProfile::Fast,
+        ReleaseProfile::Speed,
+        ReleaseProfile::Size,
+    ] {
+        ctx.config.mode = BuildMode::Release {
+            profile,
+            debug_names: false,
+        };
+        let rel_args = build_link_args(&ctx);
+        assert!(
+            rel_args.contains(&"js-boundary-checks=on".to_owned()),
+            "{:?}",
+            profile
+        );
+        assert!(
+            !rel_args.contains(&"js-boundary-checks=off".to_owned()),
+            "{:?}",
+            profile
+        );
+    }
+
+    ctx.config.boundary_checks = false;
+    let disabled_args = build_link_args(&ctx);
+    assert!(disabled_args.contains(&"js-boundary-checks=off".to_owned()));
+    assert!(!disabled_args.contains(&"js-boundary-checks=on".to_owned()));
+}
+
+#[test]
+fn target_rustflags_includes_custom_cfgs_and_check_cfgs() {
+    let flags = build_target_rustflags(
+        Some("-C opt-level=2"),
+        Some("deadbeef"),
+        &[
+            CfgSpec::parse("web_client").unwrap(),
+            CfgSpec::parse("mode=\"csr\"").unwrap(),
+        ],
+    );
+    assert!(flags.starts_with("-C opt-level=2 "));
+    assert!(flags.contains("--cfg mires --check-cfg=cfg(mires)"));
+    assert!(flags.contains("--cfg mires_build_fp=\"deadbeef\""));
+    assert!(flags.contains("--cfg web_client --check-cfg=cfg(web_client)"));
+    assert!(flags.contains("--cfg mode=\"csr\" --check-cfg=cfg(mode,values(any()))"));
+}
+
+#[test]
+fn getrandom_backend_default_injection_and_opt_outs() {
+    // Default injects `getrandom_backend="custom"`.
+    let default_cfgs = effective_cfgs(&[], None, None);
+    assert_eq!(default_cfgs, vec![default_getrandom_backend_cfg()]);
+    let default_flags = build_target_rustflags(None, None, &default_cfgs);
+    assert!(default_flags.contains("--cfg getrandom_backend=\"custom\""));
+    assert!(default_flags.contains("--check-cfg=cfg(getrandom_backend,values(any()))"));
+
+    // Opt-out via CLI / metadata `--cfg getrandom_backend="unsupported"`.
+    let unsupported = CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap();
+    let cli_opt_out = effective_cfgs(std::slice::from_ref(&unsupported), None, None);
+    assert_eq!(cli_opt_out, vec![unsupported]);
+    assert!(!cli_opt_out.contains(&default_getrandom_backend_cfg()));
+
+    // Opt-out via global `RUSTFLAGS` (various quote and `=` forms).
+    let client_cfg = CfgSpec::parse("client").unwrap();
+    for rustflags in [
+        "--cfg getrandom_backend=\"unsupported\"",
+        "--cfg=getrandom_backend=\"wasm_js\"",
+        "--cfg 'getrandom_backend=\"unsupported\"'",
+        "-C opt-level=2 --cfg \"getrandom_backend=\\\"custom\\\"\"",
+    ] {
+        let cfgs = effective_cfgs(std::slice::from_ref(&client_cfg), None, Some(rustflags));
+        assert_eq!(cfgs, vec![client_cfg.clone()], "RUSTFLAGS={rustflags}");
+    }
+
+    // Opt-out via `CARGO_TARGET_*_RUSTFLAGS`.
+    let target_opt_out = effective_cfgs(&[], Some("--cfg getrandom_backend=\"unsupported\""), None);
+    assert!(target_opt_out.is_empty());
+
+    // `--check-cfg=cfg(getrandom_backend,values(any()))` alone is NOT an opt-out.
+    let check_only = effective_cfgs(
+        &[],
+        None,
+        Some("--check-cfg=cfg(getrandom_backend,values(any()))"),
+    );
+    assert_eq!(check_only, vec![default_getrandom_backend_cfg()]);
+}
+
+#[test]
+fn bare_external_shim_specifier_skips_local_shim_emission() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+    ctx.config.runtime = RuntimeDelivery::External {
+        shim_module: "./runtime.mjs".to_owned(),
+    };
+    assert_eq!(
+        external_shim_relative_path(&ctx.config).as_deref(),
+        Some("runtime.mjs")
+    );
+
+    ctx.config.runtime = RuntimeDelivery::External {
+        shim_module: "host-dom".to_owned(),
+    };
+    assert_eq!(external_shim_relative_path(&ctx.config), None);
+
+    ctx.config.runtime = RuntimeDelivery::External {
+        shim_module: "solid-js/web".to_owned(),
+    };
+    assert_eq!(external_shim_relative_path(&ctx.config), None);
+}
+
+#[test]
+fn external_shim_relative_path_validates_local_specifiers() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+
+    for (specifier, expected) in [
+        ("./shim.mjs", Some("shim.mjs")),
+        ("./sub/shim.mjs", Some("sub/shim.mjs")),
+        ("./../escape.js", None),
+        ("./sub/../escape.js", None),
+        (r"./a\b.js", None),
+        ("./", None),
+        ("./.", None),
+        ("././shim.mjs", None),
+        ("./sub/./shim.mjs", None),
+        (".//abs.js", None),
+        ("./sub/", None),
+    ] {
+        ctx.config.runtime = RuntimeDelivery::External {
+            shim_module: specifier.to_owned(),
+        };
+        assert_eq!(
+            external_shim_relative_path(&ctx.config).as_deref(),
+            expected,
+            "specifier `{specifier}`"
+        );
+    }
+}
+
+#[test]
+fn publishes_auto_discovered_chunks_and_manifest_with_bare_external_shim() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "cargo-mires-publish-auto-{}-{nanos}",
+        std::process::id()
+    ));
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = b"export function main() {}\n//# sourceMappingURL=demo-1234.map\n";
+    let raw_artifact = deps.join("demo-1234");
+    let uplifted = root.join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(
+        deps.join("demo-1234.map"),
+        r#"{"version":3,"file":"demo-1234","sources":[],"mappings":""}"#,
+    )
+    .unwrap();
+    fs::write(
+        deps.join("demo-1234.d.ts"),
+        "export function main(): void;\n",
+    )
+    .unwrap();
+
+    let island_bytes = b"export function __island_counter() {}\n";
+    let shared_bytes = b"export const SHARED = 1;\n";
+    fs::write(deps.join("counter.js"), island_bytes).unwrap();
+    fs::write(deps.join("counter.js.map"), r#"{"version":3}"#).unwrap();
+    fs::write(
+        deps.join("counter.d.ts"),
+        "export function __island_counter(): void;\n",
+    )
+    .unwrap();
+    fs::write(deps.join("shared.js"), shared_bytes).unwrap();
+
+    let island_sha = mires_config::sha256_bytes(island_bytes);
+    let shared_sha = mires_config::sha256_bytes(shared_bytes);
+    let mut counter_artifact = test_artifact(
+        ArtifactKind::Program,
+        island_bytes.len() as u64,
+        island_sha.clone(),
+    );
+    counter_artifact.source_map = Some("counter.js.map".to_owned());
+    counter_artifact.declarations = Some("counter.d.ts".to_owned());
+    let manifest = test_manifest(
+        BTreeMap::from([
+            ("demo".to_owned(), test_entry(EntryKind::Entry, "demo-1234")),
+            (
+                "counter".to_owned(),
+                test_entry(EntryKind::Entry, "counter.js"),
+            ),
+            (
+                "shared".to_owned(),
+                test_entry(EntryKind::Shared, "shared.js"),
+            ),
+        ]),
+        BTreeMap::from([
+            (
+                "demo-1234".to_owned(),
+                test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha()),
+            ),
+            (
+                "demo-1234.map".to_owned(),
+                test_artifact(ArtifactKind::SourceMap, 10, zero_sha()),
+            ),
+            (
+                "demo-1234.d.ts".to_owned(),
+                test_artifact(ArtifactKind::Declarations, 10, zero_sha()),
+            ),
+            ("counter.js".to_owned(), counter_artifact),
+            (
+                "counter.js.map".to_owned(),
+                test_artifact(ArtifactKind::SourceMap, 13, zero_sha()),
+            ),
+            (
+                "counter.d.ts".to_owned(),
+                test_artifact(ArtifactKind::Declarations, 41, zero_sha()),
+            ),
+            (
+                "shared.js".to_owned(),
+                test_artifact(
+                    ArtifactKind::Program,
+                    shared_bytes.len() as u64,
+                    shared_sha.clone(),
+                ),
+            ),
+        ]),
+    );
+    fs::write(
+        deps.join("demo-1234.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // No explicit chunks configured; runtime is External with bare specifier (`host-dom`).
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.config.runtime = RuntimeDelivery::External {
+        shim_module: "host-dom".to_owned(),
+    };
+    let toolchain = ToolchainInfo {
+        channel: "nightly".to_owned(),
+        dylib_path: PathBuf::new(),
+        dylib_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+        mires_link_path: PathBuf::from("/nonexistent/mires-link"),
+        mires_link_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+        sysroot_dir: PathBuf::new(),
+        target: sysroot::TargetSpec::Builtin {
+            name: "mires32-unwind".to_owned(),
+        },
+    };
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    assert_eq!(published.program, out_dir.join("demo.mjs"));
+    assert_eq!(published.source_map, Some(out_dir.join("demo.mjs.map")));
+    assert_eq!(published.dts, Some(out_dir.join("demo.d.mts")));
+    assert_eq!(published.runtime_file, None);
+    let pub_manifest = published.manifest.as_ref().expect("published manifest");
+    assert_eq!(
+        pub_manifest.manifest_path,
+        out_dir.join("demo.artifacts.json")
+    );
+    assert!(out_dir.join("demo.artifacts.json").is_file());
+    assert!(out_dir.join("counter.js").is_file());
+    assert!(out_dir.join("counter.js.map").is_file());
+    assert!(out_dir.join("counter.d.ts").is_file());
+    assert!(out_dir.join("shared.js").is_file());
+
+    assert_eq!(
+        pub_manifest.chunks,
+        vec![
+            JsonChunkInfo {
+                name: "counter".to_owned(),
+                kind: EntryKind::Entry,
+                path: out_dir.join("counter.js"),
+                source_map: Some(out_dir.join("counter.js.map")),
+                dts: Some(out_dir.join("counter.d.ts")),
+                sha256: island_sha,
+                bytes: island_bytes.len() as u64,
+            },
+            JsonChunkInfo {
+                name: "shared".to_owned(),
+                kind: EntryKind::Shared,
+                path: out_dir.join("shared.js"),
+                source_map: None,
+                dts: None,
+                sha256: shared_sha,
+                bytes: shared_bytes.len() as u64,
+            },
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn sample_toolchain(dylib_tag: &str, mires_link_tag: &str) -> ToolchainInfo {
+    ToolchainInfo {
+        channel: "nightly".to_owned(),
+        dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
+        dylib_sha256: mires_config::sha256_bytes(dylib_tag.as_bytes()),
+        mires_link_path: PathBuf::from("/mires/target/release/mires-link"),
+        mires_link_sha256: mires_config::sha256_bytes(mires_link_tag.as_bytes()),
+        sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
+        target: sysroot::TargetSpec::Json {
+            spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
+            name: "mires32-unwind".to_owned(),
+        },
+    }
+}
+
+#[test]
+fn link_fp_invalidates_on_mires_link_hash_without_changing_build_fp() {
+    let tc1 = sample_toolchain("dylib-hash-1", "mires-link-hash-1");
+    let tc2 = sample_toolchain("dylib-hash-1", "mires-link-hash-2");
+    let emit_args = vec!["js-profile=dev".to_owned()];
+    let link_args = vec![
+        "js-modules=esm".to_owned(),
+        "js-runtime=external".to_owned(),
+        "js-shim-module=./shim.mjs".to_owned(),
+    ];
+    let cfgs = vec![CfgSpec::parse("client").unwrap()];
+
+    let build1 = compute_build_fp(
+        &tc1,
+        PanicMode::Unwind,
+        &emit_args,
+        &cfgs,
+        DEFAULT_DEV_CODEGEN_UNITS,
+    );
+    let build2 = compute_build_fp(
+        &tc2,
+        PanicMode::Unwind,
+        &emit_args,
+        &cfgs,
+        DEFAULT_DEV_CODEGEN_UNITS,
+    );
+    assert_eq!(
+        build1, build2,
+        "changing only mires-link must preserve build_fp so Cargo keeps dep rlibs cached"
+    );
+
+    let link1 = compute_link_fp(&tc1, &link_args, &[]);
+    let link2 = compute_link_fp(&tc2, &link_args, &[]);
+    assert_ne!(
+        link1, link2,
+        "changing mires-link (or embedded runtime/shim.js) must invalidate link_fp"
+    );
+}
+
+#[test]
+fn link_fp_invalidates_on_link_env_overrides_without_changing_build_fp() {
+    let tc = sample_toolchain("dylib-hash-1", "mires-link-hash-1");
+    let emit_args = vec!["js-profile=release-speed".to_owned()];
+    let link_args = vec!["js-modules=esm".to_owned(), "js-runtime=inline".to_owned()];
+
+    let base_build = compute_build_fp(
+        &tc,
+        PanicMode::Unwind,
+        &emit_args,
+        &[],
+        DEFAULT_RELEASE_CODEGEN_UNITS,
+    );
+    let base_link = compute_link_fp(&tc, &link_args, &[]);
+
+    let fat_str_env = vec![("MIRES_STR_PROVENANCE".to_owned(), "fat".to_owned())];
+    let off_str_env = vec![("MIRES_STR_PROVENANCE".to_owned(), "off".to_owned())];
+    let witness_env = vec![("MIRES_WITNESS_CHECK".to_owned(), "1".to_owned())];
+    let passes_env = vec![("MIRES_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
+    let disable_loop_env = vec![("MIRES_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())];
+    let disable_fn_env = vec![("MIRES_DISABLE_PASSES".to_owned(), "fn_opt".to_owned())];
+
+    let fp_vars: Vec<&'static str> = EnvKnob::ALL
+        .iter()
+        .filter(|k| k.affects_link_fingerprint())
+        .map(|k| k.name())
+        .collect();
+    for required in [
+        "MIRES_DISABLE_PASSES",
+        "MIRES_THIN_LTO",
+        "MIRES_WORLD2_RAW",
+        "MIRES_UTF16_STR",
+        "MIRES_HOST_STR",
+        "MIRES_DISABLE_RC_CELL",
+        "MIRES_DYNAMIC_WITNESS",
+        "MIRES_FAT_STR_REGION",
+        "MIRES_WITNESS_STRICT",
+        "MIRES_ASSERT_ZERO_WITNESS_FAILURES",
+    ] {
+        assert!(
+            fp_vars.contains(&required),
+            "{required} must be tracked in EnvKnob link-fingerprint vars"
+        );
+    }
+
+    let fat_link = compute_link_fp(&tc, &link_args, &fat_str_env);
+    let off_link = compute_link_fp(&tc, &link_args, &off_str_env);
+    let witness_link = compute_link_fp(&tc, &link_args, &witness_env);
+    let passes_link = compute_link_fp(&tc, &link_args, &passes_env);
+    let disable_loop_link = compute_link_fp(&tc, &link_args, &disable_loop_env);
+    let disable_fn_link = compute_link_fp(&tc, &link_args, &disable_fn_env);
+
+    assert_ne!(base_link, fat_link);
+    assert_ne!(base_link, off_link);
+    assert_ne!(fat_link, off_link);
+    assert_ne!(base_link, witness_link);
+    assert_ne!(base_link, passes_link);
+    assert_ne!(base_link, disable_loop_link);
+    assert_ne!(base_link, disable_fn_link);
+    assert_ne!(disable_loop_link, disable_fn_link);
+    assert_eq!(
+        base_build,
+        compute_build_fp(
+            &tc,
+            PanicMode::Unwind,
+            &emit_args,
+            &[],
+            DEFAULT_RELEASE_CODEGEN_UNITS,
+        )
+    );
+}
+
+#[test]
+fn build_fp_invalidates_on_dylib_sysroot_panic_emit_cfgs_and_codegen_units() {
+    let tc = sample_toolchain("dylib-1", "mires-link-1");
+    let emit = vec!["js-profile=dev".to_owned()];
+    let base = compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 16);
+
+    let tc_dylib = sample_toolchain("dylib-2", "mires-link-1");
+    assert_ne!(
+        base,
+        compute_build_fp(&tc_dylib, PanicMode::Unwind, &emit, &[], 16)
+    );
+
+    let mut tc_sysroot = tc.clone();
+    tc_sysroot.sysroot_dir = PathBuf::from("/mires/build/sysroots/xyz");
+    assert_ne!(
+        base,
+        compute_build_fp(&tc_sysroot, PanicMode::Unwind, &emit, &[], 16)
+    );
+
+    assert_ne!(
+        base,
+        compute_build_fp(&tc, PanicMode::Abort, &emit, &[], 16)
+    );
+    assert_ne!(
+        base,
+        compute_build_fp(
+            &tc,
+            PanicMode::Unwind,
+            &["js-profile=release-speed".to_owned()],
+            &[],
+            16,
+        )
+    );
+    assert_ne!(
+        base,
+        compute_build_fp(
+            &tc,
+            PanicMode::Unwind,
+            &emit,
+            &[CfgSpec::parse("custom_cfg").unwrap()],
+            16,
+        )
+    );
+    assert_ne!(
+        base,
+        compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 1)
+    );
+    assert_ne!(
+        base,
+        compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 8)
+    );
+}
+
+#[test]
+fn codegen_units_defaults_by_profile_and_honors_env_override() {
+    assert_eq!(resolve_codegen_units_with_override(Profile::Dev, None), 16);
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::ReleaseFast, None),
+        16
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::ReleaseSpeed, None),
+        1
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::ReleaseSize, None),
+        1
+    );
+
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::Dev, Some("8")),
+        8
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::ReleaseFast, Some("4")),
+        4
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(" 8 ")),
+        8
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::Dev, Some("1")),
+        1
+    );
+    assert_eq!(
+        resolve_codegen_units_with_override(Profile::Dev, Some("512")),
+        256
+    );
+
+    for invalid in ["", "0", "-4", "abc"] {
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::Dev, Some(invalid)),
+            16,
+            "invalid override `{invalid}` should fall back to dev default"
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseFast, Some(invalid)),
+            16,
+            "invalid override `{invalid}` should fall back to release-fast multi-CGU default"
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(invalid)),
+            1,
+            "invalid override `{invalid}` should fall back to release default"
+        );
+    }
+}
+
+#[test]
+fn cargo_incremental_defaults_on_for_dev_and_release_fast_when_unset() {
+    for profile in [Profile::Dev, Profile::ReleaseFast] {
+        assert_eq!(default_cargo_incremental(profile, None), Some("1"));
+        assert_eq!(
+            default_cargo_incremental(profile, Some(OsStr::new("0"))),
+            None
+        );
+        assert_eq!(
+            default_cargo_incremental(profile, Some(OsStr::new("1"))),
+            None
+        );
+        assert_eq!(
+            default_cargo_incremental(profile, Some(OsStr::new(""))),
+            None
+        );
+    }
+    assert_eq!(default_cargo_incremental(Profile::ReleaseSpeed, None), None);
+    assert_eq!(default_cargo_incremental(Profile::ReleaseSize, None), None);
+}
+
+#[test]
+fn default_cache_dir_uses_target_dir_mires_cache_and_respects_overrides() {
+    let target_dir = PathBuf::from("workspace").join("target");
+    let expected = target_dir.join("mires-cache");
+
+    assert_eq!(
+        resolve_default_cache_dir(&target_dir, None, None),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        resolve_default_cache_dir(&target_dir, None, Some(OsStr::new("0"))),
+        Some(expected)
+    );
+    assert_eq!(
+        resolve_default_cache_dir(&target_dir, None, Some(OsStr::new("1"))),
+        None
+    );
+    let custom = PathBuf::from("custom").join("cache");
+    assert_eq!(
+        resolve_default_cache_dir(&target_dir, Some(custom.as_os_str()), None),
+        None
+    );
+    assert_eq!(
+        resolve_default_cache_dir(&target_dir, Some(OsStr::new("")), None),
+        None
+    );
+    assert!(
+        !EnvKnob::CacheDir.affects_link_fingerprint(),
+        "MIRES_CACHE_DIR must not invalidate link_fp"
+    );
+    assert!(
+        !EnvKnob::CacheDisable.affects_link_fingerprint(),
+        "MIRES_CACHE_DISABLE must not invalidate link_fp"
+    );
+    assert!(
+        !EnvKnob::ALL
+            .iter()
+            .filter(|k| k.affects_link_fingerprint())
+            .any(|k| k.name() == ENV_CACHE_DIR || k.name() == ENV_CACHE_DISABLE),
+        "cache policy knobs must never appear in link_fp overrides"
+    );
+}
+
+#[test]
+fn extracts_sorted_deduplicated_external_imports_from_artifact_manifest() {
+    let mut demo = test_artifact(ArtifactKind::Program, 10, zero_sha());
+    demo.imports = BTreeMap::from([
+        ("./shim.mjs".to_owned(), None),
+        ("./shared.mjs".to_owned(), Some("shared.mjs".to_owned())),
+        ("react".to_owned(), None),
+        ("node:crypto".to_owned(), None),
+        ("@scope/ui/button".to_owned(), None),
+    ]);
+    let mut counter = test_artifact(ArtifactKind::Program, 10, zero_sha());
+    counter.imports = BTreeMap::from([
+        ("./shim.mjs".to_owned(), Some("shim.mjs".to_owned())),
+        ("./shared.mjs".to_owned(), Some("shared.mjs".to_owned())),
+        ("react".to_owned(), None),
+        ("chart.js".to_owned(), None),
+        ("host-dom".to_owned(), None),
+    ]);
+    let doc = test_manifest(
+        BTreeMap::new(),
+        BTreeMap::from([
+            ("demo.mjs".to_owned(), demo),
+            ("counter.mjs".to_owned(), counter),
+            (
+                "demo.mjs.map".to_owned(),
+                test_artifact(ArtifactKind::SourceMap, 10, zero_sha()),
+            ),
+            (
+                "demo.d.mts".to_owned(),
+                test_artifact(ArtifactKind::Declarations, 10, zero_sha()),
+            ),
+        ]),
+    );
+
+    assert_eq!(
+        extract_external_imports(&doc),
+        vec![
+            "@scope/ui/button".to_owned(),
+            "chart.js".to_owned(),
+            "host-dom".to_owned(),
+            "node:crypto".to_owned(),
+            "react".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn extract_external_imports_returns_empty_without_external_entries() {
+    let empty_doc = test_manifest(BTreeMap::new(), BTreeMap::new());
+    assert!(extract_external_imports(&empty_doc).is_empty());
+    let mut app = test_artifact(ArtifactKind::Program, 10, zero_sha());
+    app.imports = BTreeMap::from([
+        ("./shim.mjs".to_owned(), None),
+        ("./chunk.mjs".to_owned(), Some("chunk.mjs".to_owned())),
+    ]);
+    let local_only = test_manifest(
+        BTreeMap::new(),
+        BTreeMap::from([("app.mjs".to_owned(), app)]),
+    );
+    assert!(extract_external_imports(&local_only).is_empty());
+}
+
+#[test]
+fn publishes_rich_npm_package_json_and_external_imports() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "cargo-mires-publish-npm-{}-{nanos}",
+        std::process::id()
+    ));
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = b"import 'chart.js'; export function main() {}\n";
+    let raw_artifact = deps.join("demo-5678");
+    let uplifted = root.join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+
+    let mut primary_artifact =
+        test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_artifact.imports = BTreeMap::from([
+        ("./shim.mjs".to_owned(), None),
+        ("chart.js".to_owned(), None),
+        ("@org/runtime".to_owned(), None),
+    ]);
+    let manifest = test_manifest(
+        BTreeMap::from([("demo".to_owned(), test_entry(EntryKind::Entry, "demo-5678"))]),
+        BTreeMap::from([("demo-5678".to_owned(), primary_artifact)]),
+    );
+    fs::write(
+        deps.join("demo-5678.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir);
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig {
+        name: Some("@org/demo".to_owned()),
+        dependencies: std::collections::BTreeMap::from([(
+            "chart.js".to_owned(),
+            "^4.4.0".to_owned(),
+        )]),
+        peer_dependencies: std::collections::BTreeMap::from([(
+            "@org/runtime".to_owned(),
+            "^1.0.0".to_owned(),
+        )]),
+        infer_peer_dependencies: true,
+        side_effects: Some(false),
+        keywords: vec!["mires".to_owned()],
+        repository: Some("https://github.com/org/demo".to_owned()),
+        ..Default::default()
+    });
+
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+    let pub_manifest = published.manifest.expect("published manifest");
+    assert_eq!(
+        pub_manifest.external_imports,
+        vec!["@org/runtime".to_owned(), "chart.js".to_owned()]
+    );
+
+    let pkg_path = published.package_json.as_ref().unwrap();
+    let pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pkg_path).unwrap()).unwrap();
+    assert_eq!(pkg["name"], "@org/demo");
+    assert_eq!(pkg["sideEffects"], false);
+    assert_eq!(pkg["keywords"], serde_json::json!(["mires"]));
+    assert_eq!(pkg["repository"], "https://github.com/org/demo");
+    assert_eq!(
+        pkg["dependencies"],
+        serde_json::json!({ "chart.js": "^4.4.0" })
+    );
+    assert_eq!(
+        pkg["peerDependencies"],
+        serde_json::json!({ "@org/runtime": "^1.0.0" })
+    );
+
+    let json_output = BuildJsonOutput {
+        schema: IPC_JSON_SCHEMA,
+        package: ctx.package.name,
+        profile: ctx.config.profile(),
+        format: ctx.config.format,
+        runtime: ctx.config.runtime.mode(),
+        out_dir: ctx.config.out_dir,
+        program: published.program,
+        source_map: published.source_map,
+        dts: published.dts,
+        runtime_file: published.runtime_file,
+        package_json: published.package_json,
+        manifest_path: Some(pub_manifest.manifest_path),
+        manifest: Some(pub_manifest.manifest),
+        chunks: pub_manifest.chunks,
+        external_imports: pub_manifest.external_imports,
+        extra_files: Vec::new(),
+        dep_files: Vec::new(),
+        elapsed_secs: 0.1,
+    };
+    let serialized: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&json_output).unwrap()).unwrap();
+    assert_eq!(
+        serialized["external_imports"],
+        serde_json::json!(["@org/runtime", "chart.js"])
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copies_crate_local_js_assets_rejects_traversal_and_tracks_dep_files() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "cargo-mires-local-assets-{}-{nanos}",
+        std::process::id()
+    ));
+    let crate_dir = root.join("my_crate");
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(crate_dir.join("src/sub")).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    // Crate-root helper takes precedence over src/helper.js; src/sub/util.mjs is resolved via src/ fallback.
+    let root_helper = crate_dir.join("helper.js");
+    let src_helper = crate_dir.join("src/helper.js");
+    let src_util = crate_dir.join("src/sub/util.mjs");
+    let outside_escape = root.join("escape.js");
+    fs::write(&root_helper, "export const FROM = 'root';\n").unwrap();
+    fs::write(&src_helper, "export const FROM = 'src';\n").unwrap();
+    fs::write(&src_util, "export const UTIL = 42;\n").unwrap();
+    fs::write(&outside_escape, "export const SECRET = true;\n").unwrap();
+
+    let primary_js = b"import './helper.js'; import './sub/util.mjs'; export function main() {}\n";
+    let raw_artifact = deps.join("demo-9999");
+    let uplifted = root.join("demo.wasm");
+    let chunk_js = b"export function __island_btn() {}\n";
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("btn.mjs"), chunk_js).unwrap();
+    // Put a crate-local btn.mjs to verify emitted linker chunks are NOT overwritten by local assets.
+    fs::write(crate_dir.join("btn.mjs"), "export const WRONG = 1;\n").unwrap();
+
+    let mut demo_artifact =
+        test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    demo_artifact.imports = BTreeMap::from([
+        ("./helper.js".to_owned(), None),
+        ("./sub/util.mjs".to_owned(), None),
+        ("./missing.js".to_owned(), None),
+        ("./../escape.js".to_owned(), None),
+        ("../escape.js".to_owned(), None),
+        ("./sub/../escape.js".to_owned(), None),
+        ("./a\\b.js".to_owned(), None),
+        ("./demo.mjs".to_owned(), None),
+        ("./btn.mjs".to_owned(), Some("btn.mjs".to_owned())),
+        ("react".to_owned(), None),
+    ]);
+    let mut btn_artifact = test_artifact(
+        ArtifactKind::Program,
+        chunk_js.len() as u64,
+        mires_config::sha256_bytes(chunk_js),
+    );
+    btn_artifact.imports = BTreeMap::from([("./helper.js".to_owned(), None)]);
+    let manifest = test_manifest(
+        BTreeMap::from([
+            ("demo".to_owned(), test_entry(EntryKind::Entry, "demo-9999")),
+            ("btn".to_owned(), test_entry(EntryKind::Entry, "btn.mjs")),
+        ]),
+        BTreeMap::from([
+            ("demo-9999".to_owned(), demo_artifact),
+            ("btn.mjs".to_owned(), btn_artifact),
+        ]),
+    );
+    fs::write(
+        deps.join("demo-9999.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.package.manifest_dir = crate_dir.clone();
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+    // Both crate-local JS assets were copied to out_dir with expected contents.
+    assert_eq!(
+        fs::read_to_string(out_dir.join("helper.js")).unwrap(),
+        "export const FROM = 'root';\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("sub/util.mjs")).unwrap(),
+        "export const UTIL = 42;\n"
+    );
+    // Emitted chunk was preserved, not overwritten by crate-local file.
+    assert_eq!(fs::read(out_dir.join("btn.mjs")).unwrap(), chunk_js);
+    // Missing and traversal paths were rejected / skipped.
+    assert!(!out_dir.join("missing.js").exists());
+    assert!(!out_dir.join("escape.js").exists());
+
+    // Emitted list records copied local assets.
+    let emitted_names: Vec<&str> = published
+        .emitted
+        .iter()
+        .map(|f| f.relative_name.as_str())
+        .collect();
+    assert!(emitted_names.contains(&"helper.js"));
+    assert!(emitted_names.contains(&"sub/util.mjs"));
+
+    // Source paths are tracked in `local_assets` and merged into `dep_files`.
+    assert_eq!(
+        published.local_assets,
+        vec![root_helper.clone(), src_util.clone()]
+    );
+    let dep_files = merge_dep_files(
+        vec![crate_dir.join("Cargo.toml"), root_helper.clone()],
+        &published.local_assets,
+    );
+    assert_eq!(
+        dep_files,
+        vec![crate_dir.join("Cargo.toml"), root_helper.clone(), src_util]
+    );
+
+    // Relative `./...` and `../...` imports are never reported as external npm packages.
+    assert_eq!(
+        published
+            .manifest
+            .as_ref()
+            .expect("manifest")
+            .external_imports,
+        vec!["react".to_owned()]
+    );
+
+    // Same-file in-place out_dir does not truncate crate-local JS assets.
+    let mut same_dir_ctx = sample_context(crate_dir.clone());
+    same_dir_ctx.package.manifest_dir = crate_dir;
+    same_dir_ctx.config.source_map = false;
+    same_dir_ctx.config.dts = false;
+    let in_place =
+        publish_artifacts(&same_dir_ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&root_helper).unwrap(),
+        "export const FROM = 'root';\n"
+    );
+    assert!(in_place.local_assets.contains(&root_helper));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn build_link_args_emits_dev_modules_only_for_dev_esm_and_updates_link_fp() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    ctx.config.mode = BuildMode::Dev {
+        cargo_release: false,
+        dev_esm: false,
+    };
+    ctx.config.format = OutputFormat::Esm;
+    let off_args = build_link_args(&ctx);
+    assert!(!off_args.contains(&"js-dev-modules=on".to_owned()));
+    let off_fp = compute_link_fp(&toolchain, &off_args, &[]);
+
+    ctx.config.mode = BuildMode::Dev {
+        cargo_release: false,
+        dev_esm: true,
+    };
+    let on_args = build_link_args(&ctx);
+    assert!(on_args.contains(&"js-dev-modules=on".to_owned()));
+    let on_fp = compute_link_fp(&toolchain, &on_args, &[]);
+    assert_ne!(off_fp, on_fp);
+
+    // Ignored for non-Dev profiles.
+    for profile in [
+        Profile::ReleaseFast,
+        Profile::ReleaseSpeed,
+        Profile::ReleaseSize,
+    ] {
+        ctx.config.mode = BuildMode::resolve(profile, true, true, false);
+        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
+    }
+}
+
+#[test]
+fn build_link_args_emits_ecma_target_and_invalidates_only_link_fp() {
+    let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    ctx.config.mode = BuildMode::Release {
+        profile: ReleaseProfile::Speed,
+        debug_names: false,
+    };
+
+    let emit_args = build_emit_args(&ctx.config);
+    let build_fp_before = compute_build_fp(&toolchain, ctx.config.panic, &emit_args, &[], 1);
+
+    ctx.config.ecma_target = crate::cli::EcmaTarget::Es2020;
+    let args_2020 = build_link_args(&ctx);
+    assert!(args_2020.contains(&"js-ecma-target=2020".to_owned()));
+    let link_fp_2020 = compute_link_fp(&toolchain, &args_2020, &[]);
+
+    ctx.config.ecma_target = crate::cli::EcmaTarget::Es2018;
+    let args_2018 = build_link_args(&ctx);
+    assert!(args_2018.contains(&"js-ecma-target=2018".to_owned()));
+    let link_fp_2018 = compute_link_fp(&toolchain, &args_2018, &[]);
+
+    ctx.config.ecma_target = crate::cli::EcmaTarget::Latest;
+    let args_latest = build_link_args(&ctx);
+    assert!(args_latest.contains(&"js-ecma-target=latest".to_owned()));
+    let link_fp_latest = compute_link_fp(&toolchain, &args_latest, &[]);
+
+    let build_fp_after = compute_build_fp(
+        &toolchain,
+        ctx.config.panic,
+        &build_emit_args(&ctx.config),
+        &[],
+        1,
+    );
+    assert_eq!(
+        build_fp_before, build_fp_after,
+        "switching --ecma-target must NOT invalidate build_fp / dependency .rlibs"
+    );
+    assert_ne!(link_fp_2020, link_fp_2018);
+    assert_ne!(link_fp_2020, link_fp_latest);
+    assert_ne!(link_fp_2018, link_fp_latest);
+}
+
+#[test]
+fn publish_artifacts_incrementally_copies_and_prunes_dev_parts_dir() {
+    let root = env::temp_dir().join(format!(
+        "cargo-mires-dev-parts-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    let raw_parts = deps.join("demo-9999.parts");
+    fs::create_dir_all(&raw_parts).unwrap();
+
+    let barrel = concat!(
+        "import * as __rt from \"./demo-9999.parts/runtime.mjs\";\n",
+        "import { add } from \"./demo-9999.parts/p_demo_00.mjs\";\n",
+        "export { add };\n",
+    );
+    let raw_artifact = deps.join("demo-9999");
+    let uplifted = root.join("demo.wasm");
+    fs::write(&raw_artifact, barrel).unwrap();
+    fs::write(&uplifted, barrel).unwrap();
+    fs::write(raw_parts.join("runtime.mjs"), "export const rt = 1;\n").unwrap();
+    fs::write(
+        raw_parts.join("p_demo_00.mjs"),
+        "export function add(a, b) { return a + b; }\n",
+    )
+    .unwrap();
+    fs::write(raw_parts.join("p_old_00.mjs"), "export function old() {}\n").unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.config.mode = BuildMode::Dev {
+        cargo_release: false,
+        dev_esm: true,
+    };
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let first = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    let published_js = fs::read_to_string(out_dir.join("demo.mjs")).unwrap();
+    assert!(published_js.contains("\"./demo.parts/runtime.mjs\""));
+    assert!(published_js.contains("\"./demo.parts/p_demo_00.mjs\""));
+    assert!(!published_js.contains("demo-9999.parts"));
+
+    let out_parts = out_dir.join("demo.parts");
+    assert!(out_parts.join("runtime.mjs").is_file());
+    assert!(out_parts.join("p_demo_00.mjs").is_file());
+    assert!(out_parts.join("p_old_00.mjs").is_file());
+    assert!(first
+        .emitted
+        .iter()
+        .any(|file| file.relative_name == "demo.parts" && file.path == out_parts));
+
+    // Ensure subsequent mtime on a changed file is visibly distinct from unchanged files.
+    let unchanged_dst = out_parts.join("runtime.mjs");
+    let unchanged_mtime_before = fs::metadata(&unchanged_dst).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    fs::write(
+        raw_parts.join("p_demo_00.mjs"),
+        "export function add(a, b) { return a + b + 1; }\n",
+    )
+    .unwrap();
+    fs::remove_file(raw_parts.join("p_old_00.mjs")).unwrap();
+    fs::write(
+        raw_parts.join("p_new_00.mjs"),
+        "export function fresh() {}\n",
+    )
+    .unwrap();
+
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    let unchanged_mtime_after = fs::metadata(&unchanged_dst).unwrap().modified().unwrap();
+    assert_eq!(unchanged_mtime_before, unchanged_mtime_after);
+    assert_eq!(
+        fs::read_to_string(out_parts.join("p_demo_00.mjs")).unwrap(),
+        "export function add(a, b) { return a + b + 1; }\n"
+    );
+    assert!(out_parts.join("p_new_00.mjs").is_file());
+    assert!(!out_parts.join("p_old_00.mjs").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn decodes_and_formats_react_report_from_artifact_manifest() {
+    let json = serde_json::json!({
+        "schema": 3,
+        "object_format": 1,
+        "jir_schema": 1,
+        "semantic_policy": "default",
+        "syntax_ceiling": "latest",
+        "entries": {},
+        "artifacts": {},
+        "react": {
+            "schema": 1,
+            "browser_dom_only": true,
+            "templates_synthesized": 3,
+            "custom_hooks_memoized": 1,
+            "callbacks_stabilized": 2,
+            "zero_copy_slots": 4,
+            "scalar_states_unboxed": 1,
+            "plugins": {
+                "ctx": false,
+                "portal": false,
+                "extra_hooks": false,
+                "child": true,
+                "svg": false,
+                "style": true,
+                "bool_attr": false,
+                "templates": true
+            },
+            "components": [
+                {
+                    "name": "TradingTable",
+                    "role": "exported-root",
+                    "renderer": "direct-dom",
+                    "memo_scopes": 2,
+                    "keyed_lists": 1,
+                    "templates": 1,
+                    "callbacks_stabilized": 2,
+                    "direct_hooks": true
+                },
+                {
+                    "name": "InteropPanel",
+                    "role": "exported-root",
+                    "renderer": "react-vdom",
+                    "reason": "forced-react-attr",
+                    "memo_scopes": 1,
+                    "keyed_lists": 0,
+                    "templates": 0,
+                    "callbacks_stabilized": 0,
+                    "direct_hooks": false
+                }
+            ]
+        }
+    });
+    let doc: ArtifactManifest = serde_json::from_value(json).expect("decode manifest");
+    let report = doc.react.as_ref().expect("react report present");
+    let table = report.format_table();
+    assert!(table.contains("browser_dom_only=true"), "{table}");
+    assert!(
+        table.contains("plugins=[child, style, templates]"),
+        "{table}"
+    );
+    assert!(
+        table.contains("TradingTable") && table.contains("direct-dom"),
+        "{table}"
+    );
+    assert!(
+        table.contains("InteropPanel") && table.contains("forced-react-attr"),
+        "{table}"
+    );
+}
+
+#[test]
+fn publishes_per_chunk_use_client_and_rewritten_npm_source_maps() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "cargo-mires-chunk-use-client-{}-{nanos}",
+        std::process::id()
+    ));
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = b"import { useState } from \"react\";\nexport function App() {}\n";
+    let widget_js = b"import { jsx } from \"react/jsx-runtime\";\nexport function Widget() {}\n";
+    let ssr_js =
+        b"import { renderToString } from \"react-dom/server\";\nexport function render() {}\n";
+    let util_js = b"export function add(a, b) { return a + b; }\n";
+
+    let raw_artifact = deps.join("demo-7777");
+    let uplifted = root.join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("widget.mjs"), widget_js).unwrap();
+    fs::write(
+        deps.join("widget.mjs.map"),
+        r#"{"version":3,"file":"widget.wasm","sources":["/Users/alice/.cargo/registry/src/idx/foo-1.0/src/lib.rs"],"sourcesContent":["fn x() {}"],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+    fs::write(deps.join("ssr.mjs"), ssr_js).unwrap();
+    fs::write(
+        deps.join("ssr.mjs.map"),
+        r#"{"version":3,"file":"ssr.wasm","sources":["/Users/alice/secret/src/ssr.rs"],"sourcesContent":["fn ssr() {}"],"mappings":"AAAA"}"#,
+    )
+    .unwrap();
+    fs::write(deps.join("util.mjs"), util_js).unwrap();
+
+    let mut demo_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    demo_art.imports = BTreeMap::from([("react".to_owned(), None)]);
+    let mut widget_art = test_artifact(ArtifactKind::Program, widget_js.len() as u64, zero_sha());
+    widget_art.source_map = Some("widget.mjs.map".to_owned());
+    widget_art.imports = BTreeMap::from([("react/jsx-runtime".to_owned(), None)]);
+    let mut ssr_art = test_artifact(ArtifactKind::Program, ssr_js.len() as u64, zero_sha());
+    ssr_art.source_map = Some("ssr.mjs.map".to_owned());
+    ssr_art.imports = BTreeMap::from([
+        ("react-dom/server".to_owned(), None),
+        ("react".to_owned(), None),
+    ]);
+    let util_art = test_artifact(ArtifactKind::Program, util_js.len() as u64, zero_sha());
+    let manifest = test_manifest(
+        BTreeMap::from([
+            ("demo".to_owned(), test_entry(EntryKind::Entry, "demo-7777")),
+            (
+                "widget".to_owned(),
+                test_entry(EntryKind::Entry, "widget.mjs"),
+            ),
+            ("ssr".to_owned(), test_entry(EntryKind::Entry, "ssr.mjs")),
+            ("util".to_owned(), test_entry(EntryKind::Entry, "util.mjs")),
+        ]),
+        BTreeMap::from([
+            ("demo-7777".to_owned(), demo_art),
+            ("widget.mjs".to_owned(), widget_art),
+            ("ssr.mjs".to_owned(), ssr_art),
+            ("util.mjs".to_owned(), util_art),
+        ]),
+    );
+    fs::write(
+        deps.join("demo-7777.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = root.clone();
+    ctx.config.use_client = true;
+    ctx.config.source_map = true;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+    // Primary and React client chunk get `"use client";\n`.
+    assert!(fs::read_to_string(out_dir.join("demo.mjs"))
+        .unwrap()
+        .starts_with("\"use client\";\n"));
+    assert!(fs::read_to_string(out_dir.join("widget.mjs"))
+        .unwrap()
+        .starts_with("\"use client\";\n"));
+
+    // SSR chunk and non-React utility chunk must NOT get `"use client"`.
+    assert!(!fs::read_to_string(out_dir.join("ssr.mjs"))
+        .unwrap()
+        .contains("use client"));
+    assert!(!fs::read_to_string(out_dir.join("util.mjs"))
+        .unwrap()
+        .contains("use client"));
+
+    // Chunk source maps are rewritten for publish (`file`, redacted paths, stripped sourcesContent)
+    // and shifted by 1 line only when `"use client"` was prepended.
+    let widget_map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("widget.mjs.map")).unwrap()).unwrap();
+    assert_eq!(widget_map["file"], "widget.mjs");
+    assert_eq!(
+        widget_map["sources"],
+        serde_json::json!(["cargo://foo-1.0/src/lib.rs"])
+    );
+    assert!(widget_map.get("sourcesContent").is_none());
+    assert_eq!(widget_map["mappings"], ";AAAA");
+
+    let ssr_map: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("ssr.mjs.map")).unwrap()).unwrap();
+    assert_eq!(ssr_map["file"], "ssr.mjs");
+    assert_eq!(ssr_map["sources"], serde_json::json!(["<external>/ssr.rs"]));
+    assert!(ssr_map.get("sourcesContent").is_none());
+    assert_eq!(ssr_map["mappings"], "AAAA");
+
+    // Chunk sha256 matches actual bytes written on disk.
+    let widget_chunk = published
+        .manifest
+        .as_ref()
+        .unwrap()
+        .chunks
+        .iter()
+        .find(|c| c.name == "widget")
+        .unwrap();
+    let disk_bytes = fs::read(out_dir.join("widget.mjs")).unwrap();
+    assert_eq!(widget_chunk.bytes, disk_bytes.len() as u64);
+    assert_eq!(widget_chunk.sha256, mires_config::sha256_bytes(&disk_bytes));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extract_published_chunks_does_not_revive_stale_sidecars_on_disk() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-stale-sidecars")
+            .unwrap();
+    let out_dir = dir.path().join("dist");
+    let deps = dir.path().join("deps");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    let chunk_bytes = b"export function widget() { return 1; }\n";
+    let chunk_sha = mires_config::sha256_bytes(chunk_bytes);
+    fs::write(out_dir.join("widget.mjs"), chunk_bytes).unwrap();
+    // Pre-existing stale sidecars in out_dir from an earlier build.
+    fs::write(out_dir.join("widget.mjs.map"), r#"{"version":3}"#).unwrap();
+    fs::write(
+        out_dir.join("widget.d.mts"),
+        "export function widget(): number;\n",
+    )
+    .unwrap();
+    fs::write(
+        out_dir.join("widget.d.ts"),
+        "export function widget(): number;\n",
+    )
+    .unwrap();
+
+    // 1. Manifest omits `source_map` and `declarations`: even with flags enabled, stale
+    //    on-disk sidecars must NOT be picked up.
+    let manifest_without_sidecars = test_manifest(
+        BTreeMap::from([(
+            "widget".to_owned(),
+            test_entry(EntryKind::Entry, "widget.mjs"),
+        )]),
+        BTreeMap::from([(
+            "widget.mjs".to_owned(),
+            test_artifact(
+                ArtifactKind::Program,
+                chunk_bytes.len() as u64,
+                chunk_sha.clone(),
+            ),
+        )]),
+    );
+    let chunks = extract_published_chunks(
+        &manifest_without_sidecars,
+        None,
+        &out_dir,
+        &BTreeMap::new(),
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].source_map, None);
+    assert_eq!(chunks[0].dts, None);
+
+    // 2. Manifest lists sidecars, but build disabled them (`include_source_map = false`,
+    //    `include_dts = false`): stale on-disk sidecars must still be excluded.
+    let mut widget_with_sidecars = test_artifact(
+        ArtifactKind::Program,
+        chunk_bytes.len() as u64,
+        chunk_sha.clone(),
+    );
+    widget_with_sidecars.source_map = Some("widget.mjs.map".to_owned());
+    widget_with_sidecars.declarations = Some("widget.d.mts".to_owned());
+    let manifest_with_sidecars = test_manifest(
+        BTreeMap::from([(
+            "widget".to_owned(),
+            test_entry(EntryKind::Entry, "widget.mjs"),
+        )]),
+        BTreeMap::from([("widget.mjs".to_owned(), widget_with_sidecars)]),
+    );
+    let disabled = extract_published_chunks(
+        &manifest_with_sidecars,
+        None,
+        &out_dir,
+        &BTreeMap::new(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(disabled.len(), 1);
+    assert_eq!(disabled[0].source_map, None);
+    assert_eq!(disabled[0].dts, None);
+
+    // 3. When both flags and manifest declarations are present, the declared paths are returned.
+    let enabled = extract_published_chunks(
+        &manifest_with_sidecars,
+        None,
+        &out_dir,
+        &BTreeMap::new(),
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(enabled[0].source_map, Some(out_dir.join("widget.mjs.map")));
+    assert_eq!(enabled[0].dts, Some(out_dir.join("widget.d.mts")));
+
+    // 4. End-to-end `publish_artifacts` into the same `out_dir` with `source_map = false` and
+    //    `dts = false` must keep stale sidecars out of both `JsonChunkInfo` and `package.json`.
+    let primary_js = b"export function main() {}\n";
+    let raw_artifact = deps.join("demo-9999");
+    let uplifted = dir.path().join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("widget.mjs"), chunk_bytes).unwrap();
+    let e2e_manifest = test_manifest(
+        BTreeMap::from([
+            ("demo".to_owned(), test_entry(EntryKind::Entry, "demo-9999")),
+            (
+                "widget".to_owned(),
+                test_entry(EntryKind::Entry, "widget.mjs"),
+            ),
+        ]),
+        BTreeMap::from([
+            (
+                "demo-9999".to_owned(),
+                test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha()),
+            ),
+            (
+                "widget.mjs".to_owned(),
+                test_artifact(ArtifactKind::Program, chunk_bytes.len() as u64, chunk_sha),
+            ),
+        ]),
+    );
+    fs::write(
+        deps.join("demo-9999.artifacts.json"),
+        serde_json::to_vec_pretty(&e2e_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir);
+    ctx.workspace_root = dir.path().to_path_buf();
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    let pub_chunks = &published.manifest.as_ref().unwrap().chunks;
+    assert_eq!(pub_chunks.len(), 1);
+    assert_eq!(pub_chunks[0].source_map, None);
+    assert_eq!(pub_chunks[0].dts, None);
+
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        pkg["exports"]["./widget"].get("types").is_none(),
+        "stale .d.mts/.d.ts must not be revived in package.json: {pkg}"
+    );
+}

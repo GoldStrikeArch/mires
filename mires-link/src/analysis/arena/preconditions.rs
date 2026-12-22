@@ -305,7 +305,10 @@ impl<'a> PreconditionChecker<'a> {
                         self.disqualified.insert(def);
                     }
                 }
-                if let Some(fd) = self.types.field(base_ty, None, *field) {
+                if let Some(fd) =
+                    self.types
+                        .field(base_ty, None, mires_object::jir::types::FieldIdx(*field))
+                {
                     for &ci in self.reach_idx.vec_defs_by_value(fd.ty) {
                         if self.active_mask[ci as usize] {
                             self.disqualified.insert(self.candidate_defs[ci as usize]);

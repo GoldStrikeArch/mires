@@ -11,7 +11,7 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
-    TypeTable,
+    TypeTable, VariantIdx, WireEnumRepr,
 };
 
 use super::{
@@ -66,7 +66,7 @@ pub(super) fn fresh_container_expr(em: &mut Emitter<'_>, ty: TypeId) -> Option<S
             ..
         } => matches!(
             table.enum_repr(peeled),
-            Some(EnumRepr::Tag { fieldless: false })
+            Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
         )
         .then(|| "{}".to_owned()),
         TypeKind::Tuple(_) | TypeKind::Closure { .. } => Some("[]".to_owned()),
@@ -165,7 +165,7 @@ fn walk_place_meta(
     let interns = em.input().interns;
     let decl = em.input().body.locals.get(place.local)?;
     let mut cur_ty = decl.ty;
-    let mut cur_variant: Option<u32> = None;
+    let mut cur_variant: Option<VariantIdx> = None;
     let (mut cur, mut meta) = if table.is_zst(cur_ty) {
         (JsPlace::Unit, PlaceRawMeta::Plain)
     } else if em.is_boxed(place.local) {
@@ -206,7 +206,7 @@ fn walk_place_meta(
                 if table.is_zst(pointee) {
                     cur = JsPlace::Unit;
                 } else if value::is_str(table, pointee) {
-                    if super::is_fat_str_ptr(table, em.input().fat_str, ptr_ty) {
+                    if super::is_fat_str_ptr(table, em.input().str_repr, ptr_ty) {
                         cur = JsPlace::FatStr {
                             ptr: ptr_expr,
                             mutable: value::is_mutable_ptr(table, ptr_ty),
@@ -551,7 +551,7 @@ pub(super) fn emit_borrow_place(
                     let detached = em.rt_call(ShimHelper::DetachStrMemo, &ptr);
                     Some(em.rt_call(ShimHelper::ByteSliceRef, detached))
                 }
-            } else if em.input().fat_str {
+            } else if em.input().str_repr.is_fat() {
                 Some(em.rt_call(ShimHelper::ByteSliceRef, &ptr))
             } else {
                 None
@@ -926,7 +926,7 @@ fn emit_clone_expr(
         } => {
             if !matches!(
                 table.enum_repr(peeled),
-                Some(EnumRepr::Tag { fieldless: false })
+                Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
             ) {
                 return None;
             }
@@ -1018,7 +1018,7 @@ pub(super) fn emit_constant(
 }
 
 pub(super) fn emit_string_literal(em: &mut Emitter<'_>, text: &str) -> String {
-    if em.input().fat_str {
+    if em.input().str_repr.is_fat() {
         let bstr_bytes = em.rt(ShimHelper::BstrBytes);
         let encoded = crate::lower::bstr::byte_string(text);
         let mut out = String::with_capacity(encoded.len() + 18);
@@ -1070,7 +1070,7 @@ fn emit_const_tree(
                 } = &desc.kind
                 {
                     if fields.len() == sfields.len() {
-                        if let Some(sub) = fields.get(inner.field as usize) {
+                        if let Some(sub) = fields.get(inner.field.as_usize()) {
                             return emit_const_tree(em, sub, inner.ty, depth + 1);
                         }
                     }
@@ -1170,7 +1170,7 @@ fn emit_const_tree(
         },
         ConstTree::Variant { variant, fields } => {
             let variants = table.variants(ty);
-            let vdesc = variants.get(*variant as usize)?;
+            let vdesc = variants.get(variant.as_usize())?;
             let mut entries = Vec::with_capacity(fields.len());
             for (fd, sub) in vdesc.fields.iter().zip(fields.iter()) {
                 if matches!(fd.key, FieldKey::Transparent) {
@@ -1215,7 +1215,7 @@ fn emit_const_tree(
             TypeKind::RawPointer {
                 pointee,
                 mutable: false,
-            } if em.input().fat_str && value::is_str(table, pointee) => {
+            } if em.input().str_repr.is_fat() && value::is_str(table, pointee) => {
                 emit_const_tree(em, inner, ty, depth + 1)
             }
             _ => None,
@@ -1285,30 +1285,37 @@ fn emit_scalar_bits(em: &mut Emitter<'_>, bits: u128, ty: TypeId, depth: usize) 
                 },
             ..
         } => {
-            if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(ty) {
+            if let Some(EnumRepr::Wire(WireEnumRepr::Number { width, signed })) =
+                table.enum_repr(ty)
+            {
                 let discr = value::resign(signed, width.bits(), bits);
                 return format_int_lit(em.bigint_lits(), width.int_repr(), discr);
             }
             if let EnumTagLayout::Direct(width) = tag_layout {
                 let idx = variants
-                    .iter()
-                    .position(|v| width.truncate(v.logical_discr as u128) == bits)?;
-                return emit_enum_value(em, ty, idx as u32, Vec::new());
+                    .iter_enumerated()
+                    .find(|(_, v)| width.truncate(v.logical_discr as u128) == bits)
+                    .map(|(idx, _)| idx)?;
+                return emit_enum_value(em, ty, idx, Vec::new());
             }
             let (idx, carries_payload) = if let EnumTagLayout::Niche(niche) = tag_layout {
-                let idx = value::niche_variant(table, variants, niche, bits);
+                let idx = VariantIdx(value::niche_variant(
+                    table,
+                    variants.as_slice(),
+                    niche,
+                    bits,
+                ));
                 (idx, idx == niche.untagged_variant)
             } else {
                 let mut inhabited = variants
-                    .iter()
-                    .enumerate()
+                    .iter_enumerated()
                     .filter(|(_, v)| !v.fields.iter().any(|f| value::is_uninhabited(table, f.ty)));
                 match (inhabited.next(), inhabited.next()) {
-                    (Some((sole, _)), None) => (sole as u32, true),
+                    (Some((sole, _)), None) => (sole, true),
                     _ => return None,
                 }
             };
-            let vdesc = variants.get(idx as usize)?;
+            let vdesc = variants.get(idx)?;
             let mut entries = Vec::new();
             for f in &vdesc.fields {
                 if matches!(f.key, FieldKey::Transparent) {
@@ -1394,7 +1401,7 @@ fn emit_scalar_bits(em: &mut Emitter<'_>, bits: u128, ty: TypeId, depth: usize) 
 pub(super) fn emit_enum_value(
     em: &Emitter<'_>,
     ty: TypeId,
-    variant: u32,
+    variant: VariantIdx,
     fields: Vec<(String, String)>,
 ) -> Option<String> {
     let table = em.input().table;
@@ -1402,18 +1409,18 @@ pub(super) fn emit_enum_value(
     let peeled = table.peeled(ty);
     let repr = table.enum_repr(peeled)?;
     match repr {
-        EnumRepr::Number { width, .. } => {
+        EnumRepr::Wire(WireEnumRepr::Number { width, .. }) => {
             let discr = table.logical_discriminant(peeled, variant)?;
             format_int_lit(em.bigint_lits(), width.int_repr(), discr)
         }
-        EnumRepr::Tag { fieldless: true } => {
-            let vdesc = table.variants(peeled).get(variant as usize)?;
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true }) => {
+            let vdesc = table.variant(peeled, variant)?;
             let mut out = String::new();
             write_quoted_host_str(&mut out, value::variant_name(interns, vdesc));
             Some(out)
         }
-        EnumRepr::Tag { fieldless: false } => {
-            let vdesc = table.variants(peeled).get(variant as usize)?;
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => {
+            let vdesc = table.variant(peeled, variant)?;
             let mut tag = String::new();
             write_quoted_host_str(&mut tag, value::variant_name(interns, vdesc));
             let mut out = format!("{{ {TAG}: {tag}");
@@ -1472,7 +1479,9 @@ fn scalar_int_repr(table: &TypeTable, ty: TypeId) -> IntRepr {
     if table.int_info(ty).is_some() {
         return table.int_repr(ty);
     }
-    if let Some(EnumRepr::Number { width, .. }) = table.enum_repr(table.peeled(ty)) {
+    if let Some(EnumRepr::Wire(WireEnumRepr::Number { width, .. })) =
+        table.enum_repr(table.peeled(ty))
+    {
         return width.int_repr();
     }
     IntRepr::Number
@@ -1563,7 +1572,7 @@ pub(super) fn emit_rvalue(
                     match &table.get(pt)?.kind {
                         TypeKind::Slice(_) => Some(format!("({v}).{}", PtrProp::Len)),
                         TypeKind::Str => {
-                            if super::is_fat_str_ptr(table, em.input().fat_str, operand.ty) {
+                            if super::is_fat_str_ptr(table, em.input().str_repr, operand.ty) {
                                 Some(format!("({v}).{}", PtrProp::Len))
                             } else {
                                 Some(format!("({v}).length"))
@@ -1590,7 +1599,7 @@ pub(super) fn emit_rvalue(
             // Transparent single-field struct wrapper: aggregate evaluates directly to its one
             // non-ZST field.
             if let Some(inner) = table.transparent_field(*result) {
-                return vals.into_iter().nth(inner.field as usize);
+                return vals.into_iter().nth(inner.field.as_usize());
             }
             match kind {
                 AggregateKind::Array(elem_ty) => {
@@ -1659,7 +1668,7 @@ pub(super) fn emit_rvalue(
                             kind: AdtKind::Enum { variants, .. },
                             ..
                         } => {
-                            let vdesc = variants.get(*variant as usize)?;
+                            let vdesc = variants.get(*variant)?;
                             let mut entries = Vec::with_capacity(vals.len());
                             for (fd, v) in vdesc.fields.iter().zip(vals) {
                                 if matches!(fd.key, FieldKey::Transparent) {
@@ -1712,7 +1721,7 @@ fn emit_fat_str_cast(
     to_ty: TypeId,
     v: String,
 ) -> Option<String> {
-    match super::classify_fat_str_cast(em.input().table, em.input().fat_str, from_ty, to_ty)? {
+    match super::classify_fat_str_cast(em.input().table, em.input().str_repr, from_ty, to_ty)? {
         super::FatStrCast::Identity => Some(v),
         super::FatStrCast::DataSlot => {
             let p = materialize_if_needed(em, indent, v);
@@ -2132,7 +2141,7 @@ fn emit_binary(
                 let idx = variants
                     .iter()
                     .position(|v| value::variant_name(em.input().interns, v) == wanted)?;
-                emit_enum_value(em, dest_ty, idx as u32, Vec::new())
+                emit_enum_value(em, dest_ty, VariantIdx(idx as u32), Vec::new())
             };
             let less = find_var("Less")?;
             let equal = find_var("Equal")?;
@@ -2375,13 +2384,13 @@ fn emit_discriminant(
                 ..
             },
             ..
-        }) if !matches!(repr, EnumRepr::Number { .. })
+        }) if !matches!(repr, EnumRepr::Wire(WireEnumRepr::Number { .. }))
     );
     if inhabited.len() <= 1 || untagged {
-        let idx = inhabited.first().copied().unwrap_or(0) as u32;
+        let idx = VariantIdx(inhabited.first().copied().unwrap_or(0) as u32);
         let discr = table.logical_discriminant(peeled, idx).unwrap_or(0);
         let eff_repr = match repr {
-            EnumRepr::Number { width, .. } => width.int_repr(),
+            EnumRepr::Wire(WireEnumRepr::Number { width, .. }) => width.int_repr(),
             _ => discr_repr,
         };
         return format_int_lit(em.bigint_lits(), eff_repr, discr);
@@ -2391,8 +2400,8 @@ fn emit_discriminant(
     let val = read_js_place(em, indent, &js_place)?;
 
     match repr {
-        EnumRepr::Number { .. } => Some(val),
-        EnumRepr::Tag { fieldless } => {
+        EnumRepr::Wire(WireEnumRepr::Number { .. }) => Some(val),
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless }) => {
             let tag_expr = if fieldless {
                 val
             } else {
@@ -2401,7 +2410,7 @@ fn emit_discriminant(
             let t = materialize_if_needed(em, indent, tag_expr);
             let mut iter = variants.iter().enumerate();
             let last_idx = variants.len().checked_sub(1)?;
-            let last_discr = table.logical_discriminant(peeled, last_idx as u32)?;
+            let last_discr = table.logical_discriminant(peeled, VariantIdx(last_idx as u32))?;
             let mut chain = format_int_lit(em.bigint_lits(), discr_repr, last_discr)?;
             let mut prefix: Vec<(String, String)> = Vec::with_capacity(last_idx);
             for (i, vdesc) in &mut iter {
@@ -2410,7 +2419,7 @@ fn emit_discriminant(
                 }
                 let mut tag_lit = String::new();
                 write_quoted_host_str(&mut tag_lit, value::variant_name(interns, vdesc));
-                let discr = table.logical_discriminant(peeled, i as u32)?;
+                let discr = table.logical_discriminant(peeled, VariantIdx(i as u32))?;
                 prefix.push((
                     tag_lit,
                     format_int_lit(em.bigint_lits(), discr_repr, discr)?,
@@ -2446,19 +2455,19 @@ pub(super) fn emit_statement(em: &mut Emitter<'_>, indent: &str, stmt: &Statemen
             let peeled = table.peeled(place.ty);
             let repr = table.enum_repr(peeled)?;
             match repr {
-                EnumRepr::Number { width, .. } => {
+                EnumRepr::Wire(WireEnumRepr::Number { width, .. }) => {
                     let discr = table.logical_discriminant(peeled, *variant)?;
                     let lit = format_int_lit(em.bigint_lits(), width.int_repr(), discr)?;
                     emit_write_place(em, indent, place, lit)
                 }
-                EnumRepr::Tag { fieldless: true } => {
-                    let vdesc = table.variants(peeled).get(*variant as usize)?;
+                EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true }) => {
+                    let vdesc = table.variant(peeled, *variant)?;
                     let mut lit = String::new();
                     write_quoted_host_str(&mut lit, value::variant_name(em.input().interns, vdesc));
                     emit_write_place(em, indent, place, lit)
                 }
-                EnumRepr::Tag { fieldless: false } => {
-                    let vdesc = table.variants(peeled).get(*variant as usize)?;
+                EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => {
+                    let vdesc = table.variant(peeled, *variant)?;
                     let mut tag = String::new();
                     write_quoted_host_str(&mut tag, value::variant_name(em.input().interns, vdesc));
                     let js_place = walk_place(em, indent, place)?;

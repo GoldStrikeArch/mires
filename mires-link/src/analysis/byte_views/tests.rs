@@ -19,31 +19,29 @@ use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::OriginId;
 use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
 use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, UnaryOp};
-use mires_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable};
-use mires_object::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, VariantDescriptor};
+use mires_object::jir::types::{
+    AdtKind, EnumMeta, FloatWidth, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+    PinnedBoundary, StructMeta, TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
+};
 
 fn make_desc(id: u128, kind: TypeKind, size: u64, int: Option<(bool, u32)>) -> TypeDescriptor {
     let id = TypeId(id);
+    let shape = match int {
+        Some((signed, bits)) => JsShape::Int(IntFacts {
+            signed,
+            width: IntWidth::from_bits(bits).unwrap(),
+        }),
+        None => JsShape::Plain,
+    };
     TypeDescriptor {
         id,
         name: None,
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
         js: JsFacts {
-            int: int.map(|(signed, bits)| IntFacts {
-                signed,
-                width: mires_object::jir::types::IntWidth::from_bits(bits).unwrap(),
-            }),
-            is_indirect: false,
-            needs_clone: false,
-            peeled: id,
-            transparent: None,
-            crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
             byte_element: matches!(int, Some((_, 8))),
-            pointer_form: None,
-            fields: Vec::new(),
+            shape,
+            ..JsFacts::plain(id)
         },
     }
 }
@@ -125,7 +123,10 @@ fn reachable_blocks_does_not_misfold_int_not_signed_cmp_or_float_cmp() {
                 plain_ops: vec![
                     op(
                         Some(0),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W8,
+                        }),
                     ),
                     op(
                         Some(1),
@@ -139,7 +140,7 @@ fn reachable_blocks_does_not_misfold_int_not_signed_cmp_or_float_cmp() {
                         Some(2),
                         OpKind::Const(ConstTree::Scalar {
                             bits: 255,
-                            bytes: 1,
+                            width: IntWidth::W8,
                         }),
                     ),
                     op(
@@ -189,12 +190,15 @@ fn reachable_blocks_does_not_misfold_int_not_signed_cmp_or_float_cmp() {
                         Some(0),
                         OpKind::Const(ConstTree::Scalar {
                             bits: 0xffff_ffff,
-                            bytes: 4,
+                            width: IntWidth::W32,
                         }),
                     ),
                     op(
                         Some(1),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(2),
@@ -242,14 +246,14 @@ fn reachable_blocks_does_not_misfold_int_not_signed_cmp_or_float_cmp() {
                         Some(0),
                         OpKind::Const(ConstTree::Scalar {
                             bits: u128::from((-1.0f64).to_bits()),
-                            bytes: 8,
+                            width: IntWidth::W64,
                         }),
                     ),
                     op(
                         Some(1),
                         OpKind::Const(ConstTree::Scalar {
                             bits: u128::from(0.0f64.to_bits()),
-                            bytes: 8,
+                            width: IntWidth::W64,
                         }),
                     ),
                     op(
@@ -307,24 +311,26 @@ fn user_enum_named_some_is_not_treated_as_stdlib_wrapper() {
                     local_hash: 42,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: vec![],
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![],
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
             None,
@@ -548,11 +554,13 @@ fn sealed_wide_vec_container_enforces_std_identity_and_element_match() {
                 local_hash: 77,
             },
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: vec![],
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         4,
         None,
@@ -567,11 +575,13 @@ fn sealed_wide_vec_container_enforces_std_identity_and_element_match() {
                     local_hash: 10,
                 },
                 args: vec![elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_vec,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             24,
             None,
@@ -802,7 +812,10 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
                 op(None, OpKind::CellAlloc(CellId(0))),
                 op(
                     Some(1),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: IntWidth::W16,
+                    }),
                 ),
                 op(
                     None,
@@ -830,7 +843,10 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
                 ),
                 op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 2,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 op(
                     None,
@@ -865,7 +881,10 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
     let mut f_bad_count = f_le.clone();
     f_bad_count.blocks[RBlockId(0)].plain_ops[5] = op(
         Some(4),
-        OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 3,
+            width: IntWidth::W32,
+        }),
     );
     assert!(find_local_scalar_byte_copies(&f_bad_count, &interns).is_empty());
 
@@ -904,7 +923,10 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
                 ),
                 op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 op(
                     None,
@@ -1023,9 +1045,9 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
         &empty_std,
         false,
     );
-    assert!(!le_hazards.raw_byte_derefs);
+    assert!(!le_hazards.raw_byte_derefs());
     assert!(
-        !le_hazards.scalar_byte_views,
+        !le_hazards.scalar_byte_views(),
         "verified local_scalar_byte_copy must be excluded from scalar_byte_views in Phase 2"
     );
 }
@@ -1147,7 +1169,10 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
                 ),
                 op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 5,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 op(
                     None,
@@ -1182,7 +1207,7 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
         &BTreeSet::new(),
         false,
     );
-    assert!(!partial_hazards.raw_byte_derefs && !partial_hazards.scalar_byte_views);
+    assert!(!partial_hazards.raw_byte_derefs() && !partial_hazards.scalar_byte_views());
 
     // 2. Fail-closed: `copy_count = 0` or `9` (> width) MUST be rejected.
     for bad in [0u128, 9u128] {
@@ -1191,7 +1216,7 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
             Some(4),
             OpKind::Const(ConstTree::Scalar {
                 bits: bad,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
         );
         assert!(
@@ -1226,7 +1251,10 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
                 ),
                 op(
                     Some(3),
-                    OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 5,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 op(
                     None,
@@ -1343,7 +1371,10 @@ fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_esca
                 ),
                 op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
                 ),
                 op(
                     None,
@@ -1708,11 +1739,13 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     local_hash: 500,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_wide,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             16,
             None,
@@ -1728,11 +1761,13 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     local_hash: 600,
                 },
                 args: vec![t_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_nn,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             None,
@@ -1748,28 +1783,32 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     local_hash: 601,
                 },
                 args: vec![t_nn_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: vec![],
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![mires_object::jir::types::FieldDescriptor {
-                                key: mires_object::jir::types::FieldKey::Index(0),
-                                ty: t_nn_u8,
-                                offset: 0,
-                            }],
+                            fields: IndexVec::from(vec![
+                                mires_object::jir::types::FieldDescriptor {
+                                    key: mires_object::jir::types::FieldKey::Index(0),
+                                    ty: t_nn_u8,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             None,
@@ -1783,11 +1822,13 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     local_hash: 600,
                 },
                 args: vec![t_wide],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_nn,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             None,
@@ -1803,11 +1844,13 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     local_hash: 700,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_raw_table,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
             None,
@@ -1835,28 +1878,32 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     local_hash: 602,
                 },
                 args: vec![t_unit, t_nn_u8],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_continue,
-                            fields: vec![mires_object::jir::types::FieldDescriptor {
-                                key: mires_object::jir::types::FieldKey::Index(0),
-                                ty: t_nn_u8,
-                                offset: 0,
-                            }],
+                            fields: IndexVec::from(vec![
+                                mires_object::jir::types::FieldDescriptor {
+                                    key: mires_object::jir::types::FieldKey::Index(0),
+                                    ty: t_nn_u8,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_break,
-                            fields: vec![],
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             None,
@@ -1961,7 +2008,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(3),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(4),
@@ -2030,7 +2080,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(5),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(6),
@@ -2095,7 +2148,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
                     op(
                         Some(2),
-                        OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 42,
+                            width: IntWidth::W8,
+                        }),
                     ),
                     op(
                         None,
@@ -2307,7 +2363,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(3),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(4),
@@ -2347,7 +2406,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(3),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(4),
@@ -2397,7 +2459,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(4),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(5),
@@ -2482,7 +2547,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(3),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(4),
@@ -2539,7 +2607,10 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
                     ),
                     op(
                         Some(3),
-                        OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 4,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(4),
@@ -2658,7 +2729,7 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
     ] {
         let h = run(case);
         assert!(
-            !h.raw_byte_derefs && !h.scalar_byte_views,
+            !h.raw_byte_derefs() && !h.scalar_byte_views(),
             "clean typed custom allocator {case:?} must stay ProxyFreeElideScalar, got {h:?}"
         );
     }
@@ -2682,7 +2753,7 @@ fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
     ] {
         let h = run(case);
         assert!(
-            h.raw_byte_derefs,
+            h.raw_byte_derefs(),
             "adversarial raw allocator case {case:?} MUST force raw_byte_derefs, got {h:?}"
         );
     }
@@ -2825,11 +2896,13 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
                     local_hash: 500,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_wide,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             16,
             None,
@@ -2880,11 +2953,13 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
                         local_hash: 600,
                     },
                     args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: s_nn,
-                        fields: vec![],
+                        fields: IndexVec::new(),
+                        meta: StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 4,
                 None,
@@ -2902,28 +2977,32 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
                         local_hash: 601,
                     },
                     args: vec![inner],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Enum {
-                        variants: vec![
+                        variants: IndexVec::from(vec![
                             VariantDescriptor {
                                 name: s_none,
-                                fields: vec![],
+                                fields: IndexVec::new(),
                                 logical_discr: 0,
                             },
                             VariantDescriptor {
                                 name: s_some,
-                                fields: vec![mires_object::jir::types::FieldDescriptor {
-                                    key: mires_object::jir::types::FieldKey::Index(0),
-                                    ty: inner,
-                                    offset: 0,
-                                }],
+                                fields: IndexVec::from(vec![
+                                    mires_object::jir::types::FieldDescriptor {
+                                        key: mires_object::jir::types::FieldKey::Index(0),
+                                        ty: inner,
+                                        offset: 0,
+                                    },
+                                ]),
                                 logical_discr: 1,
                             },
-                        ],
+                        ]),
                         tag_layout: mires_object::jir::types::EnumTagLayout::None,
                         result_ok_variant: None,
                         tag_key: None,
+                        meta: EnumMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 4,
                 None,
@@ -2940,11 +3019,13 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
                     local_hash: 605,
                 },
                 args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_nz,
-                    fields: vec![],
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             None,
@@ -3040,7 +3121,10 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
                     transmute_op(4, 3, t_ptr_unit, t_usize),
                     op(
                         Some(5),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(6),
@@ -3283,7 +3367,7 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
     ] {
         let h = run(case);
         assert!(
-            !h.raw_byte_derefs && !h.scalar_byte_views,
+            !h.raw_byte_derefs() && !h.scalar_byte_views(),
             "clean NonNull::new/cast transmute case {case:?} must stay ProxyFreeElideScalar, got {h:?}"
         );
     }
@@ -3301,7 +3385,7 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
     ] {
         let h = run(case);
         assert!(
-            h.raw_byte_derefs,
+            h.raw_byte_derefs(),
             "adversarial transmute case {case:?} MUST force raw_byte_derefs, got {h:?}"
         );
     }
@@ -3313,7 +3397,7 @@ fn transmute_nonnull_new_and_cast_stay_proxy_free_and_reject_reinterp() {
     ] {
         let h = run(case);
         assert!(
-            h.scalar_byte_views,
+            h.scalar_byte_views(),
             "adversarial scalar-scale transmute case {case:?} MUST force scalar_byte_views, got {h:?}"
         );
     }
@@ -3331,7 +3415,7 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
     use mires_object::jir::origin::{CallerLocation, OriginTable};
     use mires_object::jir::semantic::{Body, BodySemantic, CallSemantic, DirectItemRef, FnBody};
     use mires_object::jir::summary::ItemSummary;
-    use mires_object::jir::types::{AdtMeta, FieldDescriptor, FieldKey, PointerForm};
+    use mires_object::jir::types::{FieldDescriptor, FieldKey, PointerForm};
     use mires_object::object::{ItemKind, Linkage};
 
     // Pin `ByteViewPlan` <-> `ByteViewMode` algebraic invariants.
@@ -3468,7 +3552,7 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                 4,
                 None,
             );
-            d.js.pointer_form = Some(form);
+            d.js.shape = JsShape::Pointer(form);
             d
         };
         interns.types.insert(mk_raw_ptr(6, t_u8, PointerForm::Slot));
@@ -3500,17 +3584,18 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
             TypeKind::Adt {
                 def: table_def,
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_table_ty,
-                    fields: table_fields.clone(),
+                    fields: IndexVec::from(table_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
             None,
         );
         d_table.js.is_indirect = true;
-        d_table.js.fields = table_fields;
         interns.types.insert(d_table);
         let mut d_fndef = make_desc(
             12,
@@ -3630,7 +3715,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                 plain_ops: vec![
                     op(
                         Some(0),
-                        OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
                     op(
@@ -3662,7 +3750,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     ),
                     op(
                         Some(2),
-                        OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 15,
+                            width: IntWidth::W32,
+                        }),
                     ),
                     op(
                         Some(3),
@@ -3686,14 +3777,17 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     plain_ops: vec![
                         op(
                             Some(0),
-                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 32,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
                         op(
                             Some(2),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: 0xff,
-                                bytes: 1,
+                                width: IntWidth::W8,
                             }),
                         ),
                         op(
@@ -3745,12 +3839,15 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                                 Some(2),
                                 OpKind::Const(ConstTree::Scalar {
                                     bits: 0xff,
-                                    bytes: 1,
+                                    width: IntWidth::W8,
                                 }),
                             ),
                             op(
                                 Some(3),
-                                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 16,
+                                    width: IntWidth::W32,
+                                }),
                             ),
                             op(
                                 None,
@@ -3780,12 +3877,15 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                             Some(2),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: 0xff,
-                                bytes: 1,
+                                width: IntWidth::W8,
                             }),
                         ),
                         op(
                             Some(3),
-                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 1,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(
                             Some(4),
@@ -3825,14 +3925,14 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                             Some(2),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: 0xff,
-                                bytes: 1,
+                                width: IntWidth::W8,
                             }),
                         ),
                         op(
                             Some(3),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: 0xff,
-                                bytes: 4,
+                                width: IntWidth::W32,
                             }),
                         ),
                         op(
@@ -3846,7 +3946,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         ),
                         op(
                             Some(5),
-                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 4,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(
                             Some(6),
@@ -3881,12 +3984,18 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     plain_ops: vec![
                         op(
                             Some(1),
-                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 32,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(Some(2), call_alloc(s_alloc, vec![ValueId(1)])),
                         op(
                             Some(3),
-                            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 8,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(
                             None,
@@ -3912,7 +4021,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     plain_ops: vec![
                         op(
                             Some(0),
-                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 32,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
                         op(
@@ -3926,7 +4038,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         ),
                         op(
                             Some(3),
-                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0,
+                                width: IntWidth::W8,
+                            }),
                         ),
                         op(
                             None,
@@ -3946,12 +4061,18 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     plain_ops: vec![
                         op(
                             Some(0),
-                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 32,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(Some(1), call_alloc(s_alloc_zeroed, vec![ValueId(0)])),
                         op(
                             Some(2),
-                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 1,
+                                width: IntWidth::W8,
+                            }),
                         ),
                         op(
                             None,
@@ -3980,7 +4101,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     plain_ops: vec![
                         op(
                             Some(1),
-                            OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 64,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(
                             Some(2),
@@ -3988,7 +4112,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         ),
                         op(
                             Some(3),
-                            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 1,
+                                width: IntWidth::W8,
+                            }),
                         ),
                         op(
                             None,
@@ -4008,19 +4135,25 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                     plain_ops: vec![
                         op(
                             Some(0),
-                            OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 32,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
                         op(
                             Some(2),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: 0xff,
-                                bytes: 1,
+                                width: IntWidth::W8,
                             }),
                         ),
                         op(
                             Some(3),
-                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 0,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(
                             None,
@@ -4049,12 +4182,15 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                             Some(2),
                             OpKind::Const(ConstTree::Scalar {
                                 bits: 0xff,
-                                bytes: 1,
+                                width: IntWidth::W8,
                             }),
                         ),
                         op(
                             Some(3),
-                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: 4,
+                                width: IntWidth::W32,
+                            }),
                         ),
                         op(
                             Some(4),
@@ -4090,7 +4226,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         plain_ops: vec![
                             op(
                                 Some(1),
-                                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 32,
+                                    width: IntWidth::W32,
+                                }),
                             ),
                             op(Some(2), call_alloc(s_alloc, vec![ValueId(1)])),
                         ],
@@ -4115,7 +4254,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         plain_ops: vec![
                             op(
                                 Some(3),
-                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 1,
+                                    width: IntWidth::W8,
+                                }),
                             ),
                             op(
                                 None,
@@ -4161,7 +4303,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         plain_ops: vec![
                             op(
                                 Some(2),
-                                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 32,
+                                    width: IntWidth::W32,
+                                }),
                             ),
                             op(Some(3), call_alloc(s_alloc, vec![ValueId(2)])),
                         ],
@@ -4186,7 +4331,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         plain_ops: vec![
                             op(
                                 Some(4),
-                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 1,
+                                    width: IntWidth::W8,
+                                }),
                             ),
                             op(
                                 None,
@@ -4233,7 +4381,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                             ),
                             op(
                                 Some(2),
-                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 1,
+                                    width: IntWidth::W8,
+                                }),
                             ),
                             op(
                                 None,
@@ -4271,7 +4422,10 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                             ),
                             op(
                                 Some(2),
-                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 1,
+                                    width: IntWidth::W8,
+                                }),
                             ),
                             op(
                                 None,
@@ -4323,12 +4477,18 @@ fn raw_byte_initialized_whole_program_positive_and_fail_closed_cases() {
                         plain_ops: vec![
                             op(
                                 Some(0),
-                                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 32,
+                                    width: IntWidth::W32,
+                                }),
                             ),
                             op(Some(1), call_alloc(s_alloc, vec![ValueId(0)])),
                             op(
                                 Some(2),
-                                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                                OpKind::Const(ConstTree::Scalar {
+                                    bits: 1,
+                                    width: IntWidth::W8,
+                                }),
                             ),
                             op(
                                 None,

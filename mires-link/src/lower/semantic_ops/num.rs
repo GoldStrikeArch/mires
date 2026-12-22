@@ -16,7 +16,9 @@ use mires_jsast::ptr;
 use mires_object::item::JsName;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::StandardOperation;
-use mires_object::jir::types::{AdtKind, FieldKey, FloatWidth, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, FieldIdx, FieldKey, FloatWidth, TypeId, TypeKind, TypeTable, VariantIdx,
+};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::js::value;
@@ -71,9 +73,9 @@ pub(crate) fn lower_float_from_str(
     }
 
     let ok_idx = *ok_idx;
-    let err_idx = 1 - ok_idx;
-    let ok_var = variants.get(ok_idx as usize)?;
-    let err_var = variants.get(err_idx as usize)?;
+    let err_idx = VariantIdx(1 - ok_idx.as_u32());
+    let ok_var = variants.get(ok_idx)?;
+    let err_var = variants.get(err_idx)?;
     if ok_var.fields.len() != 1 || err_var.fields.len() != 1 {
         return None;
     }
@@ -84,14 +86,16 @@ pub(crate) fn lower_float_from_str(
         FloatWidth::F64
     };
     if !matches!(
-        table.get(table.peeled(ok_var.fields[0].ty)).map(|d| &d.kind),
+        table
+            .get(table.peeled(ok_var.fields[FieldIdx(0)].ty))
+            .map(|d| &d.kind),
         Some(TypeKind::Float(width)) if *width == expected_width
     ) {
         return None;
     }
 
-    let ok_key = entry_key(interns, ok_var.fields[0].key)?;
-    let err_key = entry_key(interns, err_var.fields[0].key)?;
+    let ok_key = entry_key(interns, ok_var.fields[FieldIdx(0)].key)?;
+    let err_key = entry_key(interns, err_var.fields[FieldIdx(0)].key)?;
 
     let param_name = "$s";
     let parsed_name = "$r";
@@ -101,23 +105,23 @@ pub(crate) fn lower_float_from_str(
     let err_payload = build_parse_float_error(
         table,
         interns,
-        err_var.fields[0].ty,
+        err_var.fields[FieldIdx(0)].ty,
         &param_expr,
-        input.str_repr.is_fat(),
+        input.str_repr,
     )?;
 
     let ok_val = value::enum_value(
         table,
         interns,
         result_ty,
-        ok_idx,
+        ok_idx.as_u32(),
         vec![(ok_key, parsed_expr.clone())],
     )?;
     let err_val = value::enum_value(
         table,
         interns,
         result_ty,
-        err_idx,
+        err_idx.as_u32(),
         vec![(err_key, err_payload)],
     )?;
 
@@ -184,7 +188,7 @@ fn build_parse_float_error(
     interns: &Interns,
     err_ty: TypeId,
     src: &Expr,
-    fat_str: bool,
+    str_repr: crate::lower::StrWireRepr,
 ) -> Option<Expr> {
     let err_desc = table.get(err_ty)?;
     let TypeKind::Adt {
@@ -224,7 +228,7 @@ fn build_parse_float_error(
     }
     let empty_val = value::enum_value(table, interns, kind_ty, empty_idx?, Vec::new())?;
     let invalid_val = value::enum_value(table, interns, kind_ty, invalid_idx?, Vec::new())?;
-    let len_expr = if fat_str {
+    let len_expr = if str_repr.is_fat() {
         ptr::slot_len(src.clone())
     } else {
         jsast::member(src.clone(), "length")
@@ -257,13 +261,12 @@ mod tests {
         LocalRole, Signature, StaticBody, Terminator,
     };
     use mires_object::jir::types::{
-        AdtMeta, EnumTagLayout, FieldDescriptor, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
-        VariantDescriptor, WireEnumRepr,
+        EnumMeta, EnumTagLayout, FieldDescriptor, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, VariantDescriptor,
+        WireEnumRepr,
     };
 
-    use crate::analysis::byte_views::ByteViewPlan;
-    use crate::lower::js::{host, unsize};
-    use crate::lower::{LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS};
+    use crate::lower::{StrWireRepr, DEFAULT_WHOLE_PROGRAM_PLANS, EMPTY_CALL_RETARGETS};
     use crate::opts::Opts;
 
     const STR_TY: TypeId = TypeId(1);
@@ -277,19 +280,7 @@ mod tests {
     const RESULT_TY: TypeId = TypeId(9);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn build_interns(
@@ -321,7 +312,7 @@ mod tests {
         });
         for (id, mutable) in [(REF_STR, false), (REF_MUT_STR, true)] {
             let mut js = base_js(id);
-            js.pointer_form = Some(PointerForm::Str);
+            js.shape = JsShape::Pointer(PointerForm::Str);
             interns.intern_type(TypeDescriptor {
                 id,
                 name: None,
@@ -362,32 +353,32 @@ mod tests {
             VariantDescriptor {
                 name: s_empty,
                 fields: if kind_has_payload {
-                    vec![FieldDescriptor {
+                    IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: U32_TY,
                         offset: 0,
-                    }]
+                    }])
                 } else {
-                    Vec::new()
+                    IndexVec::new()
                 },
                 logical_discr: 0,
             },
             VariantDescriptor {
                 name: s_other,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 2,
             },
         ];
         if include_invalid {
             kind_variants.push(VariantDescriptor {
                 name: s_invalid,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 1,
             });
         }
         let mut kind_js = base_js(FLOAT_ERR_KIND);
-        kind_js.enum_repr = Some(WireEnumRepr::Number {
-            width: mires_object::jir::types::IntWidth::W8,
+        kind_js.shape = JsShape::Enum(WireEnumRepr::Number {
+            width: IntWidth::W8,
             signed: false,
         });
         interns.intern_type(TypeDescriptor {
@@ -399,13 +390,15 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: kind_variants,
-                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    variants: IndexVec::from(kind_variants),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: kind_js,
@@ -416,13 +409,12 @@ mod tests {
             1 => FieldKey::Name(s_kind),
             _ => FieldKey::Index(0),
         };
-        let err_fields = vec![FieldDescriptor {
+        let err_fields = IndexVec::from(vec![FieldDescriptor {
             key: err_field_key,
             ty: FLOAT_ERR_KIND,
             offset: 0,
-        }];
-        let mut pfe_js = base_js(PARSE_FLOAT_ERR);
-        pfe_js.fields = err_fields.clone();
+        }]);
+        let pfe_js = base_js(PARSE_FLOAT_ERR);
         interns.intern_type(TypeDescriptor {
             id: PARSE_FLOAT_ERR,
             name: None,
@@ -432,11 +424,13 @@ mod tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_pfe,
                     fields: err_fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: pfe_js,
@@ -449,29 +443,29 @@ mod tests {
         };
         let ok_variant = VariantDescriptor {
             name: s_ok,
-            fields: vec![FieldDescriptor {
+            fields: IndexVec::from(vec![FieldDescriptor {
                 key: ok_field_key,
                 ty: ok_ty,
                 offset: 0,
-            }],
+            }]),
             logical_discr: 0,
         };
         let err_variant = VariantDescriptor {
             name: s_err,
-            fields: vec![FieldDescriptor {
+            fields: IndexVec::from(vec![FieldDescriptor {
                 key: FieldKey::Index(0),
                 ty: PARSE_FLOAT_ERR,
                 offset: 0,
-            }],
+            }]),
             logical_discr: 1,
         };
         let variants = if ok_idx == 0 {
-            vec![ok_variant, err_variant]
+            IndexVec::from(vec![ok_variant, err_variant])
         } else {
-            vec![err_variant, ok_variant]
+            IndexVec::from(vec![err_variant, ok_variant])
         };
         let mut res_js = base_js(RESULT_TY);
-        res_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        res_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(TypeDescriptor {
             id: RESULT_TY,
             name: None,
@@ -481,13 +475,15 @@ mod tests {
                     local_hash: 12,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
                     variants,
-                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
-                    result_ok_variant: Some(ok_idx),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(VariantIdx(ok_idx)),
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(16, align8),
             js: res_js,
@@ -505,26 +501,19 @@ mod tests {
         let name = JsName::new("parse_float".to_owned());
         let summary = ItemSummary::synthetic_available(name.clone(), None);
         let opts = Opts::default();
-        let items = host::ItemIndex::new();
-        let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
             name: &name,
             summary: &summary,
             body: crate::item::BodyRef::Decoded(body),
             origins: None,
+            origin_object: None,
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
+            plans: &DEFAULT_WHOLE_PROGRAM_PLANS,
             call_retargets: EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::default(),
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr,
-            track_panic_unwind: false,
+            ascii: None,
         };
         let res = lower_float_from_str(&input, is_f32)?;
         let lowered = res.expect("valid float from_str must not decline");
@@ -624,7 +613,10 @@ mod tests {
             },
             ty: U32_TY,
             mutable: false,
-            init: mires_object::jir::semantic::ConstTree::Scalar { bits: 0, bytes: 4 },
+            init: mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            },
         });
         assert!(run_lower(&good_interns, &static_body, false, StrWireRepr::Bytes).is_none());
 

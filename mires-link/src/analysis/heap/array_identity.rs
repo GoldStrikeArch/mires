@@ -14,62 +14,17 @@ use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, ItemId, UnaryOp,
 };
-use mires_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 use mires_object::object::ItemKind;
 
+use super::chunk_shape::{
+    is_chunk_elem_deref_index_path, is_pure_value_ty, is_same_chunk_slice, same_scalar_ptr_family,
+    step_chunk_agg_common_op, step_chunk_agg_ref_use, step_chunk_field_ref_use, ChunkFieldPath,
+    ChunkTracked, ChunkUseSite, ChunkWindowWorklist,
+};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::pod_flat::PodFlatPlan;
-
-fn is_pure_value_ty(table: &TypeTable, pod_flat: Option<&PodFlatPlan>, ty: TypeId) -> bool {
-    let peeled = table.peeled(ty);
-    if table.is_zst(peeled) {
-        return true;
-    }
-    if let Some((element, _)) = PodFlatPlan::flat_array_shape(table, pod_flat, peeled) {
-        return is_pure_value_ty(table, pod_flat, element);
-    }
-    matches!(
-        value::kind(table, peeled),
-        Some(TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char,)
-    )
-}
-
-fn ptr_elem_family(
-    table: &TypeTable,
-    pod_flat: Option<&PodFlatPlan>,
-    ty: TypeId,
-) -> Option<TypeId> {
-    let peeled = table.peeled(ty);
-    let pointee = value::pointee_of(table, peeled)?;
-    let p = table.peeled(pointee);
-    if let Some((element, _)) = PodFlatPlan::flat_array_shape(table, pod_flat, p) {
-        let e = table.peeled(element);
-        return is_pure_value_ty(table, pod_flat, e).then_some(e);
-    }
-    match value::kind(table, p) {
-        Some(TypeKind::Slice(element)) => {
-            let e = table.peeled(*element);
-            is_pure_value_ty(table, pod_flat, e).then_some(e)
-        }
-        _ => is_pure_value_ty(table, pod_flat, p).then_some(p),
-    }
-}
-
-fn same_scalar_ptr_family(
-    table: &TypeTable,
-    pod_flat: Option<&PodFlatPlan>,
-    from: TypeId,
-    to: TypeId,
-) -> bool {
-    matches!(
-        (
-            ptr_elem_family(table, pod_flat, from),
-            ptr_elem_family(table, pod_flat, to)
-        ),
-        (Some(a), Some(b)) if a == b
-    )
-}
 
 #[derive(Clone, Copy)]
 enum IdFreeUse<'a> {
@@ -77,6 +32,16 @@ enum IdFreeUse<'a> {
     EdgeArg(ValueId),
     Return,
     Escape,
+}
+
+impl<'a> IdFreeUse<'a> {
+    fn as_chunk_site(self) -> ChunkUseSite<'a> {
+        match self {
+            Self::Op(op) => ChunkUseSite::Op(op),
+            Self::EdgeArg(param) => ChunkUseSite::EdgeArg(param),
+            Self::Return | Self::Escape => ChunkUseSite::Escape,
+        }
+    }
 }
 
 struct IdFreeFnUses<'a> {
@@ -441,17 +406,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func>>(
     id_free
 }
 
-const WIN_CHUNK_MAX_AGG_DEPTH: usize = 4;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum WinChunkTracked {
-    Slice,
-    Elem,
-}
-
-type WinChunkFieldPath = Vec<(u32, u32)>;
-type WinChunkAggEntry = (ValueId, WinChunkFieldPath, WinChunkTracked);
-type WinChunkAggCellKey = (CellId, WinChunkFieldPath, WinChunkTracked);
+type WinChunkAggCellKey = (CellId, ChunkFieldPath, ChunkTracked);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct WinChunkSigShape {
@@ -508,53 +463,6 @@ fn chunk_slice_param_shape(
     })
 }
 
-fn is_same_chunk_slice(table: &TypeTable, pointee: TypeId, target_arr: TypeId) -> bool {
-    matches!(
-        value::kind(table, table.peeled(pointee)),
-        Some(TypeKind::Slice(el)) if table.peeled(*el) == target_arr
-    )
-}
-
-fn is_chunk_elem_deref_index_path(
-    table: &TypeTable,
-    pod_flat: Option<&PodFlatPlan>,
-    ptr_ty: TypeId,
-    p: ValueId,
-    path: &[Proj],
-) -> bool {
-    let Some((Proj::Deref, rest)) = path.split_first() else {
-        return false;
-    };
-    let Some(mut cur_ty) = value::pointee_of(table, table.peeled(ptr_ty)) else {
-        return false;
-    };
-    let Some((last, mid)) = rest.split_last() else {
-        return false;
-    };
-    let last_is_index = match last {
-        Proj::Index(idx) => *idx != p,
-        Proj::ConstantIndex { .. } => true,
-        _ => false,
-    };
-    if !last_is_index {
-        return false;
-    }
-    for proj in mid {
-        let Proj::Field { field, ty } = *proj else {
-            return false;
-        };
-        if !table
-            .field(cur_ty, None, field)
-            .is_some_and(|f| f.key == FieldKey::Transparent)
-            || table.is_zst(ty)
-        {
-            return false;
-        }
-        cur_ty = ty;
-    }
-    PodFlatPlan::flat_array_shape(table, pod_flat, cur_ty).is_some()
-}
-
 struct WinChunkFnUses<'a> {
     func: &'a Func,
     interns: &'a Interns,
@@ -567,180 +475,22 @@ struct WinChunkFnUses<'a> {
 }
 
 struct WinChunkWorklist {
-    slice_seen: HashSet<ValueId>,
-    elem_seen: HashSet<ValueId>,
-    slice_queue: Vec<ValueId>,
-    elem_queue: Vec<ValueId>,
-    agg_seen: HashSet<WinChunkAggEntry>,
-    agg_queue: Vec<WinChunkAggEntry>,
-    agg_ref_seen: HashSet<WinChunkAggEntry>,
-    agg_ref_queue: Vec<WinChunkAggEntry>,
-    field_ref_seen: HashSet<(ValueId, WinChunkTracked)>,
-    field_ref_queue: Vec<(ValueId, WinChunkTracked)>,
-    cell_seen: HashSet<(CellId, WinChunkTracked)>,
+    core: ChunkWindowWorklist,
+    cell_seen: HashSet<(CellId, ChunkTracked)>,
     agg_cell_seen: HashSet<WinChunkAggCellKey>,
 }
 
 impl WinChunkWorklist {
     fn new(seed: ValueId) -> Self {
         Self {
-            slice_seen: HashSet::new(),
-            elem_seen: HashSet::new(),
-            slice_queue: vec![seed],
-            elem_queue: Vec::new(),
-            agg_seen: HashSet::new(),
-            agg_queue: Vec::new(),
-            agg_ref_seen: HashSet::new(),
-            agg_ref_queue: Vec::new(),
-            field_ref_seen: HashSet::new(),
-            field_ref_queue: Vec::new(),
+            core: ChunkWindowWorklist::new(vec![seed]),
             cell_seen: HashSet::new(),
             agg_cell_seen: HashSet::new(),
         }
     }
 
     fn has_work(&self) -> bool {
-        !self.slice_queue.is_empty()
-            || !self.elem_queue.is_empty()
-            || !self.agg_queue.is_empty()
-            || !self.agg_ref_queue.is_empty()
-            || !self.field_ref_queue.is_empty()
-    }
-
-    fn push_tracked(&mut self, value: ValueId, kind: WinChunkTracked) {
-        match kind {
-            WinChunkTracked::Slice => self.slice_queue.push(value),
-            WinChunkTracked::Elem => self.elem_queue.push(value),
-        }
-    }
-}
-
-fn step_win_chunk_agg_projs(
-    projs: &[Proj],
-    path: &[(u32, u32)],
-    result: ValueId,
-    kind: WinChunkTracked,
-    wl: &mut WinChunkWorklist,
-) -> bool {
-    let mut rem = path.to_vec();
-    let mut cur_variant: Option<u32> = None;
-    for proj in projs {
-        match proj {
-            Proj::Downcast { variant: dv } => {
-                cur_variant = Some(*dv);
-            }
-            Proj::Field { field, .. } => {
-                let Some(&(exp_var, exp_field)) = rem.last() else {
-                    return false;
-                };
-                let var_ok = cur_variant.is_none_or(|dv| dv == exp_var);
-                cur_variant = None;
-                if var_ok && *field == exp_field {
-                    rem.pop();
-                } else {
-                    return true;
-                }
-            }
-            _ => return false,
-        }
-    }
-    if rem.is_empty() {
-        wl.field_ref_queue.push((result, kind));
-    } else {
-        wl.agg_ref_queue.push((result, rem, kind));
-    }
-    true
-}
-
-fn step_win_chunk_field_ref(
-    site: IdFreeUse<'_>,
-    fref: ValueId,
-    kind: WinChunkTracked,
-    wl: &mut WinChunkWorklist,
-) -> bool {
-    match site {
-        IdFreeUse::EdgeArg(param) => {
-            wl.field_ref_queue.push((param, kind));
-            true
-        }
-        IdFreeUse::Return | IdFreeUse::Escape => false,
-        IdFreeUse::Op(op) => match &op.kind {
-            OpKind::Copy(_) | OpKind::Move(_) => {
-                let Some(r) = op.result else { return false };
-                wl.field_ref_queue.push((r, kind));
-                true
-            }
-            OpKind::BorrowView {
-                root: Root::Value(v),
-                path,
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Value(v),
-                path,
-                ..
-            } if *v == fref && matches!(path.as_slice(), [Proj::Deref]) => {
-                let Some(r) = op.result else { return false };
-                wl.field_ref_queue.push((r, kind));
-                true
-            }
-            OpKind::Deref(v) if *v == fref => {
-                let Some(r) = op.result else { return false };
-                wl.push_tracked(r, kind);
-                true
-            }
-            OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => true,
-            _ => false,
-        },
-    }
-}
-
-fn step_win_chunk_agg_ref(
-    site: IdFreeUse<'_>,
-    aref: ValueId,
-    path: &[(u32, u32)],
-    kind: WinChunkTracked,
-    wl: &mut WinChunkWorklist,
-) -> bool {
-    match site {
-        IdFreeUse::EdgeArg(param) => {
-            wl.agg_ref_queue.push((param, path.to_vec(), kind));
-            true
-        }
-        IdFreeUse::Return | IdFreeUse::Escape => false,
-        IdFreeUse::Op(op) => match &op.kind {
-            OpKind::Copy(_) | OpKind::Move(_) => {
-                let Some(r) = op.result else { return false };
-                wl.agg_ref_queue.push((r, path.to_vec(), kind));
-                true
-            }
-            OpKind::Deref(v) if *v == aref => {
-                let Some(r) = op.result else { return false };
-                wl.agg_queue.push((r, path.to_vec(), kind));
-                true
-            }
-            OpKind::BorrowView {
-                root: Root::Value(v),
-                path: projs,
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Value(v),
-                path: projs,
-                ..
-            } if *v == aref && matches!(projs.first(), Some(Proj::Deref)) => {
-                let Some(r) = op.result else { return false };
-                step_win_chunk_agg_projs(&projs[1..], path, r, kind, wl)
-            }
-            OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => true,
-            _ => false,
-        },
+        self.core.has_work()
     }
 }
 
@@ -749,100 +499,40 @@ fn step_win_chunk_agg(
     site: IdFreeUse<'_>,
     agg_val: ValueId,
     path: &[(u32, u32)],
-    kind: WinChunkTracked,
+    kind: ChunkTracked,
     wl: &mut WinChunkWorklist,
 ) -> bool {
-    let Some(&(exp_variant, exp_field)) = path.last() else {
+    if path.is_empty() {
         return false;
-    };
+    }
     match site {
         IdFreeUse::EdgeArg(param) => {
-            wl.agg_queue.push((param, path.to_vec(), kind));
+            wl.core.agg_queue.push((param, path.to_vec(), kind));
             true
         }
         IdFreeUse::Return | IdFreeUse::Escape => false,
-        IdFreeUse::Op(op) => match &op.kind {
-            OpKind::Copy(_) | OpKind::Move(_) => {
-                let Some(r) = op.result else { return false };
-                wl.agg_queue.push((r, path.to_vec(), kind));
-                true
+        IdFreeUse::Op(op) => {
+            if let Some(ok) = step_chunk_agg_common_op(op, agg_val, path, kind, &mut wl.core) {
+                return ok;
             }
-            OpKind::CellStore { cell, v } if *v == agg_val => {
-                if f.cell_addr_taken[cell.0 as usize] {
-                    return false;
-                }
-                if wl.agg_cell_seen.insert((*cell, path.to_vec(), kind)) {
-                    for &load_op in &f.cell_loads[cell.0 as usize] {
-                        let Some(r) = load_op.result else {
-                            return false;
-                        };
-                        wl.agg_queue.push((r, path.to_vec(), kind));
+            match &op.kind {
+                OpKind::CellStore { cell, v } if *v == agg_val => {
+                    if f.cell_addr_taken[cell.0 as usize] {
+                        return false;
                     }
-                }
-                true
-            }
-            OpKind::BorrowView {
-                root: Root::Value(v),
-                path: projs,
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Value(v),
-                path: projs,
-                ..
-            } if *v == agg_val => {
-                let Some(r) = op.result else { return false };
-                step_win_chunk_agg_projs(projs, path, r, kind, wl)
-            }
-            OpKind::Aggregate {
-                variant, fields, ..
-            } if path.len() < WIN_CHUNK_MAX_AGG_DEPTH => {
-                let Some(r) = op.result else { return false };
-                for (idx, &fld) in fields.iter().enumerate() {
-                    if fld == agg_val {
-                        let mut next = path.to_vec();
-                        next.push((*variant, idx as u32));
-                        wl.agg_queue.push((r, next, kind));
+                    if wl.agg_cell_seen.insert((*cell, path.to_vec(), kind)) {
+                        for &load_op in &f.cell_loads[cell.0 as usize] {
+                            let Some(r) = load_op.result else {
+                                return false;
+                            };
+                            wl.core.agg_queue.push((r, path.to_vec(), kind));
+                        }
                     }
+                    true
                 }
-                true
+                _ => false,
             }
-            OpKind::Field {
-                base,
-                variant,
-                field,
-            } if *base == agg_val => {
-                if variant.is_none_or(|v| v == exp_variant) && *field == exp_field {
-                    let Some(r) = op.result else { return false };
-                    if path.len() == 1 {
-                        wl.push_tracked(r, kind);
-                    } else {
-                        let mut rest = path.to_vec();
-                        rest.pop();
-                        wl.agg_queue.push((r, rest, kind));
-                    }
-                }
-                true
-            }
-            OpKind::SetField {
-                base,
-                variant,
-                field,
-                v,
-            } if *base == agg_val
-                && *v != agg_val
-                && variant.is_none_or(|dv| dv == exp_variant)
-                && *field != exp_field =>
-            {
-                true
-            }
-            OpKind::Discriminant(_)
-            | OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => true,
-            _ => false,
-        },
+        }
     }
 }
 
@@ -858,26 +548,26 @@ fn step_win_chunk_slice(
     let table = &f.interns.types;
     match site {
         IdFreeUse::EdgeArg(param) => {
-            wl.slice_queue.push(param);
+            wl.core.slice_queue.push(param);
             true
         }
         IdFreeUse::Return | IdFreeUse::Escape => false,
         IdFreeUse::Op(op) => match &op.kind {
             OpKind::Copy(_) | OpKind::Move(_) => {
                 let Some(r) = op.result else { return false };
-                wl.slice_queue.push(r);
+                wl.core.slice_queue.push(r);
                 true
             }
             OpKind::CellStore { cell, v } if *v == s => {
                 if f.cell_addr_taken[cell.0 as usize] {
                     return false;
                 }
-                if wl.cell_seen.insert((*cell, WinChunkTracked::Slice)) {
+                if wl.cell_seen.insert((*cell, ChunkTracked::Slice)) {
                     for &load_op in &f.cell_loads[cell.0 as usize] {
                         let Some(r) = load_op.result else {
                             return false;
                         };
-                        wl.slice_queue.push(r);
+                        wl.core.slice_queue.push(r);
                     }
                 }
                 true
@@ -902,13 +592,13 @@ fn step_win_chunk_slice(
                     return false;
                 };
                 if is_same_chunk_slice(table, tp, target.arr_ty) {
-                    wl.slice_queue.push(r);
+                    wl.core.slice_queue.push(r);
                     true
                 } else if *kind != CastKind::Transmute
                     && value::is_raw(table, peeled_to)
                     && table.peeled(tp) == target.arr_ty
                 {
-                    wl.elem_queue.push(r);
+                    wl.core.elem_queue.push(r);
                     true
                 } else {
                     false
@@ -928,14 +618,14 @@ fn step_win_chunk_slice(
                     && value::pointee_of(table, table.peeled(*ty))
                         .is_some_and(|tp| is_same_chunk_slice(table, tp, target.arr_ty));
                 if is_transparent_slice {
-                    wl.slice_queue.push(r);
+                    wl.core.slice_queue.push(r);
                 } else {
                     for (idx, &fld) in fields.iter().enumerate() {
                         if fld == s {
-                            wl.agg_queue.push((
+                            wl.core.agg_queue.push((
                                 r,
                                 vec![(*variant, idx as u32)],
-                                WinChunkTracked::Slice,
+                                ChunkTracked::Slice,
                             ));
                         }
                     }
@@ -952,7 +642,7 @@ fn step_win_chunk_slice(
                     && value::pointee_of(table, rt)
                         .is_some_and(|tp| is_same_chunk_slice(table, tp, target.arr_ty))
                 {
-                    wl.slice_queue.push(r);
+                    wl.core.slice_queue.push(r);
                     true
                 } else {
                     false
@@ -972,7 +662,7 @@ fn step_win_chunk_slice(
                 if value::pointee_of(table, f.func.values[r].ty)
                     .is_some_and(|p| is_same_chunk_slice(table, p, target.arr_ty))
                 {
-                    wl.slice_queue.push(r);
+                    wl.core.slice_queue.push(r);
                     true
                 } else {
                     false
@@ -1033,26 +723,26 @@ fn step_win_chunk_elem(
     let table = &f.interns.types;
     match site {
         IdFreeUse::EdgeArg(param) => {
-            wl.elem_queue.push(param);
+            wl.core.elem_queue.push(param);
             true
         }
         IdFreeUse::Return | IdFreeUse::Escape => false,
         IdFreeUse::Op(op) => match &op.kind {
             OpKind::Copy(_) | OpKind::Move(_) => {
                 let Some(r) = op.result else { return false };
-                wl.elem_queue.push(r);
+                wl.core.elem_queue.push(r);
                 true
             }
             OpKind::CellStore { cell, v } if *v == p => {
                 if f.cell_addr_taken[cell.0 as usize] {
                     return false;
                 }
-                if wl.cell_seen.insert((*cell, WinChunkTracked::Elem)) {
+                if wl.cell_seen.insert((*cell, ChunkTracked::Elem)) {
                     for &load_op in &f.cell_loads[cell.0 as usize] {
                         let Some(r) = load_op.result else {
                             return false;
                         };
-                        wl.elem_queue.push(r);
+                        wl.core.elem_queue.push(r);
                     }
                 }
                 true
@@ -1075,7 +765,7 @@ fn step_win_chunk_elem(
                     return false;
                 }
                 if value::is_raw(table, peeled_to) {
-                    wl.elem_queue.push(r);
+                    wl.core.elem_queue.push(r);
                     true
                 } else {
                     matches!(
@@ -1098,14 +788,14 @@ fn step_win_chunk_elem(
                     && value::pointee_of(table, table.peeled(*ty))
                         .is_some_and(|tp| table.peeled(tp) == target_arr);
                 if is_transparent_raw {
-                    wl.elem_queue.push(r);
+                    wl.core.elem_queue.push(r);
                 } else {
                     for (idx, &fld) in fields.iter().enumerate() {
                         if fld == p {
-                            wl.agg_queue.push((
+                            wl.core.agg_queue.push((
                                 r,
                                 vec![(*variant, idx as u32)],
-                                WinChunkTracked::Elem,
+                                ChunkTracked::Elem,
                             ));
                         }
                     }
@@ -1118,7 +808,7 @@ fn step_win_chunk_elem(
                 if value::is_raw(table, rt)
                     && value::pointee_of(table, rt).is_some_and(|tp| table.peeled(tp) == target_arr)
                 {
-                    wl.elem_queue.push(r);
+                    wl.core.elem_queue.push(r);
                     true
                 } else {
                     false
@@ -1135,7 +825,7 @@ fn step_win_chunk_elem(
                     .is_some_and(|tp| table.peeled(tp) == target_arr) =>
             {
                 let Some(res) = op.result else { return false };
-                wl.elem_queue.push(res);
+                wl.core.elem_queue.push(res);
                 true
             }
             OpKind::Intrinsic { name, args, .. }
@@ -1144,7 +834,7 @@ fn step_win_chunk_elem(
                     && args.get(1) != Some(&p) =>
             {
                 let Some(r) = op.result else { return false };
-                wl.elem_queue.push(r);
+                wl.core.elem_queue.push(r);
                 true
             }
             OpKind::SliceView { ptr, len } if *ptr == p && *len != p => {
@@ -1152,7 +842,7 @@ fn step_win_chunk_elem(
                 if value::pointee_of(table, f.func.values[r].ty)
                     .is_some_and(|rp| is_same_chunk_slice(table, rp, target_arr))
                 {
-                    wl.slice_queue.push(r);
+                    wl.core.slice_queue.push(r);
                     true
                 } else {
                     false
@@ -1167,7 +857,7 @@ fn step_win_chunk_elem(
                 if value::pointee_of(table, f.func.values[r].ty)
                     .is_some_and(|rp| is_same_chunk_slice(table, rp, target_arr))
                 {
-                    wl.slice_queue.push(r);
+                    wl.core.slice_queue.push(r);
                     true
                 } else {
                     false
@@ -1182,7 +872,7 @@ fn step_win_chunk_elem(
                 if value::pointee_of(table, f.func.values[r].ty)
                     .is_some_and(|tp| table.peeled(tp) == target_arr)
                 {
-                    wl.elem_queue.push(r);
+                    wl.core.elem_queue.push(r);
                     true
                 } else {
                     false
@@ -1271,28 +961,28 @@ fn check_windowed_chunk_slice_param(
     }
     let mut wl = WinChunkWorklist::new(seed);
     while wl.has_work() {
-        while let Some((fref, kind)) = wl.field_ref_queue.pop() {
-            if !wl.field_ref_seen.insert((fref, kind)) {
+        while let Some((fref, kind)) = wl.core.field_ref_queue.pop() {
+            if !wl.core.field_ref_seen.insert((fref, kind)) {
                 continue;
             }
             for &site in &f.val_uses[fref.0 as usize] {
-                if !step_win_chunk_field_ref(site, fref, kind, &mut wl) {
+                if !step_chunk_field_ref_use(site.as_chunk_site(), fref, kind, &mut wl.core) {
                     return false;
                 }
             }
         }
-        while let Some((aref, path, kind)) = wl.agg_ref_queue.pop() {
-            if !wl.agg_ref_seen.insert((aref, path.clone(), kind)) {
+        while let Some((aref, path, kind)) = wl.core.agg_ref_queue.pop() {
+            if !wl.core.agg_ref_seen.insert((aref, path.clone(), kind)) {
                 continue;
             }
             for &site in &f.val_uses[aref.0 as usize] {
-                if !step_win_chunk_agg_ref(site, aref, &path, kind, &mut wl) {
+                if !step_chunk_agg_ref_use(site.as_chunk_site(), aref, &path, kind, &mut wl.core) {
                     return false;
                 }
             }
         }
-        while let Some((agg_val, path, kind)) = wl.agg_queue.pop() {
-            if !wl.agg_seen.insert((agg_val, path.clone(), kind)) {
+        while let Some((agg_val, path, kind)) = wl.core.agg_queue.pop() {
+            if !wl.core.agg_seen.insert((agg_val, path.clone(), kind)) {
                 continue;
             }
             for &site in &f.val_uses[agg_val.0 as usize] {
@@ -1301,8 +991,8 @@ fn check_windowed_chunk_slice_param(
                 }
             }
         }
-        while let Some(s) = wl.slice_queue.pop() {
-            if !wl.slice_seen.insert(s) {
+        while let Some(s) = wl.core.slice_queue.pop() {
+            if !wl.core.slice_seen.insert(s) {
                 continue;
             }
             for &site in &f.val_uses[s.0 as usize] {
@@ -1311,8 +1001,8 @@ fn check_windowed_chunk_slice_param(
                 }
             }
         }
-        while let Some(p) = wl.elem_queue.pop() {
-            if !wl.elem_seen.insert(p) {
+        while let Some(p) = wl.core.elem_queue.pop() {
+            if !wl.core.elem_seen.insert(p) {
                 continue;
             }
             for &site in &f.val_uses[p.0 as usize] {
@@ -1589,13 +1279,15 @@ pub(crate) fn compute_partition_array_params<F: std::borrow::Borrow<Func>>(
 mod tests {
     use super::*;
     use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::OriginId;
     use mires_object::jir::semantic::{
         AbiSignature, Body, BodySemantic, ConstTree, DefinitionId, FnBody, ItemId, Signature,
     };
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor,
     };
     use mires_object::object::Linkage;
 
@@ -1615,17 +1307,10 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: is_indirect,
-                peeled: tid,
-                transparent: None,
-                crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
-                byte_element: false,
-                pointer_form: None,
-                fields: Vec::new(),
+                shape: int.map_or(JsShape::Plain, JsShape::Int),
+                ..JsFacts::plain(tid)
             },
         }
     }
@@ -1679,7 +1364,7 @@ mod tests {
                 offset: 8,
             },
         ];
-        let mut iter_desc = mk_desc(
+        let iter_desc = mk_desc(
             11,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -1687,16 +1372,17 @@ mod tests {
                     local_hash: 100,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: iter_name,
-                    fields: iter_fields.clone(),
+                    fields: IndexVec::from(iter_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        iter_desc.js.fields = iter_fields;
 
         let other_name = interns.intern_str("Other");
         let f_slot = interns.intern_str("slot");
@@ -1705,7 +1391,7 @@ mod tests {
             ty: iter_ty,
             offset: 0,
         }];
-        let mut other_desc = mk_desc(
+        let other_desc = mk_desc(
             12,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -1713,16 +1399,17 @@ mod tests {
                     local_hash: 101,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: other_name,
-                    fields: other_fields.clone(),
+                    fields: IndexVec::from(other_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        other_desc.js.fields = other_fields;
 
         for desc in [
             mk_desc(
@@ -1875,7 +1562,10 @@ mod tests {
         );
         let zero = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             t.usize_ty,
             NO_ORIGIN,
         );
@@ -1939,7 +1629,10 @@ mod tests {
 
         let one = b.op(
             bb_body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             t.usize_ty,
             NO_ORIGIN,
         );

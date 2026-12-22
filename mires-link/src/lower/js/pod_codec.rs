@@ -12,7 +12,7 @@ use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, IntWidth, Niche,
-    TypeId, TypeKind, TypeTable, VariantDescriptor,
+    SpecializedEnumRepr, TypeId, TypeKind, TypeTable, VariantDescriptor, WireEnumRepr,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -198,28 +198,32 @@ fn niche_field_offset_and_width_at(
     if depth > 16 {
         return None;
     }
-    let mut step_fields =
-        StepFields::Fields(&variants.get(niche.untagged_variant as usize)?.fields);
+    let mut step_fields = StepFields::Fields(
+        variants
+            .get(niche.untagged_variant.as_usize())?
+            .fields
+            .as_slice(),
+    );
     let mut offset = 0u64;
     let mut leaf_ty = None;
     for &step in &niche.niche_field {
         let next_ty = match step_fields {
             StepFields::Single(base) => {
-                if step != 0 {
+                if step.as_u32() != 0 {
                     return None;
                 }
                 base
             }
             StepFields::Array(element, length) => {
-                if u64::from(step) >= length {
+                if u64::from(step.as_u32()) >= length {
                     return None;
                 }
                 let stride = value::size_of(table, element)?;
-                offset = offset.checked_add(u64::from(step).checked_mul(stride)?)?;
+                offset = offset.checked_add(u64::from(step.as_u32()).checked_mul(stride)?)?;
                 element
             }
             StepFields::Fields(fields) => {
-                let field = fields.get(step as usize)?;
+                let field = fields.get(step.as_usize())?;
                 offset = offset.checked_add(field.offset)?;
                 field.ty
             }
@@ -241,7 +245,7 @@ fn niche_field_offset_and_width_at(
                 if let EnumTagLayout::Niche(inner_niche) = tag_layout {
                     StepFields::Fields(
                         inner_variants
-                            .get(inner_niche.untagged_variant as usize)
+                            .get(inner_niche.untagged_variant)
                             .map_or(&[], |v| v.fields.as_slice()),
                     )
                 } else {
@@ -262,7 +266,7 @@ fn niche_field_offset_and_width_at(
                 kind: AdtKind::Opaque,
                 ..
             } => StepFields::Fields(&[]),
-            _ => StepFields::Fields(&desc.js.fields),
+            _ => StepFields::Fields(desc.js.positional_fields()),
         };
     }
     let leaf = leaf_ty?;
@@ -276,8 +280,12 @@ fn niche_field_offset_and_width_at(
         ..
     }) = value::kind(table, table.peeled(leaf))
     {
-        let (inner_off, bits) =
-            niche_field_offset_and_width_at(table, inner_variants, inner_niche, depth + 1)?;
+        let (inner_off, bits) = niche_field_offset_and_width_at(
+            table,
+            inner_variants.as_slice(),
+            inner_niche,
+            depth + 1,
+        )?;
         return Some((offset.checked_add(inner_off)?, bits));
     }
     let bits = value::niche_width(table, variants, niche)?;
@@ -398,11 +406,12 @@ fn classify_pod_at(
         TypeKind::Tuple(elems)
         | TypeKind::Closure { upvars: elems, .. }
         | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-            if elems.is_empty() || desc.js.fields.len() != elems.len() {
+            let positional = desc.js.positional_fields();
+            if elems.is_empty() || positional.len() != elems.len() {
                 return None;
             }
             let mut fields = Vec::with_capacity(elems.len());
-            for (i, fdesc) in desc.js.fields.iter().enumerate() {
+            for (i, fdesc) in positional.iter().enumerate() {
                 if table.is_zst(fdesc.ty) {
                     continue;
                 }
@@ -467,7 +476,15 @@ fn classify_pod_at(
                 },
             ..
         } => classify_pod_enum(
-            table, interns, peeled, total_size, variants, tag_layout, policy, depth, pod_flat,
+            table,
+            interns,
+            peeled,
+            total_size,
+            variants.as_slice(),
+            tag_layout,
+            policy,
+            depth,
+            pod_flat,
         ),
         _ => None,
     }
@@ -489,7 +506,7 @@ fn classify_pod_enum(
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<PodNode> {
     let enum_repr = table.enum_repr(peeled);
-    if let Some(EnumRepr::Number { width, signed }) = enum_repr {
+    if let Some(EnumRepr::Wire(WireEnumRepr::Number { width, signed })) = enum_repr {
         if u64::from(width.bytes()) == total_size {
             return Some(PodNode::Scalar(PodScalar::NumberEnum {
                 signed,
@@ -499,7 +516,10 @@ fn classify_pod_enum(
     }
     // Fieldless enum with physical direct tags on every variant.
     if let (
-        Some(EnumRepr::Tag { fieldless: true } | EnumRepr::IntTag { fieldless: true }),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true })
+            | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+        ),
         EnumTagLayout::Direct(tag_width),
     ) = (enum_repr, tag_layout)
     {
@@ -525,7 +545,10 @@ fn classify_pod_enum(
         return None;
     };
     let repr = enum_repr?;
-    if matches!(repr, EnumRepr::ErrBox { .. }) {
+    if matches!(
+        repr,
+        EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. })
+    ) {
         return None;
     }
     let (niche_offset, niche_bits) = niche_field_offset_and_width(table, variants, niche)?;
@@ -541,7 +564,7 @@ fn classify_pod_enum(
         value::variant_tag(table, interns, peeled, vi)?;
         value::enum_value(table, interns, peeled, vi, Vec::new())?;
     }
-    let untagged = variants.get(niche.untagged_variant as usize)?;
+    let untagged = variants.get(niche.untagged_variant.as_usize())?;
     let mut untagged_fields = Vec::with_capacity(untagged.fields.len());
     let mut untagged_zst_keys = Vec::new();
     for fdesc in &untagged.fields {
@@ -578,7 +601,7 @@ fn classify_pod_enum(
         niche_bits,
         niche_offset,
         niche_variants: tags,
-        untagged_variant: niche.untagged_variant,
+        untagged_variant: niche.untagged_variant.as_u32(),
         untagged_zst_keys,
         untagged_fields,
     })
@@ -989,37 +1012,17 @@ impl<'a, 'b> CodecGen<'a, 'b> {
             }
             PodNode::Struct { zst_keys, fields } => {
                 let mut entries = Vec::with_capacity(fields.len() + zst_keys.len());
-                let mut proto_val = None;
                 for field in fields {
                     let PodFieldAccess::Name(ref name) = field.access else {
                         continue;
                     };
                     let val = self.emit_unpack(stmts, &off.add_const(field.offset), &field.node);
-                    if name == "__proto__" {
-                        proto_val = Some(val);
-                    } else {
-                        entries.push((name.clone(), val));
-                    }
+                    entries.push((name.clone(), val));
                 }
                 for key in zst_keys {
-                    if key == "__proto__" {
-                        proto_val = Some(jsast::undefined());
-                    } else {
-                        entries.push((key.clone(), jsast::undefined()));
-                    }
+                    entries.push((key.clone(), jsast::undefined()));
                 }
-                let obj = jsast::object(entries);
-                if let Some(pv) = proto_val {
-                    let obj_name = self.fresh("o");
-                    stmts.push(jsast::const_(obj_name.clone(), obj));
-                    stmts.push(jsast::expr_stmt(value::define_proto_prop(
-                        jsast::id(obj_name.clone()),
-                        pv,
-                    )));
-                    jsast::id(obj_name)
-                } else {
-                    obj
-                }
+                jsast::object(entries)
             }
             PodNode::FieldlessEnum {
                 ty,
@@ -1084,7 +1087,6 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                 } else {
                     let mut fields =
                         Vec::with_capacity(untagged_fields.len() + untagged_zst_keys.len());
-                    let mut proto_val = None;
                     for field in untagged_fields {
                         let key = value::key_name(self.cx.interns, field.key).unwrap_or_default();
                         let val = self.emit_unpack(
@@ -1092,38 +1094,19 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                             &off.add_const(field.offset),
                             &field.node,
                         );
-                        if key == "__proto__" {
-                            proto_val = Some(val);
-                        } else {
-                            fields.push((key, val));
-                        }
+                        fields.push((key, val));
                     }
                     for key in untagged_zst_keys {
-                        if key == "__proto__" {
-                            proto_val = Some(jsast::undefined());
-                        } else {
-                            fields.push((key.clone(), jsast::undefined()));
-                        }
+                        fields.push((key.clone(), jsast::undefined()));
                     }
-                    let obj = value::enum_value(
+                    value::enum_value(
                         self.cx.table,
                         self.cx.interns,
                         *ty,
                         *untagged_variant,
                         fields,
                     )
-                    .unwrap_or_else(jsast::undefined);
-                    if let Some(pv) = proto_val {
-                        let obj_name = self.fresh("no");
-                        else_stmts.push(jsast::const_(obj_name.clone(), obj));
-                        else_stmts.push(jsast::expr_stmt(value::define_proto_prop(
-                            jsast::id(obj_name.clone()),
-                            pv,
-                        )));
-                        jsast::id(obj_name)
-                    } else {
-                        obj
-                    }
+                    .unwrap_or_else(jsast::undefined)
                 };
                 else_stmts.push(jsast::assign_stmt(
                     jsast::AssignTarget::ident(res_name.clone()),
@@ -1328,9 +1311,15 @@ pub(crate) fn pod_transmute_arrow(
     } else {
         ThinPtrPolicy::Forbid
     };
-    let from_node =
-        classify_pod_with_pod_flat(table, cx.interns, from_ty, from_policy, cx.env.pod_flat)?;
-    let to_node = classify_pod_with_pod_flat(table, cx.interns, to_ty, to_policy, cx.env.pod_flat)?;
+    let from_node = classify_pod_with_pod_flat(
+        table,
+        cx.interns,
+        from_ty,
+        from_policy,
+        cx.env.plans.pod_flat,
+    )?;
+    let to_node =
+        classify_pod_with_pod_flat(table, cx.interns, to_ty, to_policy, cx.env.plans.pod_flat)?;
     let mut gen = CodecGen::new(cx);
     let mut body = Vec::new();
     let dv_init =
@@ -1373,7 +1362,7 @@ pub(crate) fn pod_pack_unpack_arrows(cx: &JsCx<'_>, ty: TypeId) -> Option<(Expr,
         cx.interns,
         peeled,
         ThinPtrPolicy::Forbid,
-        cx.env.pod_flat,
+        cx.env.plans.pod_flat,
     )?;
     if matches!(node, PodNode::Zst) {
         return None;
@@ -1695,7 +1684,7 @@ pub(crate) fn niche_scalar_bits(table: &TypeTable, ty: TypeId) -> Option<u32> {
     if let Some((_, bits)) = table.int_info(peeled) {
         return Some(bits);
     }
-    if let Some(EnumRepr::Number { width, .. }) = table.enum_repr(peeled) {
+    if let Some(EnumRepr::Wire(WireEnumRepr::Number { width, .. })) = table.enum_repr(peeled) {
         return Some(width.bits());
     }
     match value::kind(table, peeled)? {
@@ -1711,7 +1700,7 @@ pub(crate) fn niche_scalar_literal(table: &TypeTable, ty: TypeId, raw_bits: u128
     if let Some(lit) = value::int_literal(table, peeled, raw_bits) {
         return Some(lit);
     }
-    if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(peeled) {
+    if let Some(EnumRepr::Wire(WireEnumRepr::Number { width, signed })) = table.enum_repr(peeled) {
         return Some(value::signed_literal(
             width.int_repr(),
             value::resign(signed, width.bits(), raw_bits),
@@ -1742,6 +1731,43 @@ pub(crate) enum PodByteKind {
     PodScalars,
 }
 
+/// Compact bitset of leaf categories observed while building a POD byte DAG.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PodLeafKinds(u8);
+
+impl PodLeafKinds {
+    const BYTE: u8 = 1 << 0;
+    const PTR: u8 = 1 << 1;
+    const WIDE_SCALAR: u8 = 1 << 2;
+    const RESTRICTED: u8 = 1 << 3;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    const fn classify_kind(self) -> Option<PodByteKind> {
+        if self.has(Self::PTR) || self.has(Self::RESTRICTED) {
+            if self.has(Self::BYTE) || self.has(Self::WIDE_SCALAR) {
+                Some(PodByteKind::MixedBytePtr)
+            } else {
+                None
+            }
+        } else if self.has(Self::WIDE_SCALAR) {
+            Some(PodByteKind::PodScalars)
+        } else if self.has(Self::BYTE) {
+            Some(PodByteKind::HomogeneousBytes)
+        } else {
+            None
+        }
+    }
+}
+
 /// Compact deduplicated DAG descriptor for byte-viewable POD aggregates.
 ///
 /// Each node is emitted as a compact JS array entry:
@@ -1758,10 +1784,7 @@ struct PodByteDagBuilder<'a> {
     pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     nodes: Vec<Expr>,
     memo: BTreeMap<TypeId, usize>,
-    has_byte_leaf: bool,
-    has_ptr_leaf: bool,
-    has_wide_scalar_leaf: bool,
-    has_restricted_leaf: bool,
+    leaves: PodLeafKinds,
 }
 
 const MAX_POD_BYTE_DAG_NODES: usize = 64;
@@ -1778,10 +1801,7 @@ impl<'a> PodByteDagBuilder<'a> {
             pod_flat,
             nodes: Vec::new(),
             memo: BTreeMap::new(),
-            has_byte_leaf: false,
-            has_ptr_leaf: false,
-            has_wide_scalar_leaf: false,
-            has_restricted_leaf: false,
+            leaves: PodLeafKinds::default(),
         }
     }
 
@@ -1828,7 +1848,7 @@ impl<'a> PodByteDagBuilder<'a> {
             {
                 self.build(byte_ty, depth + 1)?
             } else {
-                self.has_byte_leaf = true;
+                self.leaves.set(PodLeafKinds::BYTE);
                 self.push_anon_node(jsast::num(if layout.elem.signed() { 1 } else { 0 }))?
             };
             let node = jsast::array(vec![
@@ -1844,11 +1864,11 @@ impl<'a> PodByteDagBuilder<'a> {
                 signed,
                 width: IntWidth::W8,
             } => {
-                self.has_byte_leaf = true;
+                self.leaves.set(PodLeafKinds::BYTE);
                 self.push_node(peeled, jsast::num(if *signed { 1 } else { 0 }))
             }
             TypeKind::Integer { signed, width } => {
-                self.has_wide_scalar_leaf = true;
+                self.leaves.set(PodLeafKinds::WIDE_SCALAR);
                 let tag = match (signed, width) {
                     (false, IntWidth::W16) => "u16",
                     (true, IntWidth::W16) => "i16",
@@ -1863,7 +1883,7 @@ impl<'a> PodByteDagBuilder<'a> {
                 self.push_node(peeled, jsast::string(tag))
             }
             TypeKind::Float(width @ (FloatWidth::F32 | FloatWidth::F64)) => {
-                self.has_wide_scalar_leaf = true;
+                self.leaves.set(PodLeafKinds::WIDE_SCALAR);
                 let tag = if *width == FloatWidth::F32 {
                     "f32"
                 } else {
@@ -1875,19 +1895,19 @@ impl<'a> PodByteDagBuilder<'a> {
                 kind: AdtKind::Enum { .. },
                 ..
             } if total_size == 1 && !self.table.is_indirect(peeled) => {
-                if let Some(EnumRepr::Number {
+                if let Some(EnumRepr::Wire(WireEnumRepr::Number {
                     signed,
                     width: IntWidth::W8,
-                }) = self.table.enum_repr(peeled)
+                })) = self.table.enum_repr(peeled)
                 {
-                    self.has_byte_leaf = true;
+                    self.leaves.set(PodLeafKinds::BYTE);
                     self.push_node(peeled, jsast::num(if signed { 1 } else { 0 }))
                 } else {
                     None
                 }
             }
             TypeKind::Pattern(base) => {
-                self.has_restricted_leaf = true;
+                self.leaves.set(PodLeafKinds::RESTRICTED);
                 self.build(*base, depth + 1)
             }
             TypeKind::RawPointer { pointee, .. }
@@ -1896,7 +1916,7 @@ impl<'a> PodByteDagBuilder<'a> {
                     self.table.byte_element(p) || self.table.is_zst(p)
                 } =>
             {
-                self.has_ptr_leaf = true;
+                self.leaves.set(PodLeafKinds::PTR);
                 self.push_node(peeled, jsast::num(2))
             }
             TypeKind::Array { element, length } => {
@@ -1916,11 +1936,12 @@ impl<'a> PodByteDagBuilder<'a> {
             TypeKind::Tuple(elems)
             | TypeKind::Closure { upvars: elems, .. }
             | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-                if elems.is_empty() || desc.js.fields.len() != elems.len() {
+                let positional = desc.js.positional_fields();
+                if elems.is_empty() || positional.len() != elems.len() {
                     return None;
                 }
                 let mut live: Vec<(u64, u32, TypeId, u64)> = Vec::new();
-                for (i, fdesc) in desc.js.fields.iter().enumerate() {
+                for (i, fdesc) in positional.iter().enumerate() {
                     if self.table.is_zst(fdesc.ty) {
                         continue;
                     }
@@ -1964,10 +1985,8 @@ impl<'a> PodByteDagBuilder<'a> {
                 let mut zst_keys = Vec::new();
                 let mut live: Vec<(u64, String, TypeId, u64)> = Vec::new();
                 for fdesc in fields {
-                    let key = value::key_name(self.interns, fdesc.key)?;
-                    if key == "__proto__" {
-                        return None;
-                    }
+                    let key = jsast::PropName::try_new(value::key_name(self.interns, fdesc.key)?)?
+                        .into_string();
                     if self.table.is_zst(fdesc.ty) {
                         zst_keys.push(jsast::string(key));
                         continue;
@@ -2046,19 +2065,7 @@ pub(crate) fn classify_pod_byte_dag_with_pod_flat(
     if root + 1 != builder.nodes.len() {
         return None;
     }
-    let kind = if builder.has_ptr_leaf || builder.has_restricted_leaf {
-        if builder.has_byte_leaf || builder.has_wide_scalar_leaf {
-            PodByteKind::MixedBytePtr
-        } else {
-            return None;
-        }
-    } else if builder.has_wide_scalar_leaf {
-        PodByteKind::PodScalars
-    } else if builder.has_byte_leaf {
-        PodByteKind::HomogeneousBytes
-    } else {
-        return None;
-    };
+    let kind = builder.leaves.classify_kind()?;
     Some((kind, total_size, jsast::array(builder.nodes)))
 }
 
@@ -2110,7 +2117,13 @@ impl<'a> PodElemDagBuilder<'a> {
             Some(TypeKind::Adt {
                 kind: AdtKind::Enum { .. },
                 ..
-            }) if matches!(table.enum_repr(elem_ty), Some(EnumRepr::Number { .. })) => 0,
+            }) if matches!(
+                table.enum_repr(elem_ty),
+                Some(EnumRepr::Wire(WireEnumRepr::Number { .. }))
+            ) =>
+            {
+                0
+            }
             _ => 5,
         };
         Self {
@@ -2205,11 +2218,12 @@ impl<'a> PodElemDagBuilder<'a> {
             TypeKind::Tuple(elems)
             | TypeKind::Closure { upvars: elems, .. }
             | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-                if elems.is_empty() || desc.js.fields.len() != elems.len() {
+                let positional = desc.js.positional_fields();
+                if elems.is_empty() || positional.len() != elems.len() {
                     return None;
                 }
                 let mut live: Vec<(u64, u32, TypeId, u64)> = Vec::new();
-                for (i, fdesc) in desc.js.fields.iter().enumerate() {
+                for (i, fdesc) in positional.iter().enumerate() {
                     if self.table.is_zst(fdesc.ty) {
                         continue;
                     }
@@ -2269,10 +2283,8 @@ impl<'a> PodElemDagBuilder<'a> {
                 let mut zst_keys = Vec::new();
                 let mut live: Vec<(u64, String, TypeId, u64)> = Vec::new();
                 for fdesc in fields {
-                    let key = value::key_name(self.interns, fdesc.key)?;
-                    if key == "__proto__" {
-                        return None;
-                    }
+                    let key = jsast::PropName::try_new(value::key_name(self.interns, fdesc.key)?)?
+                        .into_string();
                     if self.table.is_zst(fdesc.ty) {
                         zst_keys.push(jsast::string(key));
                         continue;
@@ -2464,12 +2476,11 @@ pub(crate) fn classify_pod_elem_dag_auto_with_pod_flat(
             TypeKind::Tuple(elems)
             | TypeKind::Closure { upvars: elems, .. }
             | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-                if desc.js.fields.len() != elems.len() {
+                let positional = desc.js.positional_fields();
+                if positional.len() != elems.len() {
                     return None;
                 }
-                let first = desc
-                    .js
-                    .fields
+                let first = positional
                     .iter()
                     .filter(|f| !table.is_zst(f.ty))
                     .min_by_key(|f| f.offset)?;
@@ -2547,12 +2558,11 @@ pub(crate) fn classify_common_pod_elem_dags(
             TypeKind::Tuple(elems)
             | TypeKind::Closure { upvars: elems, .. }
             | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-                if desc.js.fields.len() != elems.len() {
+                let positional = desc.js.positional_fields();
+                if positional.len() != elems.len() {
                     return None;
                 }
-                let first = desc
-                    .js
-                    .fields
+                let first = positional
                     .iter()
                     .filter(|f| !table.is_zst(f.ty))
                     .min_by_key(|f| f.offset)?;
@@ -2595,17 +2605,13 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: tid,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -2617,7 +2623,7 @@ mod tests {
             TypeKind::Integer { signed, width },
             u64::from(width.bytes()),
         );
-        d.js.int = Some(IntFacts { signed, width });
+        d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
         d.js.byte_element = width == IntWidth::W8;
         d
     }
@@ -2688,9 +2694,11 @@ mod tests {
                     local_hash: 1,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_pair,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_a),
                             ty: u16_ty,
@@ -2701,9 +2709,9 @@ mod tests {
                             ty: u16_ty,
                             offset: 2,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         ));
@@ -2720,43 +2728,50 @@ mod tests {
                     local_hash: 2,
                 },
                 args: vec![char_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: vec![],
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(k_0),
-                                ty: char_ty,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(k_0),
+                                    ty: char_ty,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::Niche(Niche {
-                        untagged_variant: 1,
-                        niche_field: vec![0],
+                        untagged_variant: mires_object::jir::types::VariantIdx(1),
+                        niche_field: vec![mires_object::jir::types::FieldIdx(0)],
                         niche_start: 0,
                         valid_range: (1, 0x10_ffff),
                     }),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
-        opt.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        opt.js.shape =
+            mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+                fieldless: false,
+            });
         interns.intern_type(opt);
         interns.types.set_specialized_enum_repr(
             opt_nz_char,
             mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
             },
         );
 
@@ -2768,7 +2783,7 @@ mod tests {
             },
             4,
         );
-        p.js.pointer_form = Some(PointerForm::Slot);
+        p.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(p);
         interns.intern_type(mk_base(
             13,
@@ -2789,9 +2804,11 @@ mod tests {
                     local_hash: 9,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_ident,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_head),
                             ty: ptr_u8,
@@ -2802,9 +2819,9 @@ mod tests {
                             ty: arr_u8_4,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         ));
@@ -2826,7 +2843,7 @@ mod tests {
         assert_eq!(niche_scalar_bits(&interns.types, char_ty), Some(32));
         let lit0 = niche_scalar_literal(&interns.types, char_ty, 0).expect("char 0 literal");
         assert_eq!(
-            jsast::expr_to_string_styled_for_target(&lit0, Style::Compact, EcmaTarget::Es2018),
+            jsast::expr_to_string_styled_for_target(&lit0, Style::compact(), EcmaTarget::Es2018),
             "0"
         );
         let _ = u64_ty;
@@ -2856,7 +2873,7 @@ mod tests {
             },
             4,
         );
-        p.js.pointer_form = Some(PointerForm::Slot);
+        p.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(p);
         let mut a4 = mk_base(
             4,
@@ -2891,11 +2908,13 @@ mod tests {
                         local_hash: id as u64,
                     },
                     args: vec![],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: sname,
-                        fields: fds,
+                        fields: mires_object::index_vec::IndexVec::from(fds),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 size,
             );
@@ -2945,7 +2964,7 @@ mod tests {
         assert_eq!(kind, PodByteKind::HomogeneousBytes);
         assert_eq!(sz, 4);
         let dag_js =
-            jsast::expr_to_string_styled_for_target(&dag, Style::Compact, EcmaTarget::Es2018);
+            jsast::expr_to_string_styled_for_target(&dag, Style::compact(), EcmaTarget::Es2018);
         assert!(
             dag_js.contains("\"p1\"") && dag_js.contains("\"p2\""),
             "unexpected DAG: {dag_js}"
@@ -2963,7 +2982,7 @@ mod tests {
         assert_eq!(pkind, PodByteKind::PodScalars);
         assert_eq!(psz, 8);
         let pdag_js =
-            jsast::expr_to_string_styled_for_target(&pdag, Style::Compact, EcmaTarget::Es2018);
+            jsast::expr_to_string_styled_for_target(&pdag, Style::compact(), EcmaTarget::Es2018);
         assert!(pdag_js.contains("\"u32\""), "unexpected DAG: {pdag_js}");
         assert!(classify_pod_byte_dag(&interns.types, &interns, padded_ty).is_none());
     }
@@ -2999,20 +3018,24 @@ mod tests {
                     local_hash: 3,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![],
+                    variants: mires_object::index_vec::IndexVec::new(),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             1,
         );
-        e8.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Number {
-            width: mires_object::jir::types::IntWidth::W8,
-            signed: false,
-        });
+        e8.js.shape = mires_object::jir::types::JsShape::Enum(
+            mires_object::jir::types::WireEnumRepr::Number {
+                width: mires_object::jir::types::IntWidth::W8,
+                signed: false,
+            },
+        );
         interns.intern_type(e8);
 
         let mut e16 = mk_base(
@@ -3023,20 +3046,24 @@ mod tests {
                     local_hash: 4,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![],
+                    variants: mires_object::index_vec::IndexVec::new(),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             2,
         );
-        e16.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Number {
-            width: mires_object::jir::types::IntWidth::W16,
-            signed: false,
-        });
+        e16.js.shape = mires_object::jir::types::JsShape::Enum(
+            mires_object::jir::types::WireEnumRepr::Number {
+                width: mires_object::jir::types::IntWidth::W16,
+                signed: false,
+            },
+        );
         interns.intern_type(e16);
 
         let mk_struct = |interns: &mut Interns,
@@ -3061,11 +3088,13 @@ mod tests {
                         local_hash: id as u64,
                     },
                     args: vec![],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: sname,
-                        fields: fds,
+                        fields: mires_object::index_vec::IndexVec::from(fds),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 size,
             );
@@ -3141,7 +3170,7 @@ mod tests {
                 .expect("QuadI32 array-like elem DAG");
         assert_eq!(q_count, 4);
         let q_js =
-            jsast::expr_to_string_styled_for_target(&q_dag, Style::Compact, EcmaTarget::Es2018);
+            jsast::expr_to_string_styled_for_target(&q_dag, Style::compact(), EcmaTarget::Es2018);
         assert!(q_js.contains("\"lo\"") && q_js.contains("\"hi\""), "{q_js}");
 
         let (odd_count, _) =
@@ -3234,9 +3263,11 @@ mod tests {
                     local_hash: 50,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_pad,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_a),
                             ty: u8_ty,
@@ -3247,9 +3278,9 @@ mod tests {
                             ty: u32_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         ));
@@ -3285,10 +3316,7 @@ mod tests {
         };
         let plan = Plan::default();
         let summary = ItemSummary::synthetic_available(mires_object::item::JsName::from("f"), None);
-        let opt_opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            ..Opts::default()
-        };
+        let opt_opts = Opts::default().with_optimizer(OptimizerConfig::on());
         let cx_opt = JsCx::new(
             &func,
             &plan,
@@ -3382,9 +3410,11 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_flat,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_a),
                             ty: u8_ty,
@@ -3395,9 +3425,9 @@ mod tests {
                             ty: u8_ty,
                             offset: 1,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -3413,9 +3443,11 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_outer,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_hdr),
                             ty: u32_ty,
@@ -3426,9 +3458,9 @@ mod tests {
                             ty: flat4_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         );
@@ -3444,9 +3476,11 @@ mod tests {
                     local_hash: 3,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_pair,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_a),
                             ty: flat4_ty,
@@ -3457,9 +3491,9 @@ mod tests {
                             ty: flat4_ty,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         );
@@ -3505,7 +3539,7 @@ mod tests {
         use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
         use mires_object::opts::{OptimizerConfig, Opts};
 
-        use crate::lower::js::{host, ProgramPlans};
+        use crate::lower::js::host;
         use crate::lower::plan::Plan;
 
         let (interns, pf) = build_pod_flat_codec_fixture();
@@ -3625,21 +3659,22 @@ mod tests {
         };
         let plan = Plan::default();
         let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_test"), None);
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            ..Opts::default()
+        let opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: host::EMPTY_ITEMS,
+            pod_flat: Some(&pf),
+            ..crate::lower::WholeProgramPlans::default()
         };
-        let cx = JsCx::with_plans(
+        let cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: host::EMPTY_ITEMS,
-                pod_flat: Some(&pf),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let arrow = pod_transmute_arrow(&cx, arr_u32_2, outer_mixed_ty, false)
@@ -3664,7 +3699,7 @@ mod tests {
         reason = "builds closure/coroutine-closure JIR type table covering positive and fail-closed DAG cases"
     )]
     fn closure_and_coroutine_closure_pod_dags_match_tuples_and_fail_closed() {
-        use mires_object::jir::types::{AdtMeta, RepresentationCandidate, TransparentField};
+        use mires_object::jir::types::TransparentField;
 
         let mut interns = Interns::new();
         let unit_ty = TypeId(100);
@@ -3711,13 +3746,15 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_string,
-                    fields: Vec::new(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::String,
-                    ..AdtMeta::default()
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             12,
@@ -3748,16 +3785,17 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_sig,
-                    fields: sig_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(sig_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
         );
         d_sig.js.is_indirect = true;
-        d_sig.js.fields = sig_fields;
         interns.intern_type(d_sig);
 
         let s_bsig = interns.intern_str("ByteSig");
@@ -3783,16 +3821,17 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_bsig,
-                    fields: bsig_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(bsig_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             2,
         );
         d_bsig.js.is_indirect = true;
-        d_bsig.js.fields = bsig_fields;
         interns.intern_type(d_bsig);
 
         let s_pair = interns.intern_str("PairU32");
@@ -3816,16 +3855,17 @@ mod tests {
                     local_hash: 3,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_pair,
-                    fields: pair_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(pair_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
         d_pair.js.is_indirect = true;
-        d_pair.js.fields = pair_fields;
         interns.intern_type(d_pair);
 
         let mk_maybe_uninit = |id: TypeId, inner: TypeId, size: u64, hash: u64, name| {
@@ -3837,22 +3877,24 @@ mod tests {
                         local_hash: hash,
                     },
                     args: vec![inner],
-                    kind: AdtKind::Union {
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Union {
                         name,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Transparent,
                             ty: inner,
                             offset: 0,
-                        }],
+                        }]),
+                        opaque: false,
                     },
-                    meta: AdtMeta::default(),
                 },
                 size,
             );
             d.js.is_indirect = false;
             d.js.crosses_transparent_union = true;
             d.js.transparent = Some(TransparentField {
-                field: 0,
+                field: mires_object::jir::types::FieldIdx(0),
                 ty: inner,
             });
             d.js.peeled = inner;
@@ -3882,7 +3924,9 @@ mod tests {
                 size,
             );
             d.js.is_indirect = true;
-            d.js.fields = fields;
+            d.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+                mires_object::index_vec::IndexVec::from(fields),
+            );
             d
         };
 
@@ -3927,11 +3971,13 @@ mod tests {
             16,
         );
         d_coro.js.is_indirect = true;
-        d_coro.js.fields = vec![FieldDescriptor {
-            key: FieldKey::Index(0),
-            ty: maybe_sig_ty,
-            offset: 0,
-        }];
+        d_coro.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: maybe_sig_ty,
+                offset: 0,
+            }]),
+        );
         interns.intern_type(d_coro);
         interns.intern_type(mk_closure(
             clos_u32_ty,

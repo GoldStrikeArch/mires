@@ -54,54 +54,186 @@ pub(super) type LoweredRow = (
     Option<String>,
 );
 
-/// Borrowed read-only view over one entry in the lowered-item slice passed to [`run`].
+/// Borrowed read-only view over a retained item's AST and reference set.
 #[derive(Clone, Copy)]
-pub(super) struct LoweredEntry<'a> {
-    pub(super) name: &'a JsName,
-    pub(super) outcome: &'a Result<LoweredItem, Decline>,
+pub(super) struct HoistItemRef<'a> {
+    pub(super) decl: &'a Stmt,
+    pub(super) refs: &'a BTreeSet<JsName>,
+    pub(super) has_dts: bool,
+}
+
+/// Borrowed read-only view over one entry in the slice passed to [`run`] or [`run_sparse`].
+#[derive(Clone, Copy)]
+pub(super) enum LoweredEntry<'a> {
+    Retained {
+        name: &'a JsName,
+        item: HoistItemRef<'a>,
+    },
+    Streamed {
+        name: &'a JsName,
+        has_dts: bool,
+    },
+    Declined {
+        name: &'a JsName,
+    },
 }
 
 impl<'a> LoweredEntry<'a> {
-    pub(super) fn from_row(row: &'a LoweredRow) -> Self {
-        Self {
-            name: &row.0,
-            outcome: &row.1,
+    pub(super) fn name(self) -> &'a JsName {
+        match self {
+            Self::Retained { name, .. } | Self::Streamed { name, .. } | Self::Declined { name } => {
+                name
+            }
         }
     }
 
-    pub(super) fn item(self) -> Option<&'a LoweredItem> {
-        self.outcome.as_ref().ok()
+    pub(super) fn is_lowered_ok(self) -> bool {
+        matches!(self, Self::Retained { .. } | Self::Streamed { .. })
     }
-}
 
-/// Borrowed mutable view over one entry in the lowered-item slice passed to [`run`].
-pub(super) struct LoweredEntryMut<'a> {
-    pub(super) name: &'a JsName,
-    pub(super) outcome: &'a mut Result<LoweredItem, Decline>,
-}
-
-impl<'a> LoweredEntryMut<'a> {
-    pub(super) fn from_row(row: &'a mut LoweredRow) -> Self {
-        Self {
-            name: &row.0,
-            outcome: &mut row.1,
+    pub(super) fn has_dts(self) -> bool {
+        match self {
+            Self::Retained { item, .. } => item.has_dts,
+            Self::Streamed { has_dts, .. } => has_dts,
+            Self::Declined { .. } => false,
         }
     }
 
-    pub(super) fn item_mut(&mut self) -> Option<&mut LoweredItem> {
-        self.outcome.as_mut().ok()
+    pub(super) fn item(self) -> Option<HoistItemRef<'a>> {
+        match self {
+            Self::Retained { item, .. } => Some(item),
+            Self::Streamed { .. } | Self::Declined { .. } => None,
+        }
     }
 }
 
-/// Runs `f` in parallel across every successfully lowered item in `lowered`.
-pub(super) fn par_for_each_lowered_mut<F>(lowered: &mut [LoweredRow], f: F)
+/// Mutable declaration handle that automatically demotes `Decl::Verified` when mutated.
+pub(super) enum HoistDeclMut<'a> {
+    Stmt(&'a mut Stmt),
+    Tracked(&'a mut super::compile::Decl),
+}
+
+impl HoistDeclMut<'_> {
+    pub(super) fn as_stmt(&self) -> &Stmt {
+        match self {
+            Self::Stmt(s) => s,
+            Self::Tracked(d) => d.as_stmt(),
+        }
+    }
+
+    pub(super) fn edit_mut(&mut self) -> &mut Stmt {
+        match self {
+            Self::Stmt(s) => s,
+            Self::Tracked(d) => d.edit_mut(),
+        }
+    }
+
+    pub(super) fn edit_if_changed(&mut self, f: impl FnOnce(&mut Stmt) -> bool) -> bool {
+        match self {
+            Self::Stmt(s) => f(s),
+            Self::Tracked(d) => d.edit_if_changed(f),
+        }
+    }
+}
+
+/// Borrowed mutable view over one retained item's AST and free reference set.
+pub(super) struct HoistItemMut<'a> {
+    pub(super) decl: HoistDeclMut<'a>,
+    pub(super) refs: &'a mut BTreeSet<JsName>,
+}
+
+/// Unified row interface shared by [`LoweredRow`] (`hoist_consts::run`) and
+/// [`super::compile::PhaseCRow`] (`hoist_consts::run_sparse`) so sparse hoisting operates
+/// directly on `&mut [PhaseCRow]` with zero fake `FunctionDecl` stubs.
+pub(super) trait HoistRow: Send + Sync {
+    fn entry(&self) -> LoweredEntry<'_>;
+    fn entry_mut(&mut self) -> Option<(&JsName, HoistItemMut<'_>)>;
+}
+
+impl HoistRow for LoweredRow {
+    fn entry(&self) -> LoweredEntry<'_> {
+        match &self.1 {
+            Ok(item) => LoweredEntry::Retained {
+                name: &self.0,
+                item: HoistItemRef {
+                    decl: &item.decl,
+                    refs: &item.refs,
+                    has_dts: item.dts.is_some(),
+                },
+            },
+            Err(_) => LoweredEntry::Declined { name: &self.0 },
+        }
+    }
+
+    fn entry_mut(&mut self) -> Option<(&JsName, HoistItemMut<'_>)> {
+        let item = self.1.as_mut().ok()?;
+        Some((
+            &self.0,
+            HoistItemMut {
+                decl: HoistDeclMut::Stmt(&mut item.decl),
+                refs: &mut item.refs,
+            },
+        ))
+    }
+}
+
+impl<C: Send + Sync> HoistRow for super::compile::PhaseCRow<C> {
+    fn entry(&self) -> LoweredEntry<'_> {
+        match self {
+            Self::Retained(row) => match &row.result {
+                Ok(body) => LoweredEntry::Retained {
+                    name: &row.name,
+                    item: HoistItemRef {
+                        decl: body.decl.as_stmt(),
+                        refs: &body.refs,
+                        has_dts: body.dts.is_some(),
+                    },
+                },
+                Err(_) => LoweredEntry::Declined { name: &row.name },
+            },
+            Self::Streamed { name, has_dts, .. } => LoweredEntry::Streamed {
+                name,
+                has_dts: *has_dts,
+            },
+            Self::Declined { name, .. } => LoweredEntry::Declined { name },
+        }
+    }
+
+    fn entry_mut(&mut self) -> Option<(&JsName, HoistItemMut<'_>)> {
+        match self {
+            Self::Retained(row) => {
+                let body = row.result.as_mut().ok()?;
+                Some((
+                    &row.name,
+                    HoistItemMut {
+                        decl: HoistDeclMut::Tracked(&mut body.decl),
+                        refs: &mut body.refs,
+                    },
+                ))
+            }
+            Self::Streamed { .. } | Self::Declined { .. } => None,
+        }
+    }
+}
+
+/// Shared whole-program state threaded through Stage 6 hoisting sub-passes.
+struct HoistProgramState<'a> {
+    table: &'a mut BTreeMap<JsName, LinkItem>,
+    defined: &'a mut BTreeSet<JsName>,
+    live: &'a mut BTreeSet<JsName>,
+    const_items: &'a mut BTreeSet<String>,
+    exclusions: &'a ProgramExclusions,
+    mutated_idents: &'a BTreeSet<String>,
+}
+
+/// Runs `f` in parallel across every retained lowered item in `lowered`.
+pub(super) fn par_for_each_lowered_mut<R, F>(lowered: &mut [R], f: F)
 where
-    F: Fn(&JsName, &mut LoweredItem) + Sync,
+    R: HoistRow,
+    F: Fn(&JsName, HoistItemMut<'_>) + Sync,
 {
     crate::par::for_each_mut(lowered, |row| {
-        let mut entry = LoweredEntryMut::from_row(row);
-        let name = entry.name;
-        if let Some(item) = entry.item_mut() {
+        if let Some((name, item)) = row.entry_mut() {
             f(name, item);
         }
     });
@@ -207,16 +339,16 @@ pub(super) fn par_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
 
 /// Mutates only the rows of `lowered` named by strictly ascending `(idx, payload)` tasks in
 /// parallel, without scanning or locking any untouched row.
-fn par_for_each_indexed_mut<P: Send>(
-    lowered: &mut [LoweredRow],
+fn par_for_each_indexed_mut<R: HoistRow, P: Send>(
+    lowered: &mut [R],
     tasks: Vec<(usize, P)>,
-    f: impl Fn(&JsName, &mut LoweredItem, P) + Sync,
+    f: impl Fn(&JsName, HoistItemMut<'_>, P) + Sync,
 ) {
     if tasks.is_empty() {
         return;
     }
-    let mut pairs: Vec<(&mut LoweredRow, Option<P>)> = Vec::with_capacity(tasks.len());
-    let mut rest: &mut [LoweredRow] = lowered;
+    let mut pairs: Vec<(&mut R, Option<P>)> = Vec::with_capacity(tasks.len());
+    let mut rest: &mut [R] = lowered;
     let mut offset = 0usize;
     for (idx, payload) in tasks {
         let rel = idx
@@ -234,9 +366,7 @@ fn par_for_each_indexed_mut<P: Send>(
         let payload = payload
             .take()
             .expect("invariant: each indexed task runs once");
-        let mut entry = LoweredEntryMut::from_row(row);
-        let name = entry.name;
-        if let Some(item) = entry.item_mut() {
+        if let Some((name, item)) = row.entry_mut() {
             f(name, item, payload);
         }
     });
@@ -481,28 +611,56 @@ struct Pass2Collection {
     item_hits: Vec<Pass2ItemHit>,
 }
 
-struct HoistCollector<'a> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HoistPolicy {
     allow_bigint: bool,
     bstr_strings: bool,
+}
+
+#[derive(Default)]
+struct CollectorItemState<'a> {
     current_decl: Option<&'a Stmt>,
     allow_u8_lut_cache: Option<bool>,
+    unreachable: bool,
+    u8_lut: bool,
+    keys: BTreeSet<HoistKey>,
+}
+
+struct HoistCollector<'a> {
+    policy: HoistPolicy,
     in_loop: bool,
     counts: BTreeMap<HoistKey, (Expr, ConstUsage)>,
     unreachable_throws: usize,
-    item_unreachable: bool,
-    item_u8_lut: bool,
-    item_keys: BTreeSet<HoistKey>,
+    item: CollectorItemState<'a>,
 }
 
-impl HoistCollector<'_> {
+impl<'a> HoistCollector<'a> {
+    fn reset_item(&mut self, decl: &'a Stmt) {
+        self.item.current_decl = Some(decl);
+        self.item.allow_u8_lut_cache = None;
+        self.item.unreachable = false;
+        self.item.u8_lut = false;
+        self.item.keys.clear();
+    }
+
+    fn take_item_hit(&mut self, idx: usize) -> Option<Pass2ItemHit> {
+        (self.item.unreachable || !self.item.keys.is_empty()).then(|| Pass2ItemHit {
+            idx,
+            has_unreachable: self.item.unreachable,
+            has_u8_lut: self.item.u8_lut,
+            keys: std::mem::take(&mut self.item.keys),
+        })
+    }
+
     fn allow_u8_lut(&mut self) -> bool {
-        if let Some(allowed) = self.allow_u8_lut_cache {
+        if let Some(allowed) = self.item.allow_u8_lut_cache {
             return allowed;
         }
         let allowed = self
+            .item
             .current_decl
             .is_none_or(|decl| !decl_binds_any(decl, &["Uint8Array"]));
-        self.allow_u8_lut_cache = Some(allowed);
+        self.item.allow_u8_lut_cache = Some(allowed);
         allowed
     }
 
@@ -522,7 +680,7 @@ impl HoistCollector<'_> {
                 ),
             );
         }
-        self.item_keys.insert(key);
+        self.item.keys.insert(key);
     }
 }
 
@@ -532,7 +690,7 @@ impl Visit for HoistCollector<'_> {
             Stmt::Throw(e) => {
                 if is_unreachable_abort_expr(e) {
                     self.unreachable_throws += 1;
-                    self.item_unreachable = true;
+                    self.item.unreachable = true;
                 } else {
                     self.visit_expr(e);
                 }
@@ -568,19 +726,19 @@ impl Visit for HoistCollector<'_> {
             }
             Expr::Index(obj, idx) => {
                 if is_u8_lut_lit(obj) && self.allow_u8_lut() {
-                    self.item_u8_lut = true;
+                    self.item.u8_lut = true;
                     self.record(HoistKey::U8Lut(obj.to_string()), obj);
                     self.visit_expr(idx);
                     return;
                 }
-                if is_scalar_array_lit(obj, 2, self.allow_bigint) {
+                if is_scalar_array_lit(obj, 2, self.policy.allow_bigint) {
                     self.record(HoistKey::ScalarArr(obj.to_string()), obj);
                     self.visit_expr(idx);
                     return;
                 }
             }
             Expr::Arrow(params, ArrowBody::Expr(inner))
-                if params.is_empty() && is_pure_factory_expr(inner, self.allow_bigint) =>
+                if params.is_empty() && is_pure_factory_expr(inner, self.policy.allow_bigint) =>
             {
                 self.record(HoistKey::PureFactory(expr.to_string()), expr);
                 return;
@@ -610,7 +768,7 @@ impl Visit for HoistCollector<'_> {
                     }
                 }
             }
-            Expr::Str(s) if self.bstr_strings && is_hoistable_bstr(s) => {
+            Expr::Str(s) if self.policy.bstr_strings && is_hoistable_bstr(s) => {
                 self.record(HoistKey::Bstr(s.clone()), expr);
                 return;
             }
@@ -621,8 +779,7 @@ impl Visit for HoistCollector<'_> {
 }
 
 struct HoistRewriter<'a> {
-    allow_bigint: bool,
-    bstr_strings: bool,
+    policy: HoistPolicy,
     allow_u8_lut: bool,
     current_item: &'a str,
     shadowed: BTreeSet<String>,
@@ -693,7 +850,7 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                         return;
                     }
                 }
-                if is_scalar_array_lit(obj, 2, self.allow_bigint) {
+                if is_scalar_array_lit(obj, 2, self.policy.allow_bigint) {
                     let key = HoistKey::ScalarArr(obj.to_string());
                     if let Some(hoisted) = self.resolve(&key) {
                         **obj = Expr::Ident(hoisted.as_str().to_owned());
@@ -704,7 +861,7 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                 }
             }
             Expr::Arrow(params, ArrowBody::Expr(inner))
-                if params.is_empty() && is_pure_factory_expr(inner, self.allow_bigint) =>
+                if params.is_empty() && is_pure_factory_expr(inner, self.policy.allow_bigint) =>
             {
                 let key = HoistKey::PureFactory(expr.to_string());
                 if let Some(hoisted) = self.resolve(&key) {
@@ -755,7 +912,7 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                     }
                 }
             }
-            Expr::Str(s) if self.bstr_strings && is_hoistable_bstr(s) => {
+            Expr::Str(s) if self.policy.bstr_strings && is_hoistable_bstr(s) => {
                 if let Some(hoisted) = self.resolve(&HoistKey::Bstr(s.clone())) {
                     *expr = Expr::Ident(hoisted.as_str().to_owned());
                     self.changed = true;
@@ -792,9 +949,9 @@ pub(super) fn build_synthesized_link_item_for(
 ) -> LinkItem {
     let refs = super::compile::refs_of(&decl, &name);
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify());
     let (js, mappings) =
-        jsast::render_item_mapped(&decl, kind, debug_path, None, &names, opts.comments, opts);
+        jsast::render_item_mapped(&decl, kind, debug_path, None, &names, opts.comments(), opts);
     LinkItem {
         name,
         kind,
@@ -930,15 +1087,15 @@ fn is_pure_const_item_expr(expr: &Expr, pure_idents: &HashSet<&str>, allow_bigin
 
 /// Collects every top-level `const`/`let` item name rooted in an assignment target or mutating
 /// method call across `lowered` so mutated bindings are never deduplicated, pooled, or compacted.
-fn collect_mutated_idents(lowered: &[LoweredRow]) -> BTreeSet<String> {
+fn collect_mutated_idents<R: HoistRow>(lowered: &[R]) -> BTreeSet<String> {
     let candidates: HashSet<&str> = lowered
         .iter()
         .filter_map(|row| {
-            let entry = LoweredEntry::from_row(row);
+            let entry = row.entry();
             let item = entry.item()?;
-            match &item.decl {
-                Stmt::Const(n, _) | Stmt::Let(n, Some(_)) if n == entry.name.as_str() => {
-                    Some(entry.name.as_str())
+            match item.decl {
+                Stmt::Const(n, _) | Stmt::Let(n, Some(_)) if n == entry.name().as_str() => {
+                    Some(entry.name().as_str())
                 }
                 _ => None,
             }
@@ -976,7 +1133,7 @@ fn collect_mutated_idents(lowered: &[LoweredRow]) -> BTreeSet<String> {
         fn visit_assign_target(&mut self, target: &AssignTarget) {
             match target {
                 AssignTarget::Ident(id) => self.record_ident(id),
-                AssignTarget::Member(obj, _) => {
+                AssignTarget::Member { object: obj, .. } => {
                     self.record_root(obj);
                     self.visit_expr(obj);
                 }
@@ -1021,8 +1178,8 @@ fn collect_mutated_idents(lowered: &[LoweredRow]) -> BTreeSet<String> {
             mutated: HashSet::new(),
         };
         for row in &lowered[range.clone()] {
-            if let Some(item) = LoweredEntry::from_row(row).item() {
-                scan.visit_stmt(&item.decl);
+            if let Some(item) = row.entry().item() {
+                scan.visit_stmt(item.decl);
             }
         }
         scan.mutated
@@ -1080,21 +1237,21 @@ fn rename_const_refs_in_decl(decl: &mut Stmt, redirects: &BTreeMap<String, Strin
     renamer.changed
 }
 
-fn render_const_rhs_key(row: &LoweredRow) -> Option<(bool, String)> {
-    let entry = LoweredEntry::from_row(row);
+fn render_const_rhs_key<R: HoistRow>(row: &R) -> Option<(bool, String)> {
+    let entry = row.entry();
     let item = entry.item()?;
-    let Stmt::Const(_, init_expr) = &item.decl else {
+    let Stmt::Const(_, init_expr) = item.decl else {
         return None;
     };
     let is_u8_slot = entry
-        .name
+        .name()
         .as_str()
         .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX);
     Some((is_u8_slot, init_expr.to_string()))
 }
 
-fn find_unsafe_const_redirects(
-    lowered: &[LoweredRow],
+fn find_unsafe_const_redirects<R: HoistRow>(
+    lowered: &[R],
     redirects: &BTreeMap<String, String>,
 ) -> (BTreeSet<String>, Vec<usize>) {
     let chunks = par_chunks(lowered.len());
@@ -1102,13 +1259,13 @@ fn find_unsafe_const_redirects(
         let mut local_unsafe = BTreeSet::new();
         let mut local_matches = Vec::new();
         for idx in range.clone() {
-            let entry = LoweredEntry::from_row(&lowered[idx]);
-            if redirects.contains_key(entry.name.as_str()) {
+            let entry = lowered[idx].entry();
+            if redirects.contains_key(entry.name().as_str()) {
                 continue;
             }
             let Some(item) = entry.item() else { continue };
             let mut local_involved = BTreeSet::new();
-            for r in &item.refs {
+            for r in item.refs {
                 if let Some(canon) = redirects.get(r.as_str()) {
                     local_involved.insert(r.as_str().to_owned());
                     local_involved.insert(canon.clone());
@@ -1118,9 +1275,9 @@ fn find_unsafe_const_redirects(
                 continue;
             }
             local_matches.push(idx);
-            let bound = collect_bound_idents_in_set(&item.decl, &local_involved);
+            let bound = collect_bound_idents_in_set(item.decl, &local_involved);
             if !bound.is_empty() {
-                for r in &item.refs {
+                for r in item.refs {
                     if let Some(canon) = redirects.get(r.as_str()) {
                         if bound.contains(r.as_str()) || bound.contains(canon.as_str()) {
                             local_unsafe.insert(r.as_str().to_owned());
@@ -1149,20 +1306,17 @@ fn find_unsafe_const_redirects(
 /// Respects export boundaries (`!linkage.is_exported()`), source-ordered items (`order.is_none()`),
 /// static dependencies, direct mutations, raw-JS tokens, non-lowered baseline references, and
 /// lexical shadowing. Returns `(deduped_any, surviving_indices)` for [`seed_table_dedup`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "whole-program const dedup reads table, lowered items, live sets, mutations, and exclusions"
-)]
-fn deduplicate_const_items(
-    table: &BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
-    defined: &BTreeSet<JsName>,
-    live: &BTreeSet<JsName>,
-    const_items: &mut BTreeSet<String>,
-    exclusions: &ProgramExclusions,
-    mutated_idents: &BTreeSet<String>,
+fn deduplicate_const_items<R: HoistRow>(
+    lowered: &mut [R],
+    state: &mut HoistProgramState<'_>,
     allow_bigint: bool,
 ) -> (bool, Vec<usize>) {
+    let table = &*state.table;
+    let defined = &*state.defined;
+    let live = &*state.live;
+    let const_items = &mut *state.const_items;
+    let exclusions = state.exclusions;
+    let mutated_idents = state.mutated_idents;
     let mut pinned: HashSet<&str> = exclusions.raw_tokens.iter().map(String::as_str).collect();
     let eligible_indices: Vec<usize> = {
         let mut pure_idents: HashSet<&str> = const_items.iter().map(String::as_str).collect();
@@ -1173,12 +1327,18 @@ fn deduplicate_const_items(
         }
         let mut lowered_ok: HashSet<&str> = HashSet::with_capacity(lowered.len());
         for row in lowered.iter() {
-            let entry = LoweredEntry::from_row(row);
-            if let Some(item) = entry.item() {
-                lowered_ok.insert(entry.name.as_str());
-                if matches!(item.decl, Stmt::FunctionDecl { .. }) {
-                    pure_idents.insert(entry.name.as_str());
+            match row.entry() {
+                LoweredEntry::Retained { name, item } => {
+                    lowered_ok.insert(name.as_str());
+                    if matches!(item.decl, Stmt::FunctionDecl { .. }) {
+                        pure_idents.insert(name.as_str());
+                    }
                 }
+                LoweredEntry::Streamed { name, .. } => {
+                    lowered_ok.insert(name.as_str());
+                    pure_idents.insert(name.as_str());
+                }
+                LoweredEntry::Declined { .. } => {}
             }
         }
         for item in table.values() {
@@ -1194,13 +1354,13 @@ fn deduplicate_const_items(
         crate::par::map(&chunks, |range| {
             let mut out = Vec::new();
             for idx in range.clone() {
-                let entry = LoweredEntry::from_row(&lowered[idx]);
-                let name = entry.name;
+                let entry = lowered[idx].entry();
+                let name = entry.name();
                 let Some(item) = entry.item() else { continue };
                 if !live.contains(name) || !defined.contains(name) {
                     continue;
                 }
-                let Stmt::Const(decl_name, init_expr) = &item.decl else {
+                let Stmt::Const(decl_name, init_expr) = item.decl else {
                     continue;
                 };
                 if decl_name != name.as_str() {
@@ -1277,8 +1437,8 @@ fn deduplicate_const_items(
         {
             let mut by_rhs: BTreeMap<(bool, &str), Vec<JsName>> = BTreeMap::new();
             for (pos, &idx) in eligible_indices.iter().enumerate() {
-                let entry = LoweredEntry::from_row(&lowered[idx]);
-                if eliminated.contains(entry.name.as_str()) {
+                let entry = lowered[idx].entry();
+                if eliminated.contains(entry.name().as_str()) {
                     continue;
                 }
                 let Some((is_u8_slot, rhs_str)) = cached_rhs[pos].as_ref() else {
@@ -1287,7 +1447,7 @@ fn deduplicate_const_items(
                 by_rhs
                     .entry((*is_u8_slot, rhs_str.as_str()))
                     .or_default()
-                    .push(entry.name.clone());
+                    .push(entry.name().clone());
             }
             for (_, mut names) in by_rhs {
                 if names.len() < 2 {
@@ -1324,9 +1484,9 @@ fn deduplicate_const_items(
 
         if round + 1 < 4 {
             for (pos, &idx) in eligible_indices.iter().enumerate() {
-                let entry = LoweredEntry::from_row(&lowered[idx]);
-                if eliminated.contains(entry.name.as_str())
-                    || redirects.contains_key(entry.name.as_str())
+                let entry = lowered[idx].entry();
+                if eliminated.contains(entry.name().as_str())
+                    || redirects.contains_key(entry.name().as_str())
                 {
                     continue;
                 }
@@ -1340,7 +1500,7 @@ fn deduplicate_const_items(
 
         let rewrite_tasks: Vec<(usize, ())> =
             matching_indices.into_iter().map(|idx| (idx, ())).collect();
-        par_for_each_indexed_mut(lowered, rewrite_tasks, |item_name, lowered_item, ()| {
+        par_for_each_indexed_mut(lowered, rewrite_tasks, |item_name, mut lowered_item, ()| {
             if !lowered_item
                 .refs
                 .iter()
@@ -1348,8 +1508,12 @@ fn deduplicate_const_items(
             {
                 return;
             }
-            if rename_const_refs_in_decl(&mut lowered_item.decl, &redirects) {
-                lowered_item.refs = super::compile::refs_of(&lowered_item.decl, item_name);
+            if lowered_item
+                .decl
+                .edit_if_changed(|decl| rename_const_refs_in_decl(decl, &redirects))
+            {
+                *lowered_item.refs =
+                    super::compile::refs_of(lowered_item.decl.as_stmt(), item_name);
             }
         });
         for dup in redirects.keys() {
@@ -1361,19 +1525,19 @@ fn deduplicate_const_items(
 
     let surviving: Vec<usize> = eligible_indices
         .into_iter()
-        .filter(|&idx| !eliminated.contains(LoweredEntry::from_row(&lowered[idx]).name.as_str()))
+        .filter(|&idx| !eliminated.contains(lowered[idx].entry().name().as_str()))
         .collect();
     (deduped_any, surviving)
 }
 
-fn seed_dedup_key_for_row(
-    row: &LoweredRow,
+fn seed_dedup_key_for_row<R: HoistRow>(
+    row: &R,
     allow_bigint: bool,
     bstr_strings: bool,
 ) -> Option<(HoistKey, JsName)> {
-    let entry = LoweredEntry::from_row(row);
+    let entry = row.entry();
     let item = entry.item()?;
-    let Stmt::Const(_, init_expr) = &item.decl else {
+    let Stmt::Const(_, init_expr) = item.decl else {
         return None;
     };
     if matches!(
@@ -1383,26 +1547,32 @@ fn seed_dedup_key_for_row(
     ) {
         return Some((
             HoistKey::PureFactory(init_expr.to_string()),
-            entry.name.clone(),
+            entry.name().clone(),
         ));
     }
     if bstr_strings {
         if let Expr::Str(s) = init_expr {
-            return is_hoistable_bstr(s).then(|| (HoistKey::Bstr(s.clone()), entry.name.clone()));
+            return is_hoistable_bstr(s).then(|| (HoistKey::Bstr(s.clone()), entry.name().clone()));
         }
     }
     if let Some(lit) = bstr_bytes_const_lit(init_expr) {
-        return Some((HoistKey::BstrBytesConst(lit.to_owned()), entry.name.clone()));
+        return Some((
+            HoistKey::BstrBytesConst(lit.to_owned()),
+            entry.name().clone(),
+        ));
     }
     if let Some(lit) = bstr_const_slot_lit(init_expr) {
-        return Some((HoistKey::BstrConstSlot(lit.to_owned()), entry.name.clone()));
+        return Some((
+            HoistKey::BstrConstSlot(lit.to_owned()),
+            entry.name().clone(),
+        ));
     }
     if matches!(init_expr, Expr::Array(_) | Expr::Object(_) | Expr::New(..))
         && !is_location_object(init_expr)
     {
         return Some((
             HoistKey::ScalarArr(init_expr.to_string()),
-            entry.name.clone(),
+            entry.name().clone(),
         ));
     }
     None
@@ -1410,20 +1580,16 @@ fn seed_dedup_key_for_row(
 
 /// Seeds `table_dedup` from surviving pure immutable `ItemKind::Const` items in deterministic
 /// `JsName` order so Pass 1 and Pass 2 reuse them instead of emitting duplicate `$hc_*` tables.
-fn seed_table_dedup(
-    lowered: &[LoweredRow],
+fn seed_table_dedup<R: HoistRow>(
+    lowered: &[R],
     live: &BTreeSet<JsName>,
     mut surviving: Vec<usize>,
     allow_bigint: bool,
     bstr_strings: bool,
     table_dedup: &mut BTreeMap<HoistKey, JsName>,
 ) {
-    surviving.retain(|&idx| live.contains(LoweredEntry::from_row(&lowered[idx]).name));
-    surviving.sort_by(|&a, &b| {
-        LoweredEntry::from_row(&lowered[a])
-            .name
-            .cmp(LoweredEntry::from_row(&lowered[b]).name)
-    });
+    surviving.retain(|&idx| live.contains(lowered[idx].entry().name()));
+    surviving.sort_by(|&a, &b| lowered[a].entry().name().cmp(lowered[b].entry().name()));
     let entries: Vec<Option<(HoistKey, JsName)>> =
         if surviving.len() >= 32 && crate::par::num_threads() > 1 {
             crate::par::map(&surviving, |&idx| {
@@ -1500,7 +1666,7 @@ fn compact_and_build_synthesized_consts(
     if pending.is_empty() {
         return (Vec::new(), false);
     }
-    let ecma_target = opts.ecma_target;
+    let ecma_target = opts.ecma_target();
     let build_one = |mut task: PendingSynthConst| {
         if task.needs_bstr_rewrite {
             crate::lower::bstr::rewrite(&mut task.decl, opts);
@@ -1580,8 +1746,8 @@ fn rename_hoisted_locals(body: &mut [Stmt], replacements: &[(String, JsName)]) {
 
 const LOCAL_TABLE_MIN_LEN: usize = 2;
 
-fn discover_fn_tables(
-    lowered: &[LoweredRow],
+fn discover_fn_tables<R: HoistRow>(
+    lowered: &[R],
     const_items: &BTreeSet<String>,
     allow_bigint: bool,
 ) -> Vec<Vec<DiscoveredFnTables>> {
@@ -1589,14 +1755,14 @@ fn discover_fn_tables(
     crate::par::map(&chunks, |range| {
         let mut out = Vec::new();
         for idx in range.clone() {
-            let Some(lowered_item) = LoweredEntry::from_row(&lowered[idx]).item() else {
+            let Some(lowered_item) = lowered[idx].entry().item() else {
                 continue;
             };
             let Stmt::FunctionDecl {
                 name: fn_name,
                 params,
                 body,
-            } = &lowered_item.decl
+            } = lowered_item.decl
             else {
                 continue;
             };
@@ -1670,22 +1836,27 @@ fn discover_fn_tables(
     })
 }
 
-fn apply_local_table_rewrites(
-    lowered: &mut [LoweredRow],
+fn apply_local_table_rewrites<R: HoistRow>(
+    lowered: &mut [R],
     rewrites: Vec<(usize, FnTableRewrite)>,
     const_items: &BTreeSet<String>,
 ) {
-    par_for_each_indexed_mut(lowered, rewrites, |item_name, lowered_item, rewrite| {
-        let Stmt::FunctionDecl { body, .. } = &mut lowered_item.decl else {
-            return;
-        };
-        let const_env = ConstEnv {
-            const_items,
-            shadowed: &rewrite.shadowed,
-        };
-        strip_hoisted_table_stmts(body, &rewrite.hoisted_set, LOCAL_TABLE_MIN_LEN, &const_env);
-        rename_hoisted_locals(body, &rewrite.replacements);
-        lowered_item.refs = super::compile::refs_of(&lowered_item.decl, item_name);
+    par_for_each_indexed_mut(lowered, rewrites, |item_name, mut lowered_item, rewrite| {
+        let changed = lowered_item.decl.edit_if_changed(|decl| {
+            let Stmt::FunctionDecl { body, .. } = decl else {
+                return false;
+            };
+            let const_env = ConstEnv {
+                const_items,
+                shadowed: &rewrite.shadowed,
+            };
+            strip_hoisted_table_stmts(body, &rewrite.hoisted_set, LOCAL_TABLE_MIN_LEN, &const_env);
+            rename_hoisted_locals(body, &rewrite.replacements);
+            true
+        });
+        if changed {
+            *lowered_item.refs = super::compile::refs_of(lowered_item.decl.as_stmt(), item_name);
+        }
     });
 }
 
@@ -1693,7 +1864,7 @@ fn apply_local_table_rewrites(
 /// small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops),
 /// nested constant tables (`len >= 8`, up to depth 3 including immutable `ItemKind::Const`
 /// references), and constant slices (`len >= 4`), wrapping flat numeric tables in TypedArrays.
-fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_>) -> bool {
+fn hoist_local_tables<R: HoistRow>(lowered: &mut [R], state: &mut TableHoistState<'_>) -> bool {
     let const_items = state.const_items;
     let discovered_chunks = discover_fn_tables(lowered, const_items, state.allow_bigint);
 
@@ -1757,41 +1928,30 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
     added_any
 }
 
-fn collect_pass2_counts(
-    lowered: &[LoweredRow],
+fn collect_pass2_counts<R: HoistRow>(
+    lowered: &[R],
     allow_bigint: bool,
     bstr_strings: bool,
 ) -> Pass2Collection {
     let collect_chunks = par_chunks(lowered.len());
     let collector_partials: Vec<Pass2Collection> = crate::par::map(&collect_chunks, |range| {
         let mut collector = HoistCollector {
-            allow_bigint,
-            bstr_strings,
-            current_decl: None,
-            allow_u8_lut_cache: None,
+            policy: HoistPolicy {
+                allow_bigint,
+                bstr_strings,
+            },
             in_loop: false,
             counts: BTreeMap::new(),
             unreachable_throws: 0,
-            item_unreachable: false,
-            item_u8_lut: false,
-            item_keys: BTreeSet::new(),
+            item: CollectorItemState::default(),
         };
         let mut item_hits = Vec::new();
         for idx in range.clone() {
-            if let Some(lowered_item) = LoweredEntry::from_row(&lowered[idx]).item() {
-                collector.current_decl = Some(&lowered_item.decl);
-                collector.allow_u8_lut_cache = None;
-                collector.item_unreachable = false;
-                collector.item_u8_lut = false;
-                collector.item_keys.clear();
-                collector.visit_stmt(&lowered_item.decl);
-                if collector.item_unreachable || !collector.item_keys.is_empty() {
-                    item_hits.push(Pass2ItemHit {
-                        idx,
-                        has_unreachable: collector.item_unreachable,
-                        has_u8_lut: collector.item_u8_lut,
-                        keys: std::mem::take(&mut collector.item_keys),
-                    });
+            if let Some(lowered_item) = lowered[idx].entry().item() {
+                collector.reset_item(lowered_item.decl);
+                collector.visit_stmt(lowered_item.decl);
+                if let Some(hit) = collector.take_item_hit(idx) {
+                    item_hits.push(hit);
                 }
             }
         }
@@ -1894,8 +2054,8 @@ struct Pass2RewriteCfg<'a> {
     unreachable_fn: Option<&'a JsName>,
 }
 
-fn rewrite_pass2_items(
-    lowered: &mut [LoweredRow],
+fn rewrite_pass2_items<R: HoistRow>(
+    lowered: &mut [R],
     item_hits: Vec<Pass2ItemHit>,
     cfg: &Pass2RewriteCfg<'_>,
 ) {
@@ -1918,7 +2078,7 @@ fn rewrite_pass2_items(
 
     let mut rewrite_tasks: Vec<(usize, (bool, bool))> = Vec::new();
     for hit in item_hits {
-        let item_name = LoweredEntry::from_row(&lowered[hit.idx]).name.as_str();
+        let item_name = lowered[hit.idx].entry().name().as_str();
         let mut needs_rewrite = hit.has_unreachable && cfg.unreachable_fn.is_some();
         let mut needs_shadowed = false;
         let mut has_unhoisted_scalar_arr = false;
@@ -1953,25 +2113,31 @@ fn rewrite_pass2_items(
     par_for_each_indexed_mut(
         lowered,
         rewrite_tasks,
-        |item_name, lowered_item, (allow_u8_lut, needs_shadowed)| {
+        |item_name, mut lowered_item, (allow_u8_lut, needs_shadowed)| {
             let shadowed = if needs_shadowed {
-                collect_bound_idents_in_set(&lowered_item.decl, &seeded_targets)
+                collect_bound_idents_in_set(lowered_item.decl.as_stmt(), &seeded_targets)
             } else {
                 BTreeSet::new()
             };
-            let mut rewriter = HoistRewriter {
-                allow_bigint: cfg.allow_bigint,
-                bstr_strings: cfg.bstr_strings,
-                allow_u8_lut,
-                current_item: item_name.as_str(),
-                shadowed,
-                const_map: cfg.const_map,
-                unreachable_fn: cfg.unreachable_fn,
-                changed: false,
-            };
-            rewriter.rewrite_stmt(&mut lowered_item.decl);
-            if rewriter.changed {
-                lowered_item.refs = super::compile::refs_of(&lowered_item.decl, item_name);
+            let changed = lowered_item.decl.edit_if_changed(|decl| {
+                let mut rewriter = HoistRewriter {
+                    policy: HoistPolicy {
+                        allow_bigint: cfg.allow_bigint,
+                        bstr_strings: cfg.bstr_strings,
+                    },
+                    allow_u8_lut,
+                    current_item: item_name.as_str(),
+                    shadowed,
+                    const_map: cfg.const_map,
+                    unreachable_fn: cfg.unreachable_fn,
+                    changed: false,
+                };
+                rewriter.rewrite_stmt(decl);
+                rewriter.changed
+            });
+            if changed {
+                *lowered_item.refs =
+                    super::compile::refs_of(lowered_item.decl.as_stmt(), item_name);
             }
         },
     );
@@ -2032,17 +2198,6 @@ pub(crate) enum HoistPreScan {
     /// any hoist count). Absorb the returned facts into [`HoistSkippedSummary`] and drop the
     /// `Stmt` immediately.
     Skip(HoistSkippedItemFacts),
-}
-
-/// One row in the sparse lowered-item slice handed to [`run_sparse`], preserving the exact
-/// canonical `0..items.len()` order while allowing hoist-free items to drop their `Stmt` AST.
-pub(crate) enum SparseLoweredRow {
-    /// Item retained with its full `LoweredItem` (including `decl: Stmt`) for hoisting.
-    Retained(Box<LoweredRow>),
-    /// Item proven hoist-free by [`prescan_item_for_hoist_consts`] and already streamed/dropped.
-    Streamed { name: JsName, has_dts: bool },
-    /// Item whose JIR lowering declined.
-    Declined,
 }
 
 fn is_fixed_blacklisted_bigint_prop(name: &str) -> bool {
@@ -2241,9 +2396,7 @@ fn ref_may_be_const_or_static(name: &JsName, table: &BTreeMap<JsName, LinkItem>)
 }
 
 struct HoistPreScanner {
-    allow_bigint: bool,
-    bstr_strings: bool,
-    es2018_target: bool,
+    policy: HoistPolicy,
     retain: bool,
     facts: HoistSkippedItemFacts,
 }
@@ -2272,7 +2425,8 @@ impl Visit for HoistPreScanner {
                     self.retain = true;
                     return;
                 }
-                AssignTarget::Member(_, k) => {
+                AssignTarget::Member { prop: k, .. } => {
+                    let k = k.as_str();
                     if k == "TAG" && matches!(rhs.as_ref(), Expr::Str(_)) {
                         self.retain = true;
                         return;
@@ -2343,9 +2497,12 @@ impl Visit for HoistPreScanner {
             AssignTarget::Ident(id) => {
                 self.facts.mutated_idents.insert(id.clone());
             }
-            AssignTarget::Member(obj, k) => {
+            AssignTarget::Member {
+                object: obj,
+                prop: k,
+            } => {
                 record_mutated_root(&mut self.facts.mutated_idents, obj);
-                record_bigint_excluded(&mut self.facts.bigint_excluded, k);
+                record_bigint_excluded(&mut self.facts.bigint_excluded, k.as_str());
                 self.visit_expr(obj);
             }
             AssignTarget::Index(obj, idx) => {
@@ -2365,12 +2522,12 @@ impl Visit for HoistPreScanner {
                 self.retain = true;
                 return;
             }
-            Expr::BigInt(_) if self.es2018_target => {
+            Expr::BigInt(_) if !self.policy.allow_bigint => {
                 self.retain = true;
                 return;
             }
             Expr::Str(s) => {
-                if self.bstr_strings && is_hoistable_bstr(s) {
+                if self.policy.bstr_strings && is_hoistable_bstr(s) {
                     self.retain = true;
                     return;
                 }
@@ -2386,6 +2543,7 @@ impl Visit for HoistPreScanner {
                     return;
                 }
                 for (k, v) in entries {
+                    let k = k.as_str();
                     if k == "TAG" && matches!(v, Expr::Str(_)) {
                         self.retain = true;
                         return;
@@ -2399,7 +2557,7 @@ impl Visit for HoistPreScanner {
                     record_bigint_excluded(&mut self.facts.bigint_excluded, k);
                 }
             }
-            Expr::Assign(AssignTarget::Member(_, k), rhs)
+            Expr::Assign(AssignTarget::Member { prop: k, .. }, rhs)
                 if k == "TAG" && matches!(rhs.as_ref(), Expr::Str(_)) =>
             {
                 self.retain = true;
@@ -2419,7 +2577,7 @@ impl Visit for HoistPreScanner {
                 record_bigint_excluded(&mut self.facts.bigint_excluded, k);
             }
             Expr::Index(obj, _)
-                if is_u8_lut_lit(obj) || is_scalar_array_lit(obj, 2, self.allow_bigint) =>
+                if is_u8_lut_lit(obj) || is_scalar_array_lit(obj, 2, self.policy.allow_bigint) =>
             {
                 self.retain = true;
                 return;
@@ -2428,7 +2586,7 @@ impl Visit for HoistPreScanner {
                 if params.is_empty()
                     && matches!(
                         body,
-                        ArrowBody::Expr(inner) if is_pure_factory_expr(inner, self.allow_bigint)
+                        ArrowBody::Expr(inner) if is_pure_factory_expr(inner, self.policy.allow_bigint)
                     )
                 {
                     self.retain = true;
@@ -2503,11 +2661,11 @@ pub(crate) fn prescan_item_for_hoist_consts(
         return HoistPreScan::Retain;
     }
 
-    let es2018_target = !opts.ecma_target.supports_bigint_literals();
     let mut scanner = HoistPreScanner {
-        allow_bigint: !es2018_target,
-        bstr_strings: !fat_str,
-        es2018_target,
+        policy: HoistPolicy {
+            allow_bigint: opts.ecma_target().supports_bigint_literals(),
+            bstr_strings: !fat_str,
+        },
         retain: false,
         facts: HoistSkippedItemFacts {
             bound_idents: params.iter().cloned().collect(),
@@ -2541,141 +2699,19 @@ pub(crate) fn item_may_be_rewritten_by_hoist_consts(
     )
 }
 
-fn placeholder_dts() -> mires_object::dts::Dts {
-    mires_object::dts::Dts {
-        params: Vec::new(),
-        ret: String::new(),
-        types: BTreeMap::new(),
-        type_imports: BTreeSet::new(),
-        rust: String::new(),
-        throws: None,
-        docs: Vec::new(),
-    }
-}
-
-/// Sparse equivalent of [`run`] that accepts [`SparseLoweredRow`] entries where hoist-free items
-/// have already dropped their `jsast::Stmt` ASTs, preserving canonical iteration order and
-/// producing bit-for-bit identical output to [`run`].
-pub(crate) fn run_sparse(
+/// Sparse equivalent of [`run`] that operates directly in place on [`super::compile::PhaseCRow`]
+/// entries where hoist-free items have already dropped their `jsast::Stmt` ASTs, preserving
+/// canonical iteration order and producing bit-for-bit identical output to [`run`].
+pub(crate) fn run_sparse<C: Send + Sync>(
     table: &mut BTreeMap<JsName, LinkItem>,
-    entries: &mut [SparseLoweredRow],
+    entries: &mut [super::compile::PhaseCRow<C>],
     skipped: &HoistSkippedSummary,
     defined: &mut BTreeSet<JsName>,
     live: &mut BTreeSet<JsName>,
     opts: &Opts,
     fat_str: bool,
 ) -> bool {
-    if !opts.is_optimized() {
-        return false;
-    }
-
-    let mut work_rows: Vec<LoweredRow> = Vec::with_capacity(entries.len());
-    let mut retained_slots: Vec<(usize, usize)> = Vec::new();
-    let mut placed_live_bounds = skipped.live_bound_idents.is_empty();
-    let mut placed_dead_bounds = skipped.dead_bound_idents.is_empty();
-
-    for (entry_idx, entry) in entries.iter_mut().enumerate() {
-        match entry {
-            SparseLoweredRow::Retained(_) => {
-                let SparseLoweredRow::Retained(row) =
-                    std::mem::replace(entry, SparseLoweredRow::Declined)
-                else {
-                    unreachable!("checked Retained variant above");
-                };
-                let work_idx = work_rows.len();
-                work_rows.push(*row);
-                retained_slots.push((work_idx, entry_idx));
-            }
-            SparseLoweredRow::Streamed { name, has_dts } => {
-                let is_live = live.contains(name);
-                let params = if is_live && !placed_live_bounds {
-                    placed_live_bounds = true;
-                    skipped.live_bound_idents.iter().cloned().collect()
-                } else if !is_live && !placed_dead_bounds {
-                    placed_dead_bounds = true;
-                    skipped.dead_bound_idents.iter().cloned().collect()
-                } else {
-                    Vec::new()
-                };
-                let decl = Stmt::FunctionDecl {
-                    name: name.as_str().to_owned(),
-                    params,
-                    body: Vec::new(),
-                };
-                work_rows.push((
-                    name.clone(),
-                    Ok(LoweredItem {
-                        decl,
-                        refs: BTreeSet::new(),
-                        zombies: Vec::new(),
-                        loc: None,
-                        names: Vec::new(),
-                        dts: has_dts.then(placeholder_dts),
-                        js_alloc_origins: Vec::new(),
-                        bigints: BTreeSet::new(),
-                        hoisted_consts: BTreeMap::new(),
-                    }),
-                    OptStats::default(),
-                    None,
-                ));
-            }
-            SparseLoweredRow::Declined => {}
-        }
-    }
-
-    if !placed_dead_bounds {
-        let decl = Stmt::FunctionDecl {
-            name: String::new(),
-            params: skipped.dead_bound_idents.iter().cloned().collect(),
-            body: Vec::new(),
-        };
-        work_rows.push((
-            JsName::new(String::new()),
-            Ok(LoweredItem {
-                decl,
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                loc: None,
-                names: Vec::new(),
-                dts: None,
-                js_alloc_origins: Vec::new(),
-                bigints: BTreeSet::new(),
-                hoisted_consts: BTreeMap::new(),
-            }),
-            OptStats::default(),
-            None,
-        ));
-    }
-    debug_assert!(
-        placed_live_bounds,
-        "invariant: live_bound_idents requires at least one live Streamed entry"
-    );
-
-    let added = run_inner(
-        table,
-        &mut work_rows,
-        defined,
-        live,
-        opts,
-        fat_str,
-        Some(skipped),
-    );
-
-    // Move updated `Retained` rows back into `entries` in ascending order without cloning ASTs.
-    let mut retained_iter = retained_slots.into_iter().peekable();
-    for (work_idx, row) in work_rows.into_iter().enumerate() {
-        if let Some(&(_, entry_idx)) = retained_iter.peek().filter(|&&(wi, _)| wi == work_idx) {
-            retained_iter.next();
-            entries[entry_idx] = SparseLoweredRow::Retained(Box::new(row));
-        } else if let Ok(stub) = row.1 {
-            debug_assert!(
-                matches!(&stub.decl, Stmt::FunctionDecl { body, .. } if body.is_empty())
-                    && stub.refs.is_empty(),
-                "invariant: hoist_consts::run_sparse must never mutate a Streamed stub"
-            );
-        }
-    }
-    added
+    run_inner(table, entries, defined, live, opts, fat_str, Some(skipped))
 }
 
 /// Hoists read-only scalar lookup tables, nested constant tables, `Location` objects, inline
@@ -2694,9 +2730,9 @@ pub(crate) fn run(
     run_inner(table, lowered, defined, live, opts, fat_str, None)
 }
 
-fn run_inner(
+fn run_inner<R: HoistRow>(
     table: &mut BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
+    lowered: &mut [R],
     defined: &mut BTreeSet<JsName>,
     live: &mut BTreeSet<JsName>,
     opts: &Opts,
@@ -2728,7 +2764,7 @@ fn run_inner(
     let mut synthesized: Vec<LinkItem> = Vec::new();
     let mut table_dedup: BTreeMap<HoistKey, JsName> = BTreeMap::new();
     let mut used_rt_helper = false;
-    let allow_bigint = opts.ecma_target.supports_bigint_literals();
+    let allow_bigint = opts.ecma_target().supports_bigint_literals();
     let bstr_strings = !fat_str;
     let mut const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
     let mut mutated_idents = collect_mutated_idents(lowered);
@@ -2740,26 +2776,19 @@ fn run_inner(
     // `$fs$h*`) against each other, pool small immutable slice-backing arrays into shared `$sp_b` /
     // `$sp_i` buffers before Pass 1 so nested hoisted tables reference the shared pool directly,
     // and then seed `table_dedup` from all surviving pure immutable const items.
-    let (mut added_any, surviving_consts) = deduplicate_const_items(
-        table,
-        lowered,
-        defined,
-        live,
-        &mut const_items,
-        &exclusions,
-        &mutated_idents,
-        allow_bigint,
-    );
-    let pool_outcome = pool_small_slice_consts(
-        table,
-        lowered,
-        defined,
-        live,
-        &mut const_items,
-        &exclusions,
-        &mutated_idents,
-        opts,
-    );
+    let (mut added_any, surviving_consts, pool_outcome) = {
+        let mut prog = HoistProgramState {
+            table,
+            defined,
+            live,
+            const_items: &mut const_items,
+            exclusions: &exclusions,
+            mutated_idents: &mutated_idents,
+        };
+        let (deduped_any, surviving) = deduplicate_const_items(lowered, &mut prog, allow_bigint);
+        let pool_outcome = pool_small_slice_consts(lowered, &mut prog, opts, skipped);
+        (deduped_any, surviving, pool_outcome)
+    };
     added_any |= pool_outcome.added_any;
     used_rt_helper |= pool_outcome.used_rt_helper;
     seed_table_dedup(
@@ -2952,26 +2981,27 @@ fn run_inner(
     // Pass 3: Upgrade internal read-only top-level integer static array items (`CRCT`, `DEO`, etc.)
     // to `const NAME = new <TypedArray>([...])`, and fold constant-indexed reads of read-only
     // `BigInt` lookup tables (e.g. SHA-512 `K64`) directly into signed-`Int32` `(lo, hi)` literals.
-    upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions);
-    fold_readonly_bigint_tables(table, lowered, live, &exclusions);
+    upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions, skipped);
+    fold_readonly_bigint_tables(table, lowered, live, &exclusions, skipped);
 
     // Pass 4: Compact immutable constant tables (`hex_u8`, `hex_u8_tuples`, `hex_u64`,
     // `av46_pairs`) across lowered `const` / immutable `static` initializers and large unpooled
     // proven-`u8` slice backing arrays.
-    used_rt_helper |= compact_const_tables(
-        table,
-        lowered,
-        defined,
-        live,
-        &exclusions,
-        &mutated_idents,
-        opts,
-    );
-
     // Pass 5: Fold redundant `ArrayBuffer.isView` / constructor / length guards over immutable
     // exact-length top-level `TypedArray` tables (e.g. static `Uint8Array` LUTs) and their local
     // aliases, refreshing item refs so dead `__rt.array_ref` fallbacks can tree-shake away.
-    fold_known_typed_array_guards(table, lowered, defined, live, &exclusions, &mutated_idents);
+    {
+        let prog = HoistProgramState {
+            table,
+            defined,
+            live,
+            const_items: &mut const_items,
+            exclusions: &exclusions,
+            mutated_idents: &mutated_idents,
+        };
+        used_rt_helper |= compact_const_tables(lowered, &prog, opts, skipped);
+        fold_known_typed_array_guards(lowered, &prog);
+    }
 
     // In external-ESM-shim mode, `__rt` is a linkable import item in `defined`; if compact
     // decoding introduced the first `__rt.*` call in the program, mark `__rt` live and signal
@@ -3000,14 +3030,14 @@ fn unreachable_abort_helper_decl(name: &str) -> Stmt {
 fn render_canonical_body(decl: &Stmt, kind: ItemKind, debug_path: &str, opts: &Opts) -> String {
     let mut preview = decl.clone();
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut preview, &mut names, opts.minify);
+    crate::minify::shorten_locals_decl(&mut preview, &mut names, opts.minify());
     let (js, _) = jsast::render_item_mapped(
         &preview,
         kind,
         debug_path,
         None,
         &names,
-        opts.comments,
+        opts.comments(),
         opts,
     );
     js
@@ -3134,7 +3164,7 @@ impl<'a> PartitionSynthPool<'a> {
         if needs_bstr_rewrite {
             crate::lower::bstr::rewrite(&mut decl, opts);
         }
-        let _ = compact_const_stmt(&mut decl, opts.ecma_target, allow_hex_u8);
+        let _ = compact_const_stmt(&mut decl, opts.ecma_target(), allow_hex_u8);
         let canonical_js = render_canonical_body(&decl, ItemKind::Const, debug_path, opts);
         if let Some(existing) =
             self.by_body
@@ -3251,7 +3281,7 @@ pub(crate) fn run_partition_scoped(
         return Vec::new();
     }
 
-    let allow_bigint = opts.ecma_target.supports_bigint_literals();
+    let allow_bigint = opts.ecma_target().supports_bigint_literals();
     let bstr_strings = !fat_str;
     let empty_const_items: BTreeSet<String> = BTreeSet::new();
     let mut pool = PartitionSynthPool::new(reserved_names, lowered);
@@ -3473,10 +3503,7 @@ mod par_tests {
 
     #[test]
     fn parallel_dedup_local_tables_and_pass2_sparse_rewrite_are_deterministic() {
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimized();
         let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut defined: BTreeSet<JsName> = BTreeSet::new();
         let mut live: BTreeSet<JsName> = BTreeSet::new();
@@ -3550,7 +3577,7 @@ mod par_tests {
                     ],
                 )
             } else if i % 4 == 1 {
-                let loc = Expr::Object(vec![
+                let loc = jsast::object(vec![
                     ("filename".to_owned(), Expr::Str("src/shared.rs".to_owned())),
                     ("line".to_owned(), Expr::Num((i + 1) as f64)),
                     ("col".to_owned(), Expr::Num(1.0)),
@@ -3633,10 +3660,7 @@ mod par_tests {
 
     #[test]
     fn sparse_pass2_rewrites_hoisted_bstr_inside_unhoisted_scalar_array() {
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimized();
         let long_bstr = "α".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
         let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut defined: BTreeSet<JsName> = BTreeSet::new();
@@ -3720,12 +3744,12 @@ mod par_tests {
     }
 
     fn mk_shared_partition_rows(prefix: &str) -> Vec<LoweredRow> {
-        let loc1 = Expr::Object(vec![
+        let loc1 = jsast::object(vec![
             ("filename".to_owned(), Expr::Str("src/shared.rs".to_owned())),
             ("line".to_owned(), Expr::Num(10.0)),
             ("col".to_owned(), Expr::Num(2.0)),
         ]);
-        let loc2 = Expr::Object(vec![
+        let loc2 = jsast::object(vec![
             ("filename".to_owned(), Expr::Str("src/shared.rs".to_owned())),
             ("line".to_owned(), Expr::Num(25.0)),
             ("col".to_owned(), Expr::Num(4.0)),
@@ -3831,10 +3855,7 @@ mod par_tests {
         let mut off_rows = mk_shared_partition_rows("off");
         assert!(run_partition_scoped(&mut off_rows, &off_opts, false, &BTreeSet::new()).is_empty());
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimized();
         let mut rows = mk_shared_partition_rows("p");
         let synth = run_partition_scoped(&mut rows, &opts, false, &BTreeSet::new());
 
@@ -3899,10 +3920,7 @@ mod par_tests {
 
     #[test]
     fn partition_scoped_independent_partitions_produce_identical_names_and_js() {
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimized();
 
         let mut part_a = mk_shared_partition_rows("a");
         part_a.push(mk_lowered(
@@ -4020,21 +4038,15 @@ mod par_tests {
             ]
         };
 
-        let es2018_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ecma_target: crate::opts::EcmaTarget::Es2018,
-            ..crate::opts::Opts::default()
-        };
-        let es2020_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ecma_target: crate::opts::EcmaTarget::Es2020,
-            ..crate::opts::Opts::default()
-        };
-        let latest_opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ecma_target: crate::opts::EcmaTarget::Latest,
-            ..crate::opts::Opts::default()
-        };
+        let es2018_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_ecma_target(crate::opts::EcmaTarget::Es2018);
+        let es2020_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_ecma_target(crate::opts::EcmaTarget::Es2020);
+        let latest_opts = crate::opts::Opts::default()
+            .with_optimized()
+            .with_ecma_target(crate::opts::EcmaTarget::Latest);
 
         let mut rows_2018 = mk_bigint_rows();
         assert!(
@@ -4059,7 +4071,7 @@ mod par_tests {
         // `__rt.bstr_bytes` -> `__rt.bstr_bytes_const`; `fat_str = true` does neither.
         let long_bstr = "α".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
         let mk_str_rows = || {
-            let loc = Expr::Object(vec![
+            let loc = jsast::object(vec![
                 (
                     "filename".to_owned(),
                     jsast::rt_call("bstr_bytes", vec![Expr::Str("src/mod.rs".to_owned())]),

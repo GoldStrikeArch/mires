@@ -25,9 +25,10 @@ use mires_object::jir::interns::{Interns, SigId, StrId};
 use mires_object::jir::semantic::{DefinitionId, DirectItemRef};
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, CoroutineDesc, DropKind, EnumTagLayout, ExportFieldDefault,
-    ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth,
-    JsFacts, LayoutFacts, LayoutShape, Niche, PointerForm, SavedLocal, SavedLocalId, SigAbi,
-    SigDescriptor, TransparentField, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
+    ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldIdx as JirFieldIdx, FieldKey,
+    FloatWidth, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, LayoutShape, Niche, PointerForm,
+    SavedLocal, SavedLocalId, SigAbi, SigDescriptor, TransparentField, TypeDescriptor, TypeId,
+    TypeKind, VariantDescriptor, VariantIdx as JirVariantIdx,
 };
 
 use crate::naming::{ExportSchemaSource, Namer};
@@ -261,7 +262,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let js = self.js_facts(ty, &kind)?;
         if let ty::Adt(definition, arguments) = ty.kind() {
             if let TypeKind::Adt { kind: adt_kind, .. } = &kind {
-                self.record_export_schema(id, definition, arguments, adt_kind);
+                self.record_export_schema(id, definition, arguments, adt_kind)?;
             }
         }
         Ok(TypeDescriptor {
@@ -285,13 +286,13 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         definition: ty::AdtDef<'tcx>,
         arguments: ty::GenericArgs<'tcx>,
         adt_kind: &AdtKind,
-    ) {
+    ) -> Result<(), EncodeDecline> {
         let Some(loaded) = self.namer.export_schema_loaded(definition.did()) else {
-            return;
+            return Ok(());
         };
         let wire = &loaded.schema;
         if wire.is_empty() && loaded.source == ExportSchemaSource::JsExport {
-            return;
+            return Ok(());
         }
         let is_enum = definition.is_enum();
         let mut variant_names = Vec::new();
@@ -305,7 +306,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 if is_enum {
                     if let Some(js_var) = wire.variant_js_name(rust_variant) {
                         if js_var != rust_variant {
-                            variant_names.push((v_idx as u32, this.str(js_var)));
+                            variant_names.push((JirVariantIdx(v_idx as u32), this.str(js_var)));
                         }
                     }
                 }
@@ -357,7 +358,11 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                         }
                     };
                     if !policy.is_default_policy() {
-                        fields.push((v_idx as u32, f_idx as u32, policy));
+                        fields.push((
+                            JirVariantIdx(v_idx as u32),
+                            JirFieldIdx(f_idx as u32),
+                            policy,
+                        ));
                     }
                 }
             };
@@ -369,7 +374,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 fields: adt_fields, ..
             } => {
                 if let Some(variant_def) = definition.variants().iter().next() {
-                    record_variant_fields(self, 0, variant_def, adt_fields);
+                    record_variant_fields(self, 0, variant_def, adt_fields.as_slice());
                 }
             }
             AdtKind::Enum { variants, .. } => {
@@ -379,18 +384,18 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     .zip(variants.iter())
                     .enumerate()
                 {
-                    record_variant_fields(self, v_idx, variant_def, &variant_desc.fields);
+                    record_variant_fields(self, v_idx, variant_def, variant_desc.fields.as_slice());
                 }
             }
             AdtKind::Opaque => {}
         }
-        self.txn.interns_mut().intern_export_schema(
-            id,
-            ExportSchema {
-                variant_names,
-                fields,
-            },
-        );
+        let schema = ExportSchema::try_new(variant_names, fields).map_err(|error| {
+            EncodeDecline::Invalid {
+                message: error.message,
+            }
+        })?;
+        self.txn.interns_mut().intern_export_schema(id, schema);
+        Ok(())
     }
 
     fn export_field_js_name(
@@ -569,8 +574,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             .map(|argument| self.type_id(argument))
             .collect::<Result<_, _>>()?;
         let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
-        let meta =
-            crate::jir::classify::adt_meta(tcx, ty, definition, arguments, self.boundary_kinds);
+        let abi = crate::jir::classify::nominal_abi(definition);
+        let boundary = crate::jir::classify::pinned_boundary(tcx, ty);
         let kind = if definition.is_enum() {
             let tag_layout = match layout.map(|l| &l.variants) {
                 Some(Variants::Multiple {
@@ -589,13 +594,13 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     .map_or(EnumTagLayout::None, EnumTagLayout::Niche),
             };
             let layout_cx = LayoutCx::new(tcx, typing_env());
-            let mut variants = Vec::with_capacity(definition.variants().len());
+            let mut variants = IndexVec::with_capacity(definition.variants().len());
             let mut result_ok_variant = None;
             let result_ok_did = tcx.lang_items().result_ok_variant();
             for (variant_index, variant) in definition.variants().iter_enumerated() {
                 let variant_layout =
                     layout.map(|layout| layout.for_variant(&layout_cx, variant_index));
-                let mut fields = Vec::with_capacity(variant.fields.len());
+                let mut fields = IndexVec::with_capacity(variant.fields.len());
                 for (field_index, field) in variant.fields.iter_enumerated() {
                     let field_ty =
                         tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, arguments));
@@ -617,7 +622,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                     None => discriminant.val as i128,
                 };
                 if result_ok_did == Some(variant.def_id) {
-                    result_ok_variant = Some(variant_index.as_u32());
+                    result_ok_variant = Some(JirVariantIdx(variant_index.as_u32()));
                 }
                 variants.push(VariantDescriptor {
                     name: self.str(variant.name.as_str()),
@@ -628,15 +633,17 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             let tag_key = crate::jir::classify::enum_tag_key(tcx, ty)
                 .filter(|tag| tag != crate::value::TAG)
                 .map(|tag| self.str(&tag));
+            let meta = crate::jir::classify::enum_meta(tcx, ty, definition, self.boundary_kinds);
             AdtKind::Enum {
                 variants,
                 tag_layout,
                 result_ok_variant,
                 tag_key,
+                meta,
             }
         } else if definition.is_struct() || definition.is_union() {
             let variant = definition.non_enum_variant();
-            let mut fields = Vec::with_capacity(variant.fields.len());
+            let mut fields = IndexVec::with_capacity(variant.fields.len());
             for (field_index, field) in variant.fields.iter_enumerated() {
                 let field_ty =
                     tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, arguments));
@@ -649,9 +656,22 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             }
             let name = self.str(variant.name.as_str());
             if definition.is_struct() {
-                AdtKind::Struct { name, fields }
+                let meta = crate::jir::classify::struct_meta(
+                    tcx,
+                    ty,
+                    definition,
+                    arguments,
+                    self.boundary_kinds,
+                );
+                AdtKind::Struct { name, fields, meta }
             } else {
-                AdtKind::Union { name, fields }
+                let opaque =
+                    crate::jir::classify::union_is_opaque(tcx, definition, self.boundary_kinds);
+                AdtKind::Union {
+                    name,
+                    fields,
+                    opaque,
+                }
             }
         } else {
             AdtKind::Opaque
@@ -659,8 +679,9 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         Ok(TypeKind::Adt {
             def: definition_id(tcx, definition.did()),
             args,
+            abi,
+            boundary,
             kind,
-            meta,
         })
     }
 
@@ -776,42 +797,71 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let tcx = self.tcx;
         let peeled_ty = value::peel_transparent(tcx, ty);
         let peeled = self.type_id(peeled_ty)?;
-        let int = value::int_info(tcx, peeled_ty).map(|(signed, width)| IntFacts { signed, width });
         let transparent = match value::transparent_field_indexed(tcx, ty) {
             Some((field, field_ty)) => Some(TransparentField {
-                field: field.as_u32(),
+                field: JirFieldIdx(field.as_u32()),
                 ty: self.type_id(field_ty)?,
             }),
             None => None,
         };
-        let unsized_tail = match value::unsized_tail_indexed(tcx, ty) {
-            Some((field, tail_ty)) => Some(TransparentField {
-                field: field.as_u32(),
-                ty: self.type_id(tail_ty)?,
-            }),
-            None => None,
-        };
-        let enum_repr = value::jir_enum_repr(tcx, ty);
-        let pointer_form = match ty.kind() {
-            ty::Ref(_, pointee, mutbl) => {
-                Some(self.pointer_form(pointee, PointerOrigin::Ref(mutbl)))
+        let shape = match kind {
+            TypeKind::Coroutine(coro) => JsShape::Coroutine {
+                upvar_fields: self.positional_fields(ty, &coro.upvars),
+            },
+            TypeKind::Tuple(elements) => {
+                if elements.is_empty() {
+                    JsShape::Plain
+                } else {
+                    JsShape::PositionalFields(self.positional_fields(ty, elements))
+                }
             }
-            ty::RawPtr(pointee, _) => Some(self.pointer_form(pointee, PointerOrigin::Raw)),
-            _ => None,
+            TypeKind::Array { element, .. } => {
+                JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: *element,
+                    offset: 0,
+                }]))
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                if upvars.is_empty() {
+                    JsShape::Plain
+                } else {
+                    JsShape::PositionalFields(self.positional_fields(ty, upvars))
+                }
+            }
+            TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => {
+                let pointer_form = match ty.kind() {
+                    ty::Ref(_, pointee, mutbl) => {
+                        self.pointer_form(pointee, PointerOrigin::Ref(mutbl))
+                    }
+                    ty::RawPtr(pointee, _) => self.pointer_form(pointee, PointerOrigin::Raw),
+                    _ => unreachable!("Reference/RawPointer kind comes from ty::Ref/ty::RawPtr"),
+                };
+                JsShape::Pointer(pointer_form)
+            }
+            _ => {
+                if let Some((signed, width)) = value::int_info(tcx, peeled_ty) {
+                    JsShape::Int(IntFacts { signed, width })
+                } else if let Some(repr) = value::jir_enum_repr(tcx, ty) {
+                    JsShape::Enum(repr)
+                } else if let Some((field, tail_ty)) = value::unsized_tail_indexed(tcx, ty) {
+                    JsShape::UnsizedTail(TransparentField {
+                        field: JirFieldIdx(field.as_u32()),
+                        ty: self.type_id(tail_ty)?,
+                    })
+                } else {
+                    JsShape::Plain
+                }
+            }
         };
-        let fields = self.aggregate_fields(ty, kind)?;
         Ok(JsFacts {
-            int,
             is_indirect: value::is_indirect(tcx, ty),
             needs_clone: value::needs_clone(tcx, ty),
             crosses_transparent_union: value::crosses_transparent_union(tcx, ty),
             transparent,
             peeled,
-            unsized_tail,
-            enum_repr,
-            pointer_form,
             byte_element: value::is_byte_element(tcx, ty),
-            fields,
+            shape,
         })
     }
 
@@ -859,62 +909,23 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         }
     }
 
-    /// `JsFacts::fields`: a struct/union's one variant, a tuple's elements, an array's element,
-    /// a closure's or coroutine's upvars.
-    fn aggregate_fields(
-        &mut self,
+    /// Positional field descriptors for tuples, closures, coroutine closures, and coroutine
+    /// upvars. Struct and union fields live exclusively on `AdtKind::{Struct, Union}::fields`.
+    fn positional_fields(
+        &self,
         ty: Ty<'tcx>,
-        kind: &TypeKind,
-    ) -> Result<Vec<FieldDescriptor>, EncodeDecline> {
-        let tcx = self.tcx;
-        Ok(match kind {
-            TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
-                ..
-            } => fields.clone(),
-            TypeKind::Tuple(elements) => {
-                let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
-                elements
-                    .iter()
-                    .enumerate()
-                    .map(|(index, element)| FieldDescriptor {
-                        key: self.index_key(ty, index),
-                        ty: *element,
-                        offset: field_offset(layout, FieldIdx::from_usize(index)),
-                    })
-                    .collect()
-            }
-            TypeKind::Array { element, .. } => vec![FieldDescriptor {
-                key: FieldKey::Index(0),
+        element_tys: &[TypeId],
+    ) -> IndexVec<JirFieldIdx, FieldDescriptor> {
+        let layout = self.tcx.layout_of(typing_env().as_query_input(ty)).ok();
+        element_tys
+            .iter()
+            .enumerate()
+            .map(|(index, element)| FieldDescriptor {
+                key: self.index_key(ty, index),
                 ty: *element,
-                offset: 0,
-            }],
-            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
-                let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
-                upvars
-                    .iter()
-                    .enumerate()
-                    .map(|(index, upvar)| FieldDescriptor {
-                        key: self.index_key(ty, index),
-                        ty: *upvar,
-                        offset: field_offset(layout, FieldIdx::from_usize(index)),
-                    })
-                    .collect()
-            }
-            TypeKind::Coroutine(coro) => {
-                let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
-                coro.upvars
-                    .iter()
-                    .enumerate()
-                    .map(|(index, upvar)| FieldDescriptor {
-                        key: self.index_key(ty, index),
-                        ty: *upvar,
-                        offset: field_offset(layout, FieldIdx::from_usize(index)),
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
-        })
+                offset: field_offset(layout, FieldIdx::from_usize(index)),
+            })
+            .collect()
     }
 
     /// The key of positional field `index` of `ty`: `Index`, unless the aggregate is zero-sized
@@ -935,19 +946,7 @@ fn placeholder(id: TypeId) -> TypeDescriptor {
         name: None,
         kind: TypeKind::Opaque,
         layout: LayoutFacts::default(),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(id),
     }
 }
 
@@ -1026,13 +1025,13 @@ fn niche_facts<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Option<Nic
         let Some((index, offset, field)) = next else {
             break;
         };
-        path.push(index as u32);
+        path.push(JirFieldIdx(index as u32));
         current_offset = offset;
         current = field;
     }
     let range = tag.valid_range(&tcx);
     Some(Niche {
-        untagged_variant: untagged_variant.as_u32(),
+        untagged_variant: JirVariantIdx(untagged_variant.as_u32()),
         niche_field: path,
         niche_start: *niche_start,
         valid_range: (range.start, range.end),
@@ -1096,10 +1095,8 @@ mod tests {
 
     fn sample_schema(interns: &mut Interns, name: &str) -> ExportSchema {
         let js_name = interns.intern_str(name);
-        ExportSchema {
-            variant_names: vec![(0, js_name)],
-            fields: Vec::new(),
-        }
+        ExportSchema::try_new(vec![(JirVariantIdx(0), js_name)], Vec::new())
+            .expect("valid sample export schema")
     }
 
     #[test]

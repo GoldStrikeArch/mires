@@ -3,16 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::bitset::BitSet;
 use mires_object::index_vec::IndexVec;
 
 use crate::jir::repr::{
-    Carrier, CellId, Dominators, Func, NativeMapAction, Op, OpKind, Proj, RBlockId, RTerm, Root,
-    ValueId,
+    Carrier, CellId, DefSite, Defs, Dominators, Func, FuncMut, NativeMapAction, Op, OpKind, OpLoc,
+    Proj, RBlockId, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CallSemantic, CastKind, ConstTree, DropGlue, TypeId, UnaryOp};
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, FloatWidth, PinnedBoundary, RepresentationCandidate,
-    TypeKind,
+    AdtKind, AllocatorIdentity, BoundaryKind, FieldIdx, FloatWidth, IntWidth, PinnedBoundary,
+    RepresentationCandidate, TypeKind,
 };
 use crate::jir::TypeTable;
 
@@ -33,7 +34,10 @@ pub(super) fn elide_redundant_copies(
     fresh_types: &mut FreshOwnedTypeCache,
 ) -> bool {
     let mut scratch = DceScratch::default();
-    elide_redundant_copies_with(func, table, cfg, &mut scratch, fresh_types)
+    let (changed, _) = FuncMut::track(func, |fm| {
+        elide_redundant_copies_with(fm, table, cfg, &mut scratch, fresh_types)
+    });
+    changed
 }
 
 /// Rewrites redundant single-use same-block `OpKind::Copy(v1)` into `OpKind::Move(v1)` when `v1`
@@ -44,7 +48,7 @@ pub(super) fn elide_redundant_copies(
 /// dominator + def-use copy-elision pass so functions whose cloning `Copy` ops can neither turn
 /// into `Move` nor forward read-only uses return immediately without building `Cfg`.
 pub(super) fn elide_redundant_copies_with(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
     scratch: &mut DceScratch,
@@ -150,8 +154,12 @@ pub(super) fn elide_redundant_copies_with(
         return false;
     }
 
-    let mut changed =
-        elide_same_block_fresh_and_readonly_copies_with_cache(func, table, cfg, fresh_types);
+    let mut changed = elide_same_block_fresh_and_readonly_copies_with_cache(
+        func.raw_mut(),
+        table,
+        cfg,
+        fresh_types,
+    );
     changed |= elide_cross_block_fresh_copies(func, table, cfg, fresh_types);
     changed
 }
@@ -285,7 +293,7 @@ fn single_exec_per_origin(cfg: &Cfg, origin_bb: RBlockId, use_bb: RBlockId) -> b
         return true;
     }
     let n_blocks = cfg.doms.rpo.len().max(cfg.doms.preds.len());
-    let mut visited = vec![false; n_blocks];
+    let mut visited: BitSet<RBlockId> = BitSet::with_capacity(n_blocks);
     let mut stack: Vec<RBlockId> = Vec::new();
     for pred in cfg.reachable_preds(use_bb) {
         if pred == origin_bb {
@@ -294,8 +302,7 @@ fn single_exec_per_origin(cfg: &Cfg, origin_bb: RBlockId, use_bb: RBlockId) -> b
         if pred == use_bb {
             return false;
         }
-        if !visited[pred.0 as usize] {
-            visited[pred.0 as usize] = true;
+        if visited.insert(pred) {
             stack.push(pred);
         }
     }
@@ -307,8 +314,7 @@ fn single_exec_per_origin(cfg: &Cfg, origin_bb: RBlockId, use_bb: RBlockId) -> b
             if pred == use_bb {
                 return false;
             }
-            if !visited[pred.0 as usize] {
-                visited[pred.0 as usize] = true;
+            if visited.insert(pred) {
                 stack.push(pred);
             }
         }
@@ -321,7 +327,7 @@ fn single_exec_per_origin(cfg: &Cfg, origin_bb: RBlockId, use_bb: RBlockId) -> b
 /// structs/options such as `NativeMap::Remove` payloads), when `src` has a single use and the copy
 /// block is not in any CFG cycle excluding `src`'s root definition block.
 fn elide_cross_block_fresh_copies(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
     fresh_types: &mut FreshOwnedTypeCache,
@@ -342,26 +348,26 @@ fn elide_cross_block_fresh_copies(
     let cfg_ref = cfg.get(func);
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
-    let mut total_uses = vec![0usize; n_values];
-    let mut bad_field_base = vec![false; n_values];
+    let mut total_uses: IndexVec<ValueId, usize> = IndexVec::from_elem(0, n_values);
+    let mut bad_field_base: BitSet<ValueId> = BitSet::with_capacity(n_values);
     let mut seen_fields: BTreeMap<ValueId, BTreeSet<(Option<u32>, u32)>> = BTreeMap::new();
 
     for block in &func.blocks {
         for op in &block.plain_ops {
             match &op.kind {
                 OpKind::Discriminant(v) => {
-                    total_uses[v.0 as usize] += 1;
+                    total_uses[*v] += 1;
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
                     path,
                     glue: DropGlue::None,
                 } => {
-                    total_uses[v.0 as usize] += 1;
+                    total_uses[*v] += 1;
                     for step in path {
                         if let Proj::Index(i) = step {
-                            total_uses[i.0 as usize] += 1;
-                            bad_field_base[i.0 as usize] = true;
+                            total_uses[*i] += 1;
+                            bad_field_base.insert(*i);
                         }
                     }
                 }
@@ -370,47 +376,48 @@ fn elide_cross_block_fresh_copies(
                     variant,
                     field,
                 } => {
-                    total_uses[base.0 as usize] += 1;
-                    if !bad_field_base[base.0 as usize] {
+                    total_uses[*base] += 1;
+                    if !bad_field_base.contains(*base) {
                         let set = seen_fields.entry(*base).or_default();
                         if !set.insert((*variant, *field)) {
-                            bad_field_base[base.0 as usize] = true;
+                            bad_field_base.insert(*base);
                         }
                     }
                 }
                 kind => {
                     kind.for_each_use(|v| {
-                        total_uses[v.0 as usize] += 1;
-                        bad_field_base[v.0 as usize] = true;
+                        total_uses[v] += 1;
+                        bad_field_base.insert(v);
                     });
                 }
             }
         }
         if let Some(inv) = block.invoke_op() {
             inv.kind.for_each_use(|v| {
-                total_uses[v.0 as usize] += 1;
-                bad_field_base[v.0 as usize] = true;
+                total_uses[v] += 1;
+                bad_field_base.insert(v);
             });
         }
         block.term.for_each_use(|v| {
-            total_uses[v.0 as usize] += 1;
-            bad_field_base[v.0 as usize] = true;
+            total_uses[v] += 1;
+            bad_field_base.insert(v);
         });
     }
 
-    let mut incoming_edges: Vec<Vec<(RBlockId, Vec<ValueId>)>> = vec![Vec::new(); n_blocks];
+    let mut incoming_edges: IndexVec<RBlockId, Vec<(RBlockId, Vec<ValueId>)>> =
+        IndexVec::from_elem(Vec::new(), n_blocks);
     for &bb in &cfg_ref.doms.rpo {
         for (target, args) in func.blocks[bb].term.edges() {
             if !args.is_empty() {
-                incoming_edges[target.0 as usize].push((bb, args.to_vec()));
+                incoming_edges[target].push((bb, args.to_vec()));
             }
         }
     }
 
-    let mut fresh = vec![false; n_values];
-    let mut from_native_map = vec![false; n_values];
+    let mut fresh: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    let mut from_native_map: BitSet<ValueId> = BitSet::with_capacity(n_values);
     // Root block where the uniquely-owned JS value was created (tracked through `Move`/`Field`).
-    let mut root_block: Vec<Option<RBlockId>> = vec![None; n_values];
+    let mut root_block: IndexVec<ValueId, Option<RBlockId>> = IndexVec::from_elem(None, n_values);
 
     // Seed private-continuation `Invoke` call results (matching `opt/copy_elide.rs`).
     for (b_id, block) in func.blocks.iter_enumerated() {
@@ -432,8 +439,8 @@ fn elide_cross_block_fresh_copies(
                         )
                         && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8)
                     {
-                        fresh[res.0 as usize] = true;
-                        root_block[res.0 as usize] = Some(n_blk);
+                        fresh.insert(res);
+                        root_block[res] = Some(n_blk);
                     }
                 }
             }
@@ -442,33 +449,32 @@ fn elide_cross_block_fresh_copies(
 
     let mut rewrites: Vec<(RBlockId, usize, ValueId)> = Vec::new();
     for &bb in &cfg_ref.doms.rpo {
-        let b_idx = bb.0 as usize;
-        if b_idx > 0 && !incoming_edges[b_idx].is_empty() {
+        if bb.0 > 0 && !incoming_edges[bb].is_empty() {
             for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
                 if func.values[param].carrier != Carrier::Baseline {
                     continue;
                 }
-                let all_fresh = incoming_edges[b_idx].iter().all(|(pred_bb, args)| {
+                let all_fresh = incoming_edges[bb].iter().all(|(pred_bb, args)| {
                     let Some(&arg) = args.get(pos) else {
                         return false;
                     };
-                    let ai = arg.0 as usize;
                     arg != param
-                        && fresh[ai]
-                        && total_uses[ai] == 1
-                        && root_block[ai].is_some_and(|orig| {
+                        && fresh.contains(arg)
+                        && total_uses[arg] == 1
+                        && root_block[arg].is_some_and(|orig| {
                             cfg_ref.doms.dominates(orig, *pred_bb)
                                 && single_exec_per_origin(cfg_ref, orig, *pred_bb)
                         })
                 });
                 if all_fresh {
-                    fresh[param.0 as usize] = true;
-                    from_native_map[param.0 as usize] =
-                        incoming_edges[b_idx].iter().all(|(_, args)| {
-                            args.get(pos)
-                                .is_some_and(|arg| from_native_map[arg.0 as usize])
-                        });
-                    root_block[param.0 as usize] = Some(bb);
+                    fresh.insert(param);
+                    if incoming_edges[bb].iter().all(|(_, args)| {
+                        args.get(pos)
+                            .is_some_and(|&arg| from_native_map.contains(arg))
+                    }) {
+                        from_native_map.insert(param);
+                    }
+                    root_block[param] = Some(bb);
                 }
             }
         }
@@ -477,7 +483,6 @@ fn elide_cross_block_fresh_copies(
             let Some(res) = op.result else {
                 continue;
             };
-            let ri = res.0 as usize;
             let res_def = func.values[res];
             if res_def.carrier != Carrier::Baseline {
                 continue;
@@ -487,16 +492,16 @@ fn elide_cross_block_fresh_copies(
                     active_field: None, ..
                 }
                 | OpKind::Repeat { .. } => {
-                    fresh[ri] = true;
-                    root_block[ri] = Some(bb);
+                    fresh.insert(res);
+                    root_block[res] = Some(bb);
                 }
                 OpKind::Call {
                     callee, semantic, ..
                 } if is_fresh_owned_call(callee, semantic)
                     && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
                 {
-                    fresh[ri] = true;
-                    root_block[ri] = Some(bb);
+                    fresh.insert(res);
+                    root_block[res] = Some(bb);
                 }
                 OpKind::NativeMap(m)
                     if matches!(
@@ -507,48 +512,52 @@ fn elide_cross_block_fresh_copies(
                             | NativeMapAction::Remove { .. }
                     ) && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
                 {
-                    fresh[ri] = true;
-                    from_native_map[ri] = true;
-                    root_block[ri] = Some(bb);
+                    fresh.insert(res);
+                    from_native_map.insert(res);
+                    root_block[res] = Some(bb);
                 }
                 OpKind::Move(src) => {
-                    let si = src.0 as usize;
-                    if fresh[si] && total_uses[si] == 1 {
-                        fresh[ri] = true;
-                        from_native_map[ri] = from_native_map[si];
-                        root_block[ri] = root_block[si];
+                    if fresh.contains(*src) && total_uses[*src] == 1 {
+                        fresh.insert(res);
+                        if from_native_map.contains(*src) {
+                            from_native_map.insert(res);
+                        }
+                        root_block[res] = root_block[*src];
                     }
                 }
                 OpKind::Field { base, .. } => {
-                    let bi = base.0 as usize;
-                    if fresh[bi] && !bad_field_base[bi] {
-                        fresh[ri] = true;
-                        from_native_map[ri] = from_native_map[bi];
-                        root_block[ri] = root_block[bi];
+                    if fresh.contains(*base) && !bad_field_base.contains(*base) {
+                        fresh.insert(res);
+                        if from_native_map.contains(*base) {
+                            from_native_map.insert(res);
+                        }
+                        root_block[res] = root_block[*base];
                     }
                 }
                 OpKind::Copy(src) => {
-                    let si = src.0 as usize;
                     let src_def = func.values[*src];
                     if src_def.carrier == Carrier::Baseline
                         && src_def.ty == res_def.ty
                         && table.needs_clone(res_def.ty)
-                        && fresh[si]
-                        && total_uses[si] == 1
-                        && (from_native_map[si] || contains_owned_container(table, res_def.ty, 8))
-                        && root_block[si].is_some_and(|orig| {
+                        && fresh.contains(*src)
+                        && total_uses[*src] == 1
+                        && (from_native_map.contains(*src)
+                            || contains_owned_container(table, res_def.ty, 8))
+                        && root_block[*src].is_some_and(|orig| {
                             cfg_ref.doms.dominates(orig, bb)
                                 && single_exec_per_origin(cfg_ref, orig, bb)
                         })
                     {
                         rewrites.push((bb, oi, *src));
-                        fresh[ri] = true;
-                        from_native_map[ri] = from_native_map[si];
-                        root_block[ri] = root_block[si];
+                        fresh.insert(res);
+                        if from_native_map.contains(*src) {
+                            from_native_map.insert(res);
+                        }
+                        root_block[res] = root_block[*src];
                     } else if table.needs_clone(res_def.ty) {
                         // A non-elided cloning `Copy` still yields a fresh owned value.
-                        fresh[ri] = true;
-                        root_block[ri] = Some(bb);
+                        fresh.insert(res);
+                        root_block[res] = Some(bb);
                     }
                 }
                 _ => {}
@@ -560,7 +569,7 @@ fn elide_cross_block_fresh_copies(
         return false;
     }
     for (bb, oi, src) in rewrites {
-        func.blocks[bb].plain_ops[oi].kind = OpKind::Move(src);
+        func.plain_ops_mut(bb)[oi].kind = OpKind::Move(src);
     }
     true
 }
@@ -571,7 +580,7 @@ fn elide_cross_block_fresh_copies(
 /// mutable heap memory. Reusing a dominating `PtrMetadata(v)` eliminates redundant `.length` /
 /// `.len` reloads after inlining (e.g. `FullSlice` byte-string helpers).
 pub(super) fn cse_ptr_metadata(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
     scratch: &mut DceScratch,
@@ -728,7 +737,7 @@ pub(super) fn cse_ptr_metadata(
             repl[v] = Some(cur);
         }
     }
-    substitute(func, &repl);
+    substitute(func.raw_mut(), &repl);
     true
 }
 
@@ -737,7 +746,7 @@ pub(super) fn cse_ptr_metadata(
 /// dominates every `CellLoad(c)`, and `v` is never moved. Subsequent `remove_dead_ops` sweeps the
 /// now-unobserved `CellStore` and `CellAlloc`.
 pub(super) fn forward_single_store_cells(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
@@ -745,11 +754,11 @@ pub(super) fn forward_single_store_cells(
         return false;
     }
     let n_cells = func.cells.len();
-    let mut disqualified = vec![false; n_cells];
+    let mut disqualified: BitSet<CellId> = BitSet::with_capacity(n_cells);
     let mut any_eligible = false;
-    for (idx, cell) in func.cells.iter().enumerate() {
+    for (cell_id, cell) in func.cells.iter_enumerated() {
         if !is_direct_non_cloned(table, cell.ty) {
-            disqualified[idx] = true;
+            disqualified.insert(cell_id);
         } else {
             any_eligible = true;
         }
@@ -758,33 +767,32 @@ pub(super) fn forward_single_store_cells(
         return false;
     }
 
-    let mut stores: Vec<Option<(RBlockId, usize, ValueId)>> = vec![None; n_cells];
-    let mut load_head: Vec<u32> = vec![u32::MAX; n_cells];
+    let mut stores: IndexVec<CellId, Option<(RBlockId, usize, ValueId)>> =
+        IndexVec::from_elem(None, n_cells);
+    let mut load_head: IndexVec<CellId, u32> = IndexVec::from_elem(u32::MAX, n_cells);
     let mut load_nodes: Vec<(RBlockId, usize, Option<ValueId>, u32)> = Vec::new();
-    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+    let mut moved: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
 
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
-                moved[m] = true;
+                moved.insert(m);
             }
             match &op.kind {
                 OpKind::CellStore { cell, v } => {
-                    let c = cell.0 as usize;
-                    if c < n_cells && !disqualified[c] {
-                        if stores[c].is_some() {
-                            disqualified[c] = true;
+                    if func.cells.get(*cell).is_some() && !disqualified.contains(*cell) {
+                        if stores[*cell].is_some() {
+                            disqualified.insert(*cell);
                         } else {
-                            stores[c] = Some((block_id, op_idx, *v));
+                            stores[*cell] = Some((block_id, op_idx, *v));
                         }
                     }
                 }
                 OpKind::CellLoad(cell) => {
-                    let c = cell.0 as usize;
-                    if c < n_cells && !disqualified[c] {
+                    if func.cells.get(*cell).is_some() && !disqualified.contains(*cell) {
                         let node_idx = load_nodes.len() as u32;
-                        load_nodes.push((block_id, op_idx, op.result, load_head[c]));
-                        load_head[c] = node_idx;
+                        load_nodes.push((block_id, op_idx, op.result, load_head[*cell]));
+                        load_head[*cell] = node_idx;
                     }
                 }
                 OpKind::BorrowView {
@@ -795,18 +803,16 @@ pub(super) fn forward_single_store_cells(
                     root: Root::Cell(cell),
                     ..
                 } => {
-                    if let Some(slot) = disqualified.get_mut(cell.0 as usize) {
-                        *slot = true;
+                    if func.cells.get(*cell).is_some() {
+                        disqualified.insert(*cell);
                     }
                 }
                 OpKind::Drop {
                     root: Root::Cell(cell),
                     glue,
                     ..
-                } if !matches!(glue, DropGlue::None) => {
-                    if let Some(slot) = disqualified.get_mut(cell.0 as usize) {
-                        *slot = true;
-                    }
+                } if !matches!(glue, DropGlue::None) && func.cells.get(*cell).is_some() => {
+                    disqualified.insert(*cell);
                 }
                 _ => {}
             }
@@ -814,16 +820,16 @@ pub(super) fn forward_single_store_cells(
     }
 
     let mut candidate_cells = Vec::new();
-    for c in 0..n_cells {
-        if disqualified[c] || load_head[c] == u32::MAX {
+    for c in func.cells.indices() {
+        if disqualified.contains(c) || load_head[c] == u32::MAX {
             continue;
         }
         let Some((sb, si, v)) = stores[c] else {
             continue;
         };
-        let cell_ty = func.cells[CellId(c as u32)].ty;
+        let cell_ty = func.cells[c].ty;
         let v_def = func.values[v];
-        if v_def.carrier != Carrier::Baseline || v_def.ty != cell_ty || moved[v] {
+        if v_def.carrier != Carrier::Baseline || v_def.ty != cell_ty || moved.contains(v) {
             continue;
         }
         candidate_cells.push((c, sb, si, v));
@@ -843,7 +849,7 @@ pub(super) fn forward_single_store_cells(
         if doms.is_some_and(|d| !d.is_reachable(sb)) {
             continue;
         }
-        let cell_ty = func.cells[CellId(c as u32)].ty;
+        let cell_ty = func.cells[c].ty;
         let mut all_valid = true;
         let mut cur = load_head[c];
         while cur != u32::MAX {
@@ -876,25 +882,25 @@ pub(super) fn forward_single_store_cells(
         return false;
     }
     for (lb, li, v) in rewrites {
-        if let Some(op) = func.blocks[lb].plain_ops.get_mut(li) {
+        if let Some(op) = func.plain_ops_mut(lb).get_mut(li) {
             op.kind = OpKind::Copy(v);
         }
     }
     true
 }
 
-fn scalar_ty_bytes(table: &TypeTable, ty: TypeId) -> Option<u8> {
+fn scalar_ty_width(table: &TypeTable, ty: TypeId) -> Option<IntWidth> {
     if let Some((_, bits)) = table.int_info(ty) {
-        return u8::try_from(bits / 8).ok();
+        return IntWidth::from_bits(bits);
     }
     match peeled_desc(table, ty).map(|d| &d.kind) {
-        Some(TypeKind::Bool) => Some(1),
-        Some(TypeKind::Char) => Some(4),
+        Some(TypeKind::Bool) => Some(IntWidth::W8),
+        Some(TypeKind::Char) => Some(IntWidth::W32),
         Some(TypeKind::Float(w)) => Some(match w {
-            FloatWidth::F16 => 2,
-            FloatWidth::F32 => 4,
-            FloatWidth::F64 => 8,
-            FloatWidth::F128 => 16,
+            FloatWidth::F16 => IntWidth::W16,
+            FloatWidth::F32 => IntWidth::W32,
+            FloatWidth::F64 => IntWidth::W64,
+            FloatWidth::F128 => IntWidth::W128,
         }),
         _ => None,
     }
@@ -906,12 +912,12 @@ fn project_const_struct_scalar(
     mut ty: TypeId,
     fields: &[u32],
     expected_ty: TypeId,
-    expected_bytes: u8,
-) -> Option<(u128, u8)> {
+    expected_width: IntWidth,
+) -> Option<(u128, IntWidth)> {
     for &field in fields {
-        let fdesc = table.field(ty, None, field)?;
+        let fdesc = table.field(ty, None, FieldIdx(field))?;
         if let Some(inner) = table.transparent_field(ty) {
-            if field == inner.field && inner.ty == fdesc.ty {
+            if field == inner.field.as_u32() && inner.ty == fdesc.ty {
                 ty = inner.ty;
                 continue;
             }
@@ -934,41 +940,49 @@ fn project_const_struct_scalar(
         tree = elems.get(field as usize)?;
         ty = fdesc.ty;
     }
-    let ConstTree::Scalar { bits, bytes } = *tree else {
+    let ConstTree::Scalar { bits, width } = *tree else {
         return None;
     };
-    if bytes == expected_bytes && table.peeled(ty) == table.peeled(expected_ty) {
-        Some((bits, bytes))
+    if width == expected_width && table.peeled(ty) == table.peeled(expected_ty) {
+        Some((bits, width))
     } else {
         None
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper walks same-block aggregate/const chains to a stored scalar field"
-)]
+struct BlockScalarForwardCtx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    plain_ops: &'a [Op],
+    local_defs: &'a BTreeMap<ValueId, usize>,
+    tainted_local: &'a BTreeSet<ValueId>,
+    scalar_consts: &'a IndexVec<ValueId, Option<(u128, IntWidth)>>,
+}
+
 fn resolve_same_block_stored_scalar(
-    func: &Func,
-    table: &TypeTable,
-    plain_ops: &[Op],
-    local_defs: &BTreeMap<ValueId, usize>,
-    tainted_local: &BTreeSet<ValueId>,
-    scalar_consts: &IndexVec<ValueId, Option<(u128, u8)>>,
+    ctx: &BlockScalarForwardCtx<'_>,
     root_val: ValueId,
     fields: &[u32],
     expected_ty: TypeId,
-) -> Option<(u128, u8)> {
-    let expected_bytes = scalar_ty_bytes(table, expected_ty)?;
+) -> Option<(u128, IntWidth)> {
+    let BlockScalarForwardCtx {
+        func,
+        table,
+        plain_ops,
+        local_defs,
+        tainted_local,
+        scalar_consts,
+    } = *ctx;
+    let expected_width = scalar_ty_width(table, expected_ty)?;
     let mut cur_val = root_val;
     let mut field_pos = 0usize;
     for _ in 0..32 {
         if field_pos == fields.len() {
-            if let Some((bits, bytes)) = scalar_consts.get(cur_val).copied().flatten() {
-                if bytes == expected_bytes
+            if let Some((bits, width)) = scalar_consts.get(cur_val).copied().flatten() {
+                if width == expected_width
                     && table.peeled(func.values[cur_val].ty) == table.peeled(expected_ty)
                 {
-                    return Some((bits, bytes));
+                    return Some((bits, width));
                 }
             }
         }
@@ -1009,7 +1023,7 @@ fn resolve_same_block_stored_scalar(
                     func.values[cur_val].ty,
                     &fields[field_pos..],
                     expected_ty,
-                    expected_bytes,
+                    expected_width,
                 );
             }
             _ => return None,
@@ -1044,8 +1058,8 @@ fn forward_block_cell_field_loads(
     func: &Func,
     table: &TypeTable,
     block_id: RBlockId,
-    scalar_consts: &mut IndexVec<ValueId, Option<(u128, u8)>>,
-    rewrites: &mut Vec<(RBlockId, usize, u128, u8)>,
+    scalar_consts: &mut IndexVec<ValueId, Option<(u128, IntWidth)>>,
+    rewrites: &mut Vec<(RBlockId, usize, u128, IntWidth)>,
 ) {
     let plain_ops = &func.blocks[block_id].plain_ops;
     let mut local_defs: BTreeMap<ValueId, usize> = BTreeMap::new();
@@ -1077,13 +1091,16 @@ fn forward_block_cell_field_loads(
                     if let Some(&root_val) = cell_store_val.get(cell) {
                         let rdef = func.values[res];
                         if rdef.carrier == Carrier::Baseline {
-                            if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                            let resolve_ctx = BlockScalarForwardCtx {
                                 func,
                                 table,
                                 plain_ops,
-                                &local_defs,
-                                &tainted_local,
+                                local_defs: &local_defs,
+                                tainted_local: &tainted_local,
                                 scalar_consts,
+                            };
+                            if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                &resolve_ctx,
                                 root_val,
                                 &[],
                                 rdef.ty,
@@ -1144,13 +1161,16 @@ fn forward_block_cell_field_loads(
                         if let Some(&root_val) = cell_store_val.get(&cell) {
                             let rdef = func.values[res];
                             if rdef.carrier == Carrier::Baseline {
-                                if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                let resolve_ctx = BlockScalarForwardCtx {
                                     func,
                                     table,
                                     plain_ops,
-                                    &local_defs,
-                                    &tainted_local,
+                                    local_defs: &local_defs,
+                                    tainted_local: &tainted_local,
                                     scalar_consts,
+                                };
+                                if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                    &resolve_ctx,
                                     root_val,
                                     &fields,
                                     rdef.ty,
@@ -1189,13 +1209,16 @@ fn forward_block_cell_field_loads(
                         if let Some(&root_val) = cell_store_val.get(&cell) {
                             let rdef = func.values[res];
                             if rdef.carrier == Carrier::Baseline {
-                                if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                let resolve_ctx = BlockScalarForwardCtx {
                                     func,
                                     table,
                                     plain_ops,
-                                    &local_defs,
-                                    &tainted_local,
+                                    local_defs: &local_defs,
+                                    tainted_local: &tainted_local,
                                     scalar_consts,
+                                };
+                                if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                    &resolve_ctx,
                                     root_val,
                                     &fields,
                                     rdef.ty,
@@ -1279,7 +1302,10 @@ fn forward_block_cell_field_loads(
 /// Unlike [`forward_single_store_cells`], this handles indirect struct cells that are mutated
 /// later in the function (for example a local `fmt::Formatter` whose `options.flags` is tested
 /// before `&mut fmt` is passed to a formatter callee).
-pub(super) fn forward_same_block_cell_field_loads(func: &mut Func, table: &TypeTable) -> bool {
+pub(super) fn forward_same_block_cell_field_loads(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+) -> bool {
     if func.cells.is_empty() || func.blocks.is_empty() {
         return false;
     }
@@ -1303,21 +1329,21 @@ pub(super) fn forward_same_block_cell_field_loads(func: &mut Func, table: &TypeT
         return false;
     }
 
-    let mut scalar_consts: IndexVec<ValueId, Option<(u128, u8)>> =
+    let mut scalar_consts: IndexVec<ValueId, Option<(u128, IntWidth)>> =
         IndexVec::from_elem(None, func.values.len());
     for block in &func.blocks {
         for op in &block.plain_ops {
-            if let (Some(res), OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+            if let (Some(res), OpKind::Const(ConstTree::Scalar { bits, width })) =
                 (op.result, &op.kind)
             {
                 if func.values[res].carrier == Carrier::Baseline {
-                    scalar_consts[res] = Some((*bits, *bytes));
+                    scalar_consts[res] = Some((*bits, *width));
                 }
             }
         }
     }
 
-    let mut rewrites: Vec<(RBlockId, usize, u128, u8)> = Vec::new();
+    let mut rewrites: Vec<(RBlockId, usize, u128, IntWidth)> = Vec::new();
     for block_id in candidate_blocks {
         forward_block_cell_field_loads(func, table, block_id, &mut scalar_consts, &mut rewrites);
     }
@@ -1325,9 +1351,9 @@ pub(super) fn forward_same_block_cell_field_loads(func: &mut Func, table: &TypeT
     if rewrites.is_empty() {
         return false;
     }
-    for (block_id, op_idx, bits, bytes) in rewrites {
-        if let Some(op) = func.blocks[block_id].plain_ops.get_mut(op_idx) {
-            op.kind = OpKind::Const(ConstTree::Scalar { bits, bytes });
+    for (block_id, op_idx, bits, width) in rewrites {
+        if let Some(op) = func.plain_ops_mut(block_id).get_mut(op_idx) {
+            op.kind = OpKind::Const(ConstTree::Scalar { bits, width });
         }
     }
     true
@@ -1408,8 +1434,8 @@ enum RoundtripPropOp {
 }
 
 struct RoundtripSeed {
-    state: Vec<RoundtripLat>,
-    def_pos: Vec<Option<(RBlockId, Option<usize>)>>,
+    state: IndexVec<ValueId, RoundtripLat>,
+    defs: Defs,
     prop_ops: Vec<RoundtripPropOp>,
     seeded: bool,
 }
@@ -1418,7 +1444,7 @@ pub(super) fn is_thin_indirect_pointee(table: &TypeTable, pt: TypeId) -> bool {
     let Some(desc) = table.get(pt) else {
         return false;
     };
-    if !desc.js.is_indirect || desc.js.unsized_tail.is_some() {
+    if !desc.js.is_indirect || desc.js.unsized_tail().is_some() {
         return false;
     }
     let peeled_desc = if desc.js.peeled == pt {
@@ -1523,23 +1549,18 @@ fn seed_roundtrip_lattice(
     doms: Option<&Dominators>,
 ) -> RoundtripSeed {
     let n_values = func.values.len();
-    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-    let mut def_pos: Vec<Option<(RBlockId, Option<usize>)>> = vec![None; n_values];
-    for (block_id, block) in func.blocks.iter_enumerated() {
-        for &p in &block.params {
-            def_pos[p.0 as usize] = Some((block_id, None));
-        }
-        for (op_idx, op) in block.all_ops().enumerate() {
+    let mut moved: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    let defs = Defs::compute(func);
+    for block in &func.blocks {
+        for op in block.all_ops() {
             if let Some(m) = op.kind.moved() {
-                moved[m] = true;
-            }
-            if let Some(res) = op.result {
-                def_pos[res.0 as usize] = Some((block_id, Some(op_idx)));
+                moved.insert(m);
             }
         }
     }
 
-    let mut state: Vec<RoundtripLat> = vec![RoundtripLat::Bottom; n_values];
+    let mut state: IndexVec<ValueId, RoundtripLat> =
+        IndexVec::from_elem(RoundtripLat::Bottom, n_values);
     let mut prop_ops: Vec<RoundtripPropOp> = Vec::new();
     let mut seeded = false;
     for (block_id, block) in func.blocks.iter_enumerated() {
@@ -1549,7 +1570,7 @@ fn seed_roundtrip_lattice(
         if block_id.0 > 0 {
             for &p in &block.params {
                 if func.values[p].carrier == Carrier::Baseline {
-                    state[p.0 as usize] = RoundtripLat::Top;
+                    state[p] = RoundtripLat::Top;
                 }
             }
         }
@@ -1585,8 +1606,8 @@ fn seed_roundtrip_lattice(
                         continue;
                     }
                     if from_raw && to_raw {
-                        if !moved[*src] && is_thin_indirect_pointee(table, from_pt) {
-                            state[res.0 as usize] = RoundtripLat::Top;
+                        if !moved.contains(*src) && is_thin_indirect_pointee(table, from_pt) {
+                            state[res] = RoundtripLat::Top;
                         }
                         prop_ops.push(RoundtripPropOp::RawCast {
                             res,
@@ -1595,14 +1616,14 @@ fn seed_roundtrip_lattice(
                         });
                         continue;
                     }
-                    if moved[*src]
+                    if moved.contains(*src)
                         || from_raw
                         || !to_raw
                         || !is_thin_indirect_pointee(table, from_pt)
                     {
                         continue;
                     }
-                    state[res.0 as usize] = RoundtripLat::Known(PtrProv::RawOf {
+                    state[res] = RoundtripLat::Known(PtrProv::RawOf {
                         root_raw: res,
                         src_ref: *src,
                         src_ty: *from,
@@ -1617,7 +1638,7 @@ fn seed_roundtrip_lattice(
                     mutable,
                 } if is_deref_zero_field_path(path) => {
                     let src_def = func.values[*src];
-                    if src_def.carrier != Carrier::Baseline || moved[*src] {
+                    if src_def.carrier != Carrier::Baseline || moved.contains(*src) {
                         continue;
                     }
                     let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) = (
@@ -1643,7 +1664,7 @@ fn seed_roundtrip_lattice(
                     {
                         continue;
                     }
-                    state[res.0 as usize] = RoundtripLat::Known(PtrProv::RawOf {
+                    state[res] = RoundtripLat::Known(PtrProv::RawOf {
                         root_raw: res,
                         src_ref: *src,
                         src_ty: src_def.ty,
@@ -1653,7 +1674,7 @@ fn seed_roundtrip_lattice(
                     seeded = true;
                 }
                 OpKind::Copy(u) | OpKind::Move(u) => {
-                    state[res.0 as usize] = RoundtripLat::Top;
+                    state[res] = RoundtripLat::Top;
                     prop_ops.push(RoundtripPropOp::CopyMove { res, src: *u });
                 }
                 OpKind::Aggregate {
@@ -1662,7 +1683,7 @@ fn seed_roundtrip_lattice(
                     active_field: None,
                     fields,
                 } if fields.len() == 1 && is_single_field_wrapper(table, *ty) => {
-                    state[res.0 as usize] = RoundtripLat::Top;
+                    state[res] = RoundtripLat::Top;
                     prop_ops.push(RoundtripPropOp::Wrap {
                         res,
                         src: fields[0],
@@ -1674,7 +1695,7 @@ fn seed_roundtrip_lattice(
                     field: 0,
                 } => {
                     if let Some((pt, _, true)) = ptr_info_fast(table, res_def.ty) {
-                        state[res.0 as usize] = RoundtripLat::Top;
+                        state[res] = RoundtripLat::Top;
                         prop_ops.push(RoundtripPropOp::Unwrap {
                             res,
                             src: *base,
@@ -1689,7 +1710,7 @@ fn seed_roundtrip_lattice(
 
     RoundtripSeed {
         state,
-        def_pos,
+        defs,
         prop_ops,
         seeded,
     }
@@ -1701,9 +1722,10 @@ fn solve_roundtrip_fixpoint(
     func: &Func,
     cfg: Option<&Cfg>,
     prop_ops: &[RoundtripPropOp],
-    mut state: Vec<RoundtripLat>,
-) -> Vec<Option<PtrProv>> {
-    let incoming = cfg.map(|c| c.reachable_incoming_args(func));
+    mut state: IndexVec<ValueId, RoundtripLat>,
+) -> IndexVec<ValueId, Option<PtrProv>> {
+    let incoming: Option<IndexVec<RBlockId, _>> =
+        cfg.map(|c| c.reachable_incoming_args(func).into());
     loop {
         let mut progress = false;
         if let (Some(cfg_ref), Some(incoming)) = (cfg, incoming.as_ref()) {
@@ -1712,7 +1734,7 @@ fn solve_roundtrip_fixpoint(
                 if !doms.is_reachable(block_id) || block.params.is_empty() {
                     continue;
                 }
-                let edges = &incoming[block_id.0 as usize];
+                let edges = &incoming[block_id];
                 for (pos, &param) in block.params.iter().enumerate() {
                     if func.values[param].carrier != Carrier::Baseline {
                         continue;
@@ -1724,14 +1746,14 @@ fn solve_roundtrip_fixpoint(
                         for args in edges {
                             acc = match args.get(pos) {
                                 Some(&arg) if arg == param => acc,
-                                Some(&arg) => acc.meet(state[arg.0 as usize]),
+                                Some(&arg) => acc.meet(state[arg]),
                                 None => RoundtripLat::Bottom,
                             };
                         }
                         acc
                     };
-                    if next != state[param.0 as usize] {
-                        state[param.0 as usize] = next;
+                    if next != state[param] {
+                        state[param] = next;
                         progress = true;
                     }
                 }
@@ -1739,13 +1761,13 @@ fn solve_roundtrip_fixpoint(
         }
         for prop in prop_ops {
             let (res, next) = match *prop {
-                RoundtripPropOp::CopyMove { res, src } => (res, state[src.0 as usize]),
+                RoundtripPropOp::CopyMove { res, src } => (res, state[src]),
                 RoundtripPropOp::RawCast {
                     res,
                     src,
                     to_peeled_pt,
                 } => {
-                    let next = match state[src.0 as usize] {
+                    let next = match state[src] {
                         RoundtripLat::Top => RoundtripLat::Top,
                         RoundtripLat::Known(p @ PtrProv::RawOf { pointee, .. })
                             if to_peeled_pt == pointee =>
@@ -1757,7 +1779,7 @@ fn solve_roundtrip_fixpoint(
                     (res, next)
                 }
                 RoundtripPropOp::Wrap { res, src } => {
-                    let next = match state[src.0 as usize] {
+                    let next = match state[src] {
                         RoundtripLat::Top => RoundtripLat::Top,
                         RoundtripLat::Known(PtrProv::RawOf {
                             root_raw,
@@ -1781,7 +1803,7 @@ fn solve_roundtrip_fixpoint(
                     src,
                     res_peeled_pt,
                 } => {
-                    let next = match state[src.0 as usize] {
+                    let next = match state[src] {
                         RoundtripLat::Top => RoundtripLat::Top,
                         RoundtripLat::Known(PtrProv::Wrapped {
                             root_raw,
@@ -1801,8 +1823,8 @@ fn solve_roundtrip_fixpoint(
                     (res, next)
                 }
             };
-            if next != state[res.0 as usize] {
-                state[res.0 as usize] = next;
+            if next != state[res] {
+                state[res] = next;
                 progress = true;
             }
         }
@@ -1829,11 +1851,11 @@ fn transparent_peel_path_steps(table: &TypeTable, from_pt: TypeId, steps: u8) ->
     let mut cur = from_pt;
     for _ in 0..steps {
         let tf = table.get(cur)?.js.transparent?;
-        if tf.field != 0 {
+        if tf.field != FieldIdx(0) {
             return None;
         }
         path.push(Proj::Field {
-            field: tf.field,
+            field: tf.field.as_u32(),
             ty: tf.ty,
         });
         cur = tf.ty;
@@ -1879,35 +1901,43 @@ fn rewrite_raw_to_ref_consumer(
 }
 
 /// Verifies each `root_raw` family is completely non-escaping and never written/observed as a raw
-/// pointer, returning the safe `(block_idx, op_idx, replacement_kind)` rewrites for untainted roots.
+/// pointer, returning the safe `(loc, replacement_kind)` rewrites for untainted roots.
 fn collect_untainted_consumers(
     func: &Func,
     table: &TypeTable,
     doms: Option<&Dominators>,
-    def_pos: &[Option<(RBlockId, Option<usize>)>],
-    prov: &[Option<PtrProv>],
-) -> Vec<(RBlockId, usize, OpKind)> {
-    let dominates_op = |v: ValueId, use_block: RBlockId, use_op_idx: usize| -> bool {
-        let Some((db, dop)) = def_pos.get(v.0 as usize).copied().flatten() else {
+    defs: &Defs,
+    prov: &IndexVec<ValueId, Option<PtrProv>>,
+) -> Vec<(OpLoc, OpKind)> {
+    let dominates_op = |v: ValueId, use_loc: OpLoc| -> bool {
+        let Some(def) = defs.get(v) else {
             return false;
         };
-        if db == use_block {
-            dop.is_none_or(|di| di < use_op_idx)
-        } else {
-            doms.is_some_and(|d| d.dominates(db, use_block))
+        match def {
+            DefSite::Param { block, .. } => {
+                block == use_loc.block || doms.is_some_and(|d| d.dominates(block, use_loc.block))
+            }
+            DefSite::Op(def_loc) => {
+                if def_loc.block == use_loc.block {
+                    def_loc.slot < use_loc.slot
+                } else {
+                    doms.is_some_and(|d| d.dominates(def_loc.block, use_loc.block))
+                }
+            }
         }
     };
 
-    let mut tainted: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
-    let mut consumers: Vec<(RBlockId, usize, ValueId, OpKind)> = Vec::new();
+    let mut tainted: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
+    let mut consumers: Vec<(OpLoc, ValueId, OpKind)> = Vec::new();
     for (b_id, block) in func.blocks.iter_enumerated() {
-        for (op_idx, op) in block.all_ops().enumerate() {
+        for (op_loc, op_ref) in block.ops_with_loc(b_id) {
+            let op = op_ref.as_op();
             op.kind.for_each_use(|used| {
-                let Some(used_prov) = prov[used.0 as usize] else {
+                let Some(used_prov) = prov[used] else {
                     return;
                 };
                 let root = used_prov.root_raw();
-                let res_prov = op.result.and_then(|r| prov[r.0 as usize]);
+                let res_prov = op.result.and_then(|r| prov[r]);
                 let safe_use = match &op.kind {
                     OpKind::Copy(u) | OpKind::Move(u) if *u == used => res_prov == Some(used_prov),
                     OpKind::Aggregate {
@@ -1947,12 +1977,12 @@ fn collect_untainted_consumers(
                                     },
                                     Some(res),
                                 ) if func.values[res].carrier == Carrier::Baseline
-                                    && dominates_op(src_ref, b_id, op_idx) =>
+                                    && dominates_op(src_ref, op_loc) =>
                                 {
                                     if let Some(new_kind) = rewrite_raw_to_ref_consumer(
                                         table, src_ref, src_ty, pointee, peel_depth, *to,
                                     ) {
-                                        consumers.push((b_id, op_idx, root, new_kind));
+                                        consumers.push((op_loc, root, new_kind));
                                         true
                                     } else {
                                         false
@@ -1978,13 +2008,13 @@ fn collect_untainted_consumers(
                                 },
                                 Some(res),
                             ) if func.values[res].carrier == Carrier::Baseline
-                                && dominates_op(src_ref, b_id, op_idx) =>
+                                && dominates_op(src_ref, op_loc) =>
                             {
                                 let res_ty = func.values[res].ty;
                                 if let Some(new_kind) = rewrite_raw_to_ref_consumer(
                                     table, src_ref, src_ty, pointee, peel_depth, res_ty,
                                 ) {
-                                    consumers.push((b_id, op_idx, root, new_kind));
+                                    consumers.push((op_loc, root, new_kind));
                                     true
                                 } else {
                                     false
@@ -2005,9 +2035,9 @@ fn collect_untainted_consumers(
                         ) if func.values[res].carrier == Carrier::Baseline
                             && ptr_info_fast(table, src_ty).map(|(pt, _, _)| pt)
                                 == Some(func.values[res].ty)
-                            && dominates_op(src_ref, b_id, op_idx) =>
+                            && dominates_op(src_ref, op_loc) =>
                         {
-                            consumers.push((b_id, op_idx, root, OpKind::Deref(src_ref)));
+                            consumers.push((op_loc, root, OpKind::Deref(src_ref)));
                             true
                         }
                         _ => false,
@@ -2021,11 +2051,10 @@ fn collect_untainted_consumers(
                                 ..
                             } if ptr_info_fast(table, src_ty).is_some_and(|(pt, is_mut, is_raw)| {
                                 !is_raw && is_mut && pt == func.values[*v].ty
-                            }) && dominates_op(src_ref, b_id, op_idx) =>
+                            }) && dominates_op(src_ref, op_loc) =>
                             {
                                 consumers.push((
-                                    b_id,
-                                    op_idx,
+                                    op_loc,
                                     root,
                                     OpKind::StoreThrough {
                                         ptr: src_ref,
@@ -2040,7 +2069,7 @@ fn collect_untainted_consumers(
                     _ => false,
                 };
                 if !safe_use {
-                    tainted[root] = true;
+                    tainted.insert(root);
                 }
             });
         }
@@ -2048,13 +2077,13 @@ fn collect_untainted_consumers(
         // is non-escaping.
         match &block.term {
             RTerm::Switch { scrut, .. } => {
-                if let Some(p) = prov[scrut.0 as usize] {
-                    tainted[p.root_raw()] = true;
+                if let Some(p) = prov[*scrut] {
+                    tainted.insert(p.root_raw());
                 }
             }
             RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
-                if let Some(p) = prov[v.0 as usize] {
-                    tainted[p.root_raw()] = true;
+                if let Some(p) = prov[*v] {
+                    tainted.insert(p.root_raw());
                 }
             }
             _ => {}
@@ -2062,14 +2091,14 @@ fn collect_untainted_consumers(
         block.term.for_each_target(|target| {
             let target_params = &func.blocks[target.block].params;
             for (pos, &arg) in target.args.iter().enumerate() {
-                let Some(arg_prov) = prov[arg.0 as usize] else {
+                let Some(arg_prov) = prov[arg] else {
                     continue;
                 };
                 let dst_matches = target_params
                     .get(pos)
-                    .is_some_and(|dst| prov[dst.0 as usize] == Some(arg_prov));
+                    .is_some_and(|&dst| prov[dst] == Some(arg_prov));
                 if !dst_matches {
-                    tainted[arg_prov.root_raw()] = true;
+                    tainted.insert(arg_prov.root_raw());
                 }
             }
         });
@@ -2077,8 +2106,8 @@ fn collect_untainted_consumers(
 
     consumers
         .into_iter()
-        .filter(|(_, _, root, _)| !tainted[*root])
-        .map(|(b_id, op_idx, _, new_kind)| (b_id, op_idx, new_kind))
+        .filter(|(_, root, _)| !tainted.contains(*root))
+        .map(|(loc, _, new_kind)| (loc, new_kind))
         .collect()
 }
 
@@ -2091,11 +2120,12 @@ pub(super) fn elide_ref_raw_roundtrips(
     if func.blocks.is_empty() || !has_thin_indirect_ref_to_raw_seed(func, table) {
         return false;
     }
-    elide_ref_raw_roundtrips_seeded(func, table, cfg)
+    let (changed, _) = FuncMut::track(func, |fm| elide_ref_raw_roundtrips_seeded(fm, table, cfg));
+    changed
 }
 
 pub(super) fn elide_ref_raw_roundtrips_seeded(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
@@ -2114,11 +2144,13 @@ pub(super) fn elide_ref_raw_roundtrips_seeded(
         return false;
     }
     let prov = solve_roundtrip_fixpoint(func, cfg_ref, &seed.prop_ops, seed.state);
-    let consumers = collect_untainted_consumers(func, table, doms, &seed.def_pos, &prov);
+    let consumers = collect_untainted_consumers(func, table, doms, &seed.defs, &prov);
     let changed = !consumers.is_empty();
-    for (b_id, op_idx, new_kind) in consumers {
-        if let Some(op) = func.blocks[b_id].plain_ops.get_mut(op_idx) {
-            op.kind = new_kind;
+    for (loc, new_kind) in consumers {
+        if let Some(op_idx) = loc.plain_index() {
+            if let Some(op) = func.plain_ops_mut(loc.block).get_mut(op_idx) {
+                op.kind = new_kind;
+            }
         }
     }
     changed
@@ -2134,16 +2166,16 @@ mod tests {
     };
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TransparentField,
-        TypeDescriptor, TypeId, TypeKind,
+        FieldDescriptor, FieldIdx, FieldKey, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta, TransparentField, TypeDescriptor, TypeId, TypeKind,
     };
     use crate::jir::TypeTable;
     use mires_object::index_vec::IndexVec;
 
     fn mk_desc(id: TypeId, kind: TypeKind, size: u64, needs_clone: bool) -> TypeDescriptor {
-        let int = match kind {
-            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-            _ => None,
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
         };
         TypeDescriptor {
             id,
@@ -2151,27 +2183,27 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect: needs_clone,
                 needs_clone,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                shape,
+                ..JsFacts::plain(id)
             },
         }
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "multi-scenario JIR fixture for disjoint-field and Cell raw-pointer copy elision"
-    )]
-    fn v7_track_7a_disjoint_field_fresh_owned_and_cell_raw_roundtrip() {
+    struct Track7aFixture {
+        tbl: TypeTable,
+        t_u32: TypeId,
+        t_inner: TypeId,
+        t_outer: TypeId,
+        t_ref_cell: TypeId,
+        t_raw_inner: TypeId,
+        t_raw_mut_inner: TypeId,
+        t_mut_ref_inner: TypeId,
+        t_unit: TypeId,
+    }
+
+    fn build_track_7a_fixture() -> Track7aFixture {
         let mut tbl = TypeTable::new();
         let t_u32 = TypeId(1);
         let t_inner = TypeId(2);
@@ -2200,15 +2232,17 @@ mod tests {
                     local_hash: 10,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(1),
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: t_u32,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -2221,9 +2255,11 @@ mod tests {
                     local_hash: 11,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(2),
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: t_inner,
@@ -2234,9 +2270,9 @@ mod tests {
                             ty: t_u32,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
@@ -2249,21 +2285,23 @@ mod tests {
                     local_hash: 12,
                 },
                 args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(3),
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: t_inner,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
         );
         cell_desc.js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_inner,
         });
         cell_desc.js.peeled = t_inner;
@@ -2305,7 +2343,28 @@ mod tests {
             false,
         ));
         tbl.insert(mk_desc(t_unit, TypeKind::Tuple(vec![]), 0, false));
+        Track7aFixture {
+            tbl,
+            t_u32,
+            t_inner,
+            t_outer,
+            t_ref_cell,
+            t_raw_inner,
+            t_raw_mut_inner,
+            t_mut_ref_inner,
+            t_unit,
+        }
+    }
 
+    fn assert_track_7a_disjoint_field_cases(
+        fx: &Track7aFixture,
+        fresh_cache: &mut super::FreshOwnedTypeCache,
+    ) {
+        let mk_val = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
         // 1. Positive: disjoint `OpKind::Field` of fresh-owned `Aggregate` turns `Copy(field)` -> `Move(field)`.
         let mut f_pos = Func {
             item: ItemId {
@@ -2316,37 +2375,17 @@ mod tests {
                 instantiation: 0,
             },
             sig: Signature {
-                arguments: vec![t_u32],
-                result: t_inner,
+                arguments: vec![fx.t_u32],
+                result: fx.t_inner,
                 abi: AbiSignature::default(),
             },
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef {
-                    ty: t_u32,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_outer,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
+                mk_val(fx.t_u32),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_outer),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_inner),
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 params: vec![ValueId(0)],
@@ -2355,7 +2394,7 @@ mod tests {
                         result: Some(ValueId(1)),
                         origin: OriginId(0),
                         kind: OpKind::Aggregate {
-                            ty: t_inner,
+                            ty: fx.t_inner,
                             variant: 0,
                             active_field: None,
                             fields: vec![ValueId(0)],
@@ -2365,7 +2404,7 @@ mod tests {
                         result: Some(ValueId(2)),
                         origin: OriginId(0),
                         kind: OpKind::Aggregate {
-                            ty: t_outer,
+                            ty: fx.t_outer,
                             variant: 0,
                             active_field: None,
                             fields: vec![ValueId(1), ValueId(0)],
@@ -2390,12 +2429,11 @@ mod tests {
             }]),
         };
         let mut cfg = CfgCache::new();
-        let mut fresh_cache = super::FreshOwnedTypeCache::default();
         assert!(elide_redundant_copies(
             &mut f_pos,
-            &tbl,
+            &fx.tbl,
             &mut cfg,
-            &mut fresh_cache
+            fresh_cache
         ));
         assert!(matches!(
             f_pos.blocks[RBlockId(0)].plain_ops[3].kind,
@@ -2412,47 +2450,19 @@ mod tests {
                 instantiation: 0,
             },
             sig: Signature {
-                arguments: vec![t_u32],
-                result: t_outer,
+                arguments: vec![fx.t_u32],
+                result: fx.t_outer,
                 abi: AbiSignature::default(),
             },
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef {
-                    ty: t_u32,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_outer,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
+                mk_val(fx.t_u32),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_outer),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_inner),
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 params: vec![ValueId(0)],
@@ -2461,7 +2471,7 @@ mod tests {
                         result: Some(ValueId(1)),
                         origin: OriginId(0),
                         kind: OpKind::Aggregate {
-                            ty: t_inner,
+                            ty: fx.t_inner,
                             variant: 0,
                             active_field: None,
                             fields: vec![ValueId(0)],
@@ -2471,7 +2481,7 @@ mod tests {
                         result: Some(ValueId(2)),
                         origin: OriginId(0),
                         kind: OpKind::Aggregate {
-                            ty: t_outer,
+                            ty: fx.t_outer,
                             variant: 0,
                             active_field: None,
                             fields: vec![ValueId(1), ValueId(0)],
@@ -2512,11 +2522,23 @@ mod tests {
         let mut cfg = CfgCache::new();
         assert!(!elide_redundant_copies(
             &mut f_neg,
-            &tbl,
+            &fx.tbl,
             &mut cfg,
-            &mut fresh_cache
+            fresh_cache
         ));
+    }
 
+    #[test]
+    fn v7_track_7a_disjoint_field_fresh_owned_and_cell_raw_roundtrip() {
+        let fx = build_track_7a_fixture();
+        let mut fresh_cache = super::FreshOwnedTypeCache::default();
+        assert_track_7a_disjoint_field_cases(&fx, &mut fresh_cache);
+
+        let mk_val = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
         // 3. `elide_ref_raw_roundtrips`: `&Cell<Struct>` (`RawView([Deref, Field(0)]) -> Cast(PtrToPtr) -> BorrowView([Deref]) -> StoreThrough`).
         let mut f_cell = Func {
             item: ItemId {
@@ -2527,37 +2549,17 @@ mod tests {
                 instantiation: 0,
             },
             sig: Signature {
-                arguments: vec![t_ref_cell, t_inner],
-                result: t_unit,
+                arguments: vec![fx.t_ref_cell, fx.t_inner],
+                result: fx.t_unit,
                 abi: AbiSignature::default(),
             },
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
-                ValueDef {
-                    ty: t_ref_cell,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_raw_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_raw_mut_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
-                ValueDef {
-                    ty: t_mut_ref_inner,
-                    carrier: Carrier::Baseline,
-                    origin: OriginId(0),
-                },
+                mk_val(fx.t_ref_cell),
+                mk_val(fx.t_inner),
+                mk_val(fx.t_raw_inner),
+                mk_val(fx.t_raw_mut_inner),
+                mk_val(fx.t_mut_ref_inner),
             ]),
             blocks: IndexVec::from(vec![RBlock {
                 params: vec![ValueId(0), ValueId(1)],
@@ -2571,7 +2573,7 @@ mod tests {
                                 Proj::Deref,
                                 Proj::Field {
                                     field: 0,
-                                    ty: t_inner,
+                                    ty: fx.t_inner,
                                 },
                             ],
                             mutable: false,
@@ -2583,8 +2585,8 @@ mod tests {
                         kind: OpKind::Cast {
                             kind: CastKind::PtrToPtr,
                             v: ValueId(2),
-                            from: t_raw_inner,
-                            to: t_raw_mut_inner,
+                            from: fx.t_raw_inner,
+                            to: fx.t_raw_mut_inner,
                         },
                     },
                     Op {
@@ -2609,7 +2611,7 @@ mod tests {
             }]),
         };
         let mut cfg = CfgCache::new();
-        assert!(elide_ref_raw_roundtrips(&mut f_cell, &tbl, &mut cfg));
+        assert!(elide_ref_raw_roundtrips(&mut f_cell, &fx.tbl, &mut cfg));
         assert!(
             matches!(
                 &f_cell.blocks[RBlockId(0)].plain_ops[2].kind,
@@ -2617,7 +2619,7 @@ mod tests {
                     root: Root::Value(ValueId(0)),
                     path,
                     mutable: true,
-                } if path.as_slice() == [Proj::Deref, Proj::Field { field: 0, ty: t_inner }]
+                } if path.as_slice() == [Proj::Deref, Proj::Field { field: 0, ty: fx.t_inner }]
             ),
             "expected BorrowView(raw) to rewrite to transparent-peeled BorrowView(&Cell): {:?}",
             f_cell.blocks[RBlockId(0)].plain_ops[2].kind

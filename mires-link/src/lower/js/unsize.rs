@@ -26,6 +26,7 @@ use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::DefinitionId;
 use mires_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, RepresentationCandidate, TypeId, TypeKind,
+    VariantIdx, WireEnumRepr,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -112,7 +113,7 @@ impl JsCx<'_> {
         // wrapper reaching here still finds its own vtable.
         let peeled = self.table.peeled(concrete);
         for key in [(concrete, trait_ref), (peeled, trait_ref)] {
-            if let Some(name) = self.vtables.get(&key) {
+            if let Some(name) = self.plans.vtables.get(&key) {
                 return Ok(name.clone());
             }
         }
@@ -294,7 +295,7 @@ impl JsCx<'_> {
     /// allowing byte-pack lowering to omit redundant `& 255` masks.
     pub(super) fn is_known_u8_byte_array(&self, ty: TypeId, len: u64) -> bool {
         self.flat_byte_shape(ty) == Some((false, len))
-            && !self.byte_views.raw_byte_derefs()
+            && !self.plans.byte_views.raw_byte_derefs()
             && !self.table.crosses_transparent_union(ty)
             && match value::kind(self.table, self.table.peeled(ty)) {
                 Some(TypeKind::Array { element, .. }) => {
@@ -1263,16 +1264,19 @@ impl JsCx<'_> {
                 TypeKind::Adt {
                     kind: AdtKind::Struct { fields, .. },
                     ..
-                } => Some(AggShape::Struct { fields }),
+                } => Some(AggShape::Struct {
+                    fields: fields.as_slice(),
+                }),
                 TypeKind::Tuple(elems)
                 | TypeKind::Closure { upvars: elems, .. }
                 | TypeKind::CoroutineClosure { upvars: elems, .. } => {
-                    if desc.js.fields.len() != elems.len() {
+                    let fields = desc.js.positional_fields();
+                    if fields.len() != elems.len() {
                         return None;
                     }
                     Some(AggShape::Tuple {
                         arity: elems.len(),
-                        fields: &desc.js.fields,
+                        fields,
                     })
                 }
                 _ => None,
@@ -1382,48 +1386,21 @@ impl JsCx<'_> {
             }
             AggShape::Struct { fields } => {
                 let mut entries = Vec::with_capacity(fields.len());
-                let mut proto_val = None;
                 for (key, expr) in converted {
                     let Some(name) = value::key_name(self.interns, key) else {
                         return Ok(None);
                     };
-                    if name == "__proto__" {
-                        proto_val = Some(expr);
-                    } else {
-                        entries.push((name, expr));
-                    }
+                    entries.push((name, expr));
                 }
                 if !omit_zst_to {
                     for f in fields.iter().filter(|f| table.is_zst(f.ty)) {
                         let Some(name) = value::key_name(self.interns, f.key) else {
                             continue;
                         };
-                        if name == "__proto__" {
-                            proto_val = Some(jsast::undefined());
-                        } else {
-                            entries.push((name, jsast::undefined()));
-                        }
+                        entries.push((name, jsast::undefined()));
                     }
                 }
-                let obj = jsast::object(entries);
-                if let Some(pv) = proto_val {
-                    let oname = format!("$to{depth}");
-                    return Ok(Some(jsast::call(
-                        jsast::arrow_block(
-                            vec![param],
-                            vec![
-                                jsast::const_(oname.clone(), obj),
-                                jsast::expr_stmt(value::define_proto_prop(
-                                    jsast::id(oname.clone()),
-                                    pv,
-                                )),
-                                jsast::ret(jsast::id(oname)),
-                            ],
-                        ),
-                        vec![value],
-                    )));
-                }
-                obj
+                jsast::object(entries)
             }
         };
         Ok(Some(jsast::call(
@@ -1746,16 +1723,16 @@ impl JsCx<'_> {
             return Ok(None);
         };
         if value::size_of(table, from) != value::size_of(table, peeled)
-            || value::niche_width(table, variants, niche) != Some(bits)
+            || value::niche_width(table, variants.as_slice(), niche) != Some(bits)
         {
             return Ok(None);
         }
-        let Some(tags) = value::niche_variant_tags(table, variants, niche, bits) else {
+        let Some(tags) = value::niche_variant_tags(table, variants.as_slice(), niche, bits) else {
             return Ok(None);
         };
 
         let untagged = niche.untagged_variant;
-        let payload = &variants[untagged as usize];
+        let payload = &variants[untagged];
         let mut live = payload.fields.iter().filter(|f| !table.is_zst(f.ty));
         let Some(field) = live.next() else {
             return Ok(None);
@@ -1781,7 +1758,7 @@ impl JsCx<'_> {
 
         let mut niche_cases = Vec::with_capacity(tags.len());
         for (variant_index, raw_bits) in tags {
-            let empty = &variants[variant_index as usize];
+            let empty = &variants[VariantIdx(variant_index)];
             if empty.fields.iter().any(|f| !table.is_zst(f.ty)) {
                 return Ok(None);
             }
@@ -1828,9 +1805,13 @@ impl JsCx<'_> {
             };
             (value, filled_field)
         };
-        let Some(filled) =
-            value::enum_value(table, self.interns, to, untagged, vec![(key, filled_field)])
-        else {
+        let Some(filled) = value::enum_value(
+            table,
+            self.interns,
+            to,
+            untagged.as_u32(),
+            vec![(key, filled_field)],
+        ) else {
             return Ok(None);
         };
         let mut decoded = filled;
@@ -1876,19 +1857,19 @@ impl JsCx<'_> {
             return Ok(None);
         };
         if value::size_of(table, to) != value::size_of(table, peeled)
-            || value::niche_width(table, variants, niche) != Some(bits)
+            || value::niche_width(table, variants.as_slice(), niche) != Some(bits)
         {
             return Ok(None);
         }
         let Some(repr) = table.enum_repr(peeled) else {
             return Ok(None);
         };
-        let Some(tags) = value::niche_variant_tags(table, variants, niche, bits) else {
+        let Some(tags) = value::niche_variant_tags(table, variants.as_slice(), niche, bits) else {
             return Ok(None);
         };
         let mut niche_cases = Vec::with_capacity(tags.len());
         for (variant_index, raw_bits) in tags {
-            let empty = &variants[variant_index as usize];
+            let empty = &variants[VariantIdx(variant_index)];
             if empty.fields.iter().any(|field| !table.is_zst(field.ty)) {
                 return Ok(None);
             }
@@ -1904,7 +1885,7 @@ impl JsCx<'_> {
         }
 
         let untagged = niche.untagged_variant;
-        let payload = &variants[untagged as usize];
+        let payload = &variants[untagged];
         let mut live = payload.fields.iter().filter(|f| !table.is_zst(f.ty));
         let Some(field) = live.next() else {
             return Ok(None);
@@ -2004,11 +1985,11 @@ fn pair_word_aggregate(
         TypeKind::Tuple(elems)
         | TypeKind::Closure { upvars: elems, .. }
         | TypeKind::CoroutineClosure { upvars: elems, .. }
-            if desc.js.fields.len() == elems.len() =>
+            if desc.js.positional_fields().len() == elems.len() =>
         {
             let mut live: Vec<&mires_object::jir::types::FieldDescriptor> = desc
                 .js
-                .fields
+                .positional_fields()
                 .iter()
                 .filter(|f| !table.is_zst(f.ty))
                 .collect();
@@ -2156,16 +2137,10 @@ fn build_pair_word_aggregate(
         PairAggKind::Struct => {
             let k0 = value::key_name(interns, pair.f0_key)?;
             let k1 = value::key_name(interns, pair.f1_key)?;
-            if k0 == "__proto__" || k1 == "__proto__" {
-                return None;
-            }
             let mut entries = vec![(k0, f0), (k1, f1)];
             if !value::can_omit_zst_struct_fields(table, interns, agg_ty) {
                 for &zk in &pair.zst_keys {
                     let name = value::key_name(interns, zk)?;
-                    if name == "__proto__" {
-                        return None;
-                    }
                     entries.push((name, jsast::undefined()));
                 }
             }
@@ -2190,7 +2165,7 @@ fn is_zombie_expr(expr: &Expr) -> bool {
 /// (`value.rs::direct_tag`).
 fn direct_tag(table: &mires_object::jir::types::TypeTable, ty: TypeId) -> Option<(u32, bool)> {
     match table.enum_repr(table.peeled(ty))? {
-        EnumRepr::Number { width, signed } => Some((width.bits(), signed)),
+        EnumRepr::Wire(WireEnumRepr::Number { width, signed }) => Some((width.bits(), signed)),
         _ => None,
     }
 }
@@ -2817,17 +2792,13 @@ mod type_id_tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: size == 0,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -2839,7 +2810,7 @@ mod type_id_tests {
             TypeKind::Integer { signed, width },
             u64::from(width.bytes()),
         );
-        d.js.int = Some(IntFacts { signed, width });
+        d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
         d
     }
 
@@ -2852,7 +2823,7 @@ mod type_id_tests {
             },
             if form == PointerForm::Thin { 4 } else { 8 },
         );
-        d.js.pointer_form = Some(form);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(form);
         d
     }
 
@@ -2878,11 +2849,13 @@ mod type_id_tests {
         );
         ptr_arr.js.is_indirect = true;
         ptr_arr.js.needs_clone = true;
-        ptr_arr.js.fields = vec![FieldDescriptor {
-            key: FieldKey::Index(0),
-            ty: RAW_UNIT,
-            offset: 0,
-        }];
+        ptr_arr.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: RAW_UNIT,
+                offset: 0,
+            }]),
+        );
         interns.intern_type(ptr_arr);
 
         let mut tid = base_desc(
@@ -2893,25 +2866,22 @@ mod type_id_tests {
                     local_hash: 42,
                 },
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: type_id_name,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(data_key),
                         ty: PTR_ARRAY,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             16,
         );
         tid.js.is_indirect = true;
         tid.js.needs_clone = true;
-        tid.js.fields = vec![FieldDescriptor {
-            key: FieldKey::Name(data_key),
-            ty: PTR_ARRAY,
-            offset: 0,
-        }];
         interns.intern_type(tid);
 
         let mut u32_arr = base_desc(
@@ -3039,6 +3009,14 @@ mod type_id_tests {
             }),
             Region::Return,
         ]);
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: host::EMPTY_ITEMS,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &super::EMPTY_VTABLES,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -3047,18 +3025,20 @@ mod type_id_tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: host::EMPTY_ITEMS,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &super::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
-        let lowered = function::lower(&input, func, &plan, region).expect("lowering failed");
+        let lowered = function::lower_raw(
+            &input,
+            func,
+            &plan,
+            region,
+            crate::lower::LoweringPhase::SizeProbe,
+        )
+        .expect("lowering failed");
         assert!(
             lowered.zombies.is_empty(),
             "unexpected zombies: {:?}",
@@ -3464,46 +3444,53 @@ mod type_id_tests {
                     local_hash: 1,
                 },
                 args: vec![char_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: vec![],
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(k_0),
-                                ty: char_ty,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(k_0),
+                                    ty: char_ty,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::Niche(
                         mires_object::jir::types::Niche {
-                            untagged_variant: 1,
-                            niche_field: vec![0],
+                            untagged_variant: mires_object::jir::types::VariantIdx(1),
+                            niche_field: vec![mires_object::jir::types::FieldIdx(0)],
                             niche_start: 0,
                             valid_range: (1, 0x10_ffff),
                         },
                     ),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
-        d_opt.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        d_opt.js.shape =
+            mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+                fieldless: false,
+            });
         let opt_id = d_opt.id;
         interns.intern_type(d_opt);
         interns.types.set_specialized_enum_repr(
             opt_id,
             mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
             },
         );
 
@@ -3528,7 +3515,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_pn.js.pointer_form = Some(PointerForm::Slot);
+        d_pn.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_pn);
         let mut d_pmn = base_desc(
             ptr_mu_node,
@@ -3538,7 +3525,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_pmn.js.pointer_form = Some(PointerForm::Slot);
+        d_pmn.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_pmn);
         let mut d_ra = base_desc(
             ref_alloc,
@@ -3548,7 +3535,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_ra.js.pointer_form = Some(PointerForm::Slot);
+        d_ra.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_ra);
         let s_box = interns.intern_str("Box");
         for (tid, ptr_field) in [(box_mu, ptr_mu_node), (box_init, ptr_node)] {
@@ -3572,16 +3559,17 @@ mod type_id_tests {
                         local_hash: 2,
                     },
                     args: vec![],
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
                     kind: mires_object::jir::types::AdtKind::Struct {
                         name: s_box,
-                        fields: fields.clone(),
+                        fields: mires_object::index_vec::IndexVec::from(fields),
+                        meta: mires_object::jir::types::StructMeta::default(),
                     },
-                    meta: mires_object::jir::types::AdtMeta::default(),
                 },
                 8,
             );
             db.js.is_indirect = true;
-            db.js.fields = fields;
             interns.intern_type(db);
         }
 
@@ -3614,7 +3602,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_ref_nested.js.pointer_form = Some(PointerForm::Thin);
+        d_ref_nested.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.intern_type(d_ref_nested);
         interns.intern_type(base_desc(bool_ty, TypeKind::Bool, 1));
 
@@ -3639,18 +3627,20 @@ mod type_id_tests {
         ));
         let mut d_rot = base_desc(rot_buf, TypeKind::Tuple(vec![usize_32, u8_0]), 128);
         d_rot.js.is_indirect = true;
-        d_rot.js.fields = vec![
-            FieldDescriptor {
-                key: FieldKey::Index(0),
-                ty: usize_32,
-                offset: 0,
-            },
-            FieldDescriptor {
-                key: FieldKey::Index(1),
-                ty: u8_0,
-                offset: 128,
-            },
-        ];
+        d_rot.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: usize_32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: u8_0,
+                    offset: 128,
+                },
+            ]),
+        );
         interns.intern_type(d_rot);
         let mut d_prot = base_desc(
             ptr_rot_buf,
@@ -3660,7 +3650,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_prot.js.pointer_form = Some(PointerForm::Slot);
+        d_prot.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_prot);
         let mut d_pu8 = base_desc(
             ptr_u8,
@@ -3670,7 +3660,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_pu8.js.pointer_form = Some(PointerForm::Slot);
+        d_pu8.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_pu8);
 
         // SemverIdent { head: *const u8, tail: [u8; 4] } -> *const u64 (`pod_view`)
@@ -3697,16 +3687,17 @@ mod type_id_tests {
                     local_hash: 3,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_ident,
-                    fields: ident_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(ident_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         );
         d_ident.js.is_indirect = true;
-        d_ident.js.fields = ident_fields;
         interns.intern_type(d_ident);
         let mut d_pident = base_desc(
             ptr_ident,
@@ -3716,7 +3707,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_pident.js.pointer_form = Some(PointerForm::Slot);
+        d_pident.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_pident);
 
         // Outer { inner: Inner { val: u32, extra: u32 }, tag: u32 } -> *const u32 (nested prefix)
@@ -3746,16 +3737,17 @@ mod type_id_tests {
                     local_hash: 4,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_inner,
-                    fields: inner_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(inner_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         );
         d_inner.js.is_indirect = true;
-        d_inner.js.fields = inner_fields;
         interns.intern_type(d_inner);
         let outer_fields = vec![
             FieldDescriptor {
@@ -3777,16 +3769,17 @@ mod type_id_tests {
                     local_hash: 5,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_outer,
-                    fields: outer_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(outer_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             12,
         );
         d_outer.js.is_indirect = true;
-        d_outer.js.fields = outer_fields;
         interns.intern_type(d_outer);
         let mut d_pouter = base_desc(
             ptr_outer,
@@ -3796,7 +3789,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_pouter.js.pointer_form = Some(PointerForm::Slot);
+        d_pouter.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_pouter);
         let mut d_pu32 = base_desc(
             ptr_u32,
@@ -3806,7 +3799,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_pu32.js.pointer_form = Some(PointerForm::Slot);
+        d_pu32.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_pu32);
 
         let e = FuncBuilder::ENTRY;
@@ -4030,7 +4023,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_punit.js.pointer_form = Some(PointerForm::Slot);
+        d_punit.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.intern_type(d_punit);
 
         let mut d_dyn = base_desc(
@@ -4052,7 +4045,7 @@ mod type_id_tests {
             },
             8,
         );
-        d_pdyn.js.pointer_form = Some(PointerForm::FatDyn);
+        d_pdyn.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatDyn);
         interns.intern_type(d_pdyn);
 
         let k_data = interns.intern_str("data");
@@ -4078,16 +4071,17 @@ mod type_id_tests {
                     local_hash: 704,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_repr,
-                    fields: fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             8,
         );
         d_repr.js.is_indirect = true;
-        d_repr.js.fields = fields;
         interns.intern_type(d_repr);
 
         let item = ItemId {
@@ -4186,16 +4180,17 @@ mod type_id_tests {
                     local_hash: 711,
                 },
                 args: vec![],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_expr,
-                    fields: expr_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(expr_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
         d_expr.js.is_indirect = true;
-        d_expr.js.fields = expr_fields;
         interns.intern_type(d_expr);
 
         let s_mu = interns.intern_str("MaybeUninit");
@@ -4208,15 +4203,17 @@ mod type_id_tests {
                     local_hash: 712,
                 },
                 args: vec![expr_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Union {
                     name: s_mu,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(k_mu),
                         ty: expr_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    opaque: false,
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -4339,22 +4336,24 @@ mod type_id_tests {
                     local_hash: 722,
                 },
                 args: vec![arr4_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_unalign,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: k_zero,
                         ty: arr4_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
         d_unalign.js.is_indirect = true;
         d_unalign.js.peeled = arr4_ty;
         d_unalign.js.transparent = Some(mires_object::jir::types::TransparentField {
-            field: 0,
+            field: mires_object::jir::types::FieldIdx(0),
             ty: arr4_ty,
         });
         interns.intern_type(d_unalign);
@@ -4372,9 +4371,11 @@ mod type_id_tests {
                     local_hash: 724,
                 },
                 args: vec![unalign_arr4_ty, arr4_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Union {
                     name: s_trans,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: k_src,
                             ty: unalign_arr4_ty,
@@ -4385,9 +4386,9 @@ mod type_id_tests {
                             ty: arr4_ty,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    opaque: false,
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -4402,9 +4403,11 @@ mod type_id_tests {
                     local_hash: 725,
                 },
                 args: vec![arr4_ty, u32_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Union {
                     name: s_trans,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: k_src,
                             ty: arr4_ty,
@@ -4415,9 +4418,9 @@ mod type_id_tests {
                             ty: u32_ty,
                             offset: 0,
                         },
-                    ],
+                    ]),
+                    opaque: false,
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -4578,12 +4581,10 @@ mod type_id_tests {
     fn pod_flat_transmutes_handle_byte_arrays_signedness_scalars_and_single_field_structs() {
         use std::collections::BTreeMap;
 
+        use crate::lower::js::JsCx;
+        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
         use mires_jir_ssa::repr::{Func, RBlock, RTerm};
         use mires_object::index_vec::IndexVec;
-        use mires_object::jir::types::AdtMeta;
-
-        use crate::lower::js::{JsCx, ProgramPlans};
-        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
 
         let mut interns = type_id_world();
         let i8_ty = TypeId(40);
@@ -4625,15 +4626,19 @@ mod type_id_tests {
                             local_hash: hash,
                         },
                         args: Vec::new(),
+                        abi: mires_object::jir::types::NominalAbi::Rust,
+                        boundary: mires_object::jir::types::PinnedBoundary::None,
                         kind: mires_object::jir::types::AdtKind::Struct {
                             name,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(k_data),
-                                ty: fty,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(k_data),
+                                    ty: fty,
+                                    offset: 0,
+                                },
+                            ]),
+                            meta: mires_object::jir::types::StructMeta::default(),
                         },
-                        meta: AdtMeta::default(),
                     },
                     size,
                 );
@@ -4722,17 +4727,21 @@ mod type_id_tests {
         let plan = Plan::default();
         let opts = Opts::default();
         let summary = ItemSummary::synthetic_available(JsName::from("pf_tx"), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: host::EMPTY_ITEMS,
+            pod_flat: Some(&pf),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: host::EMPTY_ITEMS,
-                pod_flat: Some(&pf),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 
@@ -4820,10 +4829,9 @@ mod type_id_tests {
 
     #[test]
     fn transmute_structural_closure_and_ref_to_closure() {
-        use crate::lower::js::{JsCx, ProgramPlans};
+        use crate::lower::js::JsCx;
         use mires_jir_ssa::repr::RBlock;
         use mires_object::index_vec::IndexVec;
-        use mires_object::jir::types::{AdtKind, AdtMeta};
 
         let mut interns = Interns::default();
         let f_a = interns.intern_str("a");
@@ -4859,16 +4867,17 @@ mod type_id_tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_pair,
-                    fields: pair_fields.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(pair_fields),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             8,
         );
         d_pair.js.is_indirect = true;
-        d_pair.js.fields = pair_fields;
         interns.intern_type(d_pair);
 
         let clos_fields = vec![
@@ -4896,7 +4905,9 @@ mod type_id_tests {
             8,
         );
         d_clos.js.is_indirect = true;
-        d_clos.js.fields = clos_fields.clone();
+        d_clos.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(clos_fields.clone()),
+        );
         interns.intern_type(d_clos);
 
         let mut d_coro = base_desc(
@@ -4911,7 +4922,9 @@ mod type_id_tests {
             8,
         );
         d_coro.js.is_indirect = true;
-        d_coro.js.fields = clos_fields;
+        d_coro.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+            mires_object::index_vec::IndexVec::from(clos_fields),
+        );
         interns.intern_type(d_coro);
 
         let mut d_ref_pair = base_desc(
@@ -4922,7 +4935,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_ref_pair.js.pointer_form = Some(PointerForm::Thin);
+        d_ref_pair.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.intern_type(d_ref_pair);
 
         let mut d_ref_clos = base_desc(
@@ -4933,7 +4946,7 @@ mod type_id_tests {
             },
             4,
         );
-        d_ref_clos.js.pointer_form = Some(PointerForm::Thin);
+        d_ref_clos.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.intern_type(d_ref_clos);
 
         let func = Func {
@@ -4956,16 +4969,20 @@ mod type_id_tests {
         let plan = Plan::default();
         let opts = Opts::default();
         let summary = ItemSummary::synthetic_available(JsName::from("clos_tx"), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            items: host::EMPTY_ITEMS,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: host::EMPTY_ITEMS,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_2,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 

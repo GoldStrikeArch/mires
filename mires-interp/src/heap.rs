@@ -2,7 +2,7 @@
 
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::TypeId;
-use mires_object::jir::types::{AdtKind, TypeKind, TypeTable};
+use mires_object::jir::types::{AdtKind, FieldIdx, TypeKind, TypeTable, VariantIdx};
 
 use super::value::{HeapId, Location, Step, StorageCell, Value};
 use super::Trap;
@@ -350,7 +350,7 @@ pub fn field_count(ty: TypeId, variant: u32, table: &TypeTable) -> Option<usize>
             AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } if variant == 0 => {
                 Some(fields.len())
             }
-            AdtKind::Enum { variants, .. } => Some(variants.get(variant as usize)?.fields.len()),
+            AdtKind::Enum { variants, .. } => Some(variants.get(VariantIdx(variant))?.fields.len()),
             _ => None,
         },
         TypeKind::Array { length, .. } => Some(*length as usize),
@@ -373,13 +373,13 @@ pub fn field_type(
         TypeKind::Slice(element) => Some(*element),
         TypeKind::Adt { kind, .. } => match kind {
             AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                Some(fields.get(field as usize)?.ty)
+                Some(fields.get(FieldIdx(field))?.ty)
             }
             AdtKind::Enum { variants, .. } => Some(
                 variants
-                    .get(variant.unwrap_or(0) as usize)?
+                    .get(VariantIdx(variant.unwrap_or(0)))?
                     .fields
-                    .get(field as usize)?
+                    .get(FieldIdx(field))?
                     .ty,
             ),
             AdtKind::Opaque => None,

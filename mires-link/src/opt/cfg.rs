@@ -654,7 +654,10 @@ mod tests {
         let p0 = b.param(I32, O);
         let c0 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             I32,
             O,
         );

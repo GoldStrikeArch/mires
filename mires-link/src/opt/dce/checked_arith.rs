@@ -1,9 +1,12 @@
 //! Checked arithmetic lowering normalizations: unsigned `AddWithOverflow` tuple splitting and
 //! dominance-proven signed step overflow folding.
 
+use mires_jir_ssa::bitset::BitSet;
 use mires_object::index_vec::IndexVec;
 
-use crate::jir::repr::{Carrier, Dominators, Func, Op, OpKind, RBlockId, RTerm, ValueId};
+use crate::jir::repr::{
+    Carrier, Defs, Dominators, Func, FuncMut, Op, OpKind, RBlockId, RTerm, ValueId,
+};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
@@ -26,7 +29,7 @@ use super::{signed_value, CfgCache};
 ///
 /// Refusing the rewrite on any other use keeps aggregate identity and storage semantics out of
 /// this small lowering normalization.
-pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
+pub(super) fn split_unsigned_checked_adds(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
     #[derive(Clone, Copy)]
     enum UseState {
         Unused,
@@ -141,6 +144,7 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
         return false;
     }
 
+    let func = func.raw_mut();
     let mut overflow_values: IndexVec<ValueId, Option<ValueId>> =
         IndexVec::from_elem(None, n_values);
     let mut overflow_count = 0usize;
@@ -246,8 +250,8 @@ impl StepCandidate {
 struct SignedStepCx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
-    defs: IndexVec<ValueId, Option<(RBlockId, usize)>>,
-    reachable: IndexVec<RBlockId, bool>,
+    defs: Defs,
+    reachable: BitSet<RBlockId>,
     preds: IndexVec<RBlockId, Vec<(RBlockId, &'a [ValueId])>>,
     single_edge: IndexVec<ValueId, Option<ValueId>>,
 }
@@ -264,53 +268,46 @@ impl<'a> SignedStepCx<'a> {
             return None;
         }
 
-        let mut has_signed_add_ovf = false;
-        let mut defs: IndexVec<ValueId, Option<(RBlockId, usize)>> =
-            IndexVec::from_elem(None, n_values);
-        for (b_id, block) in func.blocks.iter_enumerated() {
-            for (op_idx, op) in block.all_ops().enumerate() {
-                if let Some(result) = op.result {
-                    defs[result] = Some((b_id, op_idx));
-                }
-                if let OpKind::Binary {
-                    op: BinaryOp::AddWithOverflow,
-                    ty,
-                    ..
-                } = op.kind
-                {
-                    if matches!(table.int_info(ty), Some((true, bits)) if bits >= 2) {
-                        has_signed_add_ovf = true;
-                    }
-                }
-            }
-        }
+        let has_signed_add_ovf = func.blocks.iter().any(|block| {
+            block.all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        ty,
+                        ..
+                    } if matches!(table.int_info(ty), Some((true, bits)) if bits >= 2)
+                )
+            })
+        });
         if !has_signed_add_ovf {
             return None;
         }
+        let defs = Defs::compute(func);
 
-        let reachable: IndexVec<RBlockId, bool> = if let Some(doms) = cached_doms {
-            IndexVec::from_fn(n_blocks, |b| doms.is_reachable(b))
+        let mut reachable: BitSet<RBlockId> = BitSet::with_capacity(n_blocks);
+        if let Some(doms) = cached_doms {
+            for b in func.blocks.indices() {
+                if doms.is_reachable(b) {
+                    reachable.insert(b);
+                }
+            }
         } else {
-            let mut reachable: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
-            reachable[RBlockId(0)] = true;
+            reachable.insert(RBlockId(0));
             let mut stack = vec![RBlockId(0)];
             while let Some(b) = stack.pop() {
                 func.blocks[b].term.for_each_succ(|succ| {
-                    if let Some(slot) = reachable.get_mut(succ) {
-                        if !*slot {
-                            *slot = true;
-                            stack.push(succ);
-                        }
+                    if func.blocks.get(succ).is_some() && reachable.insert(succ) {
+                        stack.push(succ);
                     }
                 });
             }
-            reachable
-        };
+        }
 
         let mut preds: IndexVec<RBlockId, Vec<(RBlockId, &'a [ValueId])>> =
             IndexVec::from_elem(Vec::new(), n_blocks);
         for (pred_id, block) in func.blocks.iter_enumerated() {
-            if !reachable[pred_id] {
+            if !reachable.contains(pred_id) {
                 continue;
             }
             for (target, args) in block.term.edges() {
@@ -323,7 +320,7 @@ impl<'a> SignedStepCx<'a> {
         let mut single_edge: IndexVec<ValueId, Option<ValueId>> =
             IndexVec::from_elem(None, n_values);
         for (b_id, block) in func.blocks.iter_enumerated() {
-            if b_id == RBlockId(0) || !reachable[b_id] {
+            if b_id == RBlockId(0) || !reachable.contains(b_id) {
                 continue;
             }
             if let [(pred_id, args)] = preds[b_id].as_slice() {
@@ -346,8 +343,8 @@ impl<'a> SignedStepCx<'a> {
     }
 
     fn def_op(&self, v: ValueId) -> Option<&'a Op> {
-        let (b, i) = self.defs.get(v).copied().flatten()?;
-        self.func.blocks.get(b)?.op(i)
+        let loc = self.defs.op_loc(v)?;
+        Some(self.func.op(loc)?.as_op())
     }
 
     fn strip_aliases(&self, mut v: ValueId) -> ValueId {
@@ -373,8 +370,8 @@ impl<'a> SignedStepCx<'a> {
         for _ in 0..16 {
             if let Some(op) = self.def_op(cur) {
                 match op.kind {
-                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        base = Some((mask(bits, bytes), self.func.values[cur].ty));
+                    OpKind::Const(ConstTree::Scalar { bits, width }) => {
+                        base = Some((mask(bits, width.bytes()), self.func.values[cur].ty));
                         break;
                     }
                     OpKind::Copy(s) | OpKind::Move(s) => cur = s,
@@ -427,7 +424,7 @@ impl<'a> SignedStepCx<'a> {
     fn collect_lt_edge_facts(&self) -> Vec<(RBlockId, ValueId, TypeId)> {
         let mut edge_facts: Vec<(RBlockId, ValueId, TypeId)> = Vec::new();
         for t_id in self.func.blocks.indices().skip(1) {
-            if !self.reachable[t_id] || self.preds[t_id].len() != 1 {
+            if !self.reachable.contains(t_id) || self.preds[t_id].len() != 1 {
                 continue;
             }
             let pred_id = self.preds[t_id][0].0;
@@ -498,7 +495,7 @@ impl<'a> SignedStepCx<'a> {
             IndexVec::from_elem(None, self.func.values.len());
         let mut any = false;
         for (b_id, block) in self.func.blocks.iter_enumerated() {
-            if !self.reachable[b_id] {
+            if !self.reachable.contains(b_id) {
                 continue;
             }
             for op in block.all_ops() {
@@ -633,7 +630,10 @@ fn rewrite_signed_step_candidates(func: &mut Func, candidates: &IndexVec<ValueId
                 if candidates.get(base).copied().flatten().is_some() {
                     op.kind = match field {
                         0 => OpKind::Copy(base),
-                        1 => OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        1 => OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: crate::jir::types::IntWidth::W8,
+                        }),
                         _ => unreachable!("candidate validation accepted only fields 0 and 1"),
                     };
                 }
@@ -649,7 +649,7 @@ fn rewrite_signed_step_candidates(func: &mut Func, candidates: &IndexVec<ValueId
 /// `x >= iN::MIN`, so `x + 1` is strictly within `[iN::MIN + 1, iN::MAX]` and cannot overflow.
 /// This removes the `unreachable_unchecked` branch and panic payload inside `Range<iN>::next`.
 pub(super) fn fold_signed_lt_step_overflow(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
@@ -671,6 +671,6 @@ pub(super) fn fold_signed_lt_step_overflow(
     if !any_ready {
         return false;
     }
-    rewrite_signed_step_candidates(func, &ready);
+    rewrite_signed_step_candidates(func.raw_mut(), &ready);
     true
 }

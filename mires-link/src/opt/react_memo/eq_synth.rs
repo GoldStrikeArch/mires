@@ -200,19 +200,7 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
             }
         }
     }
-    let plain_js = |id: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let plain_js = |id: TypeId| JsFacts::plain(id);
     let str_ref_ty = str_ref_ty.unwrap_or_else(|| {
         let st = str_ty.unwrap_or_else(|| {
             max_ty_id = max_ty_id.saturating_add(1);
@@ -337,7 +325,7 @@ pub(super) fn emit_const_u32(
         origin,
         kind: OpKind::Const(ConstTree::Scalar {
             bits: u128::from(n),
-            bytes: 4,
+            width: IntWidth::W32,
         }),
     });
     v
@@ -356,7 +344,7 @@ pub(super) fn emit_const_bool(
         origin,
         kind: OpKind::Const(ConstTree::Scalar {
             bits: u128::from(u8::from(val)),
-            bytes: 1,
+            width: IntWidth::W8,
         }),
     });
     v
@@ -375,7 +363,7 @@ pub(super) fn emit_const_f64(
         origin,
         kind: OpKind::Const(ConstTree::Scalar {
             bits: u128::from(val.to_bits()),
-            bytes: 8,
+            width: IntWidth::W64,
         }),
     });
     v
@@ -419,35 +407,37 @@ pub(super) fn emit_const_str(
     v
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emits a synthetic JIR-R extern call with explicit result type, descriptor, and args"
-)]
-pub(super) fn emit_extern_call(
-    func: &mut Func,
-    bb: RBlockId,
+struct ExternCall {
     res_ty: Option<TypeId>,
     bytes_id: BytesId,
     link_name: StrId,
-    args: Vec<ValueId>,
     salt: u64,
+}
+
+fn emit_extern_call(
+    func: &mut Func,
+    bb: RBlockId,
+    call: ExternCall,
+    args: Vec<ValueId>,
     origin: OriginId,
 ) -> Option<ValueId> {
-    let res = res_ty.map(|ty| func.push_value(ty, Carrier::Baseline, origin));
+    let res = call
+        .res_ty
+        .map(|ty| func.push_value(ty, Carrier::Baseline, origin));
     func.blocks[bb].plain_ops.push(Op {
         result: res,
         origin,
         kind: OpKind::Call {
             callee: RCallee::Direct {
                 item: ItemId {
-                    definition: synthetic_def(salt),
+                    definition: synthetic_def(call.salt),
                     instantiation: 0,
                 },
-                link_name,
+                link_name: call.link_name,
             },
             args,
             track_caller: CallerLocation::None,
-            semantic: CallSemantic::Host(HostPayload::Extern(bytes_id)),
+            semantic: CallSemantic::Host(HostPayload::Extern(call.bytes_id)),
         },
     });
     res
@@ -740,11 +730,13 @@ pub(super) fn emit_map_new(
     emit_extern_call(
         func,
         bb,
-        Some(ids.base.js_val_ty),
-        ids.map_new_bytes,
-        ids.base.s_memo_synth,
+        ExternCall {
+            res_ty: Some(ids.base.js_val_ty),
+            bytes_id: ids.map_new_bytes,
+            link_name: ids.base.s_memo_synth,
+            salt: 111,
+        },
         Vec::new(),
-        111,
         origin,
     )
     .expect("new Map() returns JsValue")
@@ -761,11 +753,13 @@ pub(super) fn emit_map_get(
     emit_extern_call(
         func,
         bb,
-        Some(ids.base.js_val_ty),
-        ids.map_get_bytes,
-        ids.base.s_memo_synth,
+        ExternCall {
+            res_ty: Some(ids.base.js_val_ty),
+            bytes_id: ids.map_get_bytes,
+            link_name: ids.base.s_memo_synth,
+            salt: 112,
+        },
         vec![map, key],
-        112,
         origin,
     )
     .expect("Map.get returns JsValue")
@@ -783,11 +777,13 @@ pub(super) fn emit_map_set(
     let _ = emit_extern_call(
         func,
         bb,
-        None,
-        ids.map_set_bytes,
-        ids.base.s_memo_synth,
+        ExternCall {
+            res_ty: None,
+            bytes_id: ids.map_set_bytes,
+            link_name: ids.base.s_memo_synth,
+            salt: 113,
+        },
         vec![map, key, val],
-        113,
         origin,
     );
 }
@@ -802,11 +798,13 @@ pub(super) fn emit_map_entries(
     emit_extern_call(
         func,
         bb,
-        Some(ids.base.js_val_ty),
-        ids.map_entries_bytes,
-        ids.base.s_memo_synth,
+        ExternCall {
+            res_ty: Some(ids.base.js_val_ty),
+            bytes_id: ids.map_entries_bytes,
+            link_name: ids.base.s_memo_synth,
+            salt: 121,
+        },
         vec![map],
-        121,
         origin,
     )
     .expect("Map.entries returns iterator JsValue")
@@ -822,11 +820,13 @@ pub(super) fn emit_iter_next(
     emit_extern_call(
         func,
         bb,
-        Some(ids.base.js_val_ty),
-        ids.iter_next_bytes,
-        ids.base.s_memo_synth,
+        ExternCall {
+            res_ty: Some(ids.base.js_val_ty),
+            bytes_id: ids.iter_next_bytes,
+            link_name: ids.base.s_memo_synth,
+            salt: 122,
+        },
         vec![iter],
-        122,
         origin,
     )
     .expect("Iterator.next returns result JsValue")
@@ -843,11 +843,13 @@ pub(super) fn emit_map_delete(
     let _ = emit_extern_call(
         func,
         bb,
-        None,
-        ids.map_delete_bytes,
-        ids.base.s_memo_synth,
+        ExternCall {
+            res_ty: None,
+            bytes_id: ids.map_delete_bytes,
+            link_name: ids.base.s_memo_synth,
+            salt: 123,
+        },
         vec![map, key],
-        123,
         origin,
     );
 }
@@ -916,21 +918,19 @@ pub(super) fn emit_sweep_stale_map_entries(
 }
 
 /// Emits an element-by-element JS `===` equality check over two plain JS arrays (`a.length ===
-/// b.length && ∀i a[i] === b[i]`), jumping to `eq_bb` or `ne_bb`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emits JS Array length + indexed StrictEq comparison loop into eq_bb/ne_bb"
-)]
+/// b.length && ∀i a[i] === b[i]`), jumping to `targets.on_eq` or `targets.on_ne`.
 pub(super) fn emit_js_array_strict_eq(
     func: &mut Func,
     ids: &SynthIds,
     bb: RBlockId,
-    a: ValueId,
-    b: ValueId,
-    eq_bb: RBlockId,
-    ne_bb: RBlockId,
+    (a, b): (ValueId, ValueId),
+    targets: EqTargets,
     origin: OriginId,
 ) {
+    let EqTargets {
+        on_eq: eq_bb,
+        on_ne: ne_bb,
+    } = targets;
     let len_a_raw = emit_prop_get_str(func, bb, ids, a, ids.s_length, origin);
     let len_b_raw = emit_prop_get_str(func, bb, ids, b, ids.s_length, origin);
     let len_eq = emit_strict_eq(func, bb, ids, len_a_raw, len_b_raw, origin);
@@ -1034,666 +1034,908 @@ pub(super) fn is_direct_strict_eq_slot_ty(types: &TypeTable, ty: TypeId) -> bool
     )
 }
 
-/// Emits a short-circuiting structural equality CFG starting at `cur_bb` that jumps to `on_eq` iff
-/// `lhs` and `rhs` (both of type `ty`) are structurally identical, else `on_ne`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive JIR-R structural equality builder threads CFG targets and type context"
-)]
-pub(super) fn emit_structural_eq(
-    func: &mut Func,
-    interns: &Interns,
-    heap: &HeapPlan,
-    ids: &SynthIds,
-    cur_bb: RBlockId,
-    ty: TypeId,
-    lhs: ValueId,
-    rhs: ValueId,
-    on_eq: RBlockId,
-    on_ne: RBlockId,
-    origin: OriginId,
-) -> bool {
-    emit_structural_eq_impl(
-        func, interns, heap, ids, cur_bb, ty, lhs, rhs, on_eq, on_ne, origin, false,
-    )
+pub(super) struct EqSynthCtx<'a> {
+    pub(super) func: &'a mut Func,
+    pub(super) interns: &'a Interns,
+    pub(super) heap: &'a HeapPlan,
+    pub(super) ids: &'a SynthIds,
+    pub(super) origin: OriginId,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive JIR-R structural equality builder threads CFG targets, type context, and outer ref-eq flag"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive structural equality synthesis across scalars, floats, strings, vecs, structs, arrays, and enums"
-)]
-fn emit_structural_eq_impl(
-    func: &mut Func,
-    interns: &Interns,
-    heap: &HeapPlan,
-    ids: &SynthIds,
-    cur_bb: RBlockId,
-    ty: TypeId,
-    lhs: ValueId,
-    rhs: ValueId,
-    on_eq: RBlockId,
-    on_ne: RBlockId,
-    origin: OriginId,
-    skip_outer_ref_eq: bool,
-) -> bool {
-    let types = &interns.types;
-    let eq_class = eq_class_of(interns, heap, ty);
-    match eq_class {
-        EqClass::Opaque => return false,
-        EqClass::Zst => {
-            func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_eq));
-            return true;
-        }
-        EqClass::HandleStrictEq => {
-            let eq = emit_strict_eq(func, cur_bb, ids, lhs, rhs, origin);
-            emit_branch_bool(func, cur_bb, ids, eq, on_eq, on_ne);
-            return true;
-        }
-        _ => {}
-    }
-    // `classify_eq_class` peels `js.transparent` wrappers (so a single-field transparent struct
-    // around a scalar/enum/string/vec reports the inner `EqClass`). Unwrap via `OpKind::Field`
-    // before emitting `BinaryOp::Eq` or inner checks so every operand has the peeled SSA type.
-    if let Some((desc, tf)) = types
-        .get(ty)
-        .and_then(|d| d.js.transparent.map(|tf| (d, tf)))
-    {
-        let variant = matches!(
-            desc.kind,
-            TypeKind::Adt {
-                kind: AdtKind::Enum { .. },
-                ..
-            }
-        )
-        .then_some(0);
-        let lf = func.push_value(tf.ty, Carrier::Baseline, origin);
-        let rf = func.push_value(tf.ty, Carrier::Baseline, origin);
-        func.blocks[cur_bb].plain_ops.push(Op {
-            result: Some(lf),
-            origin,
-            kind: OpKind::Field {
-                base: lhs,
-                variant,
-                field: tf.field,
-            },
-        });
-        func.blocks[cur_bb].plain_ops.push(Op {
-            result: Some(rf),
-            origin,
-            kind: OpKind::Field {
-                base: rhs,
-                variant,
-                field: tf.field,
-            },
-        });
-        return emit_structural_eq_impl(
-            func,
-            interns,
-            heap,
-            ids,
-            cur_bb,
-            tf.ty,
-            lf,
-            rf,
-            on_eq,
-            on_ne,
-            origin,
-            skip_outer_ref_eq,
-        );
-    }
-    match eq_class {
-        EqClass::Opaque | EqClass::Zst | EqClass::HandleStrictEq => unreachable!(),
-        EqClass::ScalarEq => {
-            let eq = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
-            func.blocks[cur_bb].plain_ops.push(Op {
-                result: Some(eq),
-                origin,
-                kind: OpKind::Binary {
-                    op: BinaryOp::Eq,
-                    l: lhs,
-                    r: rhs,
-                    ty,
-                },
-            });
-            emit_branch_bool(func, cur_bb, ids, eq, on_eq, on_ne);
-            true
-        }
-        EqClass::FloatEq => {
-            let l_js = emit_raw_to_js(func, cur_bb, ids, lhs, origin);
-            let r_js = emit_raw_to_js(func, cur_bb, ids, rhs, origin);
-            let eq_raw = emit_extern_call(
-                func,
-                cur_bb,
-                Some(ids.base.bool_ty),
-                ids.object_is_bytes,
-                ids.base.s_memo_synth,
-                vec![l_js, r_js],
-                114,
-                origin,
-            )
-            .expect("Object.is returns bool");
-            emit_branch_bool(func, cur_bb, ids, eq_raw, on_eq, on_ne);
-            true
-        }
-        EqClass::NativeString => {
-            let l_js = emit_raw_to_js(func, cur_bb, ids, lhs, origin);
-            let r_js = emit_raw_to_js(func, cur_bb, ids, rhs, origin);
-            let ls = emit_prop_get_str(func, cur_bb, ids, l_js, ids.s_s, origin);
-            let rs = emit_prop_get_str(func, cur_bb, ids, r_js, ids.s_s, origin);
-            let eq = emit_strict_eq(func, cur_bb, ids, ls, rs, origin);
-            emit_branch_bool(func, cur_bb, ids, eq, on_eq, on_ne);
-            true
-        }
-        EqClass::NativeVec(elem_ty) => {
-            let l_js = emit_raw_to_js(func, cur_bb, ids, lhs, origin);
-            let r_js = emit_raw_to_js(func, cur_bb, ids, rhs, origin);
-            let check_len_bb = if skip_outer_ref_eq {
-                cur_bb
-            } else {
-                let same_ref = emit_strict_eq(func, cur_bb, ids, l_js, r_js, origin);
-                let next = push_empty_block(func);
-                emit_branch_bool(func, cur_bb, ids, same_ref, on_eq, next);
-                next
-            };
+#[derive(Clone, Copy)]
+pub(super) struct EqTargets {
+    pub(super) on_eq: RBlockId,
+    pub(super) on_ne: RBlockId,
+}
 
-            let len_l_raw = emit_prop_get_str(func, check_len_bb, ids, l_js, ids.s_len, origin);
-            let len_r_raw = emit_prop_get_str(func, check_len_bb, ids, r_js, ids.s_len, origin);
-            let len_l =
-                emit_read_typed(func, check_len_bb, ids, len_l_raw, ids.base.u32_ty, origin);
-            let len_r =
-                emit_read_typed(func, check_len_bb, ids, len_r_raw, ids.base.u32_ty, origin);
-            let len_eq = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
-            func.blocks[check_len_bb].plain_ops.push(Op {
-                result: Some(len_eq),
-                origin,
-                kind: OpKind::Binary {
-                    op: BinaryOp::Eq,
-                    l: len_l,
-                    r: len_r,
-                    ty: ids.base.u32_ty,
-                },
-            });
-            if types.is_zst(elem_ty) {
-                emit_branch_bool(func, check_len_bb, ids, len_eq, on_eq, on_ne);
+#[derive(Clone, Copy)]
+pub(super) struct EqPair {
+    pub(super) ty: TypeId,
+    pub(super) lhs: ValueId,
+    pub(super) rhs: ValueId,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CacheSlot {
+    pub(super) arr: ValueId,
+    pub(super) slot: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BoxRefFieldsDep<'a> {
+    pub(super) cur_box: ValueId,
+    pub(super) struct_ty: TypeId,
+    pub(super) fields: &'a [SmallFieldPath],
+}
+
+impl<'a> EqSynthCtx<'a> {
+    fn emit_structural_eq(
+        &mut self,
+        cur_bb: RBlockId,
+        pair: EqPair,
+        targets: EqTargets,
+        skip_outer_ref_eq: bool,
+    ) -> bool {
+        let interns = self.interns;
+        let types = &interns.types;
+        let eq_class = eq_class_of(interns, self.heap, pair.ty);
+        match eq_class {
+            EqClass::Opaque => return false,
+            EqClass::Zst => {
+                self.func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(targets.on_eq));
                 return true;
             }
-
-            let init_loop_bb = push_empty_block(func);
-            emit_branch_bool(func, check_len_bb, ids, len_eq, init_loop_bb, on_ne);
-
-            let buf_l = emit_prop_get_str(func, init_loop_bb, ids, l_js, ids.s_buf, origin);
-            let buf_r = emit_prop_get_str(func, init_loop_bb, ids, r_js, ids.s_buf, origin);
-            let zero = emit_const_u32(func, init_loop_bb, ids, 0, origin);
-
-            let hdr_bb = push_empty_block(func);
-            let idx_param = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-            func.blocks[hdr_bb].params.push(idx_param);
-            func.blocks[init_loop_bb].term = RTerm::Goto(BlockTarget {
-                block: hdr_bb,
-                args: vec![zero],
-            });
-
-            let done = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
-            func.blocks[hdr_bb].plain_ops.push(Op {
-                result: Some(done),
-                origin,
-                kind: OpKind::Binary {
-                    op: BinaryOp::Eq,
-                    l: idx_param,
-                    r: len_l,
-                    ty: ids.base.u32_ty,
+            EqClass::HandleStrictEq => {
+                let eq =
+                    emit_strict_eq(self.func, cur_bb, self.ids, pair.lhs, pair.rhs, self.origin);
+                emit_branch_bool(
+                    self.func,
+                    cur_bb,
+                    self.ids,
+                    eq,
+                    targets.on_eq,
+                    targets.on_ne,
+                );
+                return true;
+            }
+            _ => {}
+        }
+        // `classify_eq_class` peels `js.transparent` wrappers (so a single-field transparent struct
+        // around a scalar/enum/string/vec reports the inner `EqClass`). Unwrap via `OpKind::Field`
+        // before emitting `BinaryOp::Eq` or inner checks so every operand has the peeled SSA type.
+        if let Some((desc, tf)) = types
+            .get(pair.ty)
+            .and_then(|d| d.js.transparent.map(|tf| (d, tf)))
+        {
+            let variant = matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Enum { .. },
+                    ..
+                }
+            )
+            .then_some(0);
+            let lf = self.func.push_value(tf.ty, Carrier::Baseline, self.origin);
+            let rf = self.func.push_value(tf.ty, Carrier::Baseline, self.origin);
+            self.func.blocks[cur_bb].plain_ops.push(Op {
+                result: Some(lf),
+                origin: self.origin,
+                kind: OpKind::Field {
+                    base: pair.lhs,
+                    variant,
+                    field: tf.field.0,
                 },
             });
-            let body_bb = push_empty_block(func);
-            emit_branch_bool(func, hdr_bb, ids, done, on_eq, body_bb);
+            self.func.blocks[cur_bb].plain_ops.push(Op {
+                result: Some(rf),
+                origin: self.origin,
+                kind: OpKind::Field {
+                    base: pair.rhs,
+                    variant,
+                    field: tf.field.0,
+                },
+            });
+            return self.emit_structural_eq(
+                cur_bb,
+                EqPair {
+                    ty: tf.ty,
+                    lhs: lf,
+                    rhs: rf,
+                },
+                targets,
+                skip_outer_ref_eq,
+            );
+        }
+        match eq_class {
+            EqClass::Opaque | EqClass::Zst | EqClass::HandleStrictEq => unreachable!(),
+            EqClass::ScalarEq => {
+                let eq =
+                    self.func
+                        .push_value(self.ids.base.bool_ty, Carrier::Baseline, self.origin);
+                self.func.blocks[cur_bb].plain_ops.push(Op {
+                    result: Some(eq),
+                    origin: self.origin,
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: pair.lhs,
+                        r: pair.rhs,
+                        ty: pair.ty,
+                    },
+                });
+                emit_branch_bool(
+                    self.func,
+                    cur_bb,
+                    self.ids,
+                    eq,
+                    targets.on_eq,
+                    targets.on_ne,
+                );
+                true
+            }
+            EqClass::FloatEq => {
+                let l_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.lhs, self.origin);
+                let r_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.rhs, self.origin);
+                let eq_raw = emit_extern_call(
+                    self.func,
+                    cur_bb,
+                    ExternCall {
+                        res_ty: Some(self.ids.base.bool_ty),
+                        bytes_id: self.ids.object_is_bytes,
+                        link_name: self.ids.base.s_memo_synth,
+                        salt: 114,
+                    },
+                    vec![l_js, r_js],
+                    self.origin,
+                )
+                .expect("Object.is returns bool");
+                emit_branch_bool(
+                    self.func,
+                    cur_bb,
+                    self.ids,
+                    eq_raw,
+                    targets.on_eq,
+                    targets.on_ne,
+                );
+                true
+            }
+            EqClass::NativeString => {
+                let l_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.lhs, self.origin);
+                let r_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.rhs, self.origin);
+                let ls =
+                    emit_prop_get_str(self.func, cur_bb, self.ids, l_js, self.ids.s_s, self.origin);
+                let rs =
+                    emit_prop_get_str(self.func, cur_bb, self.ids, r_js, self.ids.s_s, self.origin);
+                let eq = emit_strict_eq(self.func, cur_bb, self.ids, ls, rs, self.origin);
+                emit_branch_bool(
+                    self.func,
+                    cur_bb,
+                    self.ids,
+                    eq,
+                    targets.on_eq,
+                    targets.on_ne,
+                );
+                true
+            }
+            EqClass::NativeVec(elem_ty) => self.emit_native_vec_eq(
+                cur_bb,
+                elem_ty,
+                (pair.lhs, pair.rhs),
+                targets,
+                skip_outer_ref_eq,
+            ),
+            EqClass::Structural => self.emit_aggregate_eq(cur_bb, pair, targets),
+        }
+    }
 
-            let el_l_raw = emit_slot_get_val(func, body_bb, ids, buf_l, idx_param, origin);
-            let el_r_raw = emit_slot_get_val(func, body_bb, ids, buf_r, idx_param, origin);
-            let el_l = emit_raw_from_js(func, body_bb, ids, el_l_raw, elem_ty, origin);
-            let el_r = emit_raw_from_js(func, body_bb, ids, el_r_raw, elem_ty, origin);
+    fn emit_native_vec_eq(
+        &mut self,
+        cur_bb: RBlockId,
+        elem_ty: TypeId,
+        vals: (ValueId, ValueId),
+        targets: EqTargets,
+        skip_outer_ref_eq: bool,
+    ) -> bool {
+        let (lhs, rhs) = vals;
+        let ids = self.ids;
+        let origin = self.origin;
+        let types = &self.interns.types;
+        let l_js = emit_raw_to_js(self.func, cur_bb, ids, lhs, origin);
+        let r_js = emit_raw_to_js(self.func, cur_bb, ids, rhs, origin);
+        let check_len_bb = if skip_outer_ref_eq {
+            cur_bb
+        } else {
+            let same_ref = emit_strict_eq(self.func, cur_bb, ids, l_js, r_js, origin);
+            let next = push_empty_block(self.func);
+            emit_branch_bool(self.func, cur_bb, ids, same_ref, targets.on_eq, next);
+            next
+        };
 
-            let step_bb = push_empty_block(func);
-            if !emit_structural_eq(
-                func, interns, heap, ids, body_bb, elem_ty, el_l, el_r, step_bb, on_ne, origin,
+        let len_l_raw = emit_prop_get_str(self.func, check_len_bb, ids, l_js, ids.s_len, origin);
+        let len_r_raw = emit_prop_get_str(self.func, check_len_bb, ids, r_js, ids.s_len, origin);
+        let len_l = emit_read_typed(
+            self.func,
+            check_len_bb,
+            ids,
+            len_l_raw,
+            ids.base.u32_ty,
+            origin,
+        );
+        let len_r = emit_read_typed(
+            self.func,
+            check_len_bb,
+            ids,
+            len_r_raw,
+            ids.base.u32_ty,
+            origin,
+        );
+        let len_eq = self
+            .func
+            .push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+        self.func.blocks[check_len_bb].plain_ops.push(Op {
+            result: Some(len_eq),
+            origin,
+            kind: OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: len_l,
+                r: len_r,
+                ty: ids.base.u32_ty,
+            },
+        });
+        if types.is_zst(elem_ty) {
+            emit_branch_bool(
+                self.func,
+                check_len_bb,
+                ids,
+                len_eq,
+                targets.on_eq,
+                targets.on_ne,
+            );
+            return true;
+        }
+
+        let init_loop_bb = push_empty_block(self.func);
+        emit_branch_bool(
+            self.func,
+            check_len_bb,
+            ids,
+            len_eq,
+            init_loop_bb,
+            targets.on_ne,
+        );
+
+        let buf_l = emit_prop_get_str(self.func, init_loop_bb, ids, l_js, ids.s_buf, origin);
+        let buf_r = emit_prop_get_str(self.func, init_loop_bb, ids, r_js, ids.s_buf, origin);
+        self.emit_indexed_elem_loop(init_loop_bb, elem_ty, (buf_l, buf_r), len_l, targets)
+    }
+
+    fn emit_indexed_elem_loop(
+        &mut self,
+        init_bb: RBlockId,
+        elem_ty: TypeId,
+        bufs: (ValueId, ValueId),
+        len_val: ValueId,
+        targets: EqTargets,
+    ) -> bool {
+        let (buf_l, buf_r) = bufs;
+        let ids = self.ids;
+        let origin = self.origin;
+        let zero = emit_const_u32(self.func, init_bb, ids, 0, origin);
+
+        let hdr_bb = push_empty_block(self.func);
+        let idx_param = self
+            .func
+            .push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+        self.func.blocks[hdr_bb].params.push(idx_param);
+        self.func.blocks[init_bb].term = RTerm::Goto(BlockTarget {
+            block: hdr_bb,
+            args: vec![zero],
+        });
+
+        let done = self
+            .func
+            .push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+        self.func.blocks[hdr_bb].plain_ops.push(Op {
+            result: Some(done),
+            origin,
+            kind: OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: idx_param,
+                r: len_val,
+                ty: ids.base.u32_ty,
+            },
+        });
+        let body_bb = push_empty_block(self.func);
+        emit_branch_bool(self.func, hdr_bb, ids, done, targets.on_eq, body_bb);
+
+        let el_l_raw = emit_slot_get_val(self.func, body_bb, ids, buf_l, idx_param, origin);
+        let el_r_raw = emit_slot_get_val(self.func, body_bb, ids, buf_r, idx_param, origin);
+        let el_l = emit_raw_from_js(self.func, body_bb, ids, el_l_raw, elem_ty, origin);
+        let el_r = emit_raw_from_js(self.func, body_bb, ids, el_r_raw, elem_ty, origin);
+
+        let step_bb = push_empty_block(self.func);
+        if !self.emit_structural_eq(
+            body_bb,
+            EqPair {
+                ty: elem_ty,
+                lhs: el_l,
+                rhs: el_r,
+            },
+            EqTargets {
+                on_eq: step_bb,
+                on_ne: targets.on_ne,
+            },
+            false,
+        ) {
+            return false;
+        }
+        let one = emit_const_u32(self.func, step_bb, ids, 1, origin);
+        let next_idx = self
+            .func
+            .push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+        self.func.blocks[step_bb].plain_ops.push(Op {
+            result: Some(next_idx),
+            origin,
+            kind: OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx_param,
+                r: one,
+                ty: ids.base.u32_ty,
+            },
+        });
+        self.func.blocks[step_bb].term = RTerm::Goto(BlockTarget {
+            block: hdr_bb,
+            args: vec![next_idx],
+        });
+        true
+    }
+
+    fn emit_aggregate_eq(&mut self, cur_bb: RBlockId, pair: EqPair, targets: EqTargets) -> bool {
+        let types = &self.interns.types;
+        let Some(desc) = types.get(pair.ty) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Tuple(elems) => {
+                let fields: Vec<(u32, TypeId)> = elems
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &ft)| !types.is_zst(ft))
+                    .map(|(i, &ft)| (i as u32, ft))
+                    .collect();
+                self.emit_field_list_eq(cur_bb, None, &fields, (pair.lhs, pair.rhs), targets)
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                let non_zst: Vec<(u32, TypeId)> = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| !types.is_zst(f.ty))
+                    .map(|(i, f)| (i as u32, f.ty))
+                    .collect();
+                self.emit_field_list_eq(cur_bb, None, &non_zst, (pair.lhs, pair.rhs), targets)
+            }
+            TypeKind::Array { element, length } => {
+                let elem_ty = *element;
+                let Ok(arr_len) = u32::try_from(*length) else {
+                    return false;
+                };
+                if arr_len == 0 || types.is_zst(elem_ty) {
+                    self.func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(targets.on_eq));
+                    return true;
+                }
+                let l_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.lhs, self.origin);
+                let r_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.rhs, self.origin);
+                let zero = emit_const_u32(self.func, cur_bb, self.ids, 0, self.origin);
+                let len_v = emit_const_u32(self.func, cur_bb, self.ids, arr_len, self.origin);
+                self.emit_array_elem_loop(cur_bb, elem_ty, (l_js, r_js), (zero, len_v), targets)
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => self.emit_enum_eq(cur_bb, variants.as_slice(), (pair.lhs, pair.rhs), targets),
+            _ => false,
+        }
+    }
+
+    fn emit_array_elem_loop(
+        &mut self,
+        cur_bb: RBlockId,
+        elem_ty: TypeId,
+        arrays: (ValueId, ValueId),
+        bounds: (ValueId, ValueId),
+        targets: EqTargets,
+    ) -> bool {
+        let (l_js, r_js) = arrays;
+        let (zero, len_v) = bounds;
+        let ids = self.ids;
+        let origin = self.origin;
+        let hdr_bb = push_empty_block(self.func);
+        let idx_param = self
+            .func
+            .push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+        self.func.blocks[hdr_bb].params.push(idx_param);
+        self.func.blocks[cur_bb].term = RTerm::Goto(BlockTarget {
+            block: hdr_bb,
+            args: vec![zero],
+        });
+        let done = self
+            .func
+            .push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+        self.func.blocks[hdr_bb].plain_ops.push(Op {
+            result: Some(done),
+            origin,
+            kind: OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: idx_param,
+                r: len_v,
+                ty: ids.base.u32_ty,
+            },
+        });
+        let body_bb = push_empty_block(self.func);
+        emit_branch_bool(self.func, hdr_bb, ids, done, targets.on_eq, body_bb);
+        let el_l_raw = emit_slot_get_val(self.func, body_bb, ids, l_js, idx_param, origin);
+        let el_r_raw = emit_slot_get_val(self.func, body_bb, ids, r_js, idx_param, origin);
+        let el_l = emit_raw_from_js(self.func, body_bb, ids, el_l_raw, elem_ty, origin);
+        let el_r = emit_raw_from_js(self.func, body_bb, ids, el_r_raw, elem_ty, origin);
+        let step_bb = push_empty_block(self.func);
+        if !self.emit_structural_eq(
+            body_bb,
+            EqPair {
+                ty: elem_ty,
+                lhs: el_l,
+                rhs: el_r,
+            },
+            EqTargets {
+                on_eq: step_bb,
+                on_ne: targets.on_ne,
+            },
+            false,
+        ) {
+            return false;
+        }
+        let one = emit_const_u32(self.func, step_bb, ids, 1, origin);
+        let next_idx = self
+            .func
+            .push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+        self.func.blocks[step_bb].plain_ops.push(Op {
+            result: Some(next_idx),
+            origin,
+            kind: OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx_param,
+                r: one,
+                ty: ids.base.u32_ty,
+            },
+        });
+        self.func.blocks[step_bb].term = RTerm::Goto(BlockTarget {
+            block: hdr_bb,
+            args: vec![next_idx],
+        });
+        true
+    }
+
+    fn emit_enum_eq(
+        &mut self,
+        cur_bb: RBlockId,
+        variants: &[mires_object::jir::types::VariantDescriptor],
+        vals: (ValueId, ValueId),
+        targets: EqTargets,
+    ) -> bool {
+        let (lhs, rhs) = vals;
+        let ids = self.ids;
+        let origin = self.origin;
+        let types = &self.interns.types;
+        if variants.is_empty() {
+            self.func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(targets.on_eq));
+            return true;
+        }
+        // Ensure all discriminants fit in u32 for our synthesized `u32` discriminant.
+        if variants
+            .iter()
+            .any(|v| u32::try_from(v.logical_discr).is_err())
+        {
+            return false;
+        }
+        let dl = self
+            .func
+            .push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+        let dr = self
+            .func
+            .push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+        self.func.blocks[cur_bb].plain_ops.push(Op {
+            result: Some(dl),
+            origin,
+            kind: OpKind::Discriminant(lhs),
+        });
+        self.func.blocks[cur_bb].plain_ops.push(Op {
+            result: Some(dr),
+            origin,
+            kind: OpKind::Discriminant(rhs),
+        });
+        let disc_eq = self
+            .func
+            .push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+        self.func.blocks[cur_bb].plain_ops.push(Op {
+            result: Some(disc_eq),
+            origin,
+            kind: OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: dl,
+                r: dr,
+                ty: ids.base.u32_ty,
+            },
+        });
+        let any_payload = variants
+            .iter()
+            .any(|v| v.fields.iter().any(|f| !types.is_zst(f.ty)));
+        if !any_payload {
+            emit_branch_bool(
+                self.func,
+                cur_bb,
+                ids,
+                disc_eq,
+                targets.on_eq,
+                targets.on_ne,
+            );
+            return true;
+        }
+        let dispatch_bb = push_empty_block(self.func);
+        emit_branch_bool(self.func, cur_bb, ids, disc_eq, dispatch_bb, targets.on_ne);
+
+        let mut cases = Vec::with_capacity(variants.len());
+        for (vi, variant) in variants.iter().enumerate() {
+            let non_zst: Vec<(u32, TypeId)> = variant
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !types.is_zst(f.ty))
+                .map(|(i, f)| (i as u32, f.ty))
+                .collect();
+            let discr_u128 =
+                u128::from(u32::try_from(variant.logical_discr).expect("checked u32 discriminant"));
+            if non_zst.is_empty() {
+                cases.push(SwitchCase {
+                    value: discr_u128,
+                    target: BlockTarget::bare(targets.on_eq),
+                });
+            } else {
+                let arm_bb = push_empty_block(self.func);
+                if !self.emit_field_list_eq(arm_bb, Some(vi as u32), &non_zst, (lhs, rhs), targets)
+                {
+                    return false;
+                }
+                cases.push(SwitchCase {
+                    value: discr_u128,
+                    target: BlockTarget::bare(arm_bb),
+                });
+            }
+        }
+        self.func.blocks[dispatch_bb].term = RTerm::Switch {
+            scrut: dl,
+            scrut_ty: ids.base.u32_ty,
+            cases,
+            default: BlockTarget::bare(targets.on_ne),
+        };
+        true
+    }
+
+    fn emit_field_list_eq(
+        &mut self,
+        mut bb: RBlockId,
+        variant: Option<u32>,
+        fields: &[(u32, TypeId)],
+        vals: (ValueId, ValueId),
+        targets: EqTargets,
+    ) -> bool {
+        let (lhs, rhs) = vals;
+        let origin = self.origin;
+        if fields.is_empty() {
+            self.func.blocks[bb].term = RTerm::Goto(BlockTarget::bare(targets.on_eq));
+            return true;
+        }
+        for (idx, &(fi, fty)) in fields.iter().enumerate() {
+            let lf = self.func.push_value(fty, Carrier::Baseline, origin);
+            let rf = self.func.push_value(fty, Carrier::Baseline, origin);
+            self.func.blocks[bb].plain_ops.push(Op {
+                result: Some(lf),
+                origin,
+                kind: OpKind::Field {
+                    base: lhs,
+                    variant,
+                    field: fi,
+                },
+            });
+            self.func.blocks[bb].plain_ops.push(Op {
+                result: Some(rf),
+                origin,
+                kind: OpKind::Field {
+                    base: rhs,
+                    variant,
+                    field: fi,
+                },
+            });
+            let next_eq = if idx + 1 < fields.len() {
+                push_empty_block(self.func)
+            } else {
+                targets.on_eq
+            };
+            if !self.emit_structural_eq(
+                bb,
+                EqPair {
+                    ty: fty,
+                    lhs: lf,
+                    rhs: rf,
+                },
+                EqTargets {
+                    on_eq: next_eq,
+                    on_ne: targets.on_ne,
+                },
+                false,
             ) {
                 return false;
             }
-            let one = emit_const_u32(func, step_bb, ids, 1, origin);
-            let next_idx = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-            func.blocks[step_bb].plain_ops.push(Op {
-                result: Some(next_idx),
-                origin,
-                kind: OpKind::Binary {
-                    op: BinaryOp::Add,
-                    l: idx_param,
-                    r: one,
-                    ty: ids.base.u32_ty,
-                },
-            });
-            func.blocks[step_bb].term = RTerm::Goto(BlockTarget {
-                block: hdr_bb,
-                args: vec![next_idx],
-            });
-            true
+            bb = next_eq;
         }
-        EqClass::Structural => {
-            let Some(desc) = types.get(ty) else {
-                return false;
-            };
-            match &desc.kind {
-                TypeKind::Tuple(elems) => {
-                    let fields: Vec<(u32, TypeId)> = elems
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &ft)| !types.is_zst(ft))
-                        .map(|(i, &ft)| (i as u32, ft))
-                        .collect();
-                    emit_field_list_eq(
-                        func, interns, heap, ids, cur_bb, None, &fields, lhs, rhs, on_eq, on_ne,
-                        origin,
-                    )
-                }
+        true
+    }
+
+    fn emit_project_path_pair(
+        &mut self,
+        bb: RBlockId,
+        mut cur_ty: TypeId,
+        vals: (ValueId, ValueId),
+        path: &SmallFieldPath,
+    ) -> Option<(ValueId, ValueId)> {
+        let types = &self.interns.types;
+        let origin = self.origin;
+        let (mut lhs, mut rhs) = vals;
+        for &field_idx in &path.fields[..usize::from(path.len)] {
+            let peeled = types.peeled(cur_ty);
+            let desc = types.get(peeled)?;
+            let next_ty = match &desc.kind {
                 TypeKind::Adt {
                     kind: AdtKind::Struct { fields, .. },
                     ..
                 } => {
-                    let non_zst: Vec<(u32, TypeId)> = fields
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| !types.is_zst(f.ty))
-                        .map(|(i, f)| (i as u32, f.ty))
-                        .collect();
-                    emit_field_list_eq(
-                        func, interns, heap, ids, cur_bb, None, &non_zst, lhs, rhs, on_eq, on_ne,
-                        origin,
-                    )
+                    fields
+                        .get(mires_object::jir::types::FieldIdx(field_idx))?
+                        .ty
                 }
-                TypeKind::Array { element, length } => {
-                    let elem_ty = *element;
-                    let Ok(arr_len) = u32::try_from(*length) else {
-                        return false;
-                    };
-                    if arr_len == 0 || types.is_zst(elem_ty) {
-                        func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_eq));
-                        return true;
-                    }
-                    let l_js = emit_raw_to_js(func, cur_bb, ids, lhs, origin);
-                    let r_js = emit_raw_to_js(func, cur_bb, ids, rhs, origin);
-                    let zero = emit_const_u32(func, cur_bb, ids, 0, origin);
-                    let len_v = emit_const_u32(func, cur_bb, ids, arr_len, origin);
-                    let hdr_bb = push_empty_block(func);
-                    let idx_param = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-                    func.blocks[hdr_bb].params.push(idx_param);
-                    func.blocks[cur_bb].term = RTerm::Goto(BlockTarget {
-                        block: hdr_bb,
-                        args: vec![zero],
-                    });
-                    let done = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
-                    func.blocks[hdr_bb].plain_ops.push(Op {
-                        result: Some(done),
-                        origin,
-                        kind: OpKind::Binary {
-                            op: BinaryOp::Eq,
-                            l: idx_param,
-                            r: len_v,
-                            ty: ids.base.u32_ty,
-                        },
-                    });
-                    let body_bb = push_empty_block(func);
-                    emit_branch_bool(func, hdr_bb, ids, done, on_eq, body_bb);
-                    let el_l_raw = emit_slot_get_val(func, body_bb, ids, l_js, idx_param, origin);
-                    let el_r_raw = emit_slot_get_val(func, body_bb, ids, r_js, idx_param, origin);
-                    let el_l = emit_raw_from_js(func, body_bb, ids, el_l_raw, elem_ty, origin);
-                    let el_r = emit_raw_from_js(func, body_bb, ids, el_r_raw, elem_ty, origin);
-                    let step_bb = push_empty_block(func);
-                    if !emit_structural_eq(
-                        func, interns, heap, ids, body_bb, elem_ty, el_l, el_r, step_bb, on_ne,
-                        origin,
-                    ) {
-                        return false;
-                    }
-                    let one = emit_const_u32(func, step_bb, ids, 1, origin);
-                    let next_idx = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-                    func.blocks[step_bb].plain_ops.push(Op {
-                        result: Some(next_idx),
-                        origin,
-                        kind: OpKind::Binary {
-                            op: BinaryOp::Add,
-                            l: idx_param,
-                            r: one,
-                            ty: ids.base.u32_ty,
-                        },
-                    });
-                    func.blocks[step_bb].term = RTerm::Goto(BlockTarget {
-                        block: hdr_bb,
-                        args: vec![next_idx],
-                    });
-                    true
-                }
-                TypeKind::Adt {
-                    kind: AdtKind::Enum { variants, .. },
-                    ..
-                } => {
-                    if variants.is_empty() {
-                        func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_eq));
-                        return true;
-                    }
-                    // Ensure all discriminants fit in u32 for our synthesized `u32` discriminant.
-                    if variants
-                        .iter()
-                        .any(|v| u32::try_from(v.logical_discr).is_err())
-                    {
-                        return false;
-                    }
-                    let dl = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-                    let dr = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
-                    func.blocks[cur_bb].plain_ops.push(Op {
-                        result: Some(dl),
-                        origin,
-                        kind: OpKind::Discriminant(lhs),
-                    });
-                    func.blocks[cur_bb].plain_ops.push(Op {
-                        result: Some(dr),
-                        origin,
-                        kind: OpKind::Discriminant(rhs),
-                    });
-                    let disc_eq = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
-                    func.blocks[cur_bb].plain_ops.push(Op {
-                        result: Some(disc_eq),
-                        origin,
-                        kind: OpKind::Binary {
-                            op: BinaryOp::Eq,
-                            l: dl,
-                            r: dr,
-                            ty: ids.base.u32_ty,
-                        },
-                    });
-                    let any_payload = variants
-                        .iter()
-                        .any(|v| v.fields.iter().any(|f| !types.is_zst(f.ty)));
-                    if !any_payload {
-                        emit_branch_bool(func, cur_bb, ids, disc_eq, on_eq, on_ne);
-                        return true;
-                    }
-                    let dispatch_bb = push_empty_block(func);
-                    emit_branch_bool(func, cur_bb, ids, disc_eq, dispatch_bb, on_ne);
-
-                    let mut cases = Vec::with_capacity(variants.len());
-                    for (vi, variant) in variants.iter().enumerate() {
-                        let non_zst: Vec<(u32, TypeId)> = variant
-                            .fields
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, f)| !types.is_zst(f.ty))
-                            .map(|(i, f)| (i as u32, f.ty))
-                            .collect();
-                        let discr_u128 = u128::from(
-                            u32::try_from(variant.logical_discr).expect("checked u32 discriminant"),
-                        );
-                        if non_zst.is_empty() {
-                            cases.push(SwitchCase {
-                                value: discr_u128,
-                                target: BlockTarget::bare(on_eq),
-                            });
-                        } else {
-                            let arm_bb = push_empty_block(func);
-                            if !emit_field_list_eq(
-                                func,
-                                interns,
-                                heap,
-                                ids,
-                                arm_bb,
-                                Some(vi as u32),
-                                &non_zst,
-                                lhs,
-                                rhs,
-                                on_eq,
-                                on_ne,
-                                origin,
-                            ) {
-                                return false;
-                            }
-                            cases.push(SwitchCase {
-                                value: discr_u128,
-                                target: BlockTarget::bare(arm_bb),
-                            });
-                        }
-                    }
-                    func.blocks[dispatch_bb].term = RTerm::Switch {
-                        scrut: dl,
-                        scrut_ty: ids.base.u32_ty,
-                        cases,
-                        default: BlockTarget::bare(on_ne),
-                    };
-                    true
-                }
-                _ => false,
-            }
+                TypeKind::Tuple(elems) => *elems.get(field_idx as usize)?,
+                _ => return None,
+            };
+            let nl = self.func.push_value(next_ty, Carrier::Baseline, origin);
+            let nr = self.func.push_value(next_ty, Carrier::Baseline, origin);
+            self.func.blocks[bb].plain_ops.push(Op {
+                result: Some(nl),
+                origin,
+                kind: OpKind::Field {
+                    base: lhs,
+                    variant: None,
+                    field: field_idx,
+                },
+            });
+            self.func.blocks[bb].plain_ops.push(Op {
+                result: Some(nr),
+                origin,
+                kind: OpKind::Field {
+                    base: rhs,
+                    variant: None,
+                    field: field_idx,
+                },
+            });
+            lhs = nl;
+            rhs = nr;
+            cur_ty = next_ty;
         }
+        Some((lhs, rhs))
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "helper chains field-by-field structural equality across basic blocks"
-)]
-fn emit_field_list_eq(
-    func: &mut Func,
-    interns: &Interns,
-    heap: &HeapPlan,
-    ids: &SynthIds,
-    mut bb: RBlockId,
-    variant: Option<u32>,
-    fields: &[(u32, TypeId)],
-    lhs: ValueId,
-    rhs: ValueId,
-    on_eq: RBlockId,
-    on_ne: RBlockId,
-    origin: OriginId,
+/// Emits a short-circuiting structural equality CFG starting at `cur_bb` that jumps to
+/// `targets.on_eq` iff `pair.lhs` and `pair.rhs` (both of type `pair.ty`) are structurally
+/// identical, else `targets.on_ne`.
+pub(super) fn emit_structural_eq(
+    ctx: &mut EqSynthCtx<'_>,
+    cur_bb: RBlockId,
+    pair: EqPair,
+    targets: EqTargets,
 ) -> bool {
-    if fields.is_empty() {
-        func.blocks[bb].term = RTerm::Goto(BlockTarget::bare(on_eq));
-        return true;
-    }
-    for (idx, &(fi, fty)) in fields.iter().enumerate() {
-        let lf = func.push_value(fty, Carrier::Baseline, origin);
-        let rf = func.push_value(fty, Carrier::Baseline, origin);
-        func.blocks[bb].plain_ops.push(Op {
-            result: Some(lf),
-            origin,
-            kind: OpKind::Field {
-                base: lhs,
-                variant,
-                field: fi,
-            },
-        });
-        func.blocks[bb].plain_ops.push(Op {
-            result: Some(rf),
-            origin,
-            kind: OpKind::Field {
-                base: rhs,
-                variant,
-                field: fi,
-            },
-        });
-        let next_eq = if idx + 1 < fields.len() {
-            push_empty_block(func)
-        } else {
-            on_eq
-        };
-        if !emit_structural_eq(
-            func, interns, heap, ids, bb, fty, lf, rf, next_eq, on_ne, origin,
-        ) {
-            return false;
-        }
-        bb = next_eq;
-    }
-    true
+    ctx.emit_structural_eq(cur_bb, pair, targets, false)
 }
 
-/// Emits an O(1) reference-identity dependency check (`cache_arr[slot] === RawToJs(dep_val)`) for
-/// a value directly produced by a post-dominated `retain_if_equal` scope in the same function.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "O(1) retained-output dependency check threads cache array, slot, value, and CFG targets"
-)]
+/// Emits an O(1) reference-identity dependency check (`slot.arr[slot.slot] === RawToJs(dep_val)`)
+/// for a value directly produced by a post-dominated `retain_if_equal` scope in the same function.
 pub(super) fn emit_ref_eq_dep_check_from_slot(
-    func: &mut Func,
-    ids: &SynthIds,
+    ctx: &mut EqSynthCtx<'_>,
     cur_bb: RBlockId,
-    cache_arr: ValueId,
-    slot: u32,
+    slot: CacheSlot,
     dep_val: ValueId,
-    on_hit: RBlockId,
-    on_miss: RBlockId,
-    origin: OriginId,
+    targets: EqTargets,
 ) {
-    let prev_raw = emit_slot_get(func, cur_bb, ids, cache_arr, slot, origin);
-    let cur_raw = emit_raw_to_js(func, cur_bb, ids, dep_val, origin);
-    let eq = emit_strict_eq(func, cur_bb, ids, prev_raw, cur_raw, origin);
-    emit_branch_bool(func, cur_bb, ids, eq, on_hit, on_miss);
+    let prev_raw = emit_slot_get(ctx.func, cur_bb, ctx.ids, slot.arr, slot.slot, ctx.origin);
+    let cur_raw = emit_raw_to_js(ctx.func, cur_bb, ctx.ids, dep_val, ctx.origin);
+    let eq = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_raw, cur_raw, ctx.origin);
+    emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, targets.on_eq, targets.on_ne);
 }
 
-/// Emits a dependency check comparing `cache_arr[slot]` against `dep_val: dep_ty` (with sentinel
-/// handling and structural equality fallback when applicable).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dependency slot comparison threads cache array, sentinel, and CFG continuation targets"
-)]
+/// Emits a dependency check comparing `slot.arr[slot.slot]` against `dep_val: dep_ty` (with
+/// sentinel handling and structural equality fallback when applicable).
 pub(super) fn emit_dep_check_from_slot(
-    func: &mut Func,
-    interns: &Interns,
-    heap: &HeapPlan,
-    ids: &SynthIds,
+    ctx: &mut EqSynthCtx<'_>,
     cur_bb: RBlockId,
-    cache_arr: ValueId,
-    slot: u32,
+    slot: CacheSlot,
     sentinel_opt: Option<ValueId>,
-    dep_val: ValueId,
-    dep_ty: TypeId,
-    on_hit: RBlockId,
-    on_miss: RBlockId,
-    origin: OriginId,
+    (dep_val, dep_ty): (ValueId, TypeId),
+    targets: EqTargets,
 ) -> bool {
-    let types = &interns.types;
-    let eq_cls = eq_class_of(interns, heap, dep_ty);
+    let EqTargets {
+        on_eq: on_hit,
+        on_ne: on_miss,
+    } = targets;
+    let origin = ctx.origin;
+    let types = &ctx.interns.types;
+    let eq_cls = eq_class_of(ctx.interns, ctx.heap, dep_ty);
     if eq_cls == EqClass::Zst {
-        func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_hit));
+        ctx.func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_hit));
         return true;
     }
     if eq_cls == EqClass::Opaque {
         return false;
     }
 
-    let prev_raw = emit_slot_get(func, cur_bb, ids, cache_arr, slot, origin);
+    let prev_raw = emit_slot_get(ctx.func, cur_bb, ctx.ids, slot.arr, slot.slot, origin);
     if is_direct_strict_eq_slot_ty(types, dep_ty) {
-        let eq = emit_strict_eq(func, cur_bb, ids, prev_raw, dep_val, origin);
-        emit_branch_bool(func, cur_bb, ids, eq, on_hit, on_miss);
+        let eq = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_raw, dep_val, origin);
+        emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, on_hit, on_miss);
         return true;
     }
 
     // Check `prev_raw === sentinel` first so we never dereference/unpack the sentinel symbol.
-    let sentinel = sentinel_opt.unwrap_or_else(|| emit_sentinel_val(func, cur_bb, ids, origin));
-    let is_sent = emit_strict_eq(func, cur_bb, ids, prev_raw, sentinel, origin);
-    let non_sent_bb = push_empty_block(func);
-    emit_branch_bool(func, cur_bb, ids, is_sent, on_miss, non_sent_bb);
+    let sentinel =
+        sentinel_opt.unwrap_or_else(|| emit_sentinel_val(ctx.func, cur_bb, ctx.ids, origin));
+    let is_sent = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_raw, sentinel, origin);
+    let non_sent_bb = push_empty_block(ctx.func);
+    emit_branch_bool(ctx.func, cur_bb, ctx.ids, is_sent, on_miss, non_sent_bb);
 
     // Fast-path O(1) reference identity hit for non-float aggregates/strings/vecs (`prev === cur`).
     let did_ref_eq = !matches!(eq_cls, EqClass::FloatEq);
     let cmp_bb = if did_ref_eq {
-        let cur_raw = emit_raw_to_js(func, non_sent_bb, ids, dep_val, origin);
-        let ref_eq = emit_strict_eq(func, non_sent_bb, ids, prev_raw, cur_raw, origin);
-        let slow_bb = push_empty_block(func);
-        emit_branch_bool(func, non_sent_bb, ids, ref_eq, on_hit, slow_bb);
+        let cur_raw = emit_raw_to_js(ctx.func, non_sent_bb, ctx.ids, dep_val, origin);
+        let ref_eq = emit_strict_eq(ctx.func, non_sent_bb, ctx.ids, prev_raw, cur_raw, origin);
+        let slow_bb = push_empty_block(ctx.func);
+        emit_branch_bool(ctx.func, non_sent_bb, ctx.ids, ref_eq, on_hit, slow_bb);
         slow_bb
     } else {
         non_sent_bb
     };
 
-    let prev_val = emit_raw_from_js(func, cmp_bb, ids, prev_raw, dep_ty, origin);
-    emit_structural_eq_impl(
-        func, interns, heap, ids, cmp_bb, dep_ty, prev_val, dep_val, on_hit, on_miss, origin,
+    let prev_val = emit_raw_from_js(ctx.func, cmp_bb, ctx.ids, prev_raw, dep_ty, origin);
+    ctx.emit_structural_eq(
+        cmp_bb,
+        EqPair {
+            ty: dep_ty,
+            lhs: prev_val,
+            rhs: dep_val,
+        },
+        targets,
         did_ref_eq,
     )
 }
 
 /// Emits a field-precise `HostBox<Struct>` dependency check: fast-path `prev_box === cur_box`,
-/// slow-path structural comparison of `fields` on `prev_box.$v` vs `cur_box.$v` (updating the
-/// stored handle on slow-path hit so subsequent renders hit in O(1)).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "HostBox field-precise check threads cache array, sentinel, field paths, and CFG targets"
-)]
+/// slow-path structural comparison of `box_dep.fields` on `prev_box.$v` vs `cur_box.$v` (updating
+/// the stored handle on slow-path hit so subsequent renders hit in O(1)).
 pub(super) fn emit_boxref_fields_check_from_slot(
-    func: &mut Func,
-    interns: &Interns,
-    heap: &HeapPlan,
-    ids: &SynthIds,
+    ctx: &mut EqSynthCtx<'_>,
     cur_bb: RBlockId,
-    cache_arr: ValueId,
-    slot: u32,
+    slot: CacheSlot,
     sentinel: ValueId,
-    cur_box: ValueId,
-    struct_ty: TypeId,
-    fields: &[SmallFieldPath],
-    on_hit: RBlockId,
-    on_miss: RBlockId,
-    origin: OriginId,
+    box_dep: BoxRefFieldsDep<'_>,
+    targets: EqTargets,
 ) -> bool {
-    let prev_box = emit_slot_get(func, cur_bb, ids, cache_arr, slot, origin);
-    let same_box = emit_strict_eq(func, cur_bb, ids, prev_box, cur_box, origin);
-    let check_sent_bb = push_empty_block(func);
-    emit_branch_bool(func, cur_bb, ids, same_box, on_hit, check_sent_bb);
+    let EqTargets {
+        on_eq: on_hit,
+        on_ne: on_miss,
+    } = targets;
+    let BoxRefFieldsDep {
+        cur_box,
+        struct_ty,
+        fields,
+    } = box_dep;
+    let origin = ctx.origin;
+    let prev_box = emit_slot_get(ctx.func, cur_bb, ctx.ids, slot.arr, slot.slot, origin);
+    let same_box = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_box, cur_box, origin);
+    let check_sent_bb = push_empty_block(ctx.func);
+    emit_branch_bool(ctx.func, cur_bb, ctx.ids, same_box, on_hit, check_sent_bb);
 
-    let is_sent = emit_strict_eq(func, check_sent_bb, ids, prev_box, sentinel, origin);
-    let slow_bb = push_empty_block(func);
-    emit_branch_bool(func, check_sent_bb, ids, is_sent, on_miss, slow_bb);
+    let is_sent = emit_strict_eq(ctx.func, check_sent_bb, ctx.ids, prev_box, sentinel, origin);
+    let slow_bb = push_empty_block(ctx.func);
+    emit_branch_bool(ctx.func, check_sent_bb, ctx.ids, is_sent, on_miss, slow_bb);
 
-    let prev_v_raw = emit_prop_get_str(func, slow_bb, ids, prev_box, ids.s_box_val, origin);
-    let prev_undef = emit_is_undefined(func, slow_bb, ids, prev_v_raw, origin);
-    let check_cur_bb = push_empty_block(func);
-    emit_branch_bool(func, slow_bb, ids, prev_undef, on_miss, check_cur_bb);
+    let prev_v_raw = emit_prop_get_str(
+        ctx.func,
+        slow_bb,
+        ctx.ids,
+        prev_box,
+        ctx.ids.s_box_val,
+        origin,
+    );
+    let prev_undef = emit_is_undefined(ctx.func, slow_bb, ctx.ids, prev_v_raw, origin);
+    let check_cur_bb = push_empty_block(ctx.func);
+    emit_branch_bool(
+        ctx.func,
+        slow_bb,
+        ctx.ids,
+        prev_undef,
+        on_miss,
+        check_cur_bb,
+    );
 
-    let cur_v_raw = emit_prop_get_str(func, check_cur_bb, ids, cur_box, ids.s_box_val, origin);
-    let cur_undef = emit_is_undefined(func, check_cur_bb, ids, cur_v_raw, origin);
-    let compare_bb = push_empty_block(func);
-    emit_branch_bool(func, check_cur_bb, ids, cur_undef, on_miss, compare_bb);
+    let cur_v_raw = emit_prop_get_str(
+        ctx.func,
+        check_cur_bb,
+        ctx.ids,
+        cur_box,
+        ctx.ids.s_box_val,
+        origin,
+    );
+    let cur_undef = emit_is_undefined(ctx.func, check_cur_bb, ctx.ids, cur_v_raw, origin);
+    let compare_bb = push_empty_block(ctx.func);
+    emit_branch_bool(
+        ctx.func,
+        check_cur_bb,
+        ctx.ids,
+        cur_undef,
+        on_miss,
+        compare_bb,
+    );
 
-    let prev_struct = emit_raw_from_js(func, compare_bb, ids, prev_v_raw, struct_ty, origin);
-    let cur_struct = emit_raw_from_js(func, compare_bb, ids, cur_v_raw, struct_ty, origin);
+    let prev_struct =
+        emit_raw_from_js(ctx.func, compare_bb, ctx.ids, prev_v_raw, struct_ty, origin);
+    let cur_struct = emit_raw_from_js(ctx.func, compare_bb, ctx.ids, cur_v_raw, struct_ty, origin);
 
-    let update_hit_bb = push_empty_block(func);
-    emit_slot_set(func, update_hit_bb, ids, cache_arr, slot, cur_box, origin);
-    func.blocks[update_hit_bb].term = RTerm::Goto(BlockTarget::bare(on_hit));
+    let update_hit_bb = push_empty_block(ctx.func);
+    emit_slot_set(
+        ctx.func,
+        update_hit_bb,
+        ctx.ids,
+        slot.arr,
+        slot.slot,
+        cur_box,
+        origin,
+    );
+    ctx.func.blocks[update_hit_bb].term = RTerm::Goto(BlockTarget::bare(on_hit));
 
     let mut bb = compare_bb;
     for (idx, path) in fields.iter().enumerate() {
-        let Some(leaf_ty) = field_path_ty(&interns.types, struct_ty, path) else {
+        let Some(leaf_ty) = field_path_ty(&ctx.interns.types, struct_ty, path) else {
             return false;
         };
-        let Some((pf, cf)) = emit_project_path_pair(
-            func,
-            &interns.types,
-            bb,
-            struct_ty,
-            prev_struct,
-            cur_struct,
-            path,
-            origin,
-        ) else {
+        let Some((pf, cf)) =
+            ctx.emit_project_path_pair(bb, struct_ty, (prev_struct, cur_struct), path)
+        else {
             return false;
         };
         let next_ok = if idx + 1 < fields.len() {
-            push_empty_block(func)
+            push_empty_block(ctx.func)
         } else {
             update_hit_bb
         };
-        if !emit_structural_eq(
-            func, interns, heap, ids, bb, leaf_ty, pf, cf, next_ok, on_miss, origin,
+        if !ctx.emit_structural_eq(
+            bb,
+            EqPair {
+                ty: leaf_ty,
+                lhs: pf,
+                rhs: cf,
+            },
+            EqTargets {
+                on_eq: next_ok,
+                on_ne: on_miss,
+            },
+            false,
         ) {
             return false;
         }
@@ -1702,64 +1944,16 @@ pub(super) fn emit_boxref_fields_check_from_slot(
     true
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "projects identical SmallFieldPath along both previous and current struct values"
-)]
-fn emit_project_path_pair(
-    func: &mut Func,
-    types: &TypeTable,
-    bb: RBlockId,
-    mut cur_ty: TypeId,
-    mut lhs: ValueId,
-    mut rhs: ValueId,
-    path: &SmallFieldPath,
-    origin: OriginId,
-) -> Option<(ValueId, ValueId)> {
-    for &field_idx in &path.fields[..usize::from(path.len)] {
-        let peeled = types.peeled(cur_ty);
-        let desc = types.get(peeled)?;
-        let next_ty = match &desc.kind {
-            TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } => fields.get(field_idx as usize)?.ty,
-            TypeKind::Tuple(elems) => *elems.get(field_idx as usize)?,
-            _ => return None,
-        };
-        let nl = func.push_value(next_ty, Carrier::Baseline, origin);
-        let nr = func.push_value(next_ty, Carrier::Baseline, origin);
-        func.blocks[bb].plain_ops.push(Op {
-            result: Some(nl),
-            origin,
-            kind: OpKind::Field {
-                base: lhs,
-                variant: None,
-                field: field_idx,
-            },
-        });
-        func.blocks[bb].plain_ops.push(Op {
-            result: Some(nr),
-            origin,
-            kind: OpKind::Field {
-                base: rhs,
-                variant: None,
-                field: field_idx,
-            },
-        });
-        lhs = nl;
-        rhs = nr;
-        cur_ty = next_ty;
-    }
-    Some((lhs, rhs))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::jir::repr::FuncBuilder;
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, Signature};
-    use mires_object::jir::types::{AdtMeta, FieldDescriptor, FieldKey, TransparentField};
+    use mires_object::jir::types::{
+        FieldDescriptor, FieldIdx, FieldKey, NominalAbi, PinnedBoundary, StructMeta,
+        TransparentField,
+    };
 
     #[test]
     fn structural_eq_peels_transparent_scalar_wrapper_before_binary_eq() {
@@ -1774,20 +1968,11 @@ mod tests {
             offset: 0,
         };
         let wrap_js = JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
             transparent: Some(TransparentField {
-                field: 0,
+                field: FieldIdx(0),
                 ty: inner_ty,
             }),
-            peeled: inner_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: vec![field_desc.clone()],
+            ..JsFacts::plain(inner_ty)
         };
         interns.intern_type(TypeDescriptor {
             id: wrap_ty,
@@ -1798,11 +1983,13 @@ mod tests {
                     local_hash: 4242,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: name_id,
-                    fields: vec![field_desc],
+                    fields: IndexVec::from(vec![field_desc]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: wrap_js,
@@ -1838,13 +2025,19 @@ mod tests {
         let ne_bb = b.block();
         let t = b.op(
             eq_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
             ids.base.bool_ty,
             o,
         );
         let f = b.op(
             ne_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             ids.base.bool_ty,
             o,
         );
@@ -1853,8 +2046,25 @@ mod tests {
         b.terminate(entry, RTerm::Unreachable);
         let mut func = b.finish();
 
+        let mut eq_ctx = EqSynthCtx {
+            func: &mut func,
+            interns: &interns,
+            heap: &heap,
+            ids: &ids,
+            origin: o,
+        };
         assert!(emit_structural_eq(
-            &mut func, &interns, &heap, &ids, entry, wrap_ty, a, b_val, eq_bb, ne_bb, o
+            &mut eq_ctx,
+            entry,
+            EqPair {
+                ty: wrap_ty,
+                lhs: a,
+                rhs: b_val,
+            },
+            EqTargets {
+                on_eq: eq_bb,
+                on_ne: ne_bb,
+            },
         ));
         func.verify(&interns.types)
             .expect("synthesized eq on transparent scalar wrapper must verify");

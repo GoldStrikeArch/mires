@@ -253,7 +253,7 @@ impl SplitApplier<'_> {
                     let (idx, scalar) = fields
                         .iter()
                         .enumerate()
-                        .find(|(_, (field, _))| *field == key)
+                        .find(|(_, (field, _))| *field == key.as_str())
                         .map(|(i, (_, scalar))| (i, scalar))
                         .expect("every written field was included in the split shape");
                     if idx < 64 {
@@ -491,12 +491,15 @@ impl VisitMut for SplitApplier<'_> {
 
     fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
         match target {
-            AssignTarget::Member(obj, key) => {
+            AssignTarget::Member {
+                object: obj,
+                prop: key,
+            } => {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if let Some(SplitShape::Object(fields)) = self.split.get(name) {
                         let scalar = fields
                             .iter()
-                            .find(|(field, _)| *field == *key)
+                            .find(|(field, _)| *field == key.as_str())
                             .map(|(_, scalar)| scalar.clone())
                             .expect("every field read was included in the split shape");
                         *target = AssignTarget::ident(scalar);

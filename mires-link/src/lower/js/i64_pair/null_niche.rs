@@ -47,10 +47,10 @@ pub fn null_niche_i64_info(table: &TypeTable, ty: TypeId) -> Option<NullNicheI64
         return None;
     }
     let peeled = table.peeled(ty);
-    let EnumRepr::NullNiche {
+    let EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
         none_variant,
         some_variant,
-    } = table.enum_repr(peeled)?
+    }) = table.enum_repr(peeled)?
     else {
         return None;
     };
@@ -67,31 +67,36 @@ pub fn null_niche_i64_info(table: &TypeTable, ty: TypeId) -> Option<NullNicheI64
     else {
         return None;
     };
+    let none_variant_u32 = none_variant.as_u32();
+    let some_variant_u32 = some_variant.as_u32();
     if value::size_of(table, peeled) != Some(8)
-        || value::niche_width(table, variants, niche) != Some(64)
+        || value::niche_width(table, variants.as_slice(), niche) != Some(64)
         || niche.untagged_variant != some_variant
     {
         return None;
     }
-    let tags = value::niche_variant_tags(table, variants, niche, 64)?;
+    let tags = value::niche_variant_tags(table, variants.as_slice(), niche, 64)?;
     let &[(tag_variant, raw_bits)] = tags.as_slice() else {
         return None;
     };
-    if tag_variant != none_variant || raw_bits != 0 {
+    if tag_variant != none_variant_u32 || raw_bits != 0 {
         return None;
     }
-    if value::niche_variant(table, variants, niche, 0) != none_variant
-        || value::niche_variant(table, variants, niche, 1) != some_variant
-        || value::niche_variant(table, variants, niche, u128::from(u64::MAX)) != some_variant
+    if value::niche_variant(table, variants.as_slice(), niche, 0) != none_variant_u32
+        || value::niche_variant(table, variants.as_slice(), niche, 1) != some_variant_u32
+        || value::niche_variant(table, variants.as_slice(), niche, u128::from(u64::MAX))
+            != some_variant_u32
     {
         return None;
     }
-    let none_desc = variants.get(none_variant as usize)?;
+    let none_desc = variants.get(none_variant)?;
     if none_desc.fields.iter().any(|f| !table.is_zst(f.ty)) {
         return None;
     }
-    let some_desc = variants.get(some_variant as usize)?;
-    let payload_field = some_desc.fields.get(some_field as usize)?;
+    let some_desc = variants.get(some_variant)?;
+    let payload_field = some_desc
+        .fields
+        .get(mires_object::jir::types::FieldIdx(some_field))?;
     if some_desc
         .fields
         .iter()
@@ -107,8 +112,8 @@ pub fn null_niche_i64_info(table: &TypeTable, ty: TypeId) -> Option<NullNicheI64
     let signed = i64_signedness(table, payload_ty)?;
     Some(NullNicheI64Info {
         enum_ty: peeled,
-        none_variant,
-        some_variant,
+        none_variant: none_variant_u32,
+        some_variant: some_variant_u32,
         some_field,
         payload_ty,
         signed,
@@ -215,7 +220,7 @@ fn const_tree_is_i64_scalar(table: &TypeTable, mut tree: &ConstTree, mut ty: Typ
                 } = &desc.kind
                 {
                     if fields.len() == sfields.len() {
-                        if let Some(sub) = fields.get(inner.field as usize) {
+                        if let Some(sub) = fields.get(inner.field.as_usize()) {
                             tree = sub;
                         }
                     }
@@ -265,13 +270,16 @@ fn null_niche_producer_kind_ok(
                             .is_some_and(|&fv| is_i64(table, func.values[fv].ty))))
         }
         OpKind::Const(ConstTree::Variant { variant, fields }) => {
-            *variant == info.none_variant
-                || (*variant == info.some_variant
+            variant.as_u32() == info.none_variant
+                || (variant.as_u32() == info.some_variant
                     && fields
                         .get(info.some_field as usize)
                         .is_some_and(|f| const_tree_is_i64_scalar(table, f, info.payload_ty)))
         }
-        OpKind::Const(ConstTree::Scalar { bytes: 8, .. }) => true,
+        OpKind::Const(ConstTree::Scalar {
+            width: mires_object::jir::types::IntWidth::W64,
+            ..
+        }) => true,
         _ => false,
     }
 }

@@ -1,8 +1,9 @@
 //! Zero-cost typed JS pointer representation carriers (House Pattern #5).
 
+use mires_jir_ssa::repr::ValueId;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, LEN, OFF};
-use mires_object::jir::types::{TypeId, TypeTable};
+use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::value;
@@ -679,6 +680,200 @@ impl RefExpr {
             Expr::Index(base, key) => SlotExpr::new(*base, *key),
             Expr::Member(base, name) => SlotExpr::new(*base, jsast::string(name)),
             reference => RefExpr(reference).box_into_slot(),
+        }
+    }
+}
+
+/// Semantic JS pointer representation form derived once from a pointer [`TypeId`] and
+/// lowering context.
+///
+/// Centralizes pointer-shape classification (`FatSlice`, `FatMeta`, `ThinStr`, `Zst`, `SoaElem`,
+/// `Window`, `Slot`, `ThinRef`, `Opaque`) so pointer ops (`ptr_eq`, `ptr_cmp`, fast thin-ptr eq,
+/// etc.) dispatch on an exhaustive enum rather than repeating ad-hoc `TypeKind` / `is_fat_str_ptr`
+/// / `unsized_tail` checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in super::super) enum PtrForm {
+    /// Fat slice pointer `{ $b, $o, $l }` (`&[T]`, `*const/mut [T]`, or fat `str` pointer).
+    FatSlice { elem_ty: Option<TypeId> },
+    /// Fat trait-object or custom-DST pointer `{ $p, $m }`.
+    FatMeta { pointee: TypeId },
+    /// Immutable thin `&str` represented as a bare JS string.
+    ThinStr,
+    /// Zero-sized pointee (no storage; pointer carries identity/address directly).
+    Zst { pointee: TypeId },
+    /// Structure-of-Arrays element pointer `{ $b: SoaCols, $o }`.
+    SoaElem { pointee: TypeId },
+    /// Fixed-size array / `PodFlat` window pointer (`{ $b, $o, $w }`).
+    Window { pointee: TypeId },
+    /// Thin slot pointer `{ $b, $o }` (raw pointers and direct scalar refs).
+    Slot { pointee: TypeId },
+    /// Thin bare JS object reference (`&T` / `&mut T` to an indirect aggregate).
+    ThinRef { pointee: TypeId },
+    /// Non-pointer or unknown pointee type.
+    Opaque,
+}
+
+impl PtrForm {
+    /// Classifies `pointer_ty` from the active type table and lowering plans.
+    pub(in super::super) fn of(cx: &JsCx<'_>, pointer_ty: TypeId) -> Self {
+        let table = cx.table;
+        let Some(pointee) = value::pointee_of(table, pointer_ty) else {
+            return Self::Opaque;
+        };
+        let shape = table.peeled(pointee);
+        match value::kind(table, shape) {
+            Some(TypeKind::Slice(elem)) => Self::FatSlice {
+                elem_ty: Some(*elem),
+            },
+            Some(TypeKind::Str) => {
+                if cx.is_fat_str_ptr(pointer_ty) || value::is_mutable_ptr(table, pointer_ty) {
+                    Self::FatSlice { elem_ty: None }
+                } else {
+                    Self::ThinStr
+                }
+            }
+            Some(TypeKind::Dynamic { .. }) => Self::FatMeta { pointee },
+            _ if table.unsized_tail(shape).is_some() => Self::FatMeta { pointee },
+            _ if cx.soa_layout(pointee).is_some() => Self::SoaElem { pointee },
+            _ if table.is_zst(pointee) => Self::Zst { pointee },
+            _ if value::is_slot(table, pointer_ty) => {
+                if cx.flat_array_shape(shape).is_some() {
+                    Self::Window { pointee }
+                } else {
+                    Self::Slot { pointee }
+                }
+            }
+            _ => Self::ThinRef { pointee },
+        }
+    }
+
+    /// Returns `true` for fat pointer representations (`FatSlice` or `FatMeta`).
+    #[inline]
+    pub(in super::super) const fn is_fat(self) -> bool {
+        matches!(self, Self::FatSlice { .. } | Self::FatMeta { .. })
+    }
+
+    /// Returns the pointee [`TypeId`] when this form names a sized or metadata-bearing pointee.
+    #[inline]
+    pub(in super::super) const fn pointee(self) -> Option<TypeId> {
+        match self {
+            Self::FatMeta { pointee }
+            | Self::Zst { pointee }
+            | Self::SoaElem { pointee }
+            | Self::Window { pointee }
+            | Self::Slot { pointee }
+            | Self::ThinRef { pointee } => Some(pointee),
+            Self::FatSlice { .. } | Self::ThinStr | Self::Opaque => None,
+        }
+    }
+}
+
+/// Lowered pointer operand pairing its JS [`Expr`] with its pre-resolved
+/// [`crate::analysis::ptr_world::ComponentSummary`].
+///
+/// Passing `PtrOperand` lets pointer ops query `fn_ptr_world` directly by `ValueId` rather than
+/// falling back to `ident_ptr_world` string-spelling lookups or linear scans over `plan.names`.
+#[derive(Clone, Debug)]
+pub(in super::super) struct PtrOperand {
+    expr: Expr,
+    summary: crate::analysis::ptr_world::ComponentSummary,
+}
+
+impl PtrOperand {
+    /// Wraps an already-lowered `expr` with an optional originating `val`.
+    pub(in super::super) fn with_val(cx: &JsCx<'_>, expr: Expr, val: Option<ValueId>) -> Self {
+        let summary = cx.ptr_summary_of_val_or_expr(val, &expr);
+        Self { expr, summary }
+    }
+
+    /// Wraps a bare expression when no originating SSA `ValueId` is available.
+    pub(in super::super) fn from_expr(cx: &JsCx<'_>, expr: Expr) -> Self {
+        Self::with_val(cx, expr, None)
+    }
+
+    #[inline]
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.expr
+    }
+
+    #[inline]
+    pub(in super::super) const fn world(&self) -> crate::analysis::ptr_world::PtrWorldKind {
+        self.summary.world
+    }
+
+    #[inline]
+    pub(in super::super) const fn is_world2_linear(&self) -> bool {
+        self.summary.world.is_world2_linear()
+    }
+
+    #[inline]
+    pub(in super::super) fn into_raw(self) -> RawPtrExpr {
+        RawPtrExpr::from_expr(self.expr)
+    }
+
+    #[inline]
+    pub(in super::super) fn into_fat_slice(self) -> FatSliceExpr {
+        FatSliceExpr::from_expr(self.expr)
+    }
+}
+
+/// Key addressing one storage slot inside a container for [`IndirectDest::Slot`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SlotKey {
+    /// Computed element/array index (`base[key]`).
+    Index(Expr),
+    /// Named object property (`base.name`).
+    Field(String),
+}
+
+/// Semantic destination for writing an indirect JavaScript aggregate via [`JsCx::write_indirect`].
+///
+/// Replaces AST-spelling dispatch (`Expr::Index` / `Expr::Member` / `_`) with an explicit
+/// distinction between container/property slots and bare in-place object references so fused
+/// expressions (like `*holder.r = val` or `**rr = val`) never get misclassified as slot puts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IndirectDest {
+    /// A slot inside a container (`base[index]` or `base.name`).
+    Slot { base: Expr, key: SlotKey },
+    /// A bare indirect JS object reference (`&mut T`, unwrapped `__rt.box`, or identity-preserving
+    /// local cell), overwritten in place without rebinding any parent slot or property.
+    InPlace(Expr),
+}
+
+impl IndirectDest {
+    /// Targets a computed buffer slot (`base[key]`).
+    #[inline]
+    pub fn slot_index(base: Expr, key: Expr) -> Self {
+        Self::Slot {
+            base,
+            key: SlotKey::Index(key),
+        }
+    }
+
+    /// Targets a named property slot (`base.name`).
+    #[inline]
+    pub fn slot_field(base: Expr, name: impl Into<String>) -> Self {
+        Self::Slot {
+            base,
+            key: SlotKey::Field(name.into()),
+        }
+    }
+
+    /// Targets a bare indirect object reference overwritten in place.
+    #[inline]
+    pub fn in_place(target: Expr) -> Self {
+        Self::InPlace(target)
+    }
+
+    /// Converts a dereferenced slot [`jsast::AssignTarget`] into its semantic [`IndirectDest`].
+    #[inline]
+    pub fn from_slot_target(target: jsast::AssignTarget) -> Self {
+        match target {
+            jsast::AssignTarget::Index(base, key) => Self::slot_index(*base, *key),
+            jsast::AssignTarget::Member { object, prop } => {
+                Self::slot_field(*object, prop.into_string())
+            }
+            jsast::AssignTarget::Ident(name) => Self::InPlace(jsast::id(name)),
         }
     }
 }

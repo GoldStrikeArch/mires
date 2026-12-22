@@ -24,8 +24,8 @@ const RAW_EQ_INDEX: &str = "$i";
 
 /// Direct field access pattern for `typed_swap_nonoverlapping` on a plain indirect struct/enum/tuple.
 enum BareSwapAccess {
-    /// Named property keys on a plain JS object (`a.k`, `b.k`).
-    Props(Vec<String>),
+    /// Named non-`"__proto__"` property keys on a plain JS object (`a.k`, `b.k`).
+    Props(Vec<jsast::PropName>),
     /// Positional indices on a non-empty JS tuple array (`a[0]`, `b[0]`, ...).
     Indices(usize),
     /// Flat byte buffer (`PodFlat` struct/tuple lowered to `Uint8Array`/`Int8Array`).
@@ -59,20 +59,20 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             kind: AdtKind::Struct { fields, .. },
             ..
         } => {
-            if cx.heap().native_string_enabled
+            if cx.heap().native_string_enabled()
                 && desc.candidate() == RepresentationCandidate::String
             {
                 return Some(BareSwapAccess::Props(vec![
-                    "s".to_owned(),
-                    "cap".to_owned(),
+                    jsast::PropName::from_static("s"),
+                    jsast::PropName::from_static("cap"),
                 ]));
             }
             if cx.heap().is_native_vec_ty(table, peeled)
                 && crate::analysis::heap::is_direct_global_vec_ty(table, peeled)
             {
                 return Some(BareSwapAccess::Props(vec![
-                    "buf".to_owned(),
-                    "len".to_owned(),
+                    jsast::PropName::from_static("buf"),
+                    jsast::PropName::from_static("len"),
                 ]));
             }
             let candidate_safe = !matches!(
@@ -104,21 +104,24 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             if !candidate_safe || fields.is_empty() || fields.len() > 12 {
                 return None;
             }
-            let mut keys = Vec::with_capacity(fields.len());
+            let mut keys: Vec<jsast::PropName> = Vec::with_capacity(fields.len());
             for (fi, field) in fields.iter().enumerate() {
                 let k = value::key_name(cx.interns, field.key)?;
                 if cx.is_split_i64_field(peeled, fi as u32) {
                     let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&k);
+                    let k_lo = jsast::PropName::try_new(k_lo)?;
+                    let k_hi = jsast::PropName::try_new(k_hi)?;
                     if keys.contains(&k_lo) || keys.contains(&k_hi) {
                         return None;
                     }
                     keys.push(k_lo);
                     keys.push(k_hi);
                 } else {
-                    if k == "__proto__" || keys.contains(&k) {
+                    let prop = jsast::PropName::try_new(k)?;
+                    if keys.contains(&prop) {
                         return None;
                     }
-                    keys.push(k);
+                    keys.push(prop);
                 }
             }
             if keys.len() > 12 {
@@ -132,32 +135,42 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
         } if desc.tag_key().is_none()
             && matches!(
                 table.enum_repr(peeled),
-                Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+                Some(
+                    EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag {
+                        fieldless: false,
+                    }) | EnumRepr::Specialized(
+                        mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false }
+                    )
+                )
             ) =>
         {
             if let Some(payload_keys) = value::uniform_int_tag_keys(table, cx.interns, peeled) {
                 let mut keys = Vec::with_capacity(1 + payload_keys.len());
-                keys.push(value::TAG.to_owned());
-                keys.extend(payload_keys);
+                keys.push(jsast::PropName::from_static(value::TAG));
+                for pk in payload_keys {
+                    keys.push(jsast::PropName::try_new(pk)?);
+                }
                 return Some(BareSwapAccess::Props(keys));
             }
-            let mut keys: Vec<String> = vec![value::TAG.to_owned()];
+            let mut keys: Vec<jsast::PropName> = vec![jsast::PropName::from_static(value::TAG)];
             let mut valid_keys = true;
             for variant in variants {
                 for field in &variant.fields {
                     if matches!(field.key, FieldKey::Transparent) {
                         continue;
                     }
-                    let Some(k) = value::key_name(cx.interns, field.key) else {
+                    let Some(prop) =
+                        value::key_name(cx.interns, field.key).and_then(jsast::PropName::try_new)
+                    else {
                         valid_keys = false;
                         break;
                     };
-                    if k == "__proto__" || k == value::TAG {
+                    if prop == value::TAG {
                         valid_keys = false;
                         break;
                     }
-                    if !keys.contains(&k) {
-                        keys.push(k);
+                    if !keys.contains(&prop) {
+                        keys.push(prop);
                     }
                 }
                 if !valid_keys {
@@ -169,7 +182,9 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
             }
             let is_int_tag_multi = matches!(
                 table.enum_repr(peeled),
-                Some(EnumRepr::IntTag { fieldless: false })
+                Some(EnumRepr::Specialized(
+                    mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false }
+                ))
             ) && variants.len() >= 2;
             if !is_int_tag_multi
                 && keys.len() > 1
@@ -505,7 +520,8 @@ fn validate_field_projected_raw_view(
                     return None;
                 }
                 if value::is_raw(table, ty) {
-                    if cx.byte_views.raw_byte_derefs() || !table.is_indirect(table.peeled(pt)) {
+                    if cx.plans.byte_views.raw_byte_derefs() || !table.is_indirect(table.peeled(pt))
+                    {
                         return None;
                     }
                 } else if table.pointer_form(ty) != Some(PointerForm::Thin) {
@@ -729,14 +745,14 @@ pub(super) fn try_lower_bare_swap(
             for key in keys {
                 stmts.push(jsast::assign_stmt(
                     jsast::AssignTarget::ident(tmp.clone()),
-                    jsast::member(a.clone(), key.clone()),
+                    jsast::member(a.clone(), key.as_str()),
                 ));
                 stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(a.clone(), key.clone()),
-                    jsast::member(b.clone(), key.clone()),
+                    jsast::AssignTarget::member_prop(a.clone(), key.clone()),
+                    jsast::member(b.clone(), key.as_str()),
                 ));
                 stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(b.clone(), key),
+                    jsast::AssignTarget::member_prop(b.clone(), key),
                     jsast::id(tmp.clone()),
                 ));
             }
@@ -1739,12 +1755,14 @@ impl Intrinsic<'_, '_> {
             self.cx.deref_read(pointee, y.clone())
         };
         let mut statements = if x_direct {
-            self.cx.write_indirect(pointee, x, y_val)?
+            self.cx
+                .write_indirect(pointee, super::super::ptr::IndirectDest::in_place(x), y_val)?
         } else {
             self.cx.deref_write(pointee, x, y_val)?
         };
         statements.extend(if y_direct {
-            self.cx.write_indirect(pointee, y, saved)?
+            self.cx
+                .write_indirect(pointee, super::super::ptr::IndirectDest::in_place(y), saved)?
         } else {
             self.cx.deref_write(pointee, y, saved)?
         });
@@ -1775,11 +1793,7 @@ impl Intrinsic<'_, '_> {
         {
             let ao = self.temp(jsast::binary(BinOp::BitAnd, a, jsast::num(0x7fff_ffff_u32)));
             let bo = self.temp(jsast::binary(BinOp::BitAnd, b, jsast::num(0x7fff_ffff_u32)));
-            let n = if matches!(n, Expr::Ident(_) | Expr::Num(_)) {
-                n
-            } else {
-                self.temp(n)
-            };
+            let n = self.bind_atom(n).into_expr();
             let res = self.temp_var(jsast::num(0));
             let (bind_i, idx_name) = self.cx.temp_var(jsast::num(0));
             let idx = jsast::id(idx_name.clone());
@@ -1815,31 +1829,19 @@ impl Intrinsic<'_, '_> {
         }
         let heap = self.cx.heap();
         if !(self.cx.opts.is_optimized()
-            && self.cx.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+            && self.cx.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
             && heap.is_unregistered_typed_heap()
-            && !heap.non_rc_raw_alloc_reachable
-            && !self.cx.byte_views.raw_byte_derefs())
+            && !heap.non_rc_raw_alloc_reachable()
+            && !self.cx.plans.byte_views.raw_byte_derefs())
         {
             return Ok(Outcome::Value(shim_call(
                 ShimHelper::CompareBytes,
                 vec![a, b, n],
             )));
         }
-        let a = if matches!(a, Expr::Ident(_)) {
-            a
-        } else {
-            self.temp(a)
-        };
-        let b = if matches!(b, Expr::Ident(_)) {
-            b
-        } else {
-            self.temp(b)
-        };
-        let n = if matches!(n, Expr::Ident(_) | Expr::Num(_)) {
-            n
-        } else {
-            self.temp(n)
-        };
+        let a = self.bind_atom(a).into_expr();
+        let b = self.bind_atom(b).into_expr();
+        let n = self.bind_atom(n).into_expr();
         let res = self.temp_var(jsast::num(0));
         let fallback = vec![jsast::assign_stmt(
             jsast::AssignTarget::ident(res.clone()),
@@ -2080,7 +2082,7 @@ impl Intrinsic<'_, '_> {
             self.cx.interns,
             pointee,
             pod_codec::ThinPtrPolicy::AllowRefsForPack,
-            self.cx.env.pod_flat,
+            self.cx.env.plans.pod_flat,
         ) {
             let (lhs_val, rhs_val) = if value::is_slot(table, self.arg_ty(0)?) {
                 let (a0, a1) = (self.arg(0)?, self.arg(1)?);
@@ -2161,8 +2163,8 @@ fn const_type_id_u32_words(
                                     } => {
                                         words.push(u32::try_from(*offset).ok()?);
                                     }
-                                    ConstTree::Scalar { bits, bytes }
-                                        if allow_scalar_int && *bytes <= 4 =>
+                                    ConstTree::Scalar { bits, width }
+                                        if allow_scalar_int && width.bytes() <= 4 =>
                                     {
                                         words.push(u32::try_from(*bits).ok()?);
                                     }
@@ -2195,13 +2197,13 @@ mod tests {
         Signature,
     };
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        PointerForm, TypeDescriptor, TypeId, TypeKind,
+        FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+        TypeDescriptor, TypeId, TypeKind,
     };
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{LowerInput, NestedClone};
+    use crate::lower::LowerInput;
     use crate::opts::Profile;
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
@@ -2216,17 +2218,16 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect: false,
                 needs_clone: false,
                 peeled: tid,
                 transparent: None,
                 crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
                 byte_element: false,
-                pointer_form: None,
-                fields: Vec::new(),
+                shape: match int {
+                    Some(i) => mires_object::jir::types::JsShape::Int(i),
+                    None => mires_object::jir::types::JsShape::Plain,
+                },
             },
         }
     }
@@ -2281,7 +2282,7 @@ mod tests {
             },
             4,
         );
-        raw_d.js.pointer_form = Some(PointerForm::Thin);
+        raw_d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.types.insert(raw_d);
 
         let mut arr_d = mk_desc(
@@ -2304,25 +2305,22 @@ mod tests {
                     local_hash: 42,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: tid_name,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(data_key),
                         ty: ptr_arr,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
         );
         tid_d.js.is_indirect = true;
         tid_d.js.needs_clone = true;
-        tid_d.js.fields = vec![FieldDescriptor {
-            key: FieldKey::Name(data_key),
-            ty: ptr_arr,
-            offset: 0,
-        }];
         interns.types.insert(tid_d);
 
         let lower = |fn_name: &str, func: &Func| -> String {
@@ -2335,13 +2333,19 @@ mod tests {
             });
             let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
             let js_name = JsName::new(fn_name.to_owned());
-            let opts = crate::opts::Opts {
-                optimizer: crate::opts::OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::Opts::default()
-            };
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
             let items = host::ItemIndex::new();
             let vtables = unsize::VtableIndex::new();
+            let _plans_1 = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::RawByteDerefs,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = LowerInput {
                 name: &js_name,
                 summary: &summary,
@@ -2350,26 +2354,18 @@ mod tests {
                 interns: &interns,
                 table: &interns.types,
                 opts: &opts,
-                items: &items,
-                drop_glue: host::EMPTY_DROP_GLUE,
-                vtables: &vtables,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: ByteViewPlan::RawByteDerefs,
-                heap: None,
-                nested_clone: NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                track_panic_unwind: false,
+                origin_object: None,
+                plans: &_plans_1,
+                ascii: None,
             };
             let verified = func
                 .clone()
-                .into_verified_carriers::<crate::jir::repr::AnyStage>(
-                    input.table,
-                    crate::opt::observed_carriers(func),
-                )
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
                 .expect("valid func");
             jsast::stmt_to_string(
-                &crate::lower::lower_func(&input, &verified)
+                &crate::lower::lower_func_probe(&input, &verified)
                     .expect("lower")
                     .decl,
             )
@@ -2603,8 +2599,8 @@ mod tests {
         use mires_object::jir::interns::Interns;
         use mires_object::jir::semantic::DefinitionId;
         use mires_object::jir::types::{
-            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-            PointerForm, TypeDescriptor, TypeId, TypeKind,
+            FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+            TypeDescriptor, TypeId, TypeKind,
         };
 
         use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
@@ -2632,17 +2628,13 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect,
                 needs_clone: is_indirect,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         };
         interns
@@ -2660,7 +2652,7 @@ mod tests {
             1,
             false,
         );
-        u8_d.js.int = Some(IntFacts {
+        u8_d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W8,
         });
@@ -2683,9 +2675,11 @@ mod tests {
                     local_hash: 1,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_small,
-                    fields: vec![
+                    fields: mires_object::index_vec::IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(k_p1),
                             ty: u8_ty,
@@ -2696,9 +2690,9 @@ mod tests {
                             ty: u8_ty,
                             offset: 1,
                         },
-                    ],
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             2,
             true,
@@ -2711,15 +2705,17 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: n_large,
-                    fields: vec![FieldDescriptor {
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(k_p1),
                         ty: arr16_u8,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
             true,
@@ -2733,7 +2729,7 @@ mod tests {
             4,
             false,
         );
-        ref_s.js.pointer_form = Some(PointerForm::Thin);
+        ref_s.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         interns.types.insert(ref_s);
         let mut raw_s = mk_d(
             mut_ptr_small,
@@ -2744,7 +2740,7 @@ mod tests {
             4,
             false,
         );
-        raw_s.js.pointer_form = Some(PointerForm::Slot);
+        raw_s.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(raw_s);
         let mut raw_l = mk_d(
             mut_ptr_large,
@@ -2755,7 +2751,7 @@ mod tests {
             4,
             false,
         );
-        raw_l.js.pointer_form = Some(PointerForm::Slot);
+        raw_l.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(raw_l);
 
         let mut layouts = BTreeMap::new();
@@ -2801,7 +2797,7 @@ mod tests {
         use mires_object::opts::{OptimizerConfig, Opts};
 
         use super::{bare_swap_access_for, try_lower_bare_swap, BareSwapAccess};
-        use crate::lower::js::{host, JsCx, ProgramPlans};
+        use crate::lower::js::{host, JsCx};
         use crate::lower::plan::Plan;
 
         let (interns, pf, raw_eq_name) = build_pod_flat_mem_fixture();
@@ -2902,22 +2898,23 @@ mod tests {
         plan.names.insert(v_ps1, "ps1".to_owned());
         plan.names.insert(v_pl0, "pl0".to_owned());
         plan.names.insert(v_pl1, "pl1".to_owned());
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_optimizer(OptimizerConfig::on());
         let summary = ItemSummary::synthetic_available(JsName::from("pf_mem"), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: host::EMPTY_ITEMS,
+            pod_flat: Some(&pf),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                items: host::EMPTY_ITEMS,
-                pod_flat: Some(&pf),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
 
@@ -3014,8 +3011,8 @@ mod tests {
 
         use crate::analysis::byte_views::ByteViewPlan;
         use crate::analysis::heap::{HeapPlan, TypedHeapMode};
-        use crate::lower::js::{host, unsize, JsCx, ProgramPlans};
-        use crate::lower::{LowerInput, LowerPassPlans, LoweringPhase, StrWireRepr};
+        use crate::lower::js::{host, unsize, JsCx};
+        use crate::lower::{LowerInput, StrWireRepr};
 
         let mut interns = Interns::new();
         let cmp_name = interns.intern_str("compare_bytes");
@@ -3027,17 +3024,16 @@ mod tests {
                 kind,
                 layout: LayoutFacts::sized(size, NonZeroU64::new(size).unwrap()),
                 js: JsFacts {
-                    int,
                     is_indirect: false,
                     needs_clone: false,
                     crosses_transparent_union: false,
                     transparent: None,
                     peeled: TypeId(id),
-                    unsized_tail: None,
-                    enum_repr: None,
-                    pointer_form: None,
                     byte_element: size == 1,
-                    fields: Vec::new(),
+                    shape: match int {
+                        Some(i) => mires_object::jir::types::JsShape::Int(i),
+                        None => mires_object::jir::types::JsShape::Plain,
+                    },
                 },
             };
         let mk_slice = |id: u128, elem: TypeId| TypeDescriptor {
@@ -3046,17 +3042,13 @@ mod tests {
             kind: TypeKind::Slice(elem),
             layout: LayoutFacts::unknown(false),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         };
         let mk_ptr = |id: u128, pointee: TypeId, raw: bool, form: PointerForm| TypeDescriptor {
@@ -3078,17 +3070,13 @@ mod tests {
                 NonZeroU64::new(4).unwrap(),
             ),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: TypeId(id),
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(form),
             },
         };
 
@@ -3202,22 +3190,17 @@ mod tests {
             instantiation: 1,
         };
 
-        let heap_unreg = HeapPlan {
-            typed_heap_enabled: true,
-            typed_heap_mode: TypedHeapMode::Unregistered,
-            non_rc_raw_alloc_reachable: false,
-            ..HeapPlan::default()
-        };
-        let opts_size = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSize),
-            ..Opts::default()
-        };
+        let heap_unreg = HeapPlan::default()
+            .with_typed_heap_mode(TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let opts_size = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSize));
 
         let lower_fn = |func: &Func, opts: &Opts, bv_plan: ByteViewPlan| -> String {
-            let plan = crate::lower::fuse::plan(func, None, &interns.types, &interns, opts);
-            let structured =
-                crate::lower::structure::structure(func, &plan, &interns.types).expect("structure");
+            let plan = crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, opts);
+            let structured = crate::lower::structure::structure_raw(func, &plan, &interns.types)
+                .expect("structure");
             let body = Body::Function(FnBody {
                 item: func.item,
                 locals: IndexVec::new(),
@@ -3227,6 +3210,15 @@ mod tests {
             });
             let js_name = JsName::new("cmp_eq".to_owned());
             let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let _plans_2 = crate::lower::WholeProgramPlans {
+                items: host::EMPTY_ITEMS,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &unsize::EMPTY_VTABLES,
+                byte_views: bv_plan,
+                heap: &heap_unreg,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = LowerInput {
                 name: &js_name,
                 body: crate::item::BodyRef::Decoded(&body),
@@ -3235,23 +3227,18 @@ mod tests {
                 opts,
                 summary: &summary,
                 origins: None,
-                items: host::EMPTY_ITEMS,
-                drop_glue: host::EMPTY_DROP_GLUE,
-                vtables: &unsize::EMPTY_VTABLES,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                phase: LoweringPhase::BuildOnly,
-                byte_views: bv_plan,
-                heap: Some(&heap_unreg),
-                nested_clone: crate::lower::NestedClone::default(),
                 str_repr: StrWireRepr::default(),
-                track_panic_unwind: false,
+                origin_object: None,
+                plans: &_plans_2,
+                ascii: None,
             };
-            let lowered = crate::lower::js::function::lower_with_pass_plans(
+            let lowered = crate::lower::js::function::lower_raw(
                 &input,
                 func,
                 &plan,
                 structured.region,
-                LowerPassPlans::default(),
+                crate::lower::LoweringPhase::SizeProbe,
             )
             .expect("lower");
             jsast::stmt_to_string(&lowered.decl)
@@ -3297,7 +3284,7 @@ mod tests {
                         Some(ValueId(6)),
                         OpKind::Const(ConstTree::Scalar {
                             bits: bytes,
-                            bytes: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
                         }),
                     ));
                     ValueId(6)
@@ -3324,7 +3311,7 @@ mod tests {
                         Some(ValueId(5)),
                         OpKind::Const(ConstTree::Scalar {
                             bits: u128::from(stride),
-                            bytes: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
                         }),
                     ));
                     ops.push(mk_op(
@@ -3350,7 +3337,10 @@ mod tests {
                 ));
                 ops.push(mk_op(
                     Some(ValueId(8)),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ));
                 ops.push(mk_op(
                     Some(ValueId(9)),
@@ -3460,7 +3450,10 @@ mod tests {
                     ),
                     mk_op(
                         Some(ValueId(5)),
-                        OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
+                        }),
                     ),
                     mk_op(
                         Some(ValueId(6)),
@@ -3483,7 +3476,10 @@ mod tests {
                     ),
                     mk_op(
                         Some(ValueId(8)),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: mires_object::jir::types::IntWidth::W32,
+                        }),
                     ),
                     mk_op(
                         Some(ValueId(9)),
@@ -3572,21 +3568,26 @@ mod tests {
         );
 
         // Sanity: `JsCx::with_heap` also refreshes `scalar_compare_eq` in test builders.
-        let plan_i32 = crate::lower::fuse::plan(&f_i32, None, &interns.types, &interns, &opts_size);
+        let plan_i32 =
+            crate::lower::fuse::plan_raw(&f_i32, None, &interns.types, &interns, &opts_size);
         let summary = ItemSummary::synthetic_available(JsName::new("cmp_eq".to_owned()), None);
-        let cx_with_heap = JsCx::with_plans(
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap_unreg,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx_with_heap = JsCx::for_test(
             &f_i32,
             &plan_i32,
             &interns.types,
             &interns,
             &opts_size,
             &summary,
-            ProgramPlans {
-                byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_2,
+                ..crate::lower::js::TestLowerConfig::default()
             },
-        )
-        .with_heap(Some(&heap_unreg));
+        );
         assert!(cx_with_heap.is_skipped_ptr_to_int_decl(ValueId(2)));
     }
 }

@@ -236,7 +236,7 @@ impl FreshChildCursor<'_> {
                 field_idx,
             } => {
                 while let Some(variant) = variants.get(*variant_idx) {
-                    if let Some(field) = variant.fields.get(*field_idx) {
+                    if let Some(field) = variant.fields.as_slice().get(*field_idx) {
                         *field_idx += 1;
                         return Some(field.ty);
                     }
@@ -291,12 +291,12 @@ fn classify_fresh_node(table: &TypeTable, ty: TypeId) -> FreshNode<'_> {
         TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
-        } => FreshNode::Children(FreshChildCursor::StructFields(fields)),
+        } => FreshNode::Children(FreshChildCursor::StructFields(fields.as_slice())),
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
         } => FreshNode::Children(FreshChildCursor::EnumVariants {
-            variants,
+            variants: variants.as_slice(),
             variant_idx: 0,
             field_idx: 0,
         }),
@@ -1016,10 +1016,12 @@ fn forward_readonly_copies(
                 func,
                 table,
                 cfg,
-                def_block,
-                def_idx,
-                res,
-                src,
+                CopyForwardSite {
+                    def_block,
+                    def_idx,
+                    res,
+                    src,
+                },
                 total_uses,
                 &plain_uses,
             ) else {
@@ -1053,21 +1055,28 @@ struct CopyForwardPlan {
     rewrite_move: bool,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "copy forwarding analysis takes precomputed use tables and CFG"
-)]
-fn analyze_copy_forward(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
+#[derive(Clone, Copy)]
+struct CopyForwardSite {
     def_block: RBlockId,
     def_idx: usize,
     res: ValueId,
     src: ValueId,
+}
+
+fn analyze_copy_forward(
+    func: &Func,
+    table: &TypeTable,
+    cfg: &Cfg,
+    site: CopyForwardSite,
     total_uses: &[usize],
     plain_uses: &[Vec<(RBlockId, usize)>],
 ) -> Option<CopyForwardPlan> {
+    let CopyForwardSite {
+        def_block,
+        def_idx,
+        res,
+        src,
+    } = site;
     let mut barrier_sites: Vec<(RBlockId, usize)> = Vec::new();
     let mut derived_fields: Vec<ValueId> = Vec::new();
     let mut seen_derived: BTreeSet<ValueId> = BTreeSet::new();
@@ -1156,11 +1165,12 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
 
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::interns::StrId;
     use mires_object::jir::semantic::DefinitionId;
     use mires_object::jir::types::{
-        AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
-        TransparentField, TypeDescriptor, VariantDescriptor,
+        EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, StructMeta, TransparentField, TypeDescriptor, VariantDescriptor,
     };
 
     fn ref_unmemoized_dfs(
@@ -1227,19 +1237,7 @@ mod tests {
     }
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn sized(bytes: u64) -> LayoutFacts {
@@ -1271,10 +1269,12 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def_id(id.0 as u64),
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(0),
                     fields: fields.into_iter().map(field).collect(),
+                    meta: StructMeta::default(),
                 },
             },
             layout: sized(size),
@@ -1292,7 +1292,8 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def_id(id.0 as u64),
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
                     variants: variants
                         .into_iter()
@@ -1306,6 +1307,7 @@ mod tests {
                     tag_layout: EnumTagLayout::default(),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
             },
             layout: sized(8),
@@ -1360,7 +1362,7 @@ mod tests {
         // 2. Transparent wrappers: NonZeroU32 (fresh) vs UnsafeCell<Struct> (not fresh) vs transparent union
         let mut nz_js = base_js(TypeId(5));
         nz_js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: u32_ty,
         });
         let nonzero_u32 = add(TypeDescriptor {
@@ -1369,10 +1371,12 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def_id(5),
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![field(u32_ty)],
+                    fields: IndexVec::from(vec![field(u32_ty)]),
+                    meta: StructMeta::default(),
                 },
             },
             layout: sized(4),
@@ -1382,7 +1386,7 @@ mod tests {
         let mut unsafe_cell_js = base_js(TypeId(7));
         unsafe_cell_js.needs_clone = true;
         unsafe_cell_js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: pair_u32,
         });
         let unsafe_cell_pair = add(TypeDescriptor {
@@ -1391,10 +1395,12 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def_id(7),
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![field(pair_u32)],
+                    fields: IndexVec::from(vec![field(pair_u32)]),
+                    meta: StructMeta::default(),
                 },
             },
             layout: sized(8),
@@ -1406,10 +1412,12 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def_id(8),
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Union {
                     name: StrId(0),
-                    fields: vec![field(u32_ty)],
+                    fields: IndexVec::from(vec![field(u32_ty)]),
+                    opaque: false,
                 },
             },
             layout: sized(4),
@@ -1466,7 +1474,7 @@ mod tests {
         let trans_b = TypeId(305);
         let mut trans_a_js = base_js(trans_a);
         trans_a_js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: trans_b,
         });
         add(TypeDescriptor {
@@ -1475,10 +1483,12 @@ mod tests {
             kind: TypeKind::Adt {
                 def: def_id(304),
                 args: Vec::new(),
-                meta: AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![field(trans_b)],
+                    fields: IndexVec::from(vec![field(trans_b)]),
+                    meta: StructMeta::default(),
                 },
             },
             layout: sized(4),
@@ -1611,7 +1621,7 @@ mod tests {
 
         let mut table = TypeTable::new();
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });

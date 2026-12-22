@@ -24,14 +24,14 @@ use crate::analysis::intrinsic::{BitOpKind, IntrinsicId, UncheckedArithOp, Wrapp
 use crate::analysis::vocab::{FnView, Types};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{Func, PassResult, VerifiedFunc};
+use crate::jir::repr::{Func, FuncStage, VerifiedFunc};
 use crate::jir::Interns;
 use crate::opt::cfg::{mask_bits, Cfg, DefUse};
 
 /// Runs no-op heap drop-glue pruning and dead pure drop-loop pruning over `funcs` in place,
 /// returning the names of modified items.
 #[cfg(test)]
-pub fn run<S>(
+pub fn run<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     heap: &HeapPlan,
@@ -42,7 +42,7 @@ pub fn run<S>(
 /// Like [`run`], also seeding `extra_noop_drops` (e.g. `rcfree` / `cell_form` no-op drop glues
 /// committed by `plan::rc_cell`) into the coinductive no-op fixpoint.
 #[cfg(test)]
-pub fn run_with_extra_noops<S>(
+pub fn run_with_extra_noops<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     heap: &HeapPlan,
@@ -54,7 +54,7 @@ pub fn run_with_extra_noops<S>(
 /// Like [`run_with_extra_noops`], also consulting `committed_rcfree` (`Rc`/`Arc` types lowered to
 /// GC-managed `rcfree`) so `Vec<Rc<T>>` and structs containing `Rc<T>` drop glues and `OpKind::Drop`
 /// sites prune cleanly.
-pub fn run_with_extra_noops_and_rcfree<S>(
+pub fn run_with_extra_noops_and_rcfree<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     heap: &HeapPlan,
@@ -74,7 +74,7 @@ pub fn run_with_extra_noops_and_rcfree<S>(
 /// Like [`run_with_extra_noops_and_rcfree`], also treating `DropGlue::Dynamic` on trait principals
 /// in `noop_dyn_drop_traits` (closed-world traits where every live vtable has `drop_in_place == None`)
 /// as pure no-op drops and rewriting them to `DropGlue::None`.
-pub fn run_with_extra_noops_rcfree_and_dyn_noops<S>(
+pub fn run_with_extra_noops_rcfree_and_dyn_noops<S: FuncStage>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     heap: &HeapPlan,
@@ -149,14 +149,33 @@ fn resolve_drop_place_ty(
     Some(ty)
 }
 
+/// Which typed-heap deallocation std-ops are proven no-ops under the current `HeapPlan`.
+///
+/// The illegal combination (`TypedDealloc` non-noop, `TypedDeallocRaw` noop) is unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypedDeallocNoop {
+    None,
+    TypedOnly,
+    TypedAndRaw,
+}
+
+impl TypedDeallocNoop {
+    const fn allows_typed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn allows_raw(self) -> bool {
+        matches!(self, Self::TypedAndRaw)
+    }
+}
+
 /// Encapsulates heap-plan flags and item metadata for coinductive no-op drop-glue elimination.
 struct DropPruner<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     heap: &'a HeapPlan,
     nstr: bool,
     nvec: bool,
-    typed_dealloc_noop: bool,
-    typed_dealloc_raw_noop: bool,
+    typed_dealloc: TypedDeallocNoop,
     committed_rcfree: &'a BTreeSet<TypeId>,
     noop_dyn_drop_traits: &'a BTreeSet<DefinitionId>,
 }
@@ -170,13 +189,19 @@ impl<'a> DropPruner<'a> {
     ) -> Self {
         let unregistered_typed =
             heap.is_unregistered_typed_heap() && !heap.has_vec_from_raw_disqualified();
+        let typed_dealloc = if !unregistered_typed {
+            TypedDeallocNoop::None
+        } else if heap.raw_alloc_reachable() {
+            TypedDeallocNoop::TypedOnly
+        } else {
+            TypedDeallocNoop::TypedAndRaw
+        };
         Self {
             table,
             heap,
-            nstr: heap.native_string_enabled,
-            nvec: heap.native_vec_enabled,
-            typed_dealloc_noop: unregistered_typed,
-            typed_dealloc_raw_noop: unregistered_typed && !heap.raw_alloc_reachable,
+            nstr: heap.native_string_enabled(),
+            nvec: heap.native_vec_enabled(),
+            typed_dealloc,
             committed_rcfree,
             noop_dyn_drop_traits,
         }
@@ -205,7 +230,7 @@ impl<'a> DropPruner<'a> {
     }
 
     fn enabled(&self) -> bool {
-        self.nstr || self.nvec || self.typed_dealloc_noop
+        self.nstr || self.nvec || self.typed_dealloc.allows_typed()
     }
 
     /// Per-`TypeId` conservative check whether dropping `ty` can execute any observable drop
@@ -311,8 +336,8 @@ impl<'a> DropPruner<'a> {
 
     fn is_pure_std_op(&self, op: StandardOperation) -> bool {
         match op {
-            StandardOperation::TypedDealloc => self.typed_dealloc_noop,
-            StandardOperation::TypedDeallocRaw => self.typed_dealloc_raw_noop,
+            StandardOperation::TypedDealloc => self.typed_dealloc.allows_typed(),
+            StandardOperation::TypedDeallocRaw => self.typed_dealloc.allows_raw(),
             StandardOperation::NativeVecAsPtr
             | StandardOperation::NativeVecAsMutPtr
             | StandardOperation::NativeVecAsSlice
@@ -348,7 +373,7 @@ impl<'a> DropPruner<'a> {
 
     /// Pass 1: empty directly known no-op String / POD-Vec `DropGlue`s and strip
     /// rustc-elaborated `.buf` / `String` `OpKind::Drop`s across all `funcs`.
-    fn clear_direct_noops<S>(
+    fn clear_direct_noops<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         modified: &mut BTreeSet<JsName>,
@@ -438,7 +463,7 @@ impl<'a> DropPruner<'a> {
     /// Every candidate starts optimistically no-op unless it contains an impure op, an
     /// unknown/impure call or invoke, a non-standard CFG loop (guards against inlined user
     /// `fn drop() { loop {} }`), a dynamic drop, or transitively calls/drops a live candidate.
-    fn solve_coinductive_noops<S>(
+    fn solve_coinductive_noops<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         direct_noop: BTreeSet<JsName>,
@@ -736,7 +761,7 @@ impl<'a> DropPruner<'a> {
     /// Pass 3: rewrite all `OpKind::Drop { glue: DropGlue::Direct(dg) }` targeting any proven
     /// no-op `DropGlue` across ALL functions to `DropGlue::None`, unblocking `prune_invoke`,
     /// `partial_escape::unbox_cells`, and `dce`.
-    fn rewrite_noop_drop_sites<S>(
+    fn rewrite_noop_drop_sites<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
@@ -795,7 +820,7 @@ impl<'a> DropPruner<'a> {
     /// Pass 4: prunes dead, pure, provably-terminating Copy/no-op-drop loops across all functions
     /// (e.g. inlined `drop_in_place::<[T]>` / `Vec<T>::drop` loops whose element drops became
     /// `DropGlue::None`, leaving `for(;;){if(r===X)break;else r=r+1>>>0}`).
-    fn prune_dead_drop_loops<S>(
+    fn prune_dead_drop_loops<S: FuncStage>(
         &self,
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
@@ -985,17 +1010,14 @@ impl<'a> DropPruner<'a> {
         }
 
         // 6. Prove termination via a unit-step modular integer induction variable on `header`.
-        if !prove_unit_step_termination(
-            func,
-            interns,
-            cfg,
-            def_use,
+        let term_ctx = LoopTerminationCtx {
             header,
-            &loop_blocks,
-            &backedges,
-            &defs_in_loop,
+            loop_blocks: &loop_blocks,
+            backedges: &backedges,
+            defs_in_loop: &defs_in_loop,
             exit_target,
-        ) {
+        };
+        if !prove_unit_step_termination(func, interns, cfg, def_use, &term_ctx) {
             return None;
         }
 
@@ -1066,21 +1088,28 @@ impl<'a> DropPruner<'a> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "termination proof queries precomputed CFG, def-use, loop set, and backedges"
-)]
+struct LoopTerminationCtx<'a> {
+    header: RBlockId,
+    loop_blocks: &'a BTreeSet<RBlockId>,
+    backedges: &'a [(RBlockId, &'a [ValueId])],
+    defs_in_loop: &'a BTreeSet<ValueId>,
+    exit_target: RBlockId,
+}
+
 fn prove_unit_step_termination(
     func: &Func,
     interns: &Interns,
     cfg: &Cfg,
     def_use: &DefUse,
-    header: RBlockId,
-    loop_blocks: &BTreeSet<RBlockId>,
-    backedges: &[(RBlockId, &[ValueId])],
-    defs_in_loop: &BTreeSet<ValueId>,
-    exit_target: RBlockId,
+    loop_ctx: &LoopTerminationCtx<'_>,
 ) -> bool {
+    let LoopTerminationCtx {
+        header,
+        loop_blocks,
+        backedges,
+        defs_in_loop,
+        exit_target,
+    } = *loop_ctx;
     let table = &interns.types;
     for (param_pos, &iv) in func.blocks[header].params.iter().enumerate() {
         let iv_ty = func.values[iv].ty;
@@ -1465,20 +1494,17 @@ fn clear_to_empty_return(func: &mut Func) {
     crate::opt::dce::cleanup::compact_values(func);
 }
 
-fn verify_mutated_func<S, T>(
+fn verify_mutated_func<S: FuncStage, T>(
     func: &VerifiedFunc<S>,
     interns: Option<&Interns>,
     mutate: impl FnOnce(&mut Func) -> Option<T>,
 ) -> Option<(VerifiedFunc<S>, T)> {
     let interns = interns?;
     func.clone()
-        .try_pass_with_interns(
+        .try_apply_checked_with_interns(
             interns,
-            crate::opt::pipeline::observed_carriers,
-            |candidate| match mutate(candidate) {
-                Some(out) => PassResult::Changed(out),
-                None => PassResult::Abort(()),
-            },
+            (),
+            |candidate, ()| mutate(candidate).ok_or(()),
             |_| (),
         )
         .ok()
@@ -1517,7 +1543,9 @@ fn is_pure_runtime_member(m: &str) -> bool {
 fn is_pure_intrinsic(id: IntrinsicId) -> bool {
     matches!(
         id,
-        IntrinsicId::WrappingArith(_)
+        IntrinsicId::ColdPath
+            | IntrinsicId::Prefetch
+            | IntrinsicId::WrappingArith(_)
             | IntrinsicId::BitOp(BitOpKind::MinMax)
             | IntrinsicId::UncheckedArith(
                 UncheckedArithOp::Add | UncheckedArithOp::Sub | UncheckedArithOp::Mul
@@ -1539,10 +1567,12 @@ mod tests {
     use crate::jir::repr::{BlockTarget, FuncBuilder, Root, SwitchCase};
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
     use crate::jir::types::{
-        AdtKind, AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
-        RepresentationCandidate, TypeDescriptor,
+        AdtKind, FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+        TypeDescriptor,
     };
     use crate::jir::CallerLocation;
+    use mires_object::index_vec::IndexVec;
 
     const NO_ORIGIN: OriginId = OriginId(0);
     const U32: TypeId = TypeId(1);
@@ -1552,33 +1582,20 @@ mod tests {
     fn test_interns() -> Interns {
         let mut interns = Interns::new();
         interns.intern_str("wrapping_sub");
-        let base_js = |id| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
         interns.intern_type(TypeDescriptor {
             id: U32,
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
-                ..base_js(U32)
+                ..JsFacts::plain(U32)
             },
         });
         interns.intern_type(TypeDescriptor {
@@ -1586,7 +1603,7 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-            js: base_js(BOOL),
+            js: JsFacts::plain(BOOL),
         });
         interns.intern_type(TypeDescriptor {
             id: CHECKED_U32,
@@ -1596,7 +1613,7 @@ mod tests {
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
-                fields: vec![
+                shape: JsShape::PositionalFields(IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: U32,
@@ -1607,8 +1624,8 @@ mod tests {
                         ty: BOOL,
                         offset: 4,
                     },
-                ],
-                ..base_js(CHECKED_U32)
+                ])),
+                ..JsFacts::plain(CHECKED_U32)
             },
         });
         interns
@@ -1627,7 +1644,7 @@ mod tests {
     fn u32_const(v: u32) -> OpKind {
         OpKind::Const(ConstTree::Scalar {
             bits: u128::from(v),
-            bytes: 4,
+            width: IntWidth::W32,
         })
     }
 
@@ -2171,7 +2188,10 @@ mod tests {
         let limit = b.param(U32, NO_ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -2200,7 +2220,10 @@ mod tests {
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -2272,19 +2295,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: UNIT,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(UNIT),
         });
         let path_id = interns.intern_str("opaque");
         let interns_arc = std::sync::Arc::new(interns.clone());
@@ -2420,11 +2431,9 @@ mod tests {
         funcs.insert(bounded_dg_name.clone(), Ok(make_loop_func(2)));
         funcs.insert(general_dg_name.clone(), Ok(make_loop_func(3)));
 
-        let heap = HeapPlan {
-            native_vec_enabled: true,
-            non_rc_raw_alloc_reachable: false,
-            ..HeapPlan::default()
-        };
+        let heap = HeapPlan::default()
+            .with_native_vec(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
         let modified = run(&table, &mut funcs, &heap);
         assert!(
             modified.contains(&std_drop_name),
@@ -2440,20 +2449,189 @@ mod tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "constructs multi-function DropGlue helper graphs for cycle, depth, and block-limit checks"
-    )]
-    fn drop_glue_helper_analysis_rejects_cycles_depth_overflow_and_large_helpers() {
-        use crate::item::{
-            AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
-        };
+    fn plain_js_facts(id: TypeId) -> JsFacts {
+        JsFacts::plain(id)
+    }
+
+    fn make_synthetic_link_item(
+        name: &str,
+        def: DefinitionId,
+        unit_ty: TypeId,
+        semantic: mires_object::jir::semantic::BodySemantic,
+        path_id: mires_object::jir::StrId,
+        interns: &std::sync::Arc<crate::jir::interns::Interns>,
+    ) -> LinkItem {
+        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo};
         use mires_object::index_vec::IndexVec;
-        use mires_object::jir::semantic::{
-            BasicBlock, Body, BodySemantic, DropGlueLoop, FnBody, Local, LocalRole, Terminator,
-        };
+        use mires_object::jir::semantic::{BasicBlock, Body, FnBody, Local, LocalRole, Terminator};
         use mires_object::jir::OriginTable;
+
+        let item_id = ItemId {
+            definition: def,
+            instantiation: 0,
+        };
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::from(name),
+            Some(item_id),
+        )
+        .with_kind(ItemKind::Fn);
+        let body = Body::Function(FnBody {
+            item: item_id,
+            semantic,
+            signature: Signature {
+                arguments: vec![U32],
+                result: unit_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: unit_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        });
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: String::new(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                summary,
+                body,
+                OriginTable::empty(path_id),
+                std::sync::Arc::clone(interns),
+            ),
+        }
+    }
+
+    fn make_helper_guard_call_func(
+        hash: u64,
+        target_hash: u64,
+        target_sym: mires_object::jir::StrId,
+        unit_ty: TypeId,
+        interns: &std::sync::Arc<crate::jir::interns::Interns>,
+    ) -> VerifiedFunc<mires_jir_ssa::repr::PreAbi> {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: unit_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let p = b.param(U32, NO_ORIGIN);
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: target_hash,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: target_sym,
+                },
+                args: vec![p],
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(None));
+        b.finish()
+            .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(interns)
+            .expect("call func verifies")
+    }
+
+    fn make_helper_guard_host_chain_func(
+        hash: u64,
+        extra_blocks: usize,
+        host_sym: mires_object::jir::StrId,
+        unit_ty: TypeId,
+        interns: &std::sync::Arc<crate::jir::interns::Interns>,
+    ) -> VerifiedFunc<mires_jir_ssa::repr::PreAbi> {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: unit_ty,
+            },
+        );
+        let _p = b.param(U32, NO_ORIGIN);
+        let mut prev = FuncBuilder::ENTRY;
+        for _ in 0..extra_blocks {
+            let next = b.block();
+            b.terminate(prev, RTerm::Goto(BlockTarget::bare(next)));
+            prev = next;
+        }
+        b.effect(
+            prev,
+            OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 999,
+                    },
+                    symbol: host_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(prev, RTerm::Return(None));
+        b.finish()
+            .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(interns)
+            .expect("host helper verifies")
+    }
+
+    #[test]
+    fn drop_glue_helper_analysis_rejects_cycles_depth_overflow_and_large_helpers() {
+        use mires_object::jir::semantic::{BodySemantic, DropGlueLoop};
 
         let mut interns = test_interns();
         const UNIT: TypeId = TypeId(10);
@@ -2462,139 +2640,36 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: UNIT,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: plain_js_facts(UNIT),
         });
         let path_id = interns.intern_str("helper_guards.rs");
-        let s_dg_rec = interns.intern_str("dg_calls_rec");
         let s_rec_a = interns.intern_str("rec_a");
         let s_rec_b = interns.intern_str("rec_b");
-        let s_dg_loop = interns.intern_str("dg_calls_loop");
         let s_loop_h = interns.intern_str("loop_helper");
-        let s_dg_big = interns.intern_str("dg_calls_big");
         let s_big_h = interns.intern_str("big_helper");
         let s_host_sym = interns.intern_str("host_side_effect");
-        let s_dg_deep = interns.intern_str("dg_calls_deep");
         let deep_names: Vec<_> = (0..=7)
             .map(|i| interns.intern_str(&format!("deep_{i}")))
             .collect();
         let interns_arc = std::sync::Arc::new(interns);
 
         let make_item = |name: &str, hash: u64, semantic: BodySemantic| {
-            let item_id = ItemId {
-                definition: DefinitionId {
+            let mut item = make_synthetic_link_item(
+                name,
+                DefinitionId {
                     crate_id: 9,
                     local_hash: hash,
                 },
-                instantiation: 0,
-            };
-            let body = Body::Function(FnBody {
-                item: item_id,
+                UNIT,
                 semantic,
-                signature: Signature {
-                    arguments: vec![U32],
-                    result: UNIT,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
-                locals: IndexVec::from(vec![
-                    Local {
-                        role: LocalRole::Return,
-                        ty: UNIT,
-                    },
-                    Local {
-                        role: LocalRole::Argument,
-                        ty: U32,
-                    },
-                ]),
-                blocks: IndexVec::from(vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }]),
-            });
-            LinkItem {
-                name: JsName::new(name.to_owned()),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: name.to_owned(),
-                crate_name: "app".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: OptimizationInfo::default(),
-                allocator_provider: AllocatorProvider::Unknown,
-                jir: LinkJir::from_decoded(
-                    crate::jir::summary::ItemSummary::synthetic_available(
-                        JsName::from(name),
-                        Some(item_id),
-                    ),
-                    body,
-                    OriginTable::empty(path_id),
-                    std::sync::Arc::clone(&interns_arc),
-                ),
-            }
+                path_id,
+                &interns_arc,
+            );
+            item.crate_name = "app".to_owned();
+            item
         };
-
         let make_call_func = |hash: u64, target_hash: u64, target_sym| {
-            let mut b = FuncBuilder::new(
-                ItemId {
-                    definition: DefinitionId {
-                        crate_id: 9,
-                        local_hash: hash,
-                    },
-                    instantiation: 0,
-                },
-                Signature {
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                    arguments: vec![U32],
-                    result: UNIT,
-                },
-            );
-            let entry = FuncBuilder::ENTRY;
-            let p = b.param(U32, NO_ORIGIN);
-            b.effect(
-                entry,
-                OpKind::Call {
-                    callee: RCallee::Direct {
-                        item: ItemId {
-                            definition: DefinitionId {
-                                crate_id: 9,
-                                local_hash: target_hash,
-                            },
-                            instantiation: 0,
-                        },
-                        link_name: target_sym,
-                    },
-                    args: vec![p],
-                    track_caller: CallerLocation::NotTracked,
-                    semantic: CallSemantic::Ordinary,
-                },
-                NO_ORIGIN,
-            );
-            b.terminate(entry, RTerm::Return(None));
-            b.finish()
-                .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
-                .expect("call func verifies")
+            make_helper_guard_call_func(hash, target_hash, target_sym, UNIT, &interns_arc)
         };
 
         // 1. Mutually recursive helpers (`rec_a <-> rec_b`) fail `!visiting.insert(target)`.
@@ -2681,55 +2756,16 @@ mod tests {
             make_item("big_helper", 21, BodySemantic::Ordinary),
         );
         funcs.insert(n_dg_big.clone(), Ok(make_call_func(20, 21, s_big_h)));
-        {
-            let mut b = FuncBuilder::new(
-                ItemId {
-                    definition: DefinitionId {
-                        crate_id: 9,
-                        local_hash: 21,
-                    },
-                    instantiation: 0,
-                },
-                Signature {
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                    arguments: vec![U32],
-                    result: UNIT,
-                },
-            );
-            let _p = b.param(U32, NO_ORIGIN);
-            let mut prev = FuncBuilder::ENTRY;
-            for _ in 0..13 {
-                let next = b.block();
-                b.terminate(prev, RTerm::Goto(BlockTarget::bare(next)));
-                prev = next;
-            }
-            b.effect(
-                prev,
-                OpKind::Call {
-                    callee: RCallee::Foreign {
-                        definition: DefinitionId {
-                            crate_id: 9,
-                            local_hash: 999,
-                        },
-                        symbol: s_host_sym,
-                    },
-                    args: Vec::new(),
-                    track_caller: CallerLocation::NotTracked,
-                    semantic: CallSemantic::Ordinary,
-                },
-                NO_ORIGIN,
-            );
-            b.terminate(prev, RTerm::Return(None));
-            funcs.insert(
-                n_big_h,
-                Ok(b.finish()
-                    .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
-                    .expect("big helper verifies")),
-            );
-        }
+        funcs.insert(
+            n_big_h,
+            Ok(make_helper_guard_host_chain_func(
+                21,
+                13,
+                s_host_sym,
+                UNIT,
+                &interns_arc,
+            )),
+        );
 
         let n_dg_deep = JsName::new("dg_calls_deep".to_owned());
         table.insert(n_dg_deep.clone(), make_item("dg_calls_deep", 30, dg_sem));
@@ -2741,63 +2777,13 @@ mod tests {
                 jname.clone(),
                 make_item(&name_str, 31 + i as u64, BodySemantic::Ordinary),
             );
-            if i < 7 {
-                funcs.insert(
-                    jname,
-                    Ok(make_call_func(
-                        31 + i as u64,
-                        32 + i as u64,
-                        deep_names[i + 1],
-                    )),
-                );
+            let func = if i < 7 {
+                make_call_func(31 + i as u64, 32 + i as u64, deep_names[i + 1])
             } else {
-                let mut b = FuncBuilder::new(
-                    ItemId {
-                        definition: DefinitionId {
-                            crate_id: 9,
-                            local_hash: 31 + i as u64,
-                        },
-                        instantiation: 0,
-                    },
-                    Signature {
-                        abi: AbiSignature {
-                            parameters: 1,
-                            ..AbiSignature::default()
-                        },
-                        arguments: vec![U32],
-                        result: UNIT,
-                    },
-                );
-                let _p = b.param(U32, NO_ORIGIN);
-                b.effect(
-                    FuncBuilder::ENTRY,
-                    OpKind::Call {
-                        callee: RCallee::Foreign {
-                            definition: DefinitionId {
-                                crate_id: 9,
-                                local_hash: 999,
-                            },
-                            symbol: s_host_sym,
-                        },
-                        args: Vec::new(),
-                        track_caller: CallerLocation::NotTracked,
-                        semantic: CallSemantic::Ordinary,
-                    },
-                    NO_ORIGIN,
-                );
-                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-                funcs.insert(
-                    jname,
-                    Ok(b.finish()
-                        .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns_arc)
-                        .expect("leaf effect verifies")),
-                );
-            }
+                make_helper_guard_host_chain_func(31 + i as u64, 0, s_host_sym, UNIT, &interns_arc)
+            };
+            funcs.insert(jname, Ok(func));
         }
-        let _ = s_dg_rec;
-        let _ = s_dg_loop;
-        let _ = s_dg_big;
-        let _ = s_dg_deep;
 
         let heap = HeapPlan::default();
         let modified = run(&table, &mut funcs, &heap);
@@ -2887,18 +2873,18 @@ mod tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers per-type NativeVec and Unregistered typed_dealloc decoupling positive and fail-closed cases"
-    )]
-    fn per_type_native_vec_and_unregistered_typed_dealloc_decoupled_from_global_raw_alloc() {
-        use crate::analysis::heap::{HeapPlanExt, TypedHeapMode};
-        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage};
-        use crate::jir::repr::PreAbi;
-        use mires_object::jir::semantic::{BasicBlock, Body, FnBody, Local, LocalRole, Terminator};
-        use mires_object::jir::types::{AdtMeta, DropKind, IntWidth, PointerForm};
-        use mires_object::jir::OriginTable;
+    struct NativeVecDecouplingFixture {
+        shared: std::sync::Arc<crate::jir::interns::Interns>,
+        path_id: mires_object::jir::StrId,
+        s_dg_vec_u32: mires_object::jir::StrId,
+        s_dg_vec_u8: mires_object::jir::StrId,
+        s_dg_vec_rc: mires_object::jir::StrId,
+        s_typed_dealloc: mires_object::jir::StrId,
+        s_impure: mires_object::jir::StrId,
+    }
+
+    fn build_native_vec_decoupling_fixture() -> NativeVecDecouplingFixture {
+        use mires_object::jir::types::{DropKind, PointerForm};
         use std::num::NonZeroU64;
         use std::sync::Arc;
 
@@ -2912,20 +2898,6 @@ mod tests {
         const PTR_VEC_U8: TypeId = TypeId(17);
         const PTR_VEC_RC: TypeId = TypeId(18);
         const PTR_U32: TypeId = TypeId(19);
-
-        let base_js = |id| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
 
         let align1 = NonZeroU64::new(1).unwrap();
         let align4 = NonZeroU64::new(4).unwrap();
@@ -2944,7 +2916,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::sized(0, align1),
-            js: base_js(UNIT),
+            js: plain_js_facts(UNIT),
         });
         interns.types.insert(TypeDescriptor {
             id: U8,
@@ -2955,15 +2927,14 @@ mod tests {
             },
             layout: LayoutFacts::sized(1, align1),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W8,
                 }),
                 byte_element: true,
-                ..base_js(U8)
+                ..plain_js_facts(U8)
             },
         });
-        let rc_meta = AdtMeta::default();
         interns.types.insert(TypeDescriptor {
             id: RC_U32,
             name: None,
@@ -2973,23 +2944,24 @@ mod tests {
                     local_hash: 14,
                 },
                 args: vec![U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_rc,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: rc_meta,
             },
             layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
-                ..base_js(RC_U32)
+                ..plain_js_facts(RC_U32)
             },
         });
-        let vec_meta = AdtMeta {
-            candidate: RepresentationCandidate::Vec,
-            allocator: AllocatorIdentity::Global,
-            ..AdtMeta::default()
+        let vec_meta = StructMeta {
+            candidate: StructCandidate::Vec(HeapAllocator::Global),
+            ..StructMeta::default()
         };
         for (vid, elem, h) in [
             (VEC_U32, U32, 12u64),
@@ -3005,17 +2977,19 @@ mod tests {
                         local_hash: h,
                     },
                     args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: s_vec,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
+                        meta: vec_meta,
                     },
-                    meta: vec_meta,
                 },
                 layout: LayoutFacts::sized(12, align4).with_drop(DropKind::Own),
                 js: JsFacts {
                     is_indirect: true,
                     needs_clone: true,
-                    ..base_js(vid)
+                    ..plain_js_facts(vid)
                 },
             });
         }
@@ -3034,75 +3008,55 @@ mod tests {
                 },
                 layout: LayoutFacts::sized(4, align4),
                 js: JsFacts {
-                    pointer_form: Some(PointerForm::Slot),
-                    ..base_js(pid)
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..plain_js_facts(pid)
                 },
             });
         }
-        let shared = Arc::new(interns);
-        let ty_table = &shared.types;
+        NativeVecDecouplingFixture {
+            shared: Arc::new(interns),
+            path_id,
+            s_dg_vec_u32,
+            s_dg_vec_u8,
+            s_dg_vec_rc,
+            s_typed_dealloc,
+            s_impure,
+        }
+    }
 
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-scenario decoupling unit test fixture"
+    )]
+    fn per_type_native_vec_and_unregistered_typed_dealloc_decoupled_from_global_raw_alloc() {
+        use crate::analysis::heap::{HeapPlanExt, TypedHeapMode};
+        use crate::jir::repr::PreAbi;
+
+        const UNIT: TypeId = TypeId(10);
+        const VEC_U32: TypeId = TypeId(12);
+        const VEC_U8: TypeId = TypeId(13);
+        const RC_U32: TypeId = TypeId(14);
+        const VEC_RC: TypeId = TypeId(15);
+        const PTR_VEC_U32: TypeId = TypeId(16);
+        const PTR_VEC_U8: TypeId = TypeId(17);
+        const PTR_VEC_RC: TypeId = TypeId(18);
+        const PTR_U32: TypeId = TypeId(19);
+
+        let fx = build_native_vec_decoupling_fixture();
+        let ty_table = &fx.shared.types;
         let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
-            let item_id = ItemId {
-                definition: DefinitionId {
+            make_synthetic_link_item(
+                name,
+                DefinitionId {
                     crate_id: 2,
                     local_hash: hash,
                 },
-                instantiation: 0,
-            };
-            let summary = crate::jir::summary::ItemSummary::synthetic_available(
-                JsName::from(name),
-                Some(item_id),
-            )
-            .with_kind(ItemKind::Fn);
-            let body = Body::Function(FnBody {
-                item: item_id,
+                UNIT,
                 semantic,
-                signature: Signature {
-                    arguments: vec![U32],
-                    result: UNIT,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
-                locals: IndexVec::from(vec![
-                    Local {
-                        role: LocalRole::Return,
-                        ty: UNIT,
-                    },
-                    Local {
-                        role: LocalRole::Argument,
-                        ty: U32,
-                    },
-                ]),
-                blocks: IndexVec::from(vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }]),
-            });
-            LinkItem {
-                name: JsName::new(name.to_owned()),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: String::new(),
-                crate_name: String::new(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: LinkJir::from_decoded(
-                    summary,
-                    body,
-                    OriginTable::empty(path_id),
-                    Arc::clone(&shared),
-                ),
-            }
+                fx.path_id,
+                &fx.shared,
+            )
         };
 
         let mk_impure_dg = |hash: u64, ptr_ty: TypeId| {
@@ -3135,7 +3089,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_impure,
+                        link_name: fx.s_impure,
                     },
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
@@ -3177,7 +3131,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_typed_dealloc,
+                        link_name: fx.s_typed_dealloc,
                     },
                     args: vec![p],
                     track_caller: CallerLocation::None,
@@ -3211,9 +3165,9 @@ mod tests {
             let vu8 = b.param(VEC_U8, NO_ORIGIN);
             let vrc = b.param(VEC_RC, NO_ORIGIN);
             for (v, hash, ln) in [
-                (vu32, 501, s_dg_vec_u32),
-                (vu8, 502, s_dg_vec_u8),
-                (vrc, 503, s_dg_vec_rc),
+                (vu32, 501, fx.s_dg_vec_u32),
+                (vu8, 502, fx.s_dg_vec_u8),
+                (vrc, 503, fx.s_dg_vec_rc),
             ] {
                 b.effect(
                     FuncBuilder::ENTRY,
@@ -3297,16 +3251,12 @@ mod tests {
         // Scenario 1: `non_rc_raw_alloc_reachable = true` (unrelated raw alloc),
         // `BlkRegistered` typed heap, `native_vec_enabled = true` with `VEC_U8` disqualified,
         // and `RC_U32` committed to `rcfree`.
-        let mut heap_blk = HeapPlan {
-            typed_heap_enabled: false,
-            typed_heap_mode: TypedHeapMode::BlkRegistered,
-            native_vec_enabled: true,
-            raw_alloc_reachable: true,
-            non_rc_raw_alloc_reachable: true,
-            ..HeapPlan::default()
-        };
+        let mut heap_blk = HeapPlan::default()
+            .with_typed_heap_mode(TypedHeapMode::BlkRegistered)
+            .with_native_vec(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
         let mut ext = HeapPlanExt::default();
-        ext.vec_internally_accessed_types.insert(VEC_U8);
+        ext.vec_internally_accessed.insert(VEC_U8);
         heap_blk.set_ext(ext.clone());
 
         let mut funcs_blk = BTreeMap::new();
@@ -3365,14 +3315,10 @@ mod tests {
 
         // Scenario 2: `TypedHeapMode::Unregistered` (even with `non_rc_raw_alloc_reachable = true`)
         // prunes `TypedDealloc` cleanly!
-        let mut heap_unreg = HeapPlan {
-            typed_heap_enabled: true,
-            typed_heap_mode: TypedHeapMode::Unregistered,
-            native_vec_enabled: true,
-            raw_alloc_reachable: true,
-            non_rc_raw_alloc_reachable: true,
-            ..HeapPlan::default()
-        };
+        let mut heap_unreg = HeapPlan::default()
+            .with_typed_heap_mode(TypedHeapMode::Unregistered)
+            .with_native_vec(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
         heap_unreg.set_ext(ext);
         let mut funcs_unreg = BTreeMap::new();
         funcs_unreg.insert(n_box.clone(), Ok(mk_typed_dealloc_dg()));
@@ -3389,28 +3335,19 @@ mod tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "constructs Box<[u32]> drop_glue fixture with align_of_val, size_of_val, and TypedDeallocRaw"
-    )]
-    fn prunes_boxed_slice_drop_glue_with_align_of_val_and_typed_dealloc_raw() {
+    struct BoxedSliceDropFixture {
+        shared: std::sync::Arc<crate::jir::interns::Interns>,
+        path_id: mires_object::jir::StrId,
+        s_size_of_val: mires_object::jir::StrId,
+        s_align_of_val: mires_object::jir::StrId,
+        s_dealloc_raw: mires_object::jir::StrId,
+        s_dg_box_slice: mires_object::jir::StrId,
+    }
+
+    fn build_boxed_slice_drop_fixture() -> BoxedSliceDropFixture {
+        use mires_object::jir::types::{DropKind, PointerForm, TransparentField};
         use std::num::NonZeroU64;
         use std::sync::Arc;
-
-        use mires_jir_ssa::repr::PreAbi;
-        use mires_object::jir::origin::OriginTable;
-        use mires_object::jir::semantic::{
-            BasicBlock, Body, CastKind, DirectItemRef, FnBody, Local, LocalRole, Terminator,
-        };
-        use mires_object::jir::types::{
-            AdtMeta, DropKind, IntWidth, PointerForm, TransparentField,
-        };
-        use mires_object::object::ItemKind;
-
-        use crate::analysis::heap::TypedHeapMode;
-        use crate::item::{ItemMap, LinkJir, Linkage};
-        use crate::jir::summary::ItemSummary;
 
         const UNIT: TypeId = TypeId(700);
         const U8: TypeId = TypeId(701);
@@ -3431,25 +3368,12 @@ mod tests {
         let s_box = interns.intern_str("Box");
         let s_ptr = interns.intern_str("ptr");
 
-        let base_js = |id| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
         interns.types.insert(TypeDescriptor {
             id: UNIT,
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::sized(0, align1),
-            js: base_js(UNIT),
+            js: plain_js_facts(UNIT),
         });
         interns.types.insert(TypeDescriptor {
             id: U8,
@@ -3460,12 +3384,12 @@ mod tests {
             },
             layout: LayoutFacts::sized(1, align1),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W8,
                 }),
                 byte_element: true,
-                ..base_js(U8)
+                ..plain_js_facts(U8)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -3473,7 +3397,7 @@ mod tests {
             name: None,
             kind: TypeKind::Slice(U32),
             layout: LayoutFacts::unsized_layout(0, align4),
-            js: base_js(SLICE_U32),
+            js: plain_js_facts(SLICE_U32),
         });
         interns.types.insert(TypeDescriptor {
             id: PTR_SLICE_U32,
@@ -3484,8 +3408,8 @@ mod tests {
             },
             layout: LayoutFacts::sized(8, align4),
             js: JsFacts {
-                pointer_form: Some(PointerForm::FatSlice),
-                ..base_js(PTR_SLICE_U32)
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..plain_js_facts(PTR_SLICE_U32)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -3497,15 +3421,15 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, align4),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
-                ..base_js(PTR_U8)
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..plain_js_facts(PTR_U8)
             },
         });
-        let box_fields = vec![FieldDescriptor {
+        let box_fields = IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Name(s_ptr),
             ty: PTR_SLICE_U32,
             offset: 0,
-        }];
+        }]);
         interns.types.insert(TypeDescriptor {
             id: BOX_SLICE_U32,
             name: None,
@@ -3515,25 +3439,25 @@ mod tests {
                     local_hash: 705,
                 },
                 args: vec![SLICE_U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_box,
-                    fields: box_fields.clone(),
-                },
-                meta: AdtMeta {
-                    candidate: RepresentationCandidate::Box,
-                    allocator: AllocatorIdentity::Global,
-                    ..AdtMeta::default()
+                    fields: box_fields,
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Own),
             js: JsFacts {
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: FieldIdx(0),
                     ty: PTR_SLICE_U32,
                 }),
                 peeled: PTR_SLICE_U32,
-                fields: box_fields,
-                ..base_js(BOX_SLICE_U32)
+                ..plain_js_facts(BOX_SLICE_U32)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -3545,71 +3469,47 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, align4),
             js: JsFacts {
-                pointer_form: Some(PointerForm::Slot),
-                ..base_js(REF_BOX_SLICE)
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..plain_js_facts(REF_BOX_SLICE)
             },
         });
-        let shared = Arc::new(interns);
-        let ty_table = &shared.types;
+        BoxedSliceDropFixture {
+            shared: Arc::new(interns),
+            path_id,
+            s_size_of_val,
+            s_align_of_val,
+            s_dealloc_raw,
+            s_dg_box_slice,
+        }
+    }
 
+    #[test]
+    fn prunes_boxed_slice_drop_glue_with_align_of_val_and_typed_dealloc_raw() {
+        use crate::analysis::heap::TypedHeapMode;
+        use mires_jir_ssa::repr::PreAbi;
+        use mires_object::jir::semantic::{CastKind, DirectItemRef};
+
+        const UNIT: TypeId = TypeId(700);
+        const SLICE_U32: TypeId = TypeId(702);
+        const PTR_SLICE_U32: TypeId = TypeId(703);
+        const PTR_U8: TypeId = TypeId(704);
+        const BOX_SLICE_U32: TypeId = TypeId(705);
+        const REF_BOX_SLICE: TypeId = TypeId(706);
+
+        let fx = build_boxed_slice_drop_fixture();
+        let ty_table = &fx.shared.types;
         let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
-            let item_id = ItemId {
-                definition: DefinitionId {
+            make_synthetic_link_item(
+                name,
+                DefinitionId {
                     crate_id: 2,
                     local_hash: hash,
                 },
-                instantiation: 0,
-            };
-            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
-                .with_kind(ItemKind::Fn);
-            let body = Body::Function(FnBody {
-                item: item_id,
+                UNIT,
                 semantic,
-                signature: Signature {
-                    arguments: vec![U32],
-                    result: UNIT,
-                    abi: AbiSignature {
-                        parameters: 1,
-                        ..AbiSignature::default()
-                    },
-                },
-                locals: IndexVec::from(vec![
-                    Local {
-                        role: LocalRole::Return,
-                        ty: UNIT,
-                    },
-                    Local {
-                        role: LocalRole::Argument,
-                        ty: U32,
-                    },
-                ]),
-                blocks: IndexVec::from(vec![BasicBlock {
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                }]),
-            });
-            LinkItem {
-                name: JsName::new(name.to_owned()),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: String::new(),
-                crate_name: String::new(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: LinkJir::from_decoded(
-                    summary,
-                    body,
-                    OriginTable::empty(path_id),
-                    Arc::clone(&shared),
-                ),
-            }
+                fx.path_id,
+                &fx.shared,
+            )
         };
 
         // Mirrors rustc's `drop_in_place::<Box<[u32]>>`:
@@ -3652,7 +3552,7 @@ mod tests {
             let sz = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Intrinsic {
-                    name: s_size_of_val,
+                    name: fx.s_size_of_val,
                     types: vec![SLICE_U32],
                     fallback: None,
                     args: vec![slice_ptr],
@@ -3664,7 +3564,7 @@ mod tests {
             let al = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Intrinsic {
-                    name: s_align_of_val,
+                    name: fx.s_align_of_val,
                     types: vec![SLICE_U32],
                     fallback: None,
                     args: vec![slice_ptr],
@@ -3706,7 +3606,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_dealloc_raw,
+                        link_name: fx.s_dealloc_raw,
                     },
                     args: vec![raw_u8, sz, al],
                     track_caller: CallerLocation::None,
@@ -3758,7 +3658,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_dg_box_slice,
+                        link_name: fx.s_dg_box_slice,
                     }),
                 },
                 NO_ORIGIN,
@@ -3786,12 +3686,9 @@ mod tests {
             mk_item(n_caller.as_str(), 711, BodySemantic::Ordinary),
         );
 
-        let heap_unreg = HeapPlan {
-            typed_heap_enabled: true,
-            typed_heap_mode: TypedHeapMode::Unregistered,
-            raw_alloc_reachable: false,
-            ..HeapPlan::default()
-        };
+        let heap_unreg = HeapPlan::default()
+            .with_typed_heap_mode(TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
         let mut funcs = BTreeMap::new();
         funcs.insert(n_dg.clone(), Ok(mk_dg_box_slice()));
         funcs.insert(n_caller.clone(), Ok(mk_caller()));
@@ -3822,12 +3719,9 @@ mod tests {
         );
 
         // Fail-closed: when `raw_alloc_reachable` is true, `TypedDeallocRaw` is NOT no-op.
-        let heap_raw = HeapPlan {
-            typed_heap_enabled: true,
-            typed_heap_mode: TypedHeapMode::Unregistered,
-            raw_alloc_reachable: true,
-            ..HeapPlan::default()
-        };
+        let heap_raw = HeapPlan::default()
+            .with_typed_heap_mode(TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
         let mut funcs_raw = BTreeMap::new();
         funcs_raw.insert(n_dg.clone(), Ok(mk_dg_box_slice()));
         funcs_raw.insert(n_caller, Ok(mk_caller()));
@@ -3838,25 +3732,18 @@ mod tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies per-type Vec .buf drop pruning under vec_from_raw_disqualified_types"
-    )]
-    fn prunes_qualified_vec_buf_drop_while_preserving_from_raw_disqualified_vec_and_typed_dealloc()
-    {
+    struct VecBufDropFixture {
+        interns: std::sync::Arc<crate::jir::interns::Interns>,
+        path_id: mires_object::jir::StrId,
+        s_raw_drop: mires_object::jir::StrId,
+        s_dealloc: mires_object::jir::StrId,
+        s_elem_drop: mires_object::jir::StrId,
+    }
+
+    fn build_vec_buf_drop_fixture() -> VecBufDropFixture {
+        use mires_object::jir::types::{DropKind, PointerForm};
         use std::num::NonZeroU64;
         use std::sync::Arc;
-
-        use mires_jir_ssa::repr::PreAbi;
-        use mires_object::jir::origin::OriginTable;
-        use mires_object::jir::semantic::{Body, DirectItemRef, FnBody};
-        use mires_object::jir::types::{AdtMeta, DropKind, IntWidth, PointerForm};
-        use mires_object::object::ItemKind;
-
-        use crate::analysis::heap::{HeapPlanExt, TypedHeapMode};
-        use crate::item::{ItemMap, LinkJir, Linkage};
-        use crate::jir::summary::ItemSummary;
 
         const UNIT: TypeId = TypeId(800);
         const RAW_VEC: TypeId = TypeId(801);
@@ -3880,28 +3767,15 @@ mod tests {
         let s_elem_drop = interns.intern_str("core$ptr$drop_glue$droppable");
         let path_id = interns.intern_str("vec_buf_drop_test");
 
-        let base_js = |id| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
         let ind_js = |id| {
-            let mut f = base_js(id);
+            let mut f = plain_js_facts(id);
             f.is_indirect = true;
             f.needs_clone = true;
             f
         };
         let thin_ref = |id| {
-            let mut f = base_js(id);
-            f.pointer_form = Some(PointerForm::Thin);
+            let mut f = plain_js_facts(id);
+            f.shape = JsShape::Pointer(PointerForm::Thin);
             f
         };
 
@@ -3910,7 +3784,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::zst(),
-            js: base_js(UNIT),
+            js: plain_js_facts(UNIT),
         });
         interns.intern_type(TypeDescriptor {
             id: RAW_VEC,
@@ -3921,11 +3795,13 @@ mod tests {
                     local_hash: 801,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_raw_vec,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(16, align8).with_drop(DropKind::Own),
             js: ind_js(RAW_VEC),
@@ -3939,11 +3815,13 @@ mod tests {
                     local_hash: 802,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_droppable,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
             js: ind_js(DROPPABLE),
@@ -3958,9 +3836,11 @@ mod tests {
                         local_hash: 810,
                     },
                     args: vec![DROPPABLE],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name: s_vec,
-                        fields: vec![
+                        fields: IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(s_buf),
                                 ty: RAW_VEC,
@@ -3971,12 +3851,11 @@ mod tests {
                                 ty: U32,
                                 offset: 16,
                             },
-                        ],
-                    },
-                    meta: AdtMeta {
-                        candidate: RepresentationCandidate::Vec,
-                        allocator: AllocatorIdentity::Global,
-                        ..AdtMeta::default()
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
                     },
                 },
                 layout: LayoutFacts::sized(24, align8).with_drop(DropKind::Own),
@@ -4001,54 +3880,48 @@ mod tests {
                 width: IntWidth::W8,
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
-            js: base_js(PTR_U8),
+            js: plain_js_facts(PTR_U8),
         });
+        VecBufDropFixture {
+            interns: Arc::new(interns),
+            path_id,
+            s_raw_drop,
+            s_dealloc,
+            s_elem_drop,
+        }
+    }
 
-        let interns = Arc::new(interns);
-        let ty_table = &interns.types;
+    #[test]
+    fn prunes_qualified_vec_buf_drop_while_preserving_from_raw_disqualified_vec_and_typed_dealloc()
+    {
+        use crate::analysis::heap::{HeapPlanExt, TypedHeapMode};
+        use mires_jir_ssa::repr::PreAbi;
+        use mires_object::jir::semantic::DirectItemRef;
 
+        const UNIT: TypeId = TypeId(800);
+        const RAW_VEC: TypeId = TypeId(801);
+        const VEC_OK: TypeId = TypeId(803);
+        const PTR_VEC_OK: TypeId = TypeId(804);
+        const VEC_DISQ: TypeId = TypeId(805);
+        const PTR_VEC_DISQ: TypeId = TypeId(806);
+        const PTR_U8: TypeId = TypeId(807);
+
+        let fx = build_vec_buf_drop_fixture();
+        let ty_table = &fx.interns.types;
         let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
-            let item_id = ItemId {
-                definition: DefinitionId {
+            let mut item = make_synthetic_link_item(
+                name,
+                DefinitionId {
                     crate_id: 2,
                     local_hash: hash,
                 },
-                instantiation: 0,
-            };
-            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
-                .with_kind(ItemKind::Fn);
-            let body = Body::Function(FnBody {
-                item: item_id,
-                signature: Signature {
-                    abi: AbiSignature::default(),
-                    arguments: Vec::new(),
-                    result: UNIT,
-                },
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
+                UNIT,
                 semantic,
-            });
-            LinkItem {
-                name: JsName::new(name.to_owned()),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: name.to_owned(),
-                crate_name: String::new(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: mires_object::item::AllocatorProvider::Default,
-                jir: LinkJir::from_decoded(
-                    summary,
-                    body,
-                    OriginTable::empty(path_id),
-                    Arc::clone(&interns),
-                ),
-            }
+                fx.path_id,
+                &fx.interns,
+            );
+            item.allocator_provider = mires_object::item::AllocatorProvider::Default;
+            item
         };
 
         let mk_vec_dg = |hash: u64, ptr_ty: TypeId| {
@@ -4083,7 +3956,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_elem_drop,
+                        link_name: fx.s_elem_drop,
                     },
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
@@ -4110,7 +3983,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_raw_drop,
+                        link_name: fx.s_raw_drop,
                     }),
                 },
                 NO_ORIGIN,
@@ -4149,7 +4022,7 @@ mod tests {
                             },
                             instantiation: 0,
                         },
-                        link_name: s_dealloc,
+                        link_name: fx.s_dealloc,
                     },
                     args: vec![p],
                     track_caller: CallerLocation::None,
@@ -4200,15 +4073,12 @@ mod tests {
             ),
         );
 
-        let mut heap = HeapPlan {
-            typed_heap_enabled: true,
-            typed_heap_mode: TypedHeapMode::Unregistered,
-            native_vec_enabled: true,
-            non_rc_raw_alloc_reachable: false,
-            ..HeapPlan::default()
-        };
+        let mut heap = HeapPlan::default()
+            .with_typed_heap_mode(TypedHeapMode::Unregistered)
+            .with_native_vec(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
         let mut ext = HeapPlanExt::default();
-        ext.vec_from_raw_disqualified_types.insert(VEC_DISQ);
+        ext.vec_from_raw_disqualified.insert(VEC_DISQ);
         heap.set_ext(ext);
 
         let mut funcs = BTreeMap::new();

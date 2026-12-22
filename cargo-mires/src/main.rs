@@ -3,7 +3,7 @@
 mod add;
 mod archive;
 mod bindgen;
-mod build;
+mod build_cmd;
 mod cli;
 mod compile;
 mod doctor;
@@ -56,8 +56,8 @@ fn main() -> ExitCode {
             println!("{}", cli::version_text());
             return ExitCode::SUCCESS;
         }
-        Command::Build(opts) => build::run_build(&opts),
-        Command::Check(opts) => build::run_check(&opts),
+        Command::Build(opts) => build_cmd::run_build(&opts),
+        Command::Check(opts) => build_cmd::run_check(&opts),
         Command::Compile(opts) => compile::run_compile(&opts),
         Command::Link(opts) => link::run_link(&opts),
         Command::Test(opts) => test_cmd::run_test(&opts),

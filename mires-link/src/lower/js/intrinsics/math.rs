@@ -579,21 +579,13 @@ impl Intrinsic<'_, '_> {
                 self.saturating(name == "saturating_add", int)?
             }
             "integer_min" | "integer_max" => {
-                let lhs = if matches!(lhs, Expr::Ident(_) | Expr::Num(_) | Expr::BigInt(_)) {
-                    lhs
-                } else {
-                    self.temp(lhs)
-                };
-                let rhs = if matches!(rhs, Expr::Ident(_) | Expr::Num(_) | Expr::BigInt(_)) {
-                    rhs
-                } else {
-                    self.temp(rhs)
-                };
-                let lt = jsast::binary(BinOp::Lt, lhs.clone(), rhs.clone());
+                let lhs = self.bind_atom(lhs);
+                let rhs = self.bind_atom(rhs);
+                let lt = jsast::binary(BinOp::Lt, lhs.to_expr(), rhs.to_expr());
                 Outcome::Value(if name == "integer_min" {
-                    jsast::cond(lt, lhs, rhs)
+                    jsast::cond(lt, lhs.into_expr(), rhs.into_expr())
                 } else {
-                    jsast::cond(lt, rhs, lhs)
+                    jsast::cond(lt, rhs.into_expr(), lhs.into_expr())
                 })
             }
             "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
@@ -656,11 +648,7 @@ impl Intrinsic<'_, '_> {
             && int.bits == 32;
         if int.repr == IntRepr::Number && int.bits == 32 {
             let raw = value::strip_32bit_wrap(self.arg(0)?);
-            let value = if matches!(raw, Expr::Ident(_) | Expr::Num(_)) {
-                raw
-            } else {
-                self.temp(raw)
-            };
+            let value = self.bind_atom(raw).into_expr();
             let expr = if let Some(shift) = self.constant_u32(1) {
                 let k = shift & 31;
                 if k == 0 {
@@ -1470,15 +1458,13 @@ mod tests {
         AbiSignature, Body, BodySemantic, ConstTree, DefinitionId, FnBody, ItemId, Signature,
     };
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, EnumTagLayout, FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+        EnumTagLayout, FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+        TypeKind, VariantDescriptor, WireEnumRepr,
     };
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{
-        lower_func, LowerInput, LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS,
-    };
+    use crate::lower::{lower_func_probe, LowerInput, StrWireRepr, EMPTY_CALL_RETARGETS};
     use crate::opts::{OptimizerConfig, Opts, Profile};
 
     const O: OriginId = OriginId(0);
@@ -1505,17 +1491,13 @@ mod tests {
 
     fn base_js(id: TypeId) -> JsFacts {
         JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         }
     }
 
@@ -1537,7 +1519,7 @@ mod tests {
             (I128, true, IntWidth::W128, 16),
         ] {
             let mut js = base_js(id);
-            js.int = Some(IntFacts { signed, width });
+            js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
             interns.intern_type(TypeDescriptor {
                 id,
                 name: None,
@@ -1575,7 +1557,7 @@ mod tests {
             js: base_js(F64),
         });
         let mut ord_js = base_js(ORDERING);
-        ord_js.enum_repr = Some(WireEnumRepr::Number {
+        ord_js.shape = mires_object::jir::types::JsShape::Enum(WireEnumRepr::Number {
             width: IntWidth::W8,
             signed: true,
         });
@@ -1588,29 +1570,31 @@ mod tests {
                     local_hash: 14,
                 },
                 args: Vec::new(),
-                kind: AdtKind::Enum {
-                    variants: vec![
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Enum {
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_less,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: -1,
                         },
                         VariantDescriptor {
                             name: s_equal,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_greater,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: ord_js,
@@ -1672,7 +1656,17 @@ mod tests {
         if let Some((bits, bytes)) = const_arg1 {
             let c = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits, bytes }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits,
+                    width: match bytes {
+                        1 => IntWidth::W8,
+                        2 => IntWidth::W16,
+                        4 => IntWidth::W32,
+                        8 => IntWidth::W64,
+                        16 => IntWidth::W128,
+                        other => panic!("unexpected scalar byte width {other}"),
+                    },
+                }),
                 arg_tys[1],
                 O,
             );
@@ -1694,10 +1688,7 @@ mod tests {
         let func: Func = b.finish();
         let verified = func
             .clone()
-            .into_verified_carriers::<AnyStage>(
-                &interns.types,
-                crate::opt::observed_carriers(&func),
-            )
+            .into_verified::<AnyStage>(&interns.types)
             .expect("valid intrinsic func");
         let body = Body::Function(FnBody {
             item: func.item,
@@ -1709,16 +1700,22 @@ mod tests {
         let js_name = JsName::new("intr_test".to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
         let opts = if optimized {
-            Opts {
-                optimizer: OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            }
+            Opts::default()
+                .with_optimizer(OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed))
         } else {
             Opts::default()
         };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -1727,18 +1724,13 @@ mod tests {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: LoweringPhase::BuildOnly,
             call_retargets: EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::default(),
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
-        let lowered = lower_func(&input, &verified).expect("lower math intrinsic");
+        let lowered = lower_func_probe(&input, &verified).expect("lower math intrinsic");
         (jsast::stmt_to_string(&lowered.decl), lowered.zombies.len())
     }
 

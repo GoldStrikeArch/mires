@@ -529,7 +529,9 @@ fn fold_assign_target(
 ) -> bool {
     match lhs {
         AssignTarget::Ident(_) => false,
-        AssignTarget::Member(obj, _) => fold_expr_with_locals(obj, zero_locals, int_locals),
+        AssignTarget::Member { object: obj, .. } => {
+            fold_expr_with_locals(obj, zero_locals, int_locals)
+        }
         AssignTarget::Index(arr, idx) => {
             let mut changed = fold_expr_with_locals(arr, zero_locals, int_locals);
             changed |= fold_expr_with_locals(idx, zero_locals, int_locals);
@@ -2405,7 +2407,7 @@ fn collect_proven_int_locals(stmts: &[Stmt], local_names: &HashSet<String>) -> H
         fn scan_target(&mut self, lhs: &'a AssignTarget) {
             match lhs {
                 AssignTarget::Ident(_) => {}
-                AssignTarget::Member(obj, _) => self.scan_expr(obj),
+                AssignTarget::Member { object: obj, .. } => self.scan_expr(obj),
                 AssignTarget::Index(arr, idx) => {
                     self.scan_expr(arr);
                     self.scan_expr(idx);

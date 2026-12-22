@@ -20,18 +20,17 @@ mod null_niche;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use mires_jir_ssa::repr::{Func, OpKind, Proj, RBlockId, Root, ValueId};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 
-use crate::lower::plan::Plan;
 use crate::plan::flat_i64_array::FlatI64ArrayPlan;
 
 use analyze::analyze_i64_function;
-pub(super) use analyze::{FusedBeBytesRole, FusedDivRemRole, I64FuncAnalysis};
+pub(super) use analyze::{FusedBeBytesRole, FusedDivRemRole, I64AnalysisInputs, I64FuncAnalysis};
 pub use arith::{
     add_pair, cmp_pair, div_rem_both_pair, div_rem_pair, min_max_pair, mul_pair, mul_pair_values,
     neg_pair, saturating_pair, sub_pair, three_way_ordering, with_overflow_pair, DivRemPairs,
@@ -170,35 +169,16 @@ fn func_mentions_flat_i64(func: &Func, table: &TypeTable, flat_plan: &FlatI64Arr
 
 /// Runs [`analyze_i64_function`] with whole-program [`FlatI64ArrayPlan`] support enabled for
 /// interleaved `Int32Array(2 * N)` element accesses, whole-array transfers, and `PtrMetadata`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "top-level per-function i64 analysis receives all lowering inputs explicitly without ambient state"
-)]
 pub(super) fn analyze_i64_function_with_flat(
-    func: &Func,
-    plan: &Plan,
-    table: &TypeTable,
-    interns: &Interns,
-    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
-    carried_pairs: &BTreeMap<ValueId, super::rvalue::CarriedPair>,
-    abi: Option<&crate::plan::abi_flat::AbiPlan>,
-    target_abi: Option<&crate::plan::abi_flat::FlatSig>,
+    inputs: &I64AnalysisInputs<'_>,
     flat_i64_array: Option<&FlatI64ArrayPlan>,
-    i128_limb_values: Option<&IndexVec<ValueId, bool>>,
-    split_i64_fields: &BTreeSet<(TypeId, u32)>,
 ) -> I64FuncAnalysis {
-    let mut analysis = analyze_i64_function(
-        func,
-        plan,
-        table,
-        interns,
-        defs,
-        carried_pairs,
-        abi,
-        target_abi,
-        i128_limb_values,
-        split_i64_fields,
-    );
+    let mut analysis = analyze_i64_function(inputs);
+    let func = inputs.func;
+    let plan = inputs.plan;
+    let table = inputs.table;
+    let interns = inputs.interns;
+    let defs = inputs.defs;
     let Some(flat_plan) = flat_i64_array.filter(|fp| !fp.is_empty()) else {
         return analysis;
     };

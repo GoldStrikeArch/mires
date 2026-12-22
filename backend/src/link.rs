@@ -176,7 +176,7 @@ fn manifest(
     objects: Vec<PathBuf>,
 ) -> Manifest {
     let opts = crate::opts::get().clone();
-    let sources = if opts.source_map {
+    let sources = if opts.source_map() {
         source_texts(sess).into_iter().collect()
     } else {
         Vec::new()

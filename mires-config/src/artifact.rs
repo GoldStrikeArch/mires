@@ -98,6 +98,10 @@ pub struct ReactArtifactReport {
 }
 
 /// Wire-JSON-compatible bitset of active optional Direct-DOM runtime plugins.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire JSON schema with one boolean field per optional React runtime plugin"
+)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReactPluginUsage {

@@ -8,7 +8,7 @@ use mires_object::jir::semantic::StandardOperation;
 use mires_object::jir::types::{AdtKind, PointerForm, TypeId, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::ast_util::{call_rt, TypedArrayKind};
+use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt};
 use super::super::{value, JsCx, Res};
 use super::Lowered;
 
@@ -184,11 +184,11 @@ impl JsCx<'_> {
 
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
-        let v = self.bind_atom(v_expr, &mut setup);
+        let v = self.bind_atom(&mut setup, v_expr).into_expr();
         let nl_expr = self.expr_of(*new_len_v)?;
-        let nl = self.bind_atom(nl_expr, &mut setup);
+        let nl = self.bind_atom(&mut setup, nl_expr).into_expr();
         let val_expr = self.expr_of(*val_v)?;
-        let val = self.bind_atom(val_expr, &mut setup);
+        let val = self.bind_atom(&mut setup, val_expr).into_expr();
 
         let (b_ol, ol) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(b_ol);
@@ -485,7 +485,7 @@ impl JsCx<'_> {
             NativeVecStorage::Zst => unreachable!("handled above"),
             NativeVecStorage::Utf16Str => {
                 let mut setup = Vec::new();
-                let cap = self.bind_atom(cap, &mut setup);
+                let cap = self.bind_atom(&mut setup, cap).into_expr();
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
                     vec![jsast::expr_stmt(call_rt(
@@ -504,7 +504,7 @@ impl JsCx<'_> {
             )))),
             NativeVecStorage::JsArray { packed: true, .. } => {
                 let mut setup = Vec::new();
-                let cap = self.bind_atom(cap, &mut setup);
+                let cap = self.bind_atom(&mut setup, cap).into_expr();
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
                     vec![jsast::expr_stmt(call_rt(
@@ -571,7 +571,7 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let n = self.expr_of(*n_v)?;
-                let n_atom = self.bind_atom(n, &mut setup);
+                let n_atom = self.bind_atom(&mut setup, n).into_expr();
                 setup.push(jsast::if_(
                     jsast::binary(
                         jsast::BinOp::Gt,
@@ -656,7 +656,7 @@ impl JsCx<'_> {
                 }
                 let n = self.expr_of(*n_v)?;
                 let mut setup = Vec::new();
-                let n_atom = self.bind_atom(n, &mut setup);
+                let n_atom = self.bind_atom(&mut setup, n).into_expr();
                 let (bind_v, v) = self.temp(call_rt(
                     kind.zeroed_helper(),
                     vec![n_atom.clone(), jsast::num(info.max_elems as f64)],
@@ -1067,8 +1067,8 @@ impl JsCx<'_> {
             NativeVecStorage::TypedArray(kind) => {
                 let mut setup = Vec::new();
                 let v = self.bind_temp_if_needed(v, &mut setup);
-                let used = self.bind_atom(used, &mut setup);
-                let add = self.bind_atom(add, &mut setup);
+                let used = self.bind_atom(&mut setup, used).into_expr();
+                let add = self.bind_atom(&mut setup, add).into_expr();
                 let call = call_rt(
                     kind.reserve_helper(),
                     vec![
@@ -1093,8 +1093,8 @@ impl JsCx<'_> {
             NativeVecStorage::JsArray { packed: false, .. } => {
                 let mut setup = Vec::new();
                 let v = self.bind_temp_if_needed(v, &mut setup);
-                let used = self.bind_atom(used, &mut setup);
-                let add = self.bind_atom(add, &mut setup);
+                let used = self.bind_atom(&mut setup, used).into_expr();
+                let add = self.bind_atom(&mut setup, add).into_expr();
                 let call = call_rt(
                     ShimHelper::NvReserveArr,
                     vec![
@@ -1539,7 +1539,10 @@ impl JsCx<'_> {
             if var.fields.is_empty() {
                 none_idx = Some(i as u32);
             } else if var.fields.len() == 1 {
-                some_info = Some((i as u32, var.fields[0].key));
+                some_info = Some((
+                    i as u32,
+                    var.fields[mires_object::jir::types::FieldIdx(0)].key,
+                ));
             }
         }
         let (Some(none_idx), Some((some_idx, some_key))) = (none_idx, some_info) else {
@@ -1772,9 +1775,9 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let v_e = self.expr_of(*v_v)?;
-                let v = self.bind_atom(v_e, &mut setup);
+                let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let n_e = self.expr_of(*n_v)?;
-                let n = self.bind_atom(n_e, &mut setup);
+                let n = self.bind_atom(&mut setup, n_e).into_expr();
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Lt, n.clone(), jsast::member(v.clone(), "len")),
                     vec![
@@ -1800,7 +1803,7 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let v_e = self.expr_of(*v_v)?;
-                let v = self.bind_atom(v_e, &mut setup);
+                let v = self.bind_atom(&mut setup, v_e).into_expr();
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(v.clone(), "buf"),
                     jsast::string(""),
@@ -1820,9 +1823,9 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let v_e = self.expr_of(*v_v)?;
-                let v = self.bind_atom(v_e, &mut setup);
+                let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let s_e = self.expr_of(*s_v)?;
-                let s = self.bind_atom(s_e, &mut setup);
+                let s = self.bind_atom(&mut setup, s_e).into_expr();
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
                     jsast::AssignTarget::member(v.clone(), "buf"),
@@ -1855,9 +1858,9 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let v_e = self.expr_of(*v_v)?;
-                let v = self.bind_atom(v_e, &mut setup);
+                let v = self.bind_atom(&mut setup, v_e).into_expr();
                 let o_e = self.expr_of(*o_v)?;
-                let o = self.bind_atom(o_e, &mut setup);
+                let o = self.bind_atom(&mut setup, o_e).into_expr();
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
                     jsast::AssignTarget::member(v.clone(), "buf"),
@@ -1886,7 +1889,7 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let v_e = self.expr_of(*v_v)?;
-                let v = self.bind_atom(v_e, &mut setup);
+                let v = self.bind_atom(&mut setup, v_e).into_expr();
                 Ok(Some(Lowered::Value(
                     setup,
                     jsast::object_of(vec![
@@ -1904,7 +1907,7 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let s_e = self.expr_of(*s_v)?;
-                let s = self.bind_atom(s_e, &mut setup);
+                let s = self.bind_atom(&mut setup, s_e).into_expr();
                 Ok(Some(Lowered::Value(
                     setup,
                     jsast::object_of(vec![
@@ -1971,9 +1974,9 @@ impl JsCx<'_> {
                 };
                 let mut setup = Vec::new();
                 let a_e = self.expr_of(*a_v)?;
-                let a = self.bind_atom(a_e, &mut setup);
+                let a = self.bind_atom(&mut setup, a_e).into_expr();
                 let b_e = self.expr_of(*b_v)?;
-                let b = self.bind_atom(b_e, &mut setup);
+                let b = self.bind_atom(&mut setup, b_e).into_expr();
                 // JS `<` compares UTF-16 code units lexicographically, matching `<[u16] as Ord>::cmp`
                 // bit-for-bit (including lone surrogates and supplementary plane code units).
                 let cmp = jsast::cond(
@@ -1998,7 +2001,7 @@ impl JsCx<'_> {
                 };
                 let mut setup = Vec::new();
                 let v_e = self.expr_of(chain.vec_ref)?;
-                let v = self.bind_atom(v_e, &mut setup);
+                let v = self.bind_atom(&mut setup, v_e).into_expr();
                 match chain.range {
                     Utf16ReverseRange::Whole => {
                         setup.push(jsast::assign_stmt(
@@ -2017,7 +2020,7 @@ impl JsCx<'_> {
                         let len_e = self.expr_of(len)?;
                         let (start_expr, end_expr) = if let Some(s_v) = start {
                             let s_e = self.expr_of(s_v)?;
-                            let s = self.bind_atom(s_e, &mut setup);
+                            let s = self.bind_atom(&mut setup, s_e).into_expr();
                             let end = jsast::binary(
                                 jsast::BinOp::BitOr,
                                 jsast::binary(jsast::BinOp::Add, s.clone(), len_e),
@@ -2069,17 +2072,13 @@ impl JsCx<'_> {
 mod v6_2d_tests {
     use super::*;
     use crate::analysis::heap::HeapPlan;
-    use crate::lower::js::ProgramPlans;
     use mires_jir_ssa::repr::{FuncBuilder, RTerm};
     use mires_object::item::JsName;
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::OriginId;
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
     use mires_object::jir::summary::ItemSummary;
-    use mires_object::jir::types::{
-        AllocatorIdentity, JsFacts, LayoutFacts, PointerForm, RepresentationCandidate,
-        TypeDescriptor, TypeTable,
-    };
+    use mires_object::jir::types::{JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeTable};
     use mires_object::opts::Opts;
 
     fn run_resize_lowering(
@@ -2095,17 +2094,13 @@ mod v6_2d_tests {
         let usize_ty = TypeId(5);
 
         let base_js = |id: TypeId| JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
-            unsized_tail: None,
             peeled: id,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         };
 
         let table: &mut TypeTable = &mut interns.types;
@@ -2126,10 +2121,11 @@ mod v6_2d_tests {
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: elem_js,
         });
-        let vec_meta = mires_object::jir::types::AdtMeta {
-            candidate: RepresentationCandidate::Vec,
-            allocator: AllocatorIdentity::Global,
-            ..Default::default()
+        let vec_meta = mires_object::jir::types::StructMeta {
+            candidate: mires_object::jir::types::StructCandidate::Vec(
+                mires_object::jir::types::HeapAllocator::Global,
+            ),
+            ..mires_object::jir::types::StructMeta::default()
         };
         let mut vec_js = base_js(vec_ty);
         vec_js.is_indirect = true;
@@ -2142,17 +2138,19 @@ mod v6_2d_tests {
                     local_hash: 1,
                 },
                 args: vec![elem_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: vec_meta,
                 },
-                meta: vec_meta,
             },
             layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
             js: vec_js,
         });
         let mut ref_js = base_js(mut_vec_ty);
-        ref_js.pointer_form = Some(PointerForm::Thin);
+        ref_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         table.insert(TypeDescriptor {
             id: mut_vec_ty,
             name: None,
@@ -2164,10 +2162,11 @@ mod v6_2d_tests {
             js: ref_js,
         });
         let mut usize_js = base_js(usize_ty);
-        usize_js.int = Some(mires_object::jir::types::IntFacts {
-            signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
-        });
+        usize_js.shape =
+            mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            });
         table.insert(TypeDescriptor {
             id: usize_ty,
             name: None,
@@ -2205,25 +2204,26 @@ mod v6_2d_tests {
         let func = b.finish();
 
         let opts = Opts::default();
-        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-        let mut heap = HeapPlan {
-            native_vec_enabled: true,
-            ..HeapPlan::default()
-        };
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let mut heap = HeapPlan::default().with_native_vec(true);
         if packed_arr {
-            heap.packed_arr_vec_types.insert(vec_ty);
+            heap = heap.with_packed_arr_vec_types(std::collections::BTreeSet::from([vec_ty]));
         }
         let summary = ItemSummary::synthetic_available(JsName::from("test"), None);
-        let mut cx = JsCx::with_plans(
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                heap: Some(&heap),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_1,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let lowered = cx
@@ -2267,11 +2267,13 @@ mod v6_2d_tests {
                     local_hash: 99,
                 },
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             true,
             false,
@@ -2291,17 +2293,13 @@ mod v6_2d_tests {
         let mut_vec_ty = TypeId(4);
 
         let base_js = |id: TypeId| JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
-            unsized_tail: None,
             peeled: id,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         };
 
         let elem_def = DefinitionId {
@@ -2325,11 +2323,13 @@ mod v6_2d_tests {
             kind: TypeKind::Adt {
                 def: elem_def,
                 args: Vec::new(),
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
             js: elem_js,
@@ -2345,21 +2345,24 @@ mod v6_2d_tests {
                     local_hash: 1,
                 },
                 args: vec![elem_ty],
-                kind: AdtKind::Struct {
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
                     name: mires_object::jir::StrId(0),
-                    fields: Vec::new(),
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    candidate: RepresentationCandidate::Vec,
-                    allocator: AllocatorIdentity::Global,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
             js: vec_js,
         });
         let mut ref_js = base_js(mut_vec_ty);
-        ref_js.pointer_form = Some(PointerForm::Thin);
+        ref_js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         table.insert(TypeDescriptor {
             id: mut_vec_ty,
             name: None,
@@ -2396,22 +2399,26 @@ mod v6_2d_tests {
         plan.names.insert(x_arg, "x".to_owned());
         let opts = Opts::default();
         let summary = ItemSummary::synthetic_available(JsName::from("test_push_tracked"), None);
-        let mut heap = HeapPlan {
-            native_vec_enabled: true,
-            ..HeapPlan::default()
+        let heap = HeapPlan::default()
+            .with_native_vec(true)
+            .with_packed_arr_vec_types(std::collections::BTreeSet::from([vec_ty]))
+            .with_boxed_defs(crate::analysis::heap::TrackedSet::Exact(
+                std::collections::BTreeSet::from([elem_def]),
+            ));
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
         };
-        heap.packed_arr_vec_types.insert(vec_ty);
-        heap.boxed_defs.insert(elem_def);
-        let mut cx = JsCx::with_plans(
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             &interns,
             &opts,
             &summary,
-            ProgramPlans {
-                heap: Some(&heap),
-                ..ProgramPlans::default()
+            crate::lower::js::TestLowerConfig {
+                plans: &_plans_2,
+                ..crate::lower::js::TestLowerConfig::default()
             },
         );
         let dummy_op = Op {

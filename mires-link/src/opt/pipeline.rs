@@ -7,7 +7,7 @@
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
-use crate::jir::repr::{Func, PassResult, VerifiedFunc};
+use crate::jir::repr::{CarrierPolicy, Func, FuncMut, FuncStage, VerifiedFunc};
 use crate::jir::TypeTable;
 use crate::opts::Opts;
 
@@ -115,9 +115,9 @@ struct PipelineCx<'a> {
 
 /// Bitmask of fixpoint passes known to be clean (no-op on the current IR revision).
 ///
-/// Maintained automatically by [`PipelineTarget::run_step`]: whenever any mutating step reports
-/// [`PassResult::Changed`], every bit in that step's [`PipelineStep::invalidates_on_change`] mask
-/// is cleared; whenever a fixpoint pass reports [`PassResult::Unchanged`], its own bit in
+/// Maintained automatically by [`PipelineTarget::run_step`]: whenever any mutating step marks its
+/// [`FuncMut`] dirty, every bit in that step's [`PipelineStep::invalidates_on_change`] mask is
+/// cleared; whenever a fixpoint pass leaves its [`FuncMut`] clean, its own bit in
 /// [`PipelineStep::certifies_on_unchanged`] is set.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct CleanMask(u8);
@@ -153,8 +153,8 @@ impl CleanMask {
 /// Canonical per-step identity for [`PipelineTarget::run_step`].
 ///
 /// Centralizes the [`JirPass`] diagnostic label, the [`CleanMask`] bits automatically invalidated
-/// on [`PassResult::Changed`], and the [`CleanMask`] bit certified clean on
-/// [`PassResult::Unchanged`], making forgotten manual `*_clean` resets structurally impossible.
+/// when [`FuncMut`] is dirtied, and the [`CleanMask`] bit certified clean when [`FuncMut`] stays
+/// unmodified, making forgotten manual `*_clean` resets structurally impossible.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PipelineStep {
     HostArgs,
@@ -278,8 +278,8 @@ trait PipelineTarget: Sized {
         cx: &PipelineCx<'_>,
         step: PipelineStep,
         state: &mut PipelineState,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
-    ) -> Result<(Self, T), Decline>;
+        mutate: impl FnOnce(&mut FuncMut<'_>) -> T,
+    ) -> Result<(Self, T, bool), Decline>;
 }
 
 struct VerifiedTarget<S>(VerifiedFunc<S>);
@@ -290,7 +290,7 @@ impl<S> VerifiedTarget<S> {
     }
 }
 
-impl<S> PipelineTarget for VerifiedTarget<S> {
+impl<S: FuncStage> PipelineTarget for VerifiedTarget<S> {
     fn as_func(&self) -> &Func {
         &self.0
     }
@@ -300,29 +300,33 @@ impl<S> PipelineTarget for VerifiedTarget<S> {
         cx: &PipelineCx<'_>,
         step: PipelineStep,
         state: &mut PipelineState,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
-    ) -> Result<(Self, T), Decline> {
-        let mut changed = false;
-        let (next, out) = self.0.try_pass_with_interns(
-            cx.interns,
-            observed_carriers,
-            |raw| {
-                let res = mutate(raw);
-                if matches!(res, PassResult::Changed(_)) {
-                    changed = true;
-                }
-                res
-            },
-            |err| verify_decline(step.jir_pass(), err),
-        )?;
-        state.record_step(step, changed);
-        Ok((Self(next), out))
+        mutate: impl FnOnce(&mut FuncMut<'_>) -> T,
+    ) -> Result<(Self, T, bool), Decline> {
+        let (next, out, dirty) = self
+            .0
+            .try_pass_tracked_with_interns(cx.interns, mutate)
+            .map_err(|err| verify_decline(step.jir_pass(), err))?;
+        state.record_step(step, dirty);
+        Ok((Self(next), out, dirty))
     }
 }
 
 /// Borrowed `&mut Func` pipeline target for legacy and sizing-probe entry points.
 struct RawTarget<'a> {
     func: &'a mut Func,
+    /// Carrier policy frozen from the input function before any pass runs; ordinary optimization
+    /// passes must preserve this policy without widening it.
+    policy: CarrierPolicy,
+}
+
+impl<'a> RawTarget<'a> {
+    fn new(func: &'a mut Func) -> Self {
+        let policy = func
+            .values
+            .iter()
+            .fold(CarrierPolicy::BASELINE, |acc, def| acc.with(def.carrier));
+        Self { func, policy }
+    }
 }
 
 impl PipelineTarget for RawTarget<'_> {
@@ -335,22 +339,14 @@ impl PipelineTarget for RawTarget<'_> {
         cx: &PipelineCx<'_>,
         step: PipelineStep,
         state: &mut PipelineState,
-        mutate: impl FnOnce(&mut Func) -> PassResult<T, Decline>,
-    ) -> Result<(Self, T), Decline> {
-        match mutate(self.func) {
-            PassResult::Unchanged(out) => {
-                state.record_step(step, false);
-                Ok((self, out))
-            }
-            PassResult::Changed(out) => {
-                if cx.mode.verifies_steps() {
-                    verified_with_interns(self.func, cx.interns, step.jir_pass())?;
-                }
-                state.record_step(step, true);
-                Ok((self, out))
-            }
-            PassResult::Abort(err) => Err(err),
+        mutate: impl FnOnce(&mut FuncMut<'_>) -> T,
+    ) -> Result<(Self, T, bool), Decline> {
+        let (out, dirty) = FuncMut::track(self.func, mutate);
+        if dirty && cx.mode.verifies_steps() {
+            verified_with_interns(self.func, cx.interns, self.policy, step.jir_pass())?;
         }
+        state.record_step(step, dirty);
+        Ok((self, out, dirty))
     }
 }
 
@@ -362,14 +358,16 @@ fn run_witnessed_step<T: PipelineTarget, Out>(
     step: PipelineStep,
     state: &mut PipelineState,
     stats: &mut OptStats,
-    mutate: impl FnOnce(&mut Func, &mut WitnessBatch) -> PassResult<Out, Decline>,
-) -> Result<(T, Out), Decline> {
-    let (epoch, out) = WitnessedPass::begin(target).try_step(|target, witnesses| {
-        target.run_step(cx, step, state, |func| mutate(func, witnesses))
+    mutate: impl FnOnce(&mut FuncMut<'_>, &mut WitnessBatch) -> Out,
+) -> Result<(T, Out, bool), Decline> {
+    let (epoch, (out, dirty)) = WitnessedPass::begin(target).try_step(|target, witnesses| {
+        let (target, out, dirty) =
+            target.run_step(cx, step, state, |func| mutate(func, witnesses))?;
+        Ok::<_, Decline>((target, (out, dirty)))
     })?;
     let target = epoch
         .finish_and_check(|witnesses, target| checked(witnesses, target.as_func(), cx, stats))?;
-    Ok((target, out))
+    Ok((target, out, dirty))
 }
 
 /// Runs a single DCE pass inside a witness epoch and flushes its witnesses before returning.
@@ -380,29 +378,25 @@ fn run_dce_step<T: PipelineTarget>(
     stats: &mut OptStats,
     state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
-    run_witnessed_step(
+    let (next, changed, _) = run_witnessed_step(
         target,
         cx,
         PipelineStep::Dce,
         state,
         stats,
         |func, witnesses| {
-            let changed = crate::profile::time("opt.dce", || {
-                dce::run_with_interns(
+            crate::profile::time("opt.dce", || {
+                dce::run_tracked_with_interns(
                     func,
                     cx.table,
                     cx.interns,
                     dce_options,
                     &mut witnesses.closed,
                 )
-            });
-            if changed {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
+            })
         },
-    )
+    )?;
+    Ok((next, changed))
 }
 
 /// Runs typed loop-invariant code motion followed by dominator-tree GVN and cleanup DCE.
@@ -414,32 +408,27 @@ fn run_licm_and_gvn<T: PipelineTarget>(
     state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
     let emit_dw = cx.mode.dynamic_witness();
-    let (next, licm_changed) = target.run_step(cx, PipelineStep::Licm, state, |func| {
-        let changed = crate::profile::time("opt.licm", || {
-            super::licm::run_with_dynamic_witness(
+    let (next, licm_changed, _) = target.run_step(cx, PipelineStep::Licm, state, |func| {
+        crate::profile::time("opt.licm", || {
+            super::licm::run_tracked_with_dynamic_witness(
                 func,
                 cx.table,
                 Some(cx.interns),
                 cx.effects,
                 emit_dw,
             )
-        });
-        if changed {
-            PassResult::Changed(true)
-        } else {
-            PassResult::Unchanged(false)
-        }
+        })
     })?;
     target = next;
-    let (next, gvn_changed) = run_witnessed_step(
+    let (next, gvn_changed, _) = run_witnessed_step(
         target,
         cx,
         PipelineStep::Gvn,
         state,
         stats,
         |func, witnesses| {
-            let changed = crate::profile::time("opt.gvn", || {
-                super::gvn::run_with_dynamic_witness(
+            crate::profile::time("opt.gvn", || {
+                super::gvn::run_tracked_with_dynamic_witness(
                     func,
                     cx.table,
                     Some(cx.interns),
@@ -447,12 +436,7 @@ fn run_licm_and_gvn<T: PipelineTarget>(
                     &mut witnesses.closed,
                     emit_dw,
                 )
-            });
-            if changed {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
+            })
         },
     )?;
     target = next;
@@ -523,14 +507,14 @@ pub fn optimize_with_facts_and_effects(
             max_pea_rounds: 3,
         },
     };
-    let (_, _) = run(RawTarget { func }, &cx, stats)?;
+    let (_, _) = run(RawTarget::new(func), &cx, stats)?;
     Ok(())
 }
 
 /// Runs the lane's optimizer over a [`VerifiedFunc<S>`] with optional whole-program
 /// [`ProgramBoundsFacts`] and interprocedural [`EffectsSummaries`], preserving the verification
-/// capability token with zero extra runtime `verify()` calls.
-pub fn optimize_verified_with_facts_and_effects<S>(
+/// capability token, stage `S`, and [`CarrierPolicy`] with zero extra runtime `verify()` calls.
+pub fn optimize_verified_with_facts_and_effects<S: FuncStage>(
     func: VerifiedFunc<S>,
     table: &TypeTable,
     interns: &crate::jir::interns::Interns,
@@ -576,7 +560,7 @@ pub fn optimize_for_probe(
             max_pea_rounds: 3,
         },
     };
-    let (_, _) = run(RawTarget { func }, &cx, stats)?;
+    let (_, _) = run(RawTarget::new(func), &cx, stats)?;
     Ok(())
 }
 
@@ -596,11 +580,86 @@ pub fn optimize_for_inline_probe(
         effects: None,
         mode: PipelineMode::LightProbe,
     };
-    let (_, any_changed) = run(RawTarget { func }, &cx, stats)?;
+    let target = RawTarget::new(func);
+    let policy = target.policy;
+    let (_, any_changed) = run(target, &cx, stats)?;
     if any_changed {
-        verified(func, table, JirPass::InlineProbe)?;
+        verified_with_interns(func, interns, policy, JirPass::InlineProbe)?;
     }
     Ok(())
+}
+
+/// Read-only candidate filter for `host_args::run`, preventing unnecessary `FuncMut::raw_mut()`
+/// dirty marks on functions with no dynamic host `Invoke`/`Construct` marker calls.
+fn has_host_args_candidate(func: &Func, interns: &crate::jir::interns::Interns) -> bool {
+    use crate::jir::origin::CallerLocation;
+    use crate::jir::repr::{OpKind, RCallee};
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use mires_marker_abi::host::HostIntrinsic;
+
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    callee: RCallee::Direct { .. },
+                    track_caller: CallerLocation::None | CallerLocation::NotTracked,
+                    semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                    ..
+                } if matches!(
+                    interns.str(*section).and_then(HostIntrinsic::from_section),
+                    Some(HostIntrinsic::Invoke | HostIntrinsic::Construct)
+                )
+            )
+        })
+    })
+}
+
+/// Read-only candidate filter for `slice_forward::run_with_dynamic_witness`, preventing
+/// unnecessary `FuncMut::raw_mut()` dirty marks on functions with no slice views or indexed reads.
+fn has_slice_forward_candidate(
+    func: &Func,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+) -> bool {
+    use crate::jir::repr::{OpKind, Proj, Root};
+
+    let mut has_view = false;
+    let mut has_indexed_borrow = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if !has_view {
+                if let Some(res) = op.result {
+                    if super::slice_forward::slice_view_parts(
+                        table,
+                        Some(interns),
+                        &op.kind,
+                        func.values[res].ty,
+                    )
+                    .is_some()
+                    {
+                        has_view = true;
+                    }
+                }
+            }
+            if !has_indexed_borrow
+                && matches!(
+                    &op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(_),
+                        path,
+                        mutable: false,
+                    } if matches!(path.as_slice(), [Proj::Deref, Proj::Index(_)])
+                )
+            {
+                has_indexed_borrow = true;
+            }
+            if has_view && has_indexed_borrow {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The passes themselves, over whichever target the caller supplied.
@@ -618,14 +677,12 @@ fn run<T: PipelineTarget>(
         dce::Options::with_policy(passes.ssa_constprop(), passes.jir_pass(JirPass::Dce), None);
     let runs_dce = passes.ast_dce();
     if passes.ssa_host_args() {
-        let (next, host_args) =
+        let (next, host_args, _) =
             target.run_step(cx, PipelineStep::HostArgs, &mut state, |func| {
-                let res = super::host_args::run(func, table, interns);
-                if res.would_lower > 0 {
-                    PassResult::Changed(res)
-                } else {
-                    PassResult::Unchanged(res)
+                if !has_host_args_candidate(func.as_func(), interns) {
+                    return super::host_args::HostArgsStats::default();
                 }
+                super::host_args::run(func.raw_mut(), table, interns)
             })?;
         target = next;
         stats.host_args = host_args;
@@ -646,16 +703,11 @@ fn run<T: PipelineTarget>(
     for _ in 0..cx.mode.max_pea_rounds() {
         let mut round = false;
         if runs_pea && target.has_cells() && !state.clean.contains(CleanMask::PROMOTE) {
-            let (next, promoted) =
+            let (next, promoted, _) =
                 target.run_step(cx, PipelineStep::PromoteCells, &mut state, |func| {
-                    let changed = crate::profile::time("opt.promote_cell", || {
-                        super::partial_escape::promote_cell_borrows(func, table)
-                    });
-                    if changed {
-                        PassResult::Changed(true)
-                    } else {
-                        PassResult::Unchanged(false)
-                    }
+                    crate::profile::time("opt.promote_cell", || {
+                        super::partial_escape::promote_cell_borrows_tracked(func, table)
+                    })
                 })?;
             target = next;
             if promoted {
@@ -670,10 +722,10 @@ fn run<T: PipelineTarget>(
             round |= changed;
         }
         if runs_pea && !state.clean.contains(CleanMask::PEA) {
-            let (next, (pea, changed)) =
+            let (next, (pea, changed), _) =
                 target.run_step(cx, PipelineStep::Pea, &mut state, |func| {
                     let pea = crate::profile::time("opt.pea", || {
-                        super::partial_escape::run_with_options(
+                        super::partial_escape::run_with_options_tracked(
                             func,
                             table,
                             Some(interns),
@@ -683,16 +735,12 @@ fn run<T: PipelineTarget>(
                     let mut changed = pea.changed()
                         || (!func.cells.is_empty()
                             && crate::profile::time("opt.unbox_cells", || {
-                                super::partial_escape::unbox_cells(func, table)
+                                super::partial_escape::unbox_cells_tracked(func, table)
                             }));
-                    if super::native_map_fold::fold_native_map_slot_refs(func, table) {
+                    if super::native_map_fold::fold_native_map_slot_refs_tracked(func, table) {
                         changed = true;
                     }
-                    if changed {
-                        PassResult::Changed((pea, true))
-                    } else {
-                        PassResult::Unchanged((pea, false))
-                    }
+                    (pea, changed)
                 })?;
             target = next;
             stats.pea.objects += pea.objects;
@@ -733,21 +781,16 @@ fn run<T: PipelineTarget>(
     if cx.mode.runs_gvn_and_range() && passes.ssa_bce_hoist() {
         // Verify `LoopVersioned` structural isomorphism immediately before `range` specializes
         // the fast clone by deleting bounds checks.
-        let (next, versioned) = run_witnessed_step(
+        let (next, versioned, _) = run_witnessed_step(
             target,
             cx,
             PipelineStep::BceHoist,
             &mut state,
             stats,
             |func, witnesses| {
-                let changed = crate::profile::time("opt.bce_hoist", || {
-                    super::bce_hoist::run(func, table, &mut witnesses.anchored)
-                });
-                if changed {
-                    PassResult::Changed(true)
-                } else {
-                    PassResult::Unchanged(false)
-                }
+                crate::profile::time("opt.bce_hoist", || {
+                    super::bce_hoist::run_tracked(func, table, &mut witnesses.anchored)
+                })
             },
         )?;
         target = next;
@@ -762,15 +805,15 @@ fn run<T: PipelineTarget>(
         // `BoundsRemoved` witnesses name blocks and values of the function as `range` left it;
         // `run_witnessed_step` checks and consumes the epoch before shadow-check block splitting
         // or cleanup DCE can renumber `target`.
-        let (next, range) = run_witnessed_step(
+        let (next, range, _) = run_witnessed_step(
             target,
             cx,
             PipelineStep::Range,
             &mut state,
             stats,
             |func, witnesses| {
-                let range = crate::profile::time("opt.range", || {
-                    range::run_with_dynamic_witnesses(
+                crate::profile::time("opt.range", || {
+                    range::run_tracked_with_dynamic_witnesses(
                         func,
                         table,
                         interns,
@@ -779,31 +822,21 @@ fn run<T: PipelineTarget>(
                         witnesses,
                         emit_bce_shadows.then_some(&mut bce_shadows),
                     )
-                });
-                if range.changed() {
-                    PassResult::Changed(range)
-                } else {
-                    PassResult::Unchanged(range)
-                }
+                })
             },
         )?;
         target = next;
         if !bce_shadows.is_empty() {
-            let (next, _) =
+            let (next, _, _) =
                 target.run_step(cx, PipelineStep::DynamicWitness, &mut state, |func| {
-                    let emitted = crate::profile::time("opt.dynamic_witness.bce", || {
+                    crate::profile::time("opt.dynamic_witness.bce", || {
                         super::dynamic_witness::materialize_bce_checks(
-                            func,
+                            func.raw_mut(),
                             table,
                             Some(interns),
                             &bce_shadows,
                         )
-                    });
-                    if emitted {
-                        PassResult::Changed(true)
-                    } else {
-                        PassResult::Unchanged(false)
-                    }
+                    })
                 })?;
             target = next;
         }
@@ -823,15 +856,9 @@ fn run<T: PipelineTarget>(
         }
     }
     if cx.mode.runs_gvn_and_range() && passes.ssa_loop_unroll() {
-        let (next, unrolled) =
+        let (next, unrolled, _) =
             target.run_step(cx, PipelineStep::LoopUnroll, &mut state, |func| {
-                let changed =
-                    crate::profile::time("opt.loop_unroll", || loop_unroll::run(func, table));
-                if changed {
-                    PassResult::Changed(true)
-                } else {
-                    PassResult::Unchanged(false)
-                }
+                crate::profile::time("opt.loop_unroll", || loop_unroll::run_tracked(func, table))
             })?;
         target = next;
         if unrolled {
@@ -864,15 +891,14 @@ fn run<T: PipelineTarget>(
         target = run_enum_repr_dynamic_witness(target, cx, &mut state)?;
     }
     if runs_pea && cx.mode.sinks_pure_ops() {
-        let (next, sunk) = target.run_step(cx, PipelineStep::SinkPure, &mut state, |func| {
-            let sunk = crate::profile::time("opt.sink_pure", || {
-                super::partial_escape::sink_pure_ops_with_interns(func, table, Some(interns))
-            });
-            if sunk {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
+        let (next, sunk, _) = target.run_step(cx, PipelineStep::SinkPure, &mut state, |func| {
+            crate::profile::time("opt.sink_pure", || {
+                super::partial_escape::sink_pure_ops_tracked_with_interns(
+                    func,
+                    table,
+                    Some(interns),
+                )
+            })
         })?;
         target = next;
         if sunk {
@@ -893,20 +919,15 @@ fn run_post_range_slice_forward<T: PipelineTarget>(
     stats: &mut OptStats,
     state: &mut PipelineState,
 ) -> Result<T, Decline> {
-    let (next, forwarded) =
+    let (next, forwarded, _) =
         target.run_step(cx, PipelineStep::PostRangeSliceForward, state, |func| {
-            let changed = crate::profile::time("opt.pea.post_range_slice", || {
-                super::partial_escape::forward_slice_views_post_range(
+            crate::profile::time("opt.pea.post_range_slice", || {
+                super::partial_escape::forward_slice_views_post_range_tracked(
                     func,
                     cx.table,
                     Some(cx.interns),
                 )
-            });
-            if changed {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
+            })
         })?;
     target = next;
     if forwarded {
@@ -930,18 +951,16 @@ fn run_slice_forward<T: PipelineTarget>(
     state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
     let emit_dw = cx.mode.dynamic_witness();
-    let (next, forwarded) = target.run_step(cx, PipelineStep::SliceForward, state, |func| {
-        let forwarded = super::slice_forward::run_with_dynamic_witness(
-            func,
+    let (next, forwarded, _) = target.run_step(cx, PipelineStep::SliceForward, state, |func| {
+        if !has_slice_forward_candidate(func.as_func(), cx.table, cx.interns) {
+            return 0;
+        }
+        super::slice_forward::run_with_dynamic_witness(
+            func.raw_mut(),
             cx.table,
             Some(cx.interns),
             emit_dw,
-        );
-        if forwarded > 0 {
-            PassResult::Changed(forwarded)
-        } else {
-            PassResult::Unchanged(0)
-        }
+        )
     })?;
     target = next;
     if forwarded > 0 {
@@ -960,15 +979,14 @@ fn run_enum_repr_dynamic_witness<T: PipelineTarget>(
     cx: &PipelineCx<'_>,
     state: &mut PipelineState,
 ) -> Result<T, Decline> {
-    let (next, _) = target.run_step(cx, PipelineStep::DynamicWitness, state, |func| {
-        let emitted = crate::profile::time("opt.dynamic_witness.enum_repr", || {
-            super::dynamic_witness::materialize_enum_repr_checks(func, cx.table, Some(cx.interns))
-        });
-        if emitted {
-            PassResult::Changed(true)
-        } else {
-            PassResult::Unchanged(false)
-        }
+    let (next, _, _) = target.run_step(cx, PipelineStep::DynamicWitness, state, |func| {
+        crate::profile::time("opt.dynamic_witness.enum_repr", || {
+            super::dynamic_witness::materialize_enum_repr_checks(
+                func.raw_mut(),
+                cx.table,
+                Some(cx.interns),
+            )
+        })
     })?;
     Ok(next)
 }
@@ -981,15 +999,10 @@ fn run_memo_slots<T: PipelineTarget>(
     stats: &mut OptStats,
     state: &mut PipelineState,
 ) -> Result<T, Decline> {
-    let (next, memo_changed) = target.run_step(cx, PipelineStep::MemoSlots, state, |func| {
-        let changed = crate::profile::time("opt.memo_slots", || {
-            super::memo_slots::run(func, cx.table, cx.interns)
-        });
-        if changed {
-            PassResult::Changed(true)
-        } else {
-            PassResult::Unchanged(false)
-        }
+    let (next, memo_changed, _) = target.run_step(cx, PipelineStep::MemoSlots, state, |func| {
+        crate::profile::time("opt.memo_slots", || {
+            super::memo_slots::run_tracked(func, cx.table, cx.interns)
+        })
     })?;
     target = next;
     if memo_changed {
@@ -1012,16 +1025,12 @@ fn run_post_cell_cleanup<T: PipelineTarget>(
 ) -> Result<T, Decline> {
     let table = cx.table;
     if !state.clean.contains(CleanMask::PROMOTE) {
-        let (next, promoted) = target.run_step(cx, PipelineStep::PromoteCells, state, |func| {
-            let changed = crate::profile::time("opt.promote_cell", || {
-                super::partial_escape::promote_cell_borrows(func, table)
-            });
-            if changed {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
-        })?;
+        let (next, promoted, _) =
+            target.run_step(cx, PipelineStep::PromoteCells, state, |func| {
+                crate::profile::time("opt.promote_cell", || {
+                    super::partial_escape::promote_cell_borrows_tracked(func, table)
+                })
+            })?;
         target = next;
         if promoted {
             stats.sroa_changed = true;
@@ -1035,15 +1044,10 @@ fn run_post_cell_cleanup<T: PipelineTarget>(
         }
     }
     if !state.clean.contains(CleanMask::PEA) {
-        let (next, unboxed) = target.run_step(cx, PipelineStep::UnboxCells, state, |func| {
-            let changed = crate::profile::time("opt.unbox_cells", || {
-                super::partial_escape::unbox_cells(func, table)
-            });
-            if changed {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
+        let (next, unboxed, _) = target.run_step(cx, PipelineStep::UnboxCells, state, |func| {
+            crate::profile::time("opt.unbox_cells", || {
+                super::partial_escape::unbox_cells_tracked(func, table)
+            })
         })?;
         target = next;
         if unboxed {
@@ -1054,7 +1058,9 @@ fn run_post_cell_cleanup<T: PipelineTarget>(
 }
 
 /// Runs `slice_iter` once, validates any cursor witnesses before DCE renumbers blocks,
-/// and cleans up the dead adapter graph. Returns the target and whether any loop was lowered.
+/// and cleans up the dead adapter graph inside the same verified step so `slice_iter`'s
+/// deleted iterator-state ops are compacted before SSA verification runs. Returns the target
+/// and whether any loop was lowered.
 fn run_slice_iter<T: PipelineTarget>(
     target: T,
     cx: &PipelineCx<'_>,
@@ -1062,47 +1068,42 @@ fn run_slice_iter<T: PipelineTarget>(
     stats: &mut OptStats,
     state: &mut PipelineState,
 ) -> Result<(T, bool), Decline> {
-    target.run_step(cx, PipelineStep::SliceIter, state, |func| {
-        let mut slice_epoch = WitnessedPass::begin(&mut *func);
-        let lowered = super::slice_iter::run_with_interns(
-            slice_epoch.target_mut(),
-            cx.table,
-            Some(cx.interns),
-        );
+    let (target, outcome, _) = target.run_step(cx, PipelineStep::SliceIter, state, |func| {
+        let lowered = super::slice_iter::run_tracked_with_interns(func, cx.table, Some(cx.interns));
         if lowered.is_empty() {
-            let _ = slice_epoch.finish_unchanged();
-            return PassResult::Unchanged(false);
+            return Ok::<_, Decline>((0usize, false));
         }
         stats.slice_iterator_loops_would_lower += lowered.len() as u32;
+        let mut slice_witnesses = WitnessBatch::new();
         for loop_info in &lowered {
-            slice_epoch.record_anchored(loop_info.to_witness());
+            slice_witnesses.anchored.push(loop_info.to_witness());
         }
-        // `func` is exclusively owned by `slice_epoch` until `finish_and_check` consumes it,
-        // preventing cleanup DCE from renumbering blocks before `SliceCursorLoop` is verified.
-        let func = match slice_epoch
-            .finish_and_check(|witnesses, func| checked(witnesses, func, cx, stats))
-        {
-            Ok(func) => func,
-            Err(decline) => return PassResult::Abort(decline),
-        };
-        let mut dce_epoch = WitnessedPass::begin(func);
-        let (dce_func, dce_witnesses) = dce_epoch.split_mut();
-        if dce::run_with_interns(
-            dce_func,
+        // Validate `SliceCursorLoop` witnesses before cleanup DCE renumbers blocks/values.
+        let slice_check = checked(&mut slice_witnesses, func, cx, stats);
+        // `slice_iter` removes dead iterator-state ops/params and delegates ValueId compaction to
+        // cleanup DCE; run DCE before `run_step` verifies the compacted IR.
+        let mut dce_witnesses = WitnessBatch::new();
+        let dce_changed = dce::run_tracked_with_interns(
+            func,
             cx.table,
             cx.interns,
             dce_options,
             &mut dce_witnesses.closed,
-        ) {
-            stats.ast_dce_changed = true;
+        );
+        slice_check?;
+        if dce_changed {
+            checked(&mut dce_witnesses, func, cx, stats)?;
         }
-        if let Err(decline) =
-            dce_epoch.finish_and_check(|witnesses, func| checked(witnesses, func, cx, stats))
-        {
-            return PassResult::Abort(decline);
-        }
-        PassResult::Changed(true)
-    })
+        Ok((lowered.len(), dce_changed))
+    })?;
+    let (lowered_count, dce_changed) = outcome?;
+    if lowered_count == 0 {
+        return Ok((target, false));
+    }
+    if dce_changed {
+        stats.ast_dce_changed = true;
+    }
+    Ok((target, true))
 }
 
 /// Runs the independent witness checks over one batch, when they are enabled, and turns a
@@ -1141,39 +1142,21 @@ fn verify_decline(pass: JirPass, err: mires_object::jir::VerifyError) -> Decline
     })
 }
 
-/// `Func::verify` as a [`Decline`]: the item falls back rather than the build failing.
+/// `Func::verify_carriers_with_interns` as a [`Decline`]: the item falls back rather than the
+/// build failing.
 ///
-/// Verified under the carriers the function's values already have: a committed representation plan
-/// leaves non-baseline carriers behind, which its own commit verified under the exact committed
-/// policy — a pass must not decline the item for carrying them. A pass cannot invent a carrier (it
-/// only moves and copies `ValueDef`s), so deriving the policy from the values keeps the canary
-/// while accepting the plan's work.
+/// Always checks against the caller's explicit [`CarrierPolicy`] (never widening carriers
+/// implicitly).
 fn verified_with_interns(
     func: &Func,
     interns: &crate::jir::interns::Interns,
+    policy: CarrierPolicy,
     pass: JirPass,
 ) -> Result<(), Decline> {
     crate::profile::time("opt.verify", || {
-        func.verify_carriers_with_interns(interns, observed_carriers(func))
+        func.verify_carriers_with_interns(interns, policy)
             .map_err(|err| verify_decline(pass, err))
     })
-}
-
-fn verified(func: &Func, table: &TypeTable, pass: JirPass) -> Result<(), Decline> {
-    crate::profile::time("opt.verify", || {
-        func.verify_carriers(table, observed_carriers(func))
-            .map_err(|err| verify_decline(pass, err))
-    })
-}
-
-/// The carriers a function's values actually use: the policy an already-committed function is
-/// re-verified under after a pass or a plan rewrite.
-pub fn observed_carriers(func: &Func) -> crate::jir::repr::CarrierPolicy {
-    func.values
-        .iter()
-        .fold(crate::jir::repr::CarrierPolicy::BASELINE, |policy, def| {
-            policy.with(def.carrier)
-        })
 }
 
 #[cfg(test)]
@@ -1292,20 +1275,11 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(U32)
             },
         });
         table.insert(TypeDescriptor {
@@ -1313,28 +1287,13 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: BOOL,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(BOOL),
         });
         let interns = Interns {
             types: table.clone(),
             ..Interns::default()
         };
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
 
         // Duplicate `x + 1` (eliminated by GVN) plus a redundant `mask < 16` bounds assert after
         // `mask = x & 7` (eliminated by range).
@@ -1359,7 +1318,10 @@ mod tests {
         let x = b.param(U32, O);
         let one = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1387,7 +1349,10 @@ mod tests {
         );
         let seven = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1404,7 +1369,10 @@ mod tests {
         );
         let sixteen = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1516,20 +1484,11 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(U32)
             },
         });
         table.insert(TypeDescriptor {
@@ -1537,28 +1496,13 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: BOOL,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(BOOL),
         });
         let interns = Interns {
             types: table.clone(),
             ..Interns::default()
         };
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
 
         // Entry computes `cold_add = x + 1` used only in the `cold` arm.
         let mut b = FuncBuilder::new(
@@ -1585,7 +1529,10 @@ mod tests {
         let x = b.param(U32, O);
         let one = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1680,20 +1627,11 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(U32)
             },
         });
         table.insert(TypeDescriptor {
@@ -1702,38 +1640,30 @@ mod tests {
             kind: TypeKind::Tuple(vec![U32, U32]),
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: PAIR,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: vec![
-                    FieldDescriptor {
-                        ty: U32,
-                        offset: 0,
-                        key: mires_object::jir::types::FieldKey::Index(0),
-                    },
-                    FieldDescriptor {
-                        ty: U32,
-                        offset: 4,
-                        key: mires_object::jir::types::FieldKey::Index(1),
-                    },
-                ],
+                shape: crate::jir::types::JsShape::PositionalFields(
+                    mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            ty: U32,
+                            offset: 0,
+                            key: mires_object::jir::types::FieldKey::Index(0),
+                        },
+                        FieldDescriptor {
+                            ty: U32,
+                            offset: 4,
+                            key: mires_object::jir::types::FieldKey::Index(1),
+                        },
+                    ]),
+                ),
+                ..JsFacts::plain(PAIR)
             },
         });
         let interns = Interns {
             types: table.clone(),
             ..Interns::default()
         };
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
 
         // Dead constant triggers round-0 DCE; escaping tuple `(x, x)` passed to `Throw` gives
         // PEA 1 candidate object that escapes (`changed = false`). Round 1 must not re-run PEA
@@ -1759,7 +1689,10 @@ mod tests {
         let x = b.param(U32, O);
         let _dead = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1830,17 +1763,12 @@ mod tests {
         let s_emit = interns.intern_str("emit_escaped");
 
         let mk_js = |int: Option<IntFacts>, peeled: TypeId, pf: Option<PointerForm>| JsFacts {
-            int,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: pf,
-            byte_element: false,
-            fields: Vec::new(),
+            shape: match (int, pf) {
+                (Some(i), _) => crate::jir::types::JsShape::Int(i),
+                (None, Some(p)) => crate::jir::types::JsShape::Pointer(p),
+                (None, None) => crate::jir::types::JsShape::Plain,
+            },
+            ..JsFacts::plain(peeled)
         };
         let align4 = std::num::NonZeroU64::new(4).unwrap();
         let mut table = TypeTable::new();
@@ -1965,7 +1893,10 @@ mod tests {
         let init_bytes = b.param(REF_SLICE_U8, O);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2130,7 +2061,10 @@ mod tests {
         );
         let one = b.op(
             split_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2193,7 +2127,10 @@ mod tests {
         );
         let quote = b.op(
             first_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 34, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 34,
+                width: IntWidth::W8,
+            }),
             U8,
             O,
         );
@@ -2261,7 +2198,10 @@ mod tests {
         );
         let zero2 = b.op(
             cold_esc,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -2280,10 +2220,7 @@ mod tests {
             .finish()
             .into_verified::<PreAbi>(&table)
             .expect("fixture verifies");
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
         let mut stats = OptStats::default();
         let out = optimize_verified_with_facts_and_effects(
             func, &table, &interns, &opts, None, None, &mut stats,
@@ -2326,5 +2263,117 @@ mod tests {
             1,
             "both aggregate_raw_ptr ops must be sunk into the single cold escape block"
         );
+    }
+
+    #[test]
+    fn verified_target_run_step_preserves_carrier_policy_and_tracks_silent_mutations() {
+        use crate::jir::interns::Interns;
+        use crate::jir::repr::{Carrier, FuncBuilder, PreAbi, RTerm};
+        use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
+        use crate::jir::types::{
+            IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind,
+        };
+        use crate::jir::OriginId;
+
+        const U32: TypeId = TypeId(1);
+        const O: OriginId = OriginId(0);
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(U32)
+            },
+        });
+        let interns = Interns {
+            types: table.clone(),
+            ..Interns::default()
+        };
+        let opts = Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+        let cx = PipelineCx {
+            table: &table,
+            interns: &interns,
+            opts: &opts,
+            facts: None,
+            effects: None,
+            mode: PipelineMode::Full {
+                inject_fault: false,
+                dynamic_witness: false,
+                max_pea_rounds: 1,
+            },
+        };
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        b.terminate(entry, RTerm::Return(Some(x)));
+        let verified = b
+            .finish()
+            .into_verified_with_interns::<PreAbi>(&interns)
+            .expect("baseline fixture verifies");
+        assert_eq!(verified.carrier_policy(), CarrierPolicy::BASELINE);
+
+        // Read-only step leaves `dirty == false`, certifies DCE clean, and preserves policy.
+        let mut state = PipelineState::default();
+        let (target, (), dirty) = VerifiedTarget(verified.clone())
+            .run_step(&cx, PipelineStep::Dce, &mut state, |fm| {
+                let _ = fm.blocks.len();
+            })
+            .expect("read-only step succeeds");
+        assert!(!dirty);
+        assert!(!state.any_changed);
+        assert!(state.clean.contains(CleanMask::DCE));
+        assert_eq!(
+            target.into_verified().carrier_policy(),
+            CarrierPolicy::BASELINE
+        );
+
+        // Full no-op pipeline leaves `any_changed == false` and preserves `CarrierPolicy::BASELINE`.
+        let mut stats = OptStats::default();
+        let (noop_target, any_changed) =
+            run(VerifiedTarget(verified.clone()), &cx, &mut stats).expect("noop pipeline ok");
+        assert!(!any_changed);
+        assert_eq!(
+            noop_target.into_verified().carrier_policy(),
+            CarrierPolicy::BASELINE
+        );
+
+        // Even if a buggy pass returns `false` after stamping a disallowed non-baseline carrier,
+        // `VerifiedTarget::run_step` tracks the mutation via `FuncMut` and rejects carrier
+        // widening rather than accepting whatever carriers appear in the mutated body.
+        let mut bad_state = PipelineState::default();
+        let err = VerifiedTarget(verified)
+            .run_step(&cx, PipelineStep::Pea, &mut bad_state, |fm| {
+                fm.value_mut(x).carrier = Carrier::NativeMap;
+                false
+            })
+            .err()
+            .expect("ordinary pipeline step must not widen CarrierPolicy implicitly");
+        assert!(matches!(err, Decline::Lower(LowerDecline::Other { .. })));
     }
 }

@@ -885,7 +885,7 @@ fn expr_may_mutate_src(
     jsast::any_expr(expr, |e| match e {
         Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
             AssignTarget::Ident(n) => n == base_ident,
-            AssignTarget::Member(_, p) => prop_matches(p),
+            AssignTarget::Member { prop, .. } => prop_matches(prop.as_str()),
             AssignTarget::Index(_, key) => match key.as_ref() {
                 Expr::Str(p) => prop_matches(p),
                 _ => true,
@@ -913,7 +913,7 @@ fn stmt_mutates_src_before_use(stmt: &Stmt, src: &Expr) -> bool {
         Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
             let lhs_mutates = match lhs {
                 AssignTarget::Ident(_) => false,
-                AssignTarget::Member(obj, _) => {
+                AssignTarget::Member { object: obj, .. } => {
                     expr_may_mutate_src(obj, base_ident, src_prop, false)
                 }
                 AssignTarget::Index(obj, key) => {

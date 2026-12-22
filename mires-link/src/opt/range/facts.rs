@@ -15,6 +15,10 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
 use super::super::witness::CmpOp;
+use super::domain::{
+    interval_at_dom, normalize_cmp_binary, scope_fact_list, single_switch_edge, term_fact_indices,
+    NormalizedCmp, UnsignedDomain,
+};
 use super::gvn::LenOrigin;
 use super::iv::{width_max, Iv};
 use super::metadata::is_slice_pointer;
@@ -31,7 +35,7 @@ fn inspect_val_ty(table: &TypeTable, ty: TypeId, need_vec_check: bool) -> (Optio
     };
     let unsigned_bits = raw
         .js
-        .int
+        .int()
         .and_then(|int| (!int.signed).then_some(int.bits()));
     if !need_vec_check || unsigned_bits.is_some() {
         return (unsigned_bits, false);
@@ -220,7 +224,7 @@ impl Analysis {
             analysis.collect_affine_defs(func, table, interns);
         }
         analysis.collect_facts(func, table, interns, &no_excluded);
-        analysis.scope_facts(func);
+        analysis.scope_facts();
         if has_unsigned {
             analysis.collect_min_param_facts(func, table, interns);
             analysis.compute_intervals_with_signed_bridge(ctx, &no_excluded);
@@ -335,8 +339,8 @@ impl Analysis {
                             ),
                         }
                     }
-                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        SimpleGvnKey::Scalar(*bits, *bytes, ty)
+                    OpKind::Const(ConstTree::Scalar { bits, width }) => {
+                        SimpleGvnKey::Scalar(*bits, width.bytes(), ty)
                     }
                     OpKind::Binary {
                         op: binary,
@@ -390,8 +394,8 @@ impl Analysis {
                 };
                 let max = width_max(bits);
                 let const_u = |side: ValueId| match self.def_kind(func, self.canon(side)) {
-                    Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) => {
-                        Some(mask(*raw, *bytes).min(max))
+                    Some(OpKind::Const(ConstTree::Scalar { bits: raw, width })) => {
+                        Some(mask(*raw, width.bytes()).min(max))
                     }
                     _ => None,
                 };
@@ -425,9 +429,9 @@ impl Analysis {
                         match self.def_kind(func, self.canon(*r)) {
                             Some(OpKind::Const(ConstTree::Scalar {
                                 bits: shift_raw,
-                                bytes,
+                                width,
                             })) => {
-                                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+                                let shift = (mask(*shift_raw, width.bytes()) as u32) & (bits - 1);
                                 if shift < 128 {
                                     Some(AffineDef::Scale {
                                         base: *l,
@@ -785,7 +789,7 @@ impl Analysis {
         self.min_param_facts.clear();
         self.min_intrinsic_facts.clear();
         self.collect_facts(ctx.func, ctx.table, ctx.interns, excluded);
-        self.scope_facts(ctx.func);
+        self.scope_facts();
         self.collect_min_param_facts(ctx.func, ctx.table, ctx.interns);
         self.compute_intervals_with_signed_bridge(ctx, excluded);
         self.compute_downward_bounds(ctx.func, ctx.table);
@@ -808,17 +812,7 @@ impl Analysis {
     /// when `self.canon(v)`'s defining block dominates `block`, preventing sibling-branch facts
     /// from leaking through non-dominating value-numbering representatives.
     pub(super) fn interval_at(&self, v: ValueId, block: RBlockId) -> Option<Iv> {
-        let c = self.canon(v);
-        if c != v && self.doms.dominates(self.def_blocks[c], block) {
-            match (self.intervals[v], self.intervals[c]) {
-                (Some(a), Some(b)) => {
-                    Iv::try_new(a.lo().max(b.lo()), a.hi().min(b.hi())).or(Some(b))
-                }
-                (a, b) => b.or(a),
-            }
-        } else {
-            self.intervals[v]
-        }
+        interval_at_dom::<UnsignedDomain>(&self.intervals, self, v, block)
     }
 
     #[inline]
@@ -927,7 +921,9 @@ impl Analysis {
             return None;
         }
         match self.def_kind(func, self.canon(*divisor)) {
-            Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) if mask(*bits, *bytes) != 0 => {
+            Some(OpKind::Const(ConstTree::Scalar { bits, width }))
+                if mask(*bits, width.bytes()) != 0 =>
+            {
                 Some(self.canon(*base))
             }
             _ => None,
@@ -949,8 +945,8 @@ impl Analysis {
             let cv = self.canon(v);
             let max = self.widths[cv].map_or(u128::MAX, width_max);
             match self.def_kind(func, cv) {
-                Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => {
-                    Some(mask(*bits, *bytes).min(max))
+                Some(OpKind::Const(ConstTree::Scalar { bits, width })) => {
+                    Some(mask(*bits, width.bytes()).min(max))
                 }
                 _ => None,
             }
@@ -1018,20 +1014,14 @@ impl Analysis {
                     }
                 }
             };
-            match (op, positive) {
-                (BinaryOp::Lt, true) => push(*l, Rel::Lt, *r),
-                (BinaryOp::Lt, false) => push(*r, Rel::Le, *l),
-                (BinaryOp::Le, true) => push(*l, Rel::Le, *r),
-                (BinaryOp::Le, false) => push(*r, Rel::Lt, *l),
-                (BinaryOp::Gt, true) => push(*r, Rel::Lt, *l),
-                (BinaryOp::Gt, false) => push(*l, Rel::Le, *r),
-                (BinaryOp::Ge, true) => push(*r, Rel::Le, *l),
-                (BinaryOp::Ge, false) => push(*l, Rel::Lt, *r),
-                (BinaryOp::Eq, true) | (BinaryOp::Ne, false) => {
+            match normalize_cmp_binary(*op, positive) {
+                Some(NormalizedCmp::Order { rel, swap: false }) => push(*l, rel, *r),
+                Some(NormalizedCmp::Order { rel, swap: true }) => push(*r, rel, *l),
+                Some(NormalizedCmp::Eq) => {
                     push(*l, Rel::Le, *r);
                     push(*r, Rel::Le, *l);
                 }
-                (BinaryOp::Ne, true) | (BinaryOp::Eq, false) => {
+                Some(NormalizedCmp::Ne) => {
                     if let Some(c) = const_val(*r) {
                         ne_facts.push(NeFact { v: *l, c, site });
                     } else if let Some(c) = const_val(*l) {
@@ -1048,7 +1038,7 @@ impl Analysis {
                         }
                     }
                 }
-                _ => {}
+                None => {}
             }
         };
 
@@ -1093,25 +1083,7 @@ impl Analysis {
             else {
                 continue;
             };
-            let mut single: Option<Option<u128>> = None;
-            let mut many = false;
-            for case in cases {
-                if case.target.block == block_id {
-                    if single.is_some() {
-                        many = true;
-                        break;
-                    }
-                    single = Some(Some(case.value));
-                }
-            }
-            if !many && default.block == block_id {
-                if single.is_some() {
-                    many = true;
-                } else {
-                    single = Some(None);
-                }
-            }
-            let Some(only_edge) = (!many).then_some(single).flatten() else {
+            let Some(only_edge) = single_switch_edge(cases, default, block_id) else {
                 continue;
             };
             let site = Site::Edge {
@@ -1185,88 +1157,19 @@ impl Analysis {
     /// Distributes fact indices to the blocks they hold in: a fact holds at a block's entry when
     /// its site is an edge into the block or a dominator, or an assert in a strict dominator
     /// (every op of a strict dominator has run by the time the block is entered).
-    pub(super) fn scope_facts(&mut self, func: &Func) {
-        let has_facts = !self.facts.is_empty();
-        let has_ne_facts = !self.ne_facts.is_empty();
-        if !has_facts && !has_ne_facts {
-            return;
-        }
-        let n_blocks = func.blocks.len();
-        let by_edge_target = if has_facts {
-            let mut by_edge: IndexVec<RBlockId, Vec<usize>> =
-                IndexVec::from_elem(Vec::new(), n_blocks);
-            for list in &mut self.block_assert_facts {
-                list.clear();
-            }
-            for (index, fact) in self.facts.iter().enumerate() {
-                match fact.site {
-                    Site::Edge { target, .. } => by_edge[target].push(index),
-                    Site::Assert { block, .. } => self.block_assert_facts[block].push(index),
-                }
-            }
-            Some(by_edge)
-        } else {
-            None
-        };
-
-        let ne_by_edge_target = if has_ne_facts {
-            let mut by_edge: IndexVec<RBlockId, Vec<usize>> =
-                IndexVec::from_elem(Vec::new(), n_blocks);
-            for list in &mut self.block_assert_ne_facts {
-                list.clear();
-            }
-            for (index, fact) in self.ne_facts.iter().enumerate() {
-                match fact.site {
-                    Site::Edge { target, .. } => by_edge[target].push(index),
-                    Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(index),
-                }
-            }
-            Some(by_edge)
-        } else {
-            None
-        };
-
-        for rpo_idx in 0..self.doms.rpo.len() {
-            let block = self.doms.rpo[rpo_idx];
-            let idom = self.doms.idom[block].filter(|&i| i != block);
-            if let Some(ref by_edge_target) = by_edge_target {
-                let edges = &by_edge_target[block];
-                let mut list = match idom {
-                    Some(idom) => {
-                        let parent_entry = &self.entry_facts[idom];
-                        let parent_asserts = &self.block_assert_facts[idom];
-                        let mut inherited = Vec::with_capacity(
-                            parent_entry.len() + parent_asserts.len() + edges.len(),
-                        );
-                        inherited.extend_from_slice(parent_entry);
-                        inherited.extend_from_slice(parent_asserts);
-                        inherited
-                    }
-                    None => Vec::with_capacity(edges.len()),
-                };
-                list.extend_from_slice(edges);
-                self.entry_facts[block] = list;
-            }
-
-            if let Some(ref ne_by_edge_target) = ne_by_edge_target {
-                let edges = &ne_by_edge_target[block];
-                let mut ne_list = match idom {
-                    Some(idom) => {
-                        let parent_entry = &self.entry_ne_facts[idom];
-                        let parent_asserts = &self.block_assert_ne_facts[idom];
-                        let mut inherited = Vec::with_capacity(
-                            parent_entry.len() + parent_asserts.len() + edges.len(),
-                        );
-                        inherited.extend_from_slice(parent_entry);
-                        inherited.extend_from_slice(parent_asserts);
-                        inherited
-                    }
-                    None => Vec::with_capacity(edges.len()),
-                };
-                ne_list.extend_from_slice(edges);
-                self.entry_ne_facts[block] = ne_list;
-            }
-        }
+    pub(super) fn scope_facts(&mut self) {
+        scope_fact_list(
+            &self.doms,
+            &self.facts,
+            &mut self.entry_facts,
+            &mut self.block_assert_facts,
+        );
+        scope_fact_list(
+            &self.doms,
+            &self.ne_facts,
+            &mut self.entry_ne_facts,
+            &mut self.block_assert_ne_facts,
+        );
     }
 
     fn collect_min_intrinsic_facts(&mut self, func: &Func, interns: &Interns) {
@@ -1346,25 +1249,7 @@ impl Analysis {
                 else {
                     return None;
                 };
-                let mut only_edge: Option<Option<u128>> = None;
-                let mut many = false;
-                for c in cases {
-                    if c.target.block == blk {
-                        if only_edge.is_some() {
-                            many = true;
-                            break;
-                        }
-                        only_edge = Some(Some(c.value));
-                    }
-                }
-                if !many && default.block == blk {
-                    if only_edge.is_some() {
-                        many = true;
-                    } else {
-                        only_edge = Some(None);
-                    }
-                }
-                let positive = match (!many).then_some(only_edge).flatten()? {
+                let positive = match single_switch_edge(cases, default, blk)? {
                     Some(0) => false,
                     Some(1) => true,
                     None if cases.iter().all(|c| c.value == 0) => true,
@@ -1580,20 +1465,13 @@ impl Analysis {
 
     /// Fact indices that hold at `block`'s terminator: everything at entry plus its own asserts.
     pub(super) fn term_facts(&self, block: RBlockId) -> Vec<usize> {
-        let entry = &self.entry_facts[block];
-        let local = &self.block_assert_facts[block];
-        let mut list = Vec::with_capacity(entry.len() + local.len());
-        list.extend_from_slice(entry);
-        list.extend_from_slice(local);
-        list
+        term_fact_indices(&self.entry_facts[block], &self.block_assert_facts[block])
     }
 
     pub(super) fn term_ne_facts(&self, block: RBlockId) -> Vec<usize> {
-        let entry = &self.entry_ne_facts[block];
-        let local = &self.block_assert_ne_facts[block];
-        let mut list = Vec::with_capacity(entry.len() + local.len());
-        list.extend_from_slice(entry);
-        list.extend_from_slice(local);
-        list
+        term_fact_indices(
+            &self.entry_ne_facts[block],
+            &self.block_assert_ne_facts[block],
+        )
     }
 }

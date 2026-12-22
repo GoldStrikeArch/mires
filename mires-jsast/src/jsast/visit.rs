@@ -293,7 +293,7 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
                     (self.f)(name);
                 }
             }
-            AssignTarget::Member(obj, _) => self.expr(obj),
+            AssignTarget::Member { object, .. } => self.expr(object),
             AssignTarget::Index(obj, index) => {
                 self.expr(obj);
                 self.expr(index);
@@ -398,7 +398,7 @@ pub trait Visit: Sized {
 pub fn walk_assign_target<V: Visit>(visitor: &mut V, target: &AssignTarget) {
     match target {
         AssignTarget::Ident(_) => {}
-        AssignTarget::Member(obj, _) => visitor.visit_expr(obj),
+        AssignTarget::Member { object, .. } => visitor.visit_expr(object),
         AssignTarget::Index(obj, idx) => {
             visitor.visit_expr(obj);
             visitor.visit_expr(idx);
@@ -540,7 +540,7 @@ pub fn try_walk_assign_target<V: TryVisit>(
 ) -> ControlFlow<V::Break> {
     match target {
         AssignTarget::Ident(_) => ControlFlow::Continue(()),
-        AssignTarget::Member(obj, _) => visitor.visit_expr(obj),
+        AssignTarget::Member { object, .. } => visitor.visit_expr(object),
         AssignTarget::Index(obj, idx) => {
             visitor.visit_expr(obj)?;
             visitor.visit_expr(idx)
@@ -775,7 +775,7 @@ pub trait VisitMut: Sized {
 pub fn walk_assign_target_mut<V: VisitMut>(visitor: &mut V, target: &mut AssignTarget) {
     match target {
         AssignTarget::Ident(_) => {}
-        AssignTarget::Member(obj, _) => visitor.visit_expr_mut(obj),
+        AssignTarget::Member { object, .. } => visitor.visit_expr_mut(object),
         AssignTarget::Index(obj, idx) => {
             visitor.visit_expr_mut(obj);
             visitor.visit_expr_mut(idx);

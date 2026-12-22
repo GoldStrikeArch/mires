@@ -247,6 +247,10 @@ impl PhysicalSummaryValidation {
 }
 
 /// Use and shape facts for one semantic parameter or result.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "postcard wire schema recording orthogonal escape, retention, identity, and address facts"
+)]
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct PhysicalValueFacts {
     pub ty: TypeId,
@@ -300,6 +304,10 @@ pub struct PhysicalArgumentFacts {
 }
 
 /// Boundaries that can pin a function or require a canonical wrapper.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "postcard wire schema recording orthogonal function boundary constraints"
+)]
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct PhysicalBoundaryFacts {
     pub canonical_wrapper_eligible: bool,

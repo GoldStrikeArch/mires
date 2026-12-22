@@ -4,8 +4,16 @@
 use mires_jir_ssa::repr::{OpKind, Proj, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr::{self, BUF, LEN, OFF};
-use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, UnaryOp};
-use mires_object::jir::types::{AdtKind, FieldKey, TypeId, TypeKind, TypeTable};
+use mires_object::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, UnaryOp,
+};
+use mires_object::jir::types::{AdtKind, FieldIdx, IteratorIdentity, TypeId, TypeKind};
+
+use crate::analysis::heap::chunk_shape::{
+    is_chunk_elem_deref_index_path, is_pure_value_ty, is_same_chunk_slice, same_scalar_ptr_family,
+    step_chunk_agg_common_op, step_chunk_agg_ref_use, step_chunk_field_ref_use, ChunkTracked,
+    ChunkUseSite, ChunkWindowWorklist, CHUNK_MAX_AGG_DEPTH,
+};
 
 use super::super::value;
 use super::super::{JsCx, LowerEnv};
@@ -512,7 +520,7 @@ impl<'a> LowerEnv<'a> {
                     continue;
                 }
                 for site in index.uses_of(func, fref) {
-                    if !step_chunk_field_ref_use(&site, fref, kind, &mut wl) {
+                    if !step_chunk_field_ref_use(to_chunk_use_site(&site), fref, kind, &mut wl) {
                         return false;
                     }
                 }
@@ -522,7 +530,8 @@ impl<'a> LowerEnv<'a> {
                     continue;
                 }
                 for site in index.uses_of(func, aref) {
-                    if !step_chunk_agg_ref_use(&site, aref, &path, kind, &mut wl) {
+                    if !step_chunk_agg_ref_use(to_chunk_use_site(&site), aref, &path, kind, &mut wl)
+                    {
                         return false;
                     }
                 }
@@ -569,102 +578,42 @@ impl<'a> LowerEnv<'a> {
         kind: ChunkTracked,
         wl: &mut ChunkWindowWorklist,
     ) -> bool {
-        let Some(&(exp_variant, exp_field)) = path.last() else {
+        if path.is_empty() {
             return false;
-        };
+        }
         match site {
             PtrUseSite::EdgeArg(param) => {
                 wl.agg_queue.push((*param, path.to_vec(), kind));
                 true
             }
             PtrUseSite::Escape => false,
-            PtrUseSite::Op(op) => match &op.kind {
-                OpKind::Copy(_) | OpKind::Move(_) => {
-                    let Some(r) = op.result else { return false };
-                    wl.agg_queue.push((r, path.to_vec(), kind));
-                    true
+            PtrUseSite::Op(op) => {
+                if let Some(ok) = step_chunk_agg_common_op(op, agg_val, path, kind, wl) {
+                    return ok;
                 }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    path: projs,
-                    ..
-                }
-                | OpKind::RawView {
-                    root: Root::Value(v),
-                    path: projs,
-                    ..
-                } if *v == agg_val => {
-                    let Some(r) = op.result else { return false };
-                    step_chunk_agg_projs(projs, path, r, kind, wl)
-                }
-                OpKind::Call {
-                    callee: RCallee::Direct { item, .. },
-                    args,
-                    semantic,
-                    ..
-                } if !semantic.is_host()
-                    && path.len() < CHUNK_MAX_AGG_DEPTH
-                    && self.is_core_slice_iter_zip_new(*item, args, op.result) =>
-                {
-                    let Some(r) = op.result else { return false };
-                    for (idx, &a) in args.iter().enumerate() {
-                        if a == agg_val {
-                            let mut next = path.to_vec();
-                            next.push((0, idx as u32));
-                            wl.agg_queue.push((r, next, kind));
-                        }
-                    }
-                    true
-                }
-                OpKind::Aggregate {
-                    variant, fields, ..
-                } if path.len() < CHUNK_MAX_AGG_DEPTH => {
-                    let Some(r) = op.result else { return false };
-                    for (idx, &f) in fields.iter().enumerate() {
-                        if f == agg_val {
-                            let mut next = path.to_vec();
-                            next.push((*variant, idx as u32));
-                            wl.agg_queue.push((r, next, kind));
-                        }
-                    }
-                    true
-                }
-                OpKind::Field {
-                    base,
-                    variant,
-                    field,
-                } if *base == agg_val => {
-                    if variant.is_none_or(|v| v == exp_variant) && *field == exp_field {
+                match &op.kind {
+                    OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        args,
+                        semantic,
+                        ..
+                    } if !semantic.is_host()
+                        && path.len() < CHUNK_MAX_AGG_DEPTH
+                        && self.is_core_slice_iter_zip_new(*item, semantic, args, op.result) =>
+                    {
                         let Some(r) = op.result else { return false };
-                        if path.len() == 1 {
-                            wl.push_tracked(r, kind);
-                        } else {
-                            let mut rest = path.to_vec();
-                            rest.pop();
-                            wl.agg_queue.push((r, rest, kind));
+                        for (idx, &a) in args.iter().enumerate() {
+                            if a == agg_val {
+                                let mut next = path.to_vec();
+                                next.push((0, idx as u32));
+                                wl.agg_queue.push((r, next, kind));
+                            }
                         }
+                        true
                     }
-                    true
+                    _ => false,
                 }
-                OpKind::SetField {
-                    base,
-                    variant,
-                    field,
-                    v,
-                } if *base == agg_val
-                    && *v != agg_val
-                    && variant.is_none_or(|dv| dv == exp_variant)
-                    && *field != exp_field =>
-                {
-                    true
-                }
-                OpKind::Discriminant(_)
-                | OpKind::Drop {
-                    glue: DropGlue::None,
-                    ..
-                } => true,
-                _ => false,
-            },
+            }
         }
     }
 
@@ -834,6 +783,7 @@ impl<'a> LowerEnv<'a> {
     fn is_core_slice_iter_zip_new(
         &self,
         item: mires_object::jir::semantic::ItemId,
+        semantic: &CallSemantic,
         args: &[ValueId],
         result: Option<ValueId>,
     ) -> bool {
@@ -843,10 +793,13 @@ impl<'a> LowerEnv<'a> {
         let Some(res) = result else {
             return false;
         };
-        let Some(entry) = self.items.get(&item) else {
+        let entry = self.plans.items.get(&item);
+        if entry.is_some_and(|e| !e.is_core) {
             return false;
-        };
-        if !entry.is_core || !is_core_zip_new_link_name(&entry.name) {
+        }
+        let is_zip_new = matches!(semantic, CallSemantic::Standard(StandardOperation::ZipNew))
+            || entry.is_some_and(|e| e.standard == Some(StandardOperation::ZipNew));
+        if !is_zip_new {
             return false;
         }
         let table = self.table;
@@ -856,14 +809,10 @@ impl<'a> LowerEnv<'a> {
             let Some(desc) = table.get(ty) else {
                 return false;
             };
-            let name_ok = desc
-                .name
-                .and_then(|id| self.interns.str(id))
-                .is_some_and(|n| {
-                    n.starts_with("core::slice::iter::Iter<")
-                        || n.starts_with("core::slice::iter::IterMut<")
-                });
-            if !name_ok {
+            if !matches!(
+                desc.iterator(),
+                IteratorIdentity::Slice | IteratorIdentity::SliceMut
+            ) {
                 return false;
             }
             let TypeKind::Adt {
@@ -874,7 +823,7 @@ impl<'a> LowerEnv<'a> {
                 return false;
             };
             fields.len() >= 3
-                && fields[1..].iter().all(|f| {
+                && fields.as_slice()[1..].iter().all(|f| {
                     let ft = table.peeled(f.ty);
                     table.is_zst(ft) || table.int_info(ft).is_some()
                 })
@@ -891,8 +840,8 @@ impl<'a> LowerEnv<'a> {
             return false;
         };
         fields.len() >= 2
-            && table.peeled(fields[0].ty) == a_ty
-            && table.peeled(fields[1].ty) == b_ty
+            && table.peeled(fields[FieldIdx(0)].ty) == a_ty
+            && table.peeled(fields[FieldIdx(1)].ty) == b_ty
     }
 
     fn step_chunk_elem_use(
@@ -1064,7 +1013,7 @@ impl<'a> LowerEnv<'a> {
                 } if *v == p
                     && is_chunk_elem_deref_index_path(
                         table,
-                        self.pod_flat,
+                        self.plans.pod_flat,
                         func.values[p].ty,
                         p,
                         path,
@@ -1172,7 +1121,8 @@ impl<'a> LowerEnv<'a> {
                         OpKind::Discriminant(_) => {}
                         OpKind::Deref(p) if *p == v => {
                             if let Some(r) = op.result {
-                                if !is_pure_value_ty(table, self.pod_flat, func.values[r].ty) {
+                                if !is_pure_value_ty(table, self.plans.pod_flat, func.values[r].ty)
+                                {
                                     queue.push(r);
                                 }
                             }
@@ -1241,9 +1191,9 @@ impl<'a> LowerEnv<'a> {
                         } if self.interns.str(*name) == Some("copy_nonoverlapping")
                             && args.len() == 3
                             && args[2] != v
-                            && types
-                                .first()
-                                .is_some_and(|t| is_pure_value_ty(table, self.pod_flat, *t)) => {}
+                            && types.first().is_some_and(|t| {
+                                is_pure_value_ty(table, self.plans.pod_flat, *t)
+                            }) => {}
                         OpKind::Intrinsic { name, args, .. }
                             if matches!(
                                 self.interns.str(*name),
@@ -1261,7 +1211,7 @@ impl<'a> LowerEnv<'a> {
                                 Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
                             ) && args.first() == Some(&v)
                                 && op.result.is_none_or(|r| {
-                                    is_pure_value_ty(table, self.pod_flat, func.values[r].ty)
+                                    is_pure_value_ty(table, self.plans.pod_flat, func.values[r].ty)
                                 }) => {}
                         OpKind::Cast {
                             kind:
@@ -1272,7 +1222,7 @@ impl<'a> LowerEnv<'a> {
                             from,
                             to,
                             ..
-                        } if same_scalar_ptr_family(table, self.pod_flat, *from, *to) => {
+                        } if same_scalar_ptr_family(table, self.plans.pod_flat, *from, *to) => {
                             let Some(r) = op.result else { return false };
                             queue.push(r);
                         }
@@ -1305,9 +1255,7 @@ impl<'a> LowerEnv<'a> {
                             args,
                             ..
                         } if !semantic.is_host() => {
-                            let Some(heap) = self.heap else {
-                                return false;
-                            };
+                            let heap = self.heap();
                             // `identity_free_array_params` is keyed by pre-ABI canonical names and
                             // indexed by pre-ABI parameter positions. Resolve private `abi_flat`
                             // clones back to their source name and translate post-ABI argument
@@ -1321,12 +1269,12 @@ impl<'a> LowerEnv<'a> {
                                 },
                             };
                             let mask = heap
-                                .identity_free_array_params
+                                .identity_free_array_params()
                                 .get(primary)
                                 .copied()
                                 .or_else(|| {
                                     let source = self.abi_plan()?.clones().get(primary)?;
-                                    heap.identity_free_array_params.get(source).copied()
+                                    heap.identity_free_array_params().get(source).copied()
                                 });
                             let Some(mask) = mask else {
                                 return false;
@@ -1357,335 +1305,27 @@ impl<'a> LowerEnv<'a> {
     }
 }
 
-const CHUNK_MAX_AGG_DEPTH: usize = 4;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum ChunkTracked {
-    Slice,
-    Elem,
-}
-
-type ChunkAggEntry = (ValueId, Vec<(u32, u32)>, ChunkTracked);
-
-struct ChunkWindowWorklist {
-    slice_seen: std::collections::BTreeSet<ValueId>,
-    elem_seen: std::collections::BTreeSet<ValueId>,
-    slice_queue: Vec<ValueId>,
-    elem_queue: Vec<ValueId>,
-    agg_queue: Vec<ChunkAggEntry>,
-    agg_seen: std::collections::BTreeSet<ChunkAggEntry>,
-    agg_ref_queue: Vec<ChunkAggEntry>,
-    agg_ref_seen: std::collections::BTreeSet<ChunkAggEntry>,
-    field_ref_queue: Vec<(ValueId, ChunkTracked)>,
-    field_ref_seen: std::collections::BTreeSet<(ValueId, ChunkTracked)>,
-}
-
-impl ChunkWindowWorklist {
-    fn new(slice_seeds: Vec<ValueId>) -> Self {
-        Self {
-            slice_seen: std::collections::BTreeSet::new(),
-            elem_seen: std::collections::BTreeSet::new(),
-            slice_queue: slice_seeds,
-            elem_queue: Vec::new(),
-            agg_queue: Vec::new(),
-            agg_seen: std::collections::BTreeSet::new(),
-            agg_ref_queue: Vec::new(),
-            agg_ref_seen: std::collections::BTreeSet::new(),
-            field_ref_queue: Vec::new(),
-            field_ref_seen: std::collections::BTreeSet::new(),
-        }
-    }
-
-    fn has_work(&self) -> bool {
-        !self.slice_queue.is_empty()
-            || !self.elem_queue.is_empty()
-            || !self.agg_queue.is_empty()
-            || !self.agg_ref_queue.is_empty()
-            || !self.field_ref_queue.is_empty()
-    }
-
-    fn push_tracked(&mut self, value: ValueId, kind: ChunkTracked) {
-        match kind {
-            ChunkTracked::Slice => self.slice_queue.push(value),
-            ChunkTracked::Elem => self.elem_queue.push(value),
-        }
-    }
-}
-
-fn step_chunk_agg_projs(
-    projs: &[Proj],
-    path: &[(u32, u32)],
-    result: ValueId,
-    kind: ChunkTracked,
-    wl: &mut ChunkWindowWorklist,
-) -> bool {
-    let mut rem = path.to_vec();
-    let mut cur_variant: Option<u32> = None;
-    for proj in projs {
-        match proj {
-            Proj::Downcast { variant: dv } => {
-                cur_variant = Some(*dv);
-            }
-            Proj::Field { field, .. } => {
-                let Some(&(exp_var, exp_field)) = rem.last() else {
-                    return false;
-                };
-                let var_ok = cur_variant.is_none_or(|dv| dv == exp_var);
-                cur_variant = None;
-                if var_ok && *field == exp_field {
-                    rem.pop();
-                } else {
-                    return true;
-                }
-            }
-            _ => return false,
-        }
-    }
-    if rem.is_empty() {
-        wl.field_ref_queue.push((result, kind));
-    } else {
-        wl.agg_ref_queue.push((result, rem, kind));
-    }
-    true
-}
-
-fn step_chunk_field_ref_use(
-    site: &PtrUseSite<'_>,
-    fref: ValueId,
-    kind: ChunkTracked,
-    wl: &mut ChunkWindowWorklist,
-) -> bool {
+fn to_chunk_use_site<'a>(site: &PtrUseSite<'a>) -> ChunkUseSite<'a> {
     match site {
-        PtrUseSite::EdgeArg(param) => {
-            wl.field_ref_queue.push((*param, kind));
-            true
-        }
-        PtrUseSite::Escape => false,
-        PtrUseSite::Op(op) => match &op.kind {
-            OpKind::Copy(_) | OpKind::Move(_) => {
-                let Some(r) = op.result else { return false };
-                wl.field_ref_queue.push((r, kind));
-                true
-            }
-            OpKind::BorrowView {
-                root: Root::Value(v),
-                path,
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Value(v),
-                path,
-                ..
-            } if *v == fref && matches!(path.as_slice(), [Proj::Deref]) => {
-                let Some(r) = op.result else { return false };
-                wl.field_ref_queue.push((r, kind));
-                true
-            }
-            OpKind::Deref(v) if *v == fref => {
-                let Some(r) = op.result else { return false };
-                wl.push_tracked(r, kind);
-                true
-            }
-            OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => true,
-            _ => false,
-        },
+        PtrUseSite::Op(op) => ChunkUseSite::Op(op),
+        PtrUseSite::EdgeArg(param) => ChunkUseSite::EdgeArg(*param),
+        PtrUseSite::Escape => ChunkUseSite::Escape,
     }
-}
-
-fn step_chunk_agg_ref_use(
-    site: &PtrUseSite<'_>,
-    aref: ValueId,
-    path: &[(u32, u32)],
-    kind: ChunkTracked,
-    wl: &mut ChunkWindowWorklist,
-) -> bool {
-    match site {
-        PtrUseSite::EdgeArg(param) => {
-            wl.agg_ref_queue.push((*param, path.to_vec(), kind));
-            true
-        }
-        PtrUseSite::Escape => false,
-        PtrUseSite::Op(op) => match &op.kind {
-            OpKind::Copy(_) | OpKind::Move(_) => {
-                let Some(r) = op.result else { return false };
-                wl.agg_ref_queue.push((r, path.to_vec(), kind));
-                true
-            }
-            OpKind::Deref(v) if *v == aref => {
-                let Some(r) = op.result else { return false };
-                wl.agg_queue.push((r, path.to_vec(), kind));
-                true
-            }
-            OpKind::BorrowView {
-                root: Root::Value(v),
-                path: projs,
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Value(v),
-                path: projs,
-                ..
-            } if *v == aref && matches!(projs.first(), Some(Proj::Deref)) => {
-                let Some(r) = op.result else { return false };
-                step_chunk_agg_projs(&projs[1..], path, r, kind, wl)
-            }
-            OpKind::Drop {
-                glue: DropGlue::None,
-                ..
-            } => true,
-            _ => false,
-        },
-    }
-}
-
-fn is_core_zip_new_link_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("core$iter$adapters$zip$") else {
-        return false;
-    };
-    let head = match rest.rsplit_once("$h") {
-        Some((h, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => h,
-        _ => rest,
-    };
-    if head == "Zip$new" {
-        return true;
-    }
-    let Some(mid) = head.strip_prefix("impl_") else {
-        return false;
-    };
-    let Some(digits) = mid.strip_suffix("_new") else {
-        return false;
-    };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_pure_value_ty(
-    table: &TypeTable,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-    ty: TypeId,
-) -> bool {
-    let peeled = table.peeled(ty);
-    if table.is_zst(peeled) {
-        return true;
-    }
-    if let Some((element, _)) =
-        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, peeled)
-    {
-        return is_pure_value_ty(table, pod_flat, element);
-    }
-    matches!(
-        value::kind(table, peeled),
-        Some(TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char)
-    )
-}
-
-fn ptr_elem_family(
-    table: &TypeTable,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-    ty: TypeId,
-) -> Option<TypeId> {
-    let peeled = table.peeled(ty);
-    let pointee = value::pointee_of(table, peeled)?;
-    let p = table.peeled(pointee);
-    if let Some((element, _)) =
-        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, p)
-    {
-        let e = table.peeled(element);
-        return is_pure_value_ty(table, pod_flat, e).then_some(e);
-    }
-    match value::kind(table, p) {
-        Some(TypeKind::Slice(element)) => {
-            let e = table.peeled(*element);
-            is_pure_value_ty(table, pod_flat, e).then_some(e)
-        }
-        _ => is_pure_value_ty(table, pod_flat, p).then_some(p),
-    }
-}
-
-fn same_scalar_ptr_family(
-    table: &TypeTable,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-    from: TypeId,
-    to: TypeId,
-) -> bool {
-    matches!(
-        (
-            ptr_elem_family(table, pod_flat, from),
-            ptr_elem_family(table, pod_flat, to),
-        ),
-        (Some(a), Some(b)) if a == b
-    )
-}
-
-/// True iff `pointee` is a slice `[T]` whose peeled element type equals `target_arr` (handling
-/// transparent newtype wrappers such as `Array<u8, N>` around `[u8; N]`).
-fn is_same_chunk_slice(table: &TypeTable, pointee: TypeId, target_arr: TypeId) -> bool {
-    matches!(
-        value::kind(table, table.peeled(pointee)),
-        Some(TypeKind::Slice(el)) if table.peeled(*el) == target_arr
-    )
-}
-
-/// True iff `path` on a `*const/mut [E; N]` (or `*const/mut PodFlat`) window slot `p` is
-/// `[Deref, (transparent | PodFlat non-ZST Field)*, Index(idx) | ConstantIndex]` (or ends at a
-/// `PodFlat` field), which `place.rs` lowers through `$w`-aware `unwindow_element` / `FlatSub`.
-fn is_chunk_elem_deref_index_path(
-    table: &TypeTable,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-    ptr_ty: TypeId,
-    p: ValueId,
-    path: &[Proj],
-) -> bool {
-    let Some((Proj::Deref, rest)) = path.split_first() else {
-        return false;
-    };
-    let Some(mut cur_ty) = value::pointee_of(table, table.peeled(ptr_ty)) else {
-        return false;
-    };
-    if rest.is_empty() {
-        return false;
-    }
-    let mut saw_pod_flat = false;
-    for (i, proj) in rest.iter().enumerate() {
-        let is_last = i + 1 == rest.len();
-        match proj {
-            Proj::Field { field, ty } => {
-                if table.is_zst(*ty) {
-                    return false;
-                }
-                if table
-                    .field(cur_ty, None, *field)
-                    .is_some_and(|f| f.key == FieldKey::Transparent)
-                {
-                    cur_ty = *ty;
-                } else if pod_flat.is_some_and(|pf| pf.get(table, cur_ty).is_some()) {
-                    saw_pod_flat = true;
-                    cur_ty = *ty;
-                } else {
-                    return false;
-                }
-            }
-            Proj::Index(idx) if is_last && *idx != p => return true,
-            Proj::ConstantIndex { .. } if is_last => return true,
-            _ => return false,
-        }
-    }
-    saw_pod_flat
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
+    use mires_object::index_vec::IndexVec;
     use mires_object::item::JsName;
     use mires_object::jir::interns::Interns;
     use mires_object::jir::origin::OriginId;
     use mires_object::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature};
     use mires_object::jir::summary::ItemSummary;
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor,
     };
     use mires_object::opts::Opts;
 
@@ -1693,9 +1333,9 @@ mod tests {
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let tid = TypeId(id);
-        let int = match kind {
-            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-            _ => None,
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
         };
         TypeDescriptor {
             id: tid,
@@ -1703,17 +1343,10 @@ mod tests {
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
                 needs_clone: is_indirect,
-                peeled: tid,
-                transparent: None,
-                crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
-                byte_element: false,
-                pointer_form: None,
-                fields: Vec::new(),
+                shape,
+                ..JsFacts::plain(tid)
             },
         }
     }
@@ -1768,7 +1401,7 @@ mod tests {
                 offset: 8,
             },
         ];
-        let mut iter_desc = mk_desc(
+        let iter_desc = mk_desc(
             11,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -1776,16 +1409,20 @@ mod tests {
                     local_hash: 100,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: iter_name,
-                    fields: iter_fields.clone(),
+                    fields: IndexVec::from(iter_fields),
+                    meta: StructMeta {
+                        iterator: IteratorIdentity::Slice,
+                        ..StructMeta::default()
+                    },
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        iter_desc.js.fields = iter_fields;
 
         let other_name = interns.intern_str("Other");
         let f_slot = interns.intern_str("slot");
@@ -1794,7 +1431,7 @@ mod tests {
             ty: iter_ty,
             offset: 0,
         }];
-        let mut other_desc = mk_desc(
+        let other_desc = mk_desc(
             12,
             TypeKind::Adt {
                 def: DefinitionId {
@@ -1802,16 +1439,17 @@ mod tests {
                     local_hash: 101,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: other_name,
-                    fields: other_fields.clone(),
+                    fields: IndexVec::from(other_fields),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        other_desc.js.fields = other_fields;
 
         for desc in [
             mk_desc(
@@ -1966,7 +1604,10 @@ mod tests {
         );
         let zero = b.op(
             FuncBuilder::ENTRY,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             t.usize_ty,
             NO_ORIGIN,
         );
@@ -2030,7 +1671,10 @@ mod tests {
 
         let one = b.op(
             bb_body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             t.usize_ty,
             NO_ORIGIN,
         );
@@ -2119,7 +1763,7 @@ mod tests {
 
         let func = b.finish();
         let opts = Opts::default();
-        let plan = crate::lower::fuse::plan(&func, None, &t.interns.types, &t.interns, &opts);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &t.interns.types, &t.interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("test_chunk"), None);
         let mut cx = JsCx::new(
             &func,
@@ -2153,7 +1797,6 @@ mod tests {
     #[test]
     fn array_ref_identity_free_maps_post_abi_arg_indices_and_fails_closed() {
         use crate::analysis::heap::HeapPlan;
-        use crate::lower::js::ProgramPlans;
         use crate::lower::ActiveAbi;
         use crate::plan::abi_flat::{
             AbiPlan, FlatParam, FlatParamKind, FlatReturnMode, FlatSig, ParamAccess,
@@ -2221,27 +1864,35 @@ mod tests {
         let func = fb.finish();
 
         let opts = Opts::default();
-        let plan = crate::lower::fuse::plan(&func, None, &t.interns.types, &t.interns, &opts);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &t.interns.types, &t.interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("caller"), None);
 
         let check = |sig: FlatSig, mask: u64| -> bool {
             let mut heap = HeapPlan::default();
-            heap.identity_free_array_params
-                .insert(JsName::from("flat_callee"), mask);
+            heap.set_identity_free_array_params(std::collections::BTreeMap::from([(
+                JsName::from("flat_callee"),
+                mask,
+            )]));
             let abi = AbiPlan::for_target_test(callee_item, JsName::from("flat_callee"), sig);
-            let plans = ProgramPlans {
-                active_abi: Some(ActiveAbi::new(&abi)),
-                heap: Some(&heap),
-                ..ProgramPlans::default()
+            let plans = crate::lower::WholeProgramPlans {
+                heap: &heap,
+                ..crate::lower::WholeProgramPlans::default()
             };
-            let mut cx = JsCx::with_plans(
+            let mut cx = JsCx::for_test(
                 &func,
                 &plan,
                 &t.interns.types,
                 &t.interns,
                 &opts,
                 &summary,
-                plans,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    phase: crate::lower::LoweringPhase::Final {
+                        abi: Some(ActiveAbi::new(&abi)),
+                        bigints: None,
+                    },
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
             );
             cx.all_array_refs_identity_free(t.arr_ty)
         };
@@ -2297,5 +1948,280 @@ mod tests {
             !check(unmapped_sig, u64::MAX),
             "ABI-rewritten param with no pre-ABI index must fail closed"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds positive and negative Zip::new ItemIndex fixtures"
+    )]
+    fn zip_new_recognition_requires_standard_tag_and_core_item() {
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use mires_object::jir::types::IteratorIdentity;
+
+        let mut interns = Interns::new();
+        let s_ptr = interns.intern_str("ptr");
+        let s_end = interns.intern_str("end");
+        let s_m = interns.intern_str("_marker");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        let s_iter = interns.intern_str("Iter");
+        let s_zip = interns.intern_str("Zip");
+
+        let t_usize = TypeId(1);
+        let t_unit = TypeId(2);
+        let t_iter = TypeId(3);
+        let t_non_slice_iter = TypeId(4);
+        let t_zip = TypeId(5);
+        let t_zip_bad = TypeId(6);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(2, TypeKind::Tuple(Vec::new()), 0, false));
+        let mk_iter_desc = |id: u128, iterator: IteratorIdentity| {
+            mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: id as u64,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_iter,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_ptr),
+                                ty: t_usize,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_end),
+                                ty: t_usize,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_m),
+                                ty: t_unit,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            iterator,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                8,
+                true,
+            )
+        };
+        interns
+            .types
+            .insert(mk_iter_desc(3, IteratorIdentity::Slice));
+        interns
+            .types
+            .insert(mk_iter_desc(4, IteratorIdentity::None));
+        let mk_zip_desc = |id: u128, iter_ty: TypeId| {
+            mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: id as u64,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_zip,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_a),
+                                ty: iter_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_b),
+                                ty: iter_ty,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                16,
+                true,
+            )
+        };
+        interns.types.insert(mk_zip_desc(5, t_iter));
+        interns.types.insert(mk_zip_desc(6, t_non_slice_iter));
+
+        let mk_func = |iter_ty: TypeId, zip_ty: TypeId| {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                arguments: vec![iter_ty, iter_ty],
+                result: zip_ty,
+                abi: AbiSignature::default(),
+            };
+            let mut b = FuncBuilder::new(item, sig);
+            let entry = FuncBuilder::ENTRY;
+            let p0 = b.param(iter_ty, NO_ORIGIN);
+            let p1 = b.param(iter_ty, NO_ORIGIN);
+            let z = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: zip_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p0, p1],
+                },
+                zip_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(entry, RTerm::Return(Some(z)));
+            (b.finish(), p0, p1, z)
+        };
+
+        let zip_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let spoof_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let mut items = ItemIndex::new();
+        items.insert(
+            zip_item,
+            ItemEntry {
+                name: "opaque_zip_new".to_owned(),
+                params: None,
+                result: None,
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::ZipNew),
+            },
+        );
+        items.insert(
+            spoof_item,
+            ItemEntry {
+                name: "core$iter$adapters$zip$impl_0_new$h0123456789abcdef".to_owned(),
+                params: None,
+                result: None,
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::ZipNew),
+            },
+        );
+
+        let (func, p0, p1, z) = mk_func(t_iter, t_zip);
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("caller"), None);
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        // 1. Authenticated by CallSemantic::Standard(ZipNew) even when item is absent from index.
+        let unindexed = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 88,
+            },
+            instantiation: 0,
+        };
+        assert!(cx.is_core_slice_iter_zip_new(
+            unindexed,
+            &CallSemantic::Standard(StandardOperation::ZipNew),
+            &[p0, p1],
+            Some(z),
+        ));
+        // 2. Authenticated by ItemEntry::standard == Some(ZipNew) with is_core: true.
+        assert!(cx.is_core_slice_iter_zip_new(
+            zip_item,
+            &CallSemantic::Ordinary,
+            &[p0, p1],
+            Some(z),
+        ));
+        // 3. Ordinary call without ZipNew tag fails closed (string link names are not consulted).
+        assert!(!cx.is_core_slice_iter_zip_new(
+            unindexed,
+            &CallSemantic::Ordinary,
+            &[p0, p1],
+            Some(z),
+        ));
+        // 4. Non-core item fails closed even when both CallSemantic and ItemEntry claim ZipNew.
+        assert!(!cx.is_core_slice_iter_zip_new(
+            spoof_item,
+            &CallSemantic::Standard(StandardOperation::ZipNew),
+            &[p0, p1],
+            Some(z),
+        ));
+
+        // 5. Non-slice iterator fails closed even with valid ZipNew tag.
+        let (bad_func, bp0, bp1, bz) = mk_func(t_non_slice_iter, t_zip_bad);
+        let bad_plan =
+            crate::lower::fuse::plan_raw(&bad_func, None, &interns.types, &interns, &opts);
+        let bad_cx = JsCx::for_test(
+            &bad_func,
+            &bad_plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert!(!bad_cx.is_core_slice_iter_zip_new(
+            zip_item,
+            &CallSemantic::Standard(StandardOperation::ZipNew),
+            &[bp0, bp1],
+            Some(bz),
+        ));
     }
 }

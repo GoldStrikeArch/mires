@@ -389,43 +389,51 @@ pub(super) const fn flip_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
-/// Returns `(taken, sample_bits)` iff every unsigned value in `[iv.lo(), iv.hi()]` selects the
-/// exact same [`BlockTarget`] (`block` and `args`) in `Switch(cases, default)`.
-pub(super) fn unique_unsigned_switch_target(
-    iv: Iv,
-    bits: u32,
-    raw_bytes: u8,
+#[derive(Clone, Copy)]
+struct SwitchRange<T> {
+    lo: T,
+    hi: T,
+    span: u128,
+    sample_bits: u128,
+}
+
+/// Shared switch-target uniqueness check across unsigned (`u128`) and signed (`i128`) intervals.
+fn unique_switch_target<T: Ord + Copy>(
+    range: SwitchRange<T>,
     cases: &[SwitchCase],
     default: &BlockTarget,
+    decode_case: impl Fn(u128) -> (u128, T),
 ) -> Option<(BlockTarget, u128)> {
-    let lo = iv.lo();
-    let hi = iv.hi();
+    let SwitchRange {
+        lo,
+        hi,
+        span,
+        sample_bits,
+    } = range;
     if lo == hi {
-        let masked = mask_bits(mask(lo, raw_bytes), bits);
         let taken = cases
             .iter()
-            .find(|case| mask_bits(mask(case.value, raw_bytes), bits) == masked)
+            .find(|case| decode_case(case.value).0 == sample_bits)
             .map(|case| case.target.clone())
             .unwrap_or_else(|| default.clone());
-        return Some((taken, masked));
+        return Some((taken, sample_bits));
     }
-    let span = hi - lo;
     if span >= cases.len() as u128 {
         // `[lo, hi]` has `span + 1 > cases.len()` distinct values, so `default` is guaranteed
         // reachable; every in-range case must share `default`'s target.
         for case in cases {
-            let val = mask_bits(mask(case.value, raw_bytes), bits);
+            let (_, val) = decode_case(case.value);
             if val >= lo && val <= hi && &case.target != default {
                 return None;
             }
         }
-        return Some((default.clone(), mask_bits(mask(lo, raw_bytes), bits)));
+        return Some((default.clone(), sample_bits));
     }
     let mut seen: BTreeSet<u128> = BTreeSet::new();
     let mut covered: u128 = 0;
     let mut unique: Option<&BlockTarget> = None;
     for case in cases {
-        let val = mask_bits(mask(case.value, raw_bytes), bits);
+        let (key, val) = decode_case(case.value);
         if val < lo || val > hi {
             continue;
         }
@@ -434,7 +442,7 @@ pub(super) fn unique_unsigned_switch_target(
             Some(prev) if prev == &case.target => {}
             Some(_) => return None,
         }
-        if seen.insert(val) {
+        if seen.insert(key) {
             covered += 1;
         }
     }
@@ -447,7 +455,34 @@ pub(super) fn unique_unsigned_switch_target(
         }
     }
     let taken = unique?.clone();
-    Some((taken, mask_bits(mask(lo, raw_bytes), bits)))
+    Some((taken, sample_bits))
+}
+
+/// Returns `(taken, sample_bits)` iff every unsigned value in `[iv.lo(), iv.hi()]` selects the
+/// exact same [`BlockTarget`] (`block` and `args`) in `Switch(cases, default)`.
+pub(super) fn unique_unsigned_switch_target(
+    iv: Iv,
+    bits: u32,
+    raw_bytes: u8,
+    cases: &[SwitchCase],
+    default: &BlockTarget,
+) -> Option<(BlockTarget, u128)> {
+    let lo = iv.lo();
+    let hi = iv.hi();
+    unique_switch_target(
+        SwitchRange {
+            lo,
+            hi,
+            span: hi - lo,
+            sample_bits: mask_bits(mask(lo, raw_bytes), bits),
+        },
+        cases,
+        default,
+        |raw| {
+            let val = mask_bits(mask(raw, raw_bytes), bits);
+            (val, val)
+        },
+    )
 }
 
 /// Returns `(taken, sample_bits)` iff every signed value in `[siv.lo(), siv.hi()]` selects the
@@ -461,52 +496,18 @@ pub(super) fn unique_signed_switch_target(
 ) -> Option<(BlockTarget, u128)> {
     let lo = siv.lo();
     let hi = siv.hi();
-    if lo == hi {
-        let sample = mask(lo as u128, raw_bytes);
-        let taken = cases
-            .iter()
-            .find(|case| mask(case.value, raw_bytes) == sample)
-            .map(|case| case.target.clone())
-            .unwrap_or_else(|| default.clone());
-        return Some((taken, sample));
-    }
-    let span = hi.abs_diff(lo);
-    if span >= cases.len() as u128 {
-        for case in cases {
-            let raw = mask(case.value, raw_bytes);
-            let sval = sign_extend(mask_bits(raw, bits), bits);
-            if sval >= lo && sval <= hi && &case.target != default {
-                return None;
-            }
-        }
-        return Some((default.clone(), mask(lo as u128, raw_bytes)));
-    }
-    let mut seen: BTreeSet<u128> = BTreeSet::new();
-    let mut covered: u128 = 0;
-    let mut unique: Option<&BlockTarget> = None;
-    for case in cases {
-        let raw = mask(case.value, raw_bytes);
-        let sval = sign_extend(mask_bits(raw, bits), bits);
-        if sval < lo || sval > hi {
-            continue;
-        }
-        match unique {
-            None => unique = Some(&case.target),
-            Some(prev) if prev == &case.target => {}
-            Some(_) => return None,
-        }
-        if seen.insert(raw) {
-            covered += 1;
-        }
-    }
-    let default_reachable = span >= covered;
-    if default_reachable {
-        match unique {
-            None => unique = Some(default),
-            Some(prev) if prev == default => {}
-            Some(_) => return None,
-        }
-    }
-    let taken = unique?.clone();
-    Some((taken, mask(lo as u128, raw_bytes)))
+    unique_switch_target(
+        SwitchRange {
+            lo,
+            hi,
+            span: hi.abs_diff(lo),
+            sample_bits: mask(lo as u128, raw_bytes),
+        },
+        cases,
+        default,
+        |raw| {
+            let key = mask(raw, raw_bytes);
+            (key, sign_extend(mask_bits(key, bits), bits))
+        },
+    )
 }

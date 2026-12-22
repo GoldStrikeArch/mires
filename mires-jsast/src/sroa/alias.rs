@@ -201,16 +201,33 @@ impl LocalAliasInfo<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct AliasFactFlags(u8);
+
+impl AliasFactFlags {
+    const DYNAMIC_INDEX_WRITE: u8 = 1 << 0;
+    const ANY_LOCAL_ALIAS: u8 = 1 << 1;
+    const SPLIT_LITERAL_WRITE: u8 = 1 << 2;
+    const OPAQUE: u8 = 1 << 3;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
 struct AliasFacts<'a, 'b> {
     index: &'b LocalIndex<'a>,
     infos: Vec<LocalAliasInfo<'a>>,
     member_writes: BTreeSet<&'a str>,
-    has_dynamic_index_write: bool,
     loop_depth: u32,
     closure_depth: u32,
-    any_local_alias: bool,
-    has_split_literal_write: bool,
-    opaque: bool,
+    flags: AliasFactFlags,
 }
 
 /// Outcome of [`forward_stable_aliases_in_place`].
@@ -375,7 +392,7 @@ fn resolve_single_write_aliases<'a>(
                     return true;
                 };
                 if !stable_roots[root_id as usize]
-                    || facts.has_dynamic_index_write
+                    || facts.flags.has(AliasFactFlags::DYNAMIC_INDEX_WRITE)
                     || facts.member_writes.contains(field)
                 {
                     return false;
@@ -475,22 +492,19 @@ fn compute_alias_plan(
         index: &index,
         infos,
         member_writes: BTreeSet::new(),
-        has_dynamic_index_write: false,
         loop_depth: 0,
         closure_depth: 0,
-        any_local_alias: false,
-        has_split_literal_write: false,
-        opaque: false,
+        flags: AliasFactFlags::default(),
     };
     facts.visit_stmts(body);
-    if facts.opaque {
+    if facts.flags.has(AliasFactFlags::OPAQUE) {
         return AliasPlanResult::Unchanged {
             known_no_split: true,
         };
     }
-    if !facts.any_local_alias {
+    if !facts.flags.has(AliasFactFlags::ANY_LOCAL_ALIAS) {
         return AliasPlanResult::Unchanged {
-            known_no_split: !facts.has_split_literal_write,
+            known_no_split: !facts.flags.has(AliasFactFlags::SPLIT_LITERAL_WRITE),
         };
     }
     let try_opaque = try_cache.get(body);
@@ -554,7 +568,7 @@ fn compute_alias_plan(
         }
     }
 
-    let known_no_split_if_unchanged = !facts.has_split_literal_write
+    let known_no_split_if_unchanged = !facts.flags.has(AliasFactFlags::SPLIT_LITERAL_WRITE)
         || field_shapes.as_ref().is_some_and(|fs| {
             !param_overlaps_local
                 && fs
@@ -1039,14 +1053,14 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
             Expr::Assign(target, value) => {
                 match target {
                     AssignTarget::Ident(root) => note_binding(root.as_str(), value, true, self),
-                    AssignTarget::Member(_, field) => {
+                    AssignTarget::Member { prop: field, .. } => {
                         self.member_writes.insert(field.as_str());
                     }
                     AssignTarget::Index(_, key) => {
                         if let Expr::Str(field) = key.as_ref() {
                             self.member_writes.insert(field.as_str());
                         } else {
-                            self.has_dynamic_index_write = true;
+                            self.flags.set(AliasFactFlags::DYNAMIC_INDEX_WRITE);
                         }
                     }
                 }
@@ -1066,14 +1080,14 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
                             }
                         }
                     }
-                    AssignTarget::Member(_, field) => {
+                    AssignTarget::Member { prop: field, .. } => {
                         self.member_writes.insert(field.as_str());
                     }
                     AssignTarget::Index(_, key) => {
                         if let Expr::Str(field) = key.as_ref() {
                             self.member_writes.insert(field.as_str());
                         } else {
-                            self.has_dynamic_index_write = true;
+                            self.flags.set(AliasFactFlags::DYNAMIC_INDEX_WRITE);
                         }
                     }
                 }
@@ -1089,7 +1103,7 @@ impl<'a> VisitRef<'a> for AliasFacts<'a, '_> {
                 walk_expr_ref(self, expr);
                 self.closure_depth -= 1;
             }
-            Expr::Raw(_) => self.opaque = true,
+            Expr::Raw(_) => self.flags.set(AliasFactFlags::OPAQUE),
             _ => walk_expr_ref(self, expr),
         }
     }
@@ -1116,14 +1130,17 @@ fn note_binding<'a>(
     if matches!(value, Expr::Object(_)) {
         info.literal_writes += 1;
     }
-    if is_assign && info.is_local() && !facts.has_split_literal_write && is_split_literal_rhs(value)
+    if is_assign
+        && info.is_local()
+        && !facts.flags.has(AliasFactFlags::SPLIT_LITERAL_WRITE)
+        && is_split_literal_rhs(value)
     {
-        facts.has_split_literal_write = true;
+        facts.flags.set(AliasFactFlags::SPLIT_LITERAL_WRITE);
     }
     if let Some(source) = classify_fixed_path(value, facts.index) {
         info.aliases.push(source);
         if info.is_local() {
-            facts.any_local_alias = true;
+            facts.flags.set(AliasFactFlags::ANY_LOCAL_ALIAS);
         }
     }
 }

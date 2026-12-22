@@ -13,10 +13,12 @@ use crate::jir::origin::CallerLocation;
 use crate::jir::repr::Carrier;
 use crate::jir::semantic::{AbiSignature, BodySemantic, InlineHint, Signature, StandardOperation};
 use crate::jir::types::{
-    AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
-    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
+    EnumMeta, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape,
+    LayoutFacts, NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+    TypeKind, VariantDescriptor, VariantIdx,
 };
 use crate::jsast;
+use mires_object::index_vec::IndexVec;
 
 use super::*;
 
@@ -90,31 +92,19 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
         name: None,
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(id),
     }
 }
 
 fn int(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-    let width = mires_object::jir::types::IntWidth::from_bits(bits).unwrap();
+    let width = IntWidth::from_bits(bits).unwrap();
     let mut d = descriptor(
         id,
         TypeKind::Integer { signed, width },
         u64::from(width.bytes()),
     );
-    d.js.int = Some(IntFacts { signed, width });
-    d.js.byte_element = width == mires_object::jir::types::IntWidth::W8 && !signed;
+    d.js.shape = JsShape::Int(IntFacts { signed, width });
+    d.js.byte_element = width == IntWidth::W8 && !signed;
     d
 }
 
@@ -153,16 +143,17 @@ fn strukt(
         TypeKind::Adt {
             def: def_id(id.0 as u64),
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: interns.intern_str(name),
-                fields: fields.clone(),
+                fields: IndexVec::from(fields),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         size,
     );
     d.js.is_indirect = true;
-    d.js.fields = fields;
     d
 }
 
@@ -249,13 +240,11 @@ fn table() -> (TypeTable, Interns) {
     if let TypeKind::Adt { args, .. } = &mut vec_u8.kind {
         *args = vec![U8, ALLOC_ZST];
     }
-    vec_u8.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-    vec_u8.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+    vec_u8.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
     put(vec_u8, &mut table);
     let string_fields = vec![field(&mut interns, "vec", VEC_U8)];
     let mut string = strukt(&mut interns, STRING, "String", string_fields, 12);
-    string.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
-    string.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+    string.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     put(string, &mut table);
 
     // `Result<(), fmt::Error>` with its language-item `Ok` marking and direct one-byte tag.
@@ -263,20 +252,20 @@ fn table() -> (TypeTable, Interns) {
     put(fmt_error, &mut table);
     let ok = VariantDescriptor {
         name: interns.intern_str("Ok"),
-        fields: vec![FieldDescriptor {
+        fields: IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Index(0),
             ty: UNIT,
             offset: 0,
-        }],
+        }]),
         logical_discr: 0,
     };
     let err = VariantDescriptor {
         name: interns.intern_str("Err"),
-        fields: vec![FieldDescriptor {
+        fields: IndexVec::from(vec![FieldDescriptor {
             key: FieldKey::Index(0),
             ty: FMT_ERROR,
             offset: 0,
-        }],
+        }]),
         logical_discr: 1,
     };
     let mut result = descriptor(
@@ -284,15 +273,15 @@ fn table() -> (TypeTable, Interns) {
         TypeKind::Adt {
             def: def_id(FMT_RESULT.0 as u64),
             args: vec![UNIT, FMT_ERROR],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![ok, err],
-                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
-                    mires_object::jir::types::IntWidth::W8,
-                ),
-                result_ok_variant: Some(0),
+                variants: IndexVec::from(vec![ok, err]),
+                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: Some(VariantIdx(0)),
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         1,
     );
@@ -319,8 +308,7 @@ fn table() -> (TypeTable, Interns) {
         if let TypeKind::Adt { args, .. } = &mut vector.kind {
             *args = vec![element, ALLOC_ZST];
         }
-        vector.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-        vector.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        vector.struct_meta_mut().unwrap().candidate = StructCandidate::Vec(HeapAllocator::Global);
         vector
     };
     put(vec_of(&mut interns, VEC_U32, "Vec", U32), &mut table);
@@ -359,8 +347,7 @@ fn table() -> (TypeTable, Interns) {
             *args = vec![pointee, ALLOC_ZST];
         }
         boxed.layout.drop = mires_object::jir::types::DropKind::Own;
-        boxed.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Box;
-        boxed.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        boxed.struct_meta_mut().unwrap().candidate = StructCandidate::Box(HeapAllocator::Global);
         boxed
     };
     put(box_of(&mut interns, BOX_U32, U32), &mut table);
@@ -387,28 +374,31 @@ fn table() -> (TypeTable, Interns) {
                 local_hash: OPTION_U32.0 as u64,
             },
             args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: none_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: some_name,
-                        fields: vec![field(&mut interns, "_0", U32)],
+                        fields: IndexVec::from(vec![field(&mut interns, "_0", U32)]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
-    opt_u32.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    opt_u32.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
     put(opt_u32, &mut table);
 
     let range_fields = vec![
@@ -460,7 +450,7 @@ fn table() -> (TypeTable, Interns) {
         field(&mut interns, "_marker", MARKER_ZST),
     ];
     let mut iter_desc = strukt(&mut interns, SLICE_ITER_U32, "Iter", iter_fields, 8);
-    iter_desc.adt_meta_mut().unwrap().iterator = crate::jir::types::IteratorIdentity::Slice;
+    iter_desc.struct_meta_mut().unwrap().iterator = crate::jir::types::IteratorIdentity::Slice;
     put(iter_desc, &mut table);
     let iter_mut_fields = vec![
         field(&mut interns, "ptr", RAW_U32_CONST),
@@ -474,7 +464,8 @@ fn table() -> (TypeTable, Interns) {
         iter_mut_fields,
         8,
     );
-    iter_mut_desc.adt_meta_mut().unwrap().iterator = crate::jir::types::IteratorIdentity::SliceMut;
+    iter_mut_desc.struct_meta_mut().unwrap().iterator =
+        crate::jir::types::IteratorIdentity::SliceMut;
     put(iter_mut_desc, &mut table);
 
     (table, interns)
@@ -512,7 +503,7 @@ fn box_drop_preserves_pointee_glue_without_allocator_machinery() {
         element_glue: None,
         native_string_enabled: false,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     let plain_rewrite = rewrite(&plain, &[Carrier::NativeBox]).expect("plain Box drop lowers");
@@ -542,7 +533,7 @@ fn box_drop_preserves_pointee_glue_without_allocator_machinery() {
         element_glue: Some(&glue),
         native_string_enabled: false,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     let rewrite = rewrite(&droppy, &[Carrier::NativeBox]).expect("structural Box drop lowers");
@@ -579,7 +570,7 @@ fn box_drop_requires_proven_structural_pointee_glue() {
         element_glue: None,
         native_string_enabled: false,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     assert_eq!(
@@ -600,7 +591,7 @@ fn box_drop_requires_proven_structural_pointee_glue() {
         element_glue: None,
         native_string_enabled: false,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     assert_eq!(
@@ -647,7 +638,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
     use crate::jir::summary::ItemSummary;
 
     use crate::lower::js::host::{ItemEntry, ItemIndex};
-    use crate::lower::{lower_func, LowerInput};
+    use crate::lower::{lower_func_probe, LowerInput, WholeProgramPlans};
     use crate::opts::Opts;
     use mires_object::object::ItemKind;
     use std::collections::BTreeMap;
@@ -751,8 +742,8 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
     int_tag_res.id = FMT_RESULT_INT;
     int_tag_res.js.peeled = FMT_RESULT_INT;
     int_tag_res.js.is_indirect = false;
-    int_tag_res.js.enum_repr =
-        Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: true });
+    int_tag_res.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: true });
     type_table.insert(int_tag_res);
     type_table.set_specialized_enum_repr(
         FMT_RESULT_INT,
@@ -1019,7 +1010,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
                 .iter()
                 .map(|&byte| ConstTree::Scalar {
                     bits: u128::from(byte),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 })
                 .collect(),
         )),
@@ -1142,7 +1133,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
                 .iter()
                 .map(|&byte| ConstTree::Scalar {
                     bits: u128::from(byte),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 })
                 .collect(),
         )),
@@ -1202,7 +1193,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
                 .iter()
                 .map(|&byte| ConstTree::Scalar {
                     bits: u128::from(byte),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 })
                 .collect(),
         )),
@@ -1302,41 +1293,37 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
         "both functions should commit proven universal format sites"
     );
 
-    let heap = HeapPlan {
-        native_string_enabled: true,
-        string_capacity_observed: false,
-        ..HeapPlan::default()
-    };
-    let heap_tracked = HeapPlan {
-        native_string_enabled: true,
-        string_capacity_observed: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::default()
+        .with_native_string(true)
+        .with_string_capacity_observed(false);
+    let heap_tracked = HeapPlan::default()
+        .with_native_string(true)
+        .with_string_capacity_observed(true);
     let opts = Opts::default();
     let lower_one = |name: &JsName, heap: &HeapPlan| {
         let li = &link_table[name];
         let func = funcs[name].as_ref().unwrap();
         let li_interns = li.jir.interns().unwrap();
+        let plans = WholeProgramPlans {
+            items: &items,
+            heap,
+            ..WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name,
             summary: li.jir.summary().unwrap(),
             body: crate::item::BodyRef::Decoded(li.jir.body().unwrap()),
             origins: None,
+            origin_object: None,
             interns: li_interns,
             table: &li_interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::BuildOnly,
+            plans: &plans,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: Some(heap),
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            ascii: None,
         };
-        let lowered = lower_func(&input, func)
+        let lowered = lower_func_probe(&input, func)
             .unwrap_or_else(|d| panic!("universal fmt_kernel declined `{name}`: {d}"));
         jsast::stmt_to_string(&lowered.decl)
     };
@@ -1451,11 +1438,9 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         ItemId, Signature, StandardOperation,
     };
     use crate::jir::summary::ItemSummary;
-    use crate::jir::types::{
-        FieldDescriptor, FieldKey, RepresentationCandidate, TypeKind, VariantDescriptor,
-    };
+    use crate::jir::types::{FieldDescriptor, FieldKey, TypeKind, VariantDescriptor};
     use crate::lower::js::host::{ItemEntry, ItemIndex};
-    use crate::lower::{lower_func, LowerInput};
+    use crate::lower::{lower_func_probe, LowerInput, WholeProgramPlans};
     use crate::opts::Opts;
     use mires_jsast::jsast;
     use mires_object::jir::SigId;
@@ -1553,15 +1538,17 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         TypeKind::Adt {
             def: def_id(10),
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         12,
     );
-    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     str_desc.js.is_indirect = true;
     types.insert(str_desc);
 
@@ -1570,15 +1557,17 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         TypeKind::Adt {
             def: def_id(11),
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: node_str,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(label_str),
                     ty: STRING,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         12,
     );
@@ -1612,15 +1601,17 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
             TypeKind::Adt {
                 def: def_id(def_n),
                 args: vec![ptr_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: nn_str,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(ptr_str),
                         ty: ptr_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -1658,11 +1649,13 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         TypeKind::Adt {
             def: def_id(15),
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         0,
     ));
@@ -1671,11 +1664,13 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         TypeKind::Adt {
             def: def_id(16),
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: placeholder_str,
-                        fields: vec![
+                        fields: IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(value_str),
                                 ty: NONNULL_UNIT,
@@ -1691,24 +1686,24 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
                                 ty: PHANTOM,
                                 offset: 8,
                             },
-                        ],
+                        ]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: count_str,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: U16,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
@@ -1720,15 +1715,17 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         TypeKind::Adt {
             def: def_id(17),
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: arg_struct_str,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(ty_str),
                     ty: ARG_TYPE,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
@@ -1764,9 +1761,11 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         TypeKind::Adt {
             def: def_id(18),
             args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: args_struct_str,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(template_str),
                         ty: NONNULL_U8,
@@ -1777,9 +1776,9 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
                         ty: NONNULL_ARG,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
@@ -1833,7 +1832,7 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
                 .iter()
                 .map(|&b| ConstTree::Scalar {
                     bits: u128::from(b),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 })
                 .collect(),
         ))
@@ -2215,7 +2214,10 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         let e = FuncBuilder::ENTRY;
         let c16 = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 2 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 3,
+                width: IntWidth::W16,
+            }),
             U16,
             ORIGIN,
         );
@@ -2327,7 +2329,10 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         // `Arguments::from_str("hi")` packs `(len << 1) | 1` as a scalar in `args`.
         let scalar_len = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 5,
+                width: IntWidth::W32,
+            }),
             USIZE,
             ORIGIN,
         );
@@ -2544,35 +2549,32 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         );
     }
 
-    let heap = HeapPlan {
-        native_string_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::default().with_native_string(true);
     let opts = Opts::default();
     let lower_one = |name: &JsName| {
         let li = &link_table[name];
         let func = funcs[name].as_ref().unwrap();
         let li_interns = li.jir.interns().unwrap();
+        let plans = WholeProgramPlans {
+            items: &items,
+            heap: &heap,
+            ..WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name,
             summary: li.jir.summary().unwrap(),
             body: crate::item::BodyRef::Decoded(li.jir.body().unwrap()),
             origins: None,
+            origin_object: None,
             interns: li_interns,
             table: &li_interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::BuildOnly,
+            plans: &plans,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: Some(&heap),
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            ascii: None,
         };
-        let lowered = lower_func(&input, func)
+        let lowered = lower_func_probe(&input, func)
             .unwrap_or_else(|d| panic!("MIR-inlined fmt_kernel declined `{name}`: {d}"));
         jsast::stmt_to_string(&lowered.decl)
     };

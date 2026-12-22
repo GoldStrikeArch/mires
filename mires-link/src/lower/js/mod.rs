@@ -37,12 +37,14 @@ pub(crate) mod pod_codec;
 pub mod post_opt;
 pub mod ptr;
 pub mod rvalue;
+mod slice_sort;
 pub mod soa;
 pub mod unsize;
 pub mod value;
 pub mod verify_ast;
 pub mod word32;
 
+pub use ast_util::Atom;
 pub(crate) use byte_view as byte_view_analysis;
 pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
 
@@ -52,7 +54,9 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, Root, ValueId};
+use mires_jir_ssa::repr::{
+    AbiRewritten, CellId, Func, FuncStage, Op, OpKind, RBlockId, Root, ValueId, VerifiedFunc,
+};
 use mires_jsast::jsast::{self, Expr, Loc, Stmt};
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -92,6 +96,28 @@ pub type Res<T> = Result<T, Decline>;
 #[track_caller]
 pub fn decline(op: OpClass, detail: impl Into<String>) -> Decline {
     Decline::Lower(LowerDecline::other(op, detail))
+}
+
+/// Resolves an interned string or fails cleanly with a [`Decline`] rather than silently
+/// substituting an empty string.
+#[track_caller]
+pub(crate) fn require_interned_str<'a>(
+    interns: &'a Interns,
+    id: StrId,
+    op: OpClass,
+    role: &str,
+) -> Res<&'a str> {
+    interns
+        .str(id)
+        .ok_or_else(|| decline(op, format!("missing interned string {id:?} for {role}")))
+}
+
+/// A [`mires_object::jir::types::FieldKey`] whose interned name (if any) has been validated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResolvedFieldKey<'a> {
+    Name(&'a str),
+    Index(u32),
+    Transparent,
 }
 
 /// The name of the trailing caller `Location` parameter (`intrinsics.rs:65`).
@@ -560,77 +586,61 @@ pub(super) enum FlatVirtualCallShape<'a> {
     ByValueOptRef(crate::plan::abi_flat::ByValueOptRefResultShape),
 }
 
-/// Optional whole-program driver and analysis plans passed into [`JsCx::with_plans`].
-///
-/// Bundling these inputs into a single parameter struct eliminates the multi-call `.with_*()`
-/// builder chain and ensures `heap` is already finalized before [`JsCx`] is constructed, so
-/// `strict_i32_u32` and `nested_clone` are always computed against the final `HeapPlan`.
-pub struct ProgramPlans<'a> {
+/// Per-test lowering overrides passed to [`JsCx::for_test`].
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub struct TestLowerConfig<'a> {
+    pub plans: &'a crate::lower::WholeProgramPlans<'a>,
+    pub phase: crate::lower::LoweringPhase<'a>,
     pub origins: Option<&'a OriginTable>,
     pub origin_object: Option<&'a mires_object::object::Object>,
-    pub items: &'a host::ItemIndex,
-    pub drop_glue: &'a host::DropGlueIndex,
-    pub vtables: &'a unsize::VtableIndex,
-    pub vtable_pics: &'a unsize::VtablePicIndex,
-    pub active_abi: Option<crate::lower::ActiveAbi<'a>>,
     pub call_retargets: &'a crate::lower::CallRetargets,
-    pub hoists_bigints: bool,
-    pub byte_views: crate::analysis::byte_views::ByteViewPlan,
-    pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
-    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
-    pub has_int_to_ptr: bool,
-    pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
-    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
-    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
-    pub map_inline_ops: Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
-    pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
-    pub bounds_facts: Option<&'a crate::analysis::arena::ProgramBoundsFacts>,
-    pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
-    pub nested_clone: crate::lower::NestedClone,
-    pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub str_repr: crate::lower::StrWireRepr,
-    pub track_alloc_origins: bool,
-    pub track_panic_unwind: bool,
+    pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
 }
 
-impl ProgramPlans<'_> {
-    /// Default plans with `StrWireRepr::Bytes` (`fat_str` inactive).
-    #[cfg(test)]
-    #[must_use]
-    pub fn for_opts(_opts: &Opts) -> Self {
-        Self::default()
+#[cfg(test)]
+impl Default for TestLowerConfig<'_> {
+    fn default() -> Self {
+        Self {
+            plans: &crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS,
+            phase: crate::lower::LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
+            origins: None,
+            origin_object: None,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::default(),
+            ascii: None,
+        }
     }
 }
 
-impl Default for ProgramPlans<'_> {
-    fn default() -> Self {
-        Self {
-            origins: None,
-            origin_object: None,
-            items: host::EMPTY_ITEMS,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &unsize::EMPTY_VTABLES,
-            vtable_pics: &unsize::EMPTY_VTABLE_PICS,
-            active_abi: None,
-            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            hoists_bigints: false,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: None,
-            windowed_chunk_slice_params: None,
-            has_int_to_ptr: true,
-            soa: None,
-            pod_flat: None,
-            rc_cell_ops: None,
-            map_inline_ops: None,
-            native_map_iters: None,
-            bounds_facts: None,
-            flat_i64_array: None,
-            nested_clone: crate::lower::NestedClone::default(),
-            ascii: None,
-            str_repr: crate::lower::StrWireRepr::default(),
-            track_alloc_origins: false,
-            track_panic_unwind: false,
+/// Compact 1-byte bitset of cached per-function presence flags on [`LowerEnv`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct LowerEnvFlags(u8);
+
+impl LowerEnvFlags {
+    const NON_BASELINE_CARRIER: u8 = 1 << 0;
+    const INVOKE: u8 = 1 << 1;
+    const ANY_CALL: u8 = 1 << 2;
+    const I64_VALUES: u8 = 1 << 3;
+    const I64_OPS: u8 = 1 << 4;
+    const I128_LIMBS: u8 = 1 << 5;
+    const PTR_TO_INT_OPS: u8 = 1 << 6;
+    const SCALAR_COMPARE_EQ_SKIPPED: u8 = 1 << 7;
+
+    #[inline]
+    fn set_if(&mut self, bit: u8, cond: bool) {
+        if cond {
+            self.0 |= bit;
         }
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
     }
 }
 
@@ -649,62 +659,16 @@ pub struct LowerEnv<'a> {
     pub origins: Option<&'a OriginTable>,
     origin_object: Option<&'a mires_object::object::Object>,
     lazy_origins: std::cell::OnceCell<Option<OriginTable>>,
-    /// Every item of the program by its [`ItemId`], which is how a host lowering names the body
-    /// of a closure it is handed (`host.rs`). Empty unless the driver supplied one.
-    pub items: &'a host::ItemIndex,
-    /// The drop glue of every type the program drops anywhere, which is how a host marker names
-    /// the one-shot drop of a closure or a future it is handed (`host.rs`).
-    pub drop_glue: &'a host::DropGlueIndex,
-    /// Every vtable item of the program by the `(concrete, trait)` pair it is the vtable of,
-    /// which is what an unsizing coercion to `dyn` names (`unsize.rs`). Empty unless the driver
-    /// supplied one.
-    pub vtables: &'a unsize::VtableIndex,
-    /// Guarded 1..=4 target polymorphic inline caches by `dyn` principal trait (`ReleaseSpeed`).
-    pub vtable_pics: &'a unsize::VtablePicIndex,
-    /// Active whole-program flat direct-call ABI, coupled with its spill register names and this
-    /// body's optional physical target signature.
-    pub active_abi: Option<crate::lower::ActiveAbi<'a>>,
+    /// Shared whole-program indexes, analyses, and committed representation plans.
+    pub plans: &'a crate::lower::WholeProgramPlans<'a>,
+    /// Explicit lifecycle phase (`SizeProbe` vs `Final { abi, bigints }`).
+    pub phase: crate::lower::LoweringPhase<'a>,
     /// Private native-version targets selected for direct calls in this body.
     pub call_retargets: &'a crate::lower::CallRetargets,
-    /// Whether this lowering hoists BigInt constants (`LoweringPhase::Final`), and so widens an
-    /// integer literal at compile time ([`LowerEnv::to_bigint`]).
-    hoists_bigints: bool,
-    /// Whether whole-program analysis determined that wide (`size > 1`) storage may be observed
-    /// through 1-byte pointers/slices (`MIRES-008` lazy-proxy path).
-    pub byte_views: crate::analysis::byte_views::ByteViewPlan,
-    /// Whole-program Tier A typed-heap and `_boxes` tracking plan (`analysis::heap`).
-    pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
-    /// Per-function bitmask (bits `0..64`) of `&[[E; N]]` / `&mut [[E; N]]` chunk-slice
-    /// parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }` records directly.
-    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
-    /// Whether any reachable code can forge a pointer from an integer (`>= 4096`), requiring
-    /// `NativeStrFromVec` to resolve numeric raw pointers via `__rt.resolve_addr`.
-    pub has_int_to_ptr: bool,
-    /// Whole-program Structure-of-Arrays (SoA) plan for non-escaping `Vec<FlatStruct, Global>`.
-    pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
-    /// Whole-program homogeneous-byte POD flattening plan (`Uint8Array` / `Int8Array` carriers).
-    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
-    /// Committed direct call-site inline lowerings for `rcfree` (`Rc`/`Arc`) and `cell_form` (`RefCell`).
-    pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
-    /// Committed direct call-site lowering metadata for `StdHashMap::entry` + `OccupiedEntry` /
-    /// `VacantEntry` scalarization.
-    pub(crate) map_inline_ops:
-        Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
-    /// Committed native map iterator/entry `TypeId`s cloned via `shallow_clone`.
-    pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
-    /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
-    pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
-    /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
+    /// Derived nested-container clone requirements (`plans.nested_clone()`).
     pub nested_clone: crate::lower::NestedClone,
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub str_repr: crate::lower::StrWireRepr,
-    /// Whether emitted cleanup landing pads bracket `Drop` execution with `__rt.unwind_enter` /
-    /// `__rt.unwind_exit` (`mires-std` unwinding panic tracking).
-    pub track_panic_unwind: bool,
-    track_alloc_origins: bool,
-    /// Whether `Stmt::Loc` source-map markers should be emitted (only during final emission or
-    /// direct phase-less unit tests with `opts.source_map`).
-    pub(super) emit_locs: bool,
     /// Per-function cache mapping source-file [`StrId`]s to shared [`Arc<str>`]s so every
     /// `Stmt::Loc` from the same source file shares one allocation.
     loc_files: BTreeMap<StrId, Arc<str>>,
@@ -734,33 +698,15 @@ pub struct LowerEnv<'a> {
     /// the `[k]` box array to be elided completely (empty when none exist).
     unboxed_map_key_cells: IndexVec<CellId, bool>,
     unboxed_map_key_views: IndexVec<ValueId, Option<CellId>>,
-    /// Whole-program ZST-erasure facts (`erased_cast_targets` for selective `__rt.note_prefix`
-    /// elision and `non_arith_zst_erasers` for `pod_elem_view` elision on erased field pointers).
-    pub(crate) erased_cast_info: ErasedCastInfo<'a>,
     /// Per-function typed `i64`/`u64` SSA analyses: non-escaping `[u64; N]`/`[i64; N]` pair-array
     /// scalarization, BigInt-native passthrough values, and same-block `Div`+`Rem` fusion.
     i64_analysis: i64_pair::I64FuncAnalysis,
     /// Per-function typed `i128`/`u128` 4-limb SSA analysis (`limb_values`, carried overflows,
     /// and monotonic forward `known_zero_limbs`).
     i128_analysis: i128_limbs::I128FuncAnalysis,
-    /// Cached `func.values.iter().any(|v| v.carrier != Carrier::Baseline)` so hot call lowering
-    /// can skip carrier-gated interceptors (notably `fmt_kernel::intercept`) in O(1).
-    has_non_baseline_carrier: bool,
-    /// Cached `func.has_invoke()` so `Region::Throw` emission does not rescan all blocks.
-    has_invoke: bool,
-    /// Cached presence of any `OpKind::Call` in `func.blocks` so `ensure_virtual_carriers` skips
-    /// scanning blocks when no calls exist.
-    has_any_call: bool,
-    /// Whether any SSA value in `func.values` has a 64-bit integer type (`i64`/`u64`).
-    pub(super) has_i64_values: bool,
-    /// Whether `emit::i64::try_i64_op_stmts` can match any op in this function.
-    pub(super) has_i64_ops: bool,
-    /// Whether any SSA value in this function is lowered as 4 signed-`Int32` 128-bit limbs.
-    pub(super) has_i128_limbs: bool,
-    /// Whether `emit::places::try_ptr_to_int_op_stmts` can match any op in this function.
-    pub(super) has_ptr_to_int_ops: bool,
-    /// Whether `scalar_compare_eq` has any skipped cast/length ops in this function.
-    pub(super) has_scalar_compare_eq_skipped: bool,
+    /// Cached per-function presence flags (non-baseline carrier, `Invoke`, calls, `i64`/`i128`,
+    /// `PtrToInt`, and skipped `compare_bytes` ops).
+    env_flags: LowerEnvFlags,
     /// Per-function `Utf16StrPlan` subslice/reverse chains and skipped raw/mut-slice intermediates.
     pub(super) utf16_chains: crate::analysis::utf16_str::Utf16FuncChains,
     /// Cells of an SoA element type `T` whose address is taken via a root `BorrowView`/`RawView`
@@ -775,6 +721,9 @@ pub struct LowerEnv<'a> {
     ident_ptr_world: BTreeMap<String, crate::analysis::ptr_world::ComponentSummary>,
     /// Set of boxed-cell JS identifier names (so `c[0]` can peel to `c`'s joined summary).
     boxed_cell_ident_names: BTreeSet<String>,
+    /// Lazily-built O(1) reverse map from unique JS SSA identifier names to their defining
+    /// [`ValueId`], replacing repeated O(N) linear scans of `plan.names`.
+    pub(super) unique_ssa_idents: std::cell::OnceCell<HashMap<&'a str, ValueId>>,
 }
 
 const VF_ZST: u16 = 1 << 0;
@@ -1418,7 +1367,7 @@ impl<'a> LowerEnv<'a> {
     /// Returns the active whole-program flat ABI plan, if present.
     #[inline]
     pub(super) const fn abi_plan(&self) -> Option<&'a crate::plan::abi_flat::AbiPlan> {
-        match self.active_abi {
+        match self.phase.abi() {
             Some(active) => Some(active.plan()),
             None => None,
         }
@@ -1427,7 +1376,7 @@ impl<'a> LowerEnv<'a> {
     /// Returns this body's selected physical signature, if present.
     #[inline]
     pub(super) const fn target_abi(&self) -> Option<&'a crate::plan::abi_flat::FlatSig> {
-        match self.active_abi {
+        match self.phase.abi() {
             Some(active) => active.target(),
             None => None,
         }
@@ -1436,7 +1385,19 @@ impl<'a> LowerEnv<'a> {
     /// Returns the allocated spill register names from the active ABI (empty when absent).
     #[inline]
     pub(super) fn spills(&self) -> &'a [JsName] {
-        self.active_abi.map_or(&[], crate::lower::ActiveAbi::spills)
+        self.phase.spills()
+    }
+
+    /// Whether `Stmt::Loc` source-map markers should be emitted.
+    #[inline]
+    pub(super) const fn emit_locs(&self) -> bool {
+        self.opts.source_map() && self.phase.is_final()
+    }
+
+    /// Whether allocation-site provenance tracking is active for lane telemetry.
+    #[inline]
+    pub(super) fn track_alloc_origins(&self) -> bool {
+        self.phase.is_final() && self.opts.needs_lane_telemetry()
     }
 
     /// Whether this lowering holds a `str` as a byte string (`StrWireRepr::Bytes`).
@@ -1466,12 +1427,12 @@ impl<'a> LowerEnv<'a> {
     }
 
     pub fn is_smi_u32_field(&self, struct_ty: TypeId, field: u32) -> bool {
-        let fields = &self.heap().smi_u32_fields;
+        let fields = self.heap().smi_u32_fields();
         !fields.is_empty() && fields.contains(&(self.table.peeled(struct_ty), field))
     }
 
     pub fn is_smi_u32_ptr(&self, ptr: ValueId) -> bool {
-        let fields = &self.heap().smi_u32_fields;
+        let fields = self.heap().smi_u32_fields();
         if fields.is_empty() {
             return false;
         }
@@ -1488,12 +1449,12 @@ impl<'a> LowerEnv<'a> {
     }
 
     pub fn is_split_i64_field(&self, struct_ty: TypeId, field: u32) -> bool {
-        let fields = &self.heap().split_i64_fields;
+        let fields = self.heap().split_i64_fields();
         !fields.is_empty() && fields.contains(&(self.table.peeled(struct_ty), field))
     }
 
     pub fn struct_has_split_i64_fields(&self, struct_ty: TypeId) -> bool {
-        let fields = &self.heap().split_i64_fields;
+        let fields = self.heap().split_i64_fields();
         if fields.is_empty() {
             return false;
         }
@@ -1512,7 +1473,9 @@ impl<'a> LowerEnv<'a> {
         if !self.is_split_i64_field(struct_ty, field) {
             return None;
         }
-        let desc = self.table.field(struct_ty, None, field)?;
+        let desc = self
+            .table
+            .field(struct_ty, None, mires_object::jir::types::FieldIdx(field))?;
         let key = value::key_name(self.interns, desc.key)?;
         let signed = i64_pair::i64_signedness(self.table, desc.ty)?;
         let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
@@ -1520,7 +1483,7 @@ impl<'a> LowerEnv<'a> {
     }
 
     pub fn is_split_i64_ptr(&self, ptr: ValueId) -> bool {
-        let fields = &self.heap().split_i64_fields;
+        let fields = self.heap().split_i64_fields();
         if fields.is_empty() {
             return false;
         }
@@ -1649,7 +1612,7 @@ impl<'a> LowerEnv<'a> {
         if !self.heap().is_unregistered_typed_heap() {
             return true;
         }
-        if !self.byte_views.raw_byte_derefs() {
+        if !self.plans.byte_views.raw_byte_derefs() {
             return self.heap().isolated_raw_alloc_needs_byte_slice_ref()
                 && self.func_may_touch_raw_alloc();
         }
@@ -1664,10 +1627,10 @@ impl<'a> LowerEnv<'a> {
     fn fallback_ptr_summary(&self) -> crate::analysis::ptr_world::ComponentSummary {
         use crate::analysis::ptr_world::{ComponentByteView, ComponentSummary};
         ComponentSummary::conservative(
-            ComponentByteView::from_mode(self.byte_views.mode()),
-            self.heap().raw_alloc_reachable,
+            ComponentByteView::from_mode(self.plans.byte_views.mode()),
+            self.heap().raw_alloc_reachable(),
             self.has_int_to_ptr(),
-            self.heap().world2_mode.is_all_raw(),
+            self.heap().world2_mode().is_all_raw(),
         )
     }
 
@@ -1776,32 +1739,67 @@ impl<'a> LowerEnv<'a> {
     /// `SliceView`, `HostString`, `StringBuilder`, or `NativeMap` carriers).
     #[inline]
     pub(super) const fn all_baseline_carriers(&self) -> bool {
-        !self.has_non_baseline_carrier
+        !self.has_non_baseline_carrier()
     }
 
     /// Whether any value in this function carries a non-baseline representation mark.
     #[inline]
     pub(super) const fn has_non_baseline_carrier(&self) -> bool {
-        self.has_non_baseline_carrier
+        self.env_flags.has(LowerEnvFlags::NON_BASELINE_CARRIER)
     }
 
     /// Whether this function contains any `Invoke` terminator.
     #[inline]
     pub(super) const fn has_invoke(&self) -> bool {
-        self.has_invoke
+        self.env_flags.has(LowerEnvFlags::INVOKE)
     }
 
-    /// Returns the active whole-program [`crate::analysis::heap::HeapPlan`] (conservative default
-    /// when `None`).
+    /// Whether this function contains any `OpKind::Call`.
+    #[inline]
+    const fn has_any_call(&self) -> bool {
+        self.env_flags.has(LowerEnvFlags::ANY_CALL)
+    }
+
+    /// Whether any SSA value in `func.values` has a 64-bit integer type (`i64`/`u64`).
+    #[inline]
+    pub(super) const fn has_i64_values(&self) -> bool {
+        self.env_flags.has(LowerEnvFlags::I64_VALUES)
+    }
+
+    /// Whether `emit::i64::try_i64_op_stmts` can match any op in this function.
+    #[inline]
+    pub(super) const fn has_i64_ops(&self) -> bool {
+        self.env_flags.has(LowerEnvFlags::I64_OPS)
+    }
+
+    /// Whether any SSA value in this function is lowered as 4 signed-`Int32` 128-bit limbs.
+    #[inline]
+    pub(super) const fn has_i128_limbs(&self) -> bool {
+        self.env_flags.has(LowerEnvFlags::I128_LIMBS)
+    }
+
+    /// Whether `emit::places::try_ptr_to_int_op_stmts` can match any op in this function.
+    #[inline]
+    pub(super) const fn has_ptr_to_int_ops(&self) -> bool {
+        self.env_flags.has(LowerEnvFlags::PTR_TO_INT_OPS)
+    }
+
+    /// Whether `scalar_compare_eq` has any skipped cast/length ops in this function.
+    #[inline]
+    pub(super) const fn has_scalar_compare_eq_skipped(&self) -> bool {
+        self.env_flags.has(LowerEnvFlags::SCALAR_COMPARE_EQ_SKIPPED)
+    }
+
+    /// Returns the active whole-program [`crate::analysis::heap::HeapPlan`].
+    #[inline]
     pub fn heap(&self) -> &'a crate::analysis::heap::HeapPlan {
-        self.heap
-            .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN)
+        self.plans.heap()
     }
 
     /// Whether whole-program lossless UTF-16 JS-string container lowering (`Utf16StrPlan`) is active.
     #[inline]
     pub(super) fn utf16_str_enabled(&self) -> bool {
-        self.heap().utf16_str_enabled
+        self.plans.utf16_str_enabled()
     }
 
     /// Whether `ty` is `[u16]` under active `Utf16StrPlan` (backed by a bare JS `string`).
@@ -1812,24 +1810,24 @@ impl<'a> LowerEnv<'a> {
 
     /// Whole-program peeled non-ZST target pointee types cast out of ZST pointers, if available.
     pub(crate) fn erased_cast_targets(&self) -> Option<&'a BTreeSet<TypeId>> {
-        self.erased_cast_info.erased_cast_targets()
+        self.plans.erased_cast_info.erased_cast_targets()
     }
 
     /// Whole-program peeled ZST pointee types proven non-arithmetic across the program, if available.
     pub(crate) fn non_arith_zst_erasers(&self) -> Option<&'a BTreeSet<TypeId>> {
-        self.erased_cast_info.non_arith_zst_erasers()
+        self.plans.erased_cast_info.non_arith_zst_erasers()
     }
 
     /// Returns the `PodFlatLayout` for `ty` (after peeling), if `ty` is flattened to a byte
     /// TypedArray under the active [`crate::plan::pod_flat::PodFlatPlan`].
     pub fn pod_flat_layout(&self, ty: TypeId) -> Option<&'a crate::plan::pod_flat::PodFlatLayout> {
-        self.pod_flat?.get(self.table, ty)
+        self.plans.pod_flat?.get(self.table, ty)
     }
 
     pub(super) fn flat_i64_array(
         &self,
     ) -> Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan> {
-        self.flat_i64_array
+        self.plans.flat_i64_array
     }
 
     pub(super) fn flat_i64_array_info(
@@ -1842,13 +1840,13 @@ impl<'a> LowerEnv<'a> {
     /// Returns `(elem_ty, len)` when `ty` is a fixed-length Rust array OR a flattened `PodFlat`
     /// struct/tuple whose byte element type exists in `self.table`.
     pub fn flat_array_shape(&self, ty: TypeId) -> Option<(TypeId, u64)> {
-        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(self.table, self.pod_flat, ty)
+        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(self.table, self.plans.pod_flat, ty)
     }
 
     /// Returns `(signed, len)` when `ty` is a `[u8; N]`/`[i8; N]` array OR a flattened `PodFlat`
     /// struct/tuple.
     pub fn flat_byte_shape(&self, ty: TypeId) -> Option<(bool, u64)> {
-        crate::plan::pod_flat::PodFlatPlan::flat_byte_shape(self.table, self.pod_flat, ty)
+        crate::plan::pod_flat::PodFlatPlan::flat_byte_shape(self.table, self.plans.pod_flat, ty)
     }
 
     #[inline]
@@ -1866,11 +1864,11 @@ impl<'a> LowerEnv<'a> {
     #[inline]
     fn flat_plans(&self) -> value::FlatPlans<'_> {
         value::FlatPlans {
-            pod_flat: self.pod_flat,
-            flat_i64_array: self.flat_i64_array,
-            split_i64_fields: Some(&self.heap().split_i64_fields),
-            soa: self.soa,
-            native_map_iters: self.native_map_iters,
+            pod_flat: self.plans.pod_flat,
+            flat_i64_array: self.plans.flat_i64_array,
+            split_i64_fields: Some(self.heap().split_i64_fields()),
+            soa: self.plans.soa,
+            native_map_iters: self.plans.repr.native_map_iters,
         }
     }
 
@@ -1935,7 +1933,12 @@ impl<'a> LowerEnv<'a> {
         &self,
         ty: TypeId,
     ) -> Option<(pod_codec::PodByteKind, u64, Expr)> {
-        pod_codec::classify_pod_byte_dag_with_pod_flat(self.table, self.interns, ty, self.pod_flat)
+        pod_codec::classify_pod_byte_dag_with_pod_flat(
+            self.table,
+            self.interns,
+            ty,
+            self.plans.pod_flat,
+        )
     }
 
     pub(super) fn classify_pod_elem_dag(
@@ -1950,7 +1953,7 @@ impl<'a> LowerEnv<'a> {
             agg_ty,
             elem_ty,
             require_array_like,
-            self.pod_flat,
+            self.plans.pod_flat,
         )
     }
 
@@ -1959,14 +1962,15 @@ impl<'a> LowerEnv<'a> {
             self.table,
             self.interns,
             agg_ty,
-            self.pod_flat,
+            self.plans.pod_flat,
         )
     }
 
     /// Returns the bitmask of parameters of `callee` proven safe to receive windowed chunk slices
     /// (`{ $b, $o, $l, $w: N }`), or `0` when absent.
     pub fn windowed_chunk_slice_param_mask(&self, callee: &str) -> u64 {
-        self.windowed_chunk_slice_params
+        self.plans
+            .windowed_chunk_slice_params
             .and_then(|map| map.get(callee))
             .copied()
             .unwrap_or(0)
@@ -1975,12 +1979,12 @@ impl<'a> LowerEnv<'a> {
     /// Whether any reachable code can forge a numeric pointer `>= 4096`, requiring
     /// `NativeStrFromVec` to emit `__rt.resolve_addr`.
     pub fn has_int_to_ptr(&self) -> bool {
-        self.has_int_to_ptr
+        self.plans.has_int_to_ptr
     }
 
     /// Whether this lowering hoists BigInt constants.
     pub fn hoists_bigints(&self) -> bool {
-        self.hoists_bigints
+        self.phase.hoists_bigints()
     }
 
     /// Whole-program ASCII facts for this item, when available.
@@ -2000,7 +2004,7 @@ impl<'a> LowerEnv<'a> {
     /// print what they always printed.
     pub fn to_bigint(&self, value: Expr) -> Expr {
         match crate::lower::bigint::integer_literal(&value) {
-            Some(integer) if self.hoists_bigints => jsast::bigint(integer),
+            Some(integer) if self.hoists_bigints() => jsast::bigint(integer),
             _ => jsast::to_bigint(value),
         }
     }
@@ -2193,7 +2197,8 @@ impl<'a> LowerEnv<'a> {
         })
     }
 
-    /// The private module-scope sentinel expression (`$sn`) for [`EnumRepr::SentinelNiche`].
+    /// The private module-scope sentinel expression (`$sn`) for
+    /// [`mires_object::jir::types::SpecializedEnumRepr::SentinelNiche`].
     #[expect(
         dead_code,
         reason = "sentinel helper exposed for SentinelNiche lowering tests"
@@ -2204,7 +2209,8 @@ impl<'a> LowerEnv<'a> {
 
     /// The private module-scope sentinel expression (`$se`) for `SentinelResult` flat returns.
     pub fn sentinel_err_expr(&self) -> Option<Expr> {
-        self.active_abi
+        self.phase
+            .abi()
             .and_then(crate::lower::ActiveAbi::sentinel_err_name)
             .map(|name| jsast::id(name.as_str()))
     }
@@ -2415,7 +2421,7 @@ impl<'a> LowerEnv<'a> {
 
     /// The `Loc` of an origin, or `None` without a fact or with source maps off.
     pub fn loc_of(&self, origin: Option<OriginId>) -> Option<Loc> {
-        if !self.emit_locs {
+        if !self.emit_locs() {
             return None;
         }
         let origin = self.origins?.origin(origin?)?;
@@ -2424,7 +2430,7 @@ impl<'a> LowerEnv<'a> {
 
     /// The `Loc` of an explicit source fact carried by a semantic payload.
     pub fn loc_of_fact(&self, source: SourceFactId) -> Option<Loc> {
-        if !self.emit_locs {
+        if !self.emit_locs() {
             return None;
         }
         let fact = self.interns.source_fact(source)?;
@@ -2536,7 +2542,7 @@ impl<'a> LowerEnv<'a> {
                         cands.insert(res, (shape.clone(), VirtualCandKind::Construct));
                     }
                     OpKind::Const(ConstTree::Variant { variant, fields })
-                        if shape.variant_valid(*variant, fields.len()) =>
+                        if shape.variant_valid(variant.as_u32(), fields.len()) =>
                     {
                         cands.insert(res, (shape.clone(), VirtualCandKind::Construct));
                     }
@@ -2846,10 +2852,160 @@ impl<'a> LowerEnv<'a> {
         out
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates virtual niche payload unwrap and use-site eligibility for both VirtualNicheProduct and multi-lane VirtualSentinel sources"
-    )]
+    fn collect_virtual_niche_aliases(
+        &self,
+        root: ValueId,
+        needs_clone: bool,
+    ) -> Option<BTreeSet<ValueId>> {
+        let mut aliases = BTreeSet::from([root]);
+        loop {
+            let before = aliases.len();
+            for b in &self.func.blocks {
+                for use_op in b.all_ops() {
+                    let propagates = match &use_op.kind {
+                        OpKind::Move(src) if aliases.contains(src) => true,
+                        OpKind::Copy(src) if !needs_clone && aliases.contains(src) => true,
+                        _ => false,
+                    };
+                    if propagates {
+                        let res = use_op.result?;
+                        if self.byte_view(res).is_some() {
+                            return None;
+                        }
+                        aliases.insert(res);
+                    }
+                }
+            }
+            if aliases.len() == before {
+                break;
+            }
+        }
+        Some(aliases)
+    }
+
+    fn virtual_niche_use_allowed(&self, use_op: &Op, ctx: &VirtualNicheUseCtx<'_>) -> bool {
+        use crate::plan::abi_flat::SentinelOkPayload;
+        use mires_jir_ssa::repr::{Proj, RCallee};
+        use mires_object::jir::semantic::{CastKind, DropGlue, UnaryOp};
+
+        match &use_op.kind {
+            OpKind::Move(src) if ctx.aliases.contains(src) => true,
+            OpKind::Copy(src) if !ctx.needs_clone && ctx.aliases.contains(src) => true,
+            OpKind::Drop {
+                root: Root::Value(r),
+                path,
+                glue: DropGlue::None,
+            } if ctx.aliases.contains(r) && path.is_empty() => true,
+            OpKind::Field { base, variant, .. } if ctx.aliases.contains(base) => match ctx.kind {
+                VirtualNicheKind::Product => variant.is_none(),
+                VirtualNicheKind::Tagged => true,
+                VirtualNicheKind::Slice => false,
+            },
+            OpKind::Discriminant(base)
+                if ctx.kind == VirtualNicheKind::Tagged && ctx.aliases.contains(base) =>
+            {
+                true
+            }
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } if ctx.kind == VirtualNicheKind::Slice && ctx.aliases.contains(v) => true,
+            OpKind::BorrowView {
+                root: Root::Value(root),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(root),
+                path,
+                ..
+            } if ctx.kind == VirtualNicheKind::Slice
+                && ctx.aliases.contains(root)
+                && crate::analysis::param_use::slice_path(path)
+                && !path.iter().any(|p| matches!(p, Proj::Subslice { .. }))
+                && path.len() > 1 =>
+            {
+                true
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                v,
+                to,
+                ..
+            } if ctx.kind == VirtualNicheKind::Slice
+                && ctx.aliases.contains(v)
+                && crate::analysis::param_use::is_sized_ptr_ty(self.table, *to) =>
+            {
+                true
+            }
+            OpKind::Aggregate {
+                variant,
+                active_field: None,
+                fields,
+                ..
+            } => use_op.result.is_some_and(|agg_res| {
+                if let Some(dst_vs) = ctx.sentinels.get(&agg_res) {
+                    if *variant == dst_vs.shape.ok_variant {
+                        if let SentinelOkPayload::Multi {
+                            field: ok_f,
+                            payload: dst_payload,
+                        } = &dst_vs.shape.ok_payload
+                        {
+                            return dst_payload == ctx.payload
+                                && fields
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(i, f)| !ctx.aliases.contains(f) || i as u32 == *ok_f);
+                        }
+                    }
+                }
+                if let Some(dst_vnp) = ctx.virtuals.get(&agg_res) {
+                    if *variant == dst_vnp.shape.some_variant
+                        && &dst_vnp.shape.payload == ctx.payload
+                    {
+                        return fields.iter().enumerate().all(|(i, f)| {
+                            !ctx.aliases.contains(f) || i as u32 == dst_vnp.shape.some_field
+                        });
+                    }
+                }
+                false
+            }),
+            OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                args,
+                semantic,
+                ..
+            } if !semantic.is_host() => {
+                let Some(sig) = self.abi_plan().and_then(|abi| abi.call_signature(*item)) else {
+                    return false;
+                };
+                let positions: Vec<(usize, &crate::plan::abi_flat::FlatParam)> =
+                    sig.jir_param_positions().collect();
+                let mut forwarded = false;
+                for (pos, arg) in args.iter().enumerate() {
+                    if !ctx.aliases.contains(arg) {
+                        continue;
+                    }
+                    let Some((_, param)) = positions.iter().find(|(p, _)| *p == pos) else {
+                        return false;
+                    };
+                    let matches = match ctx.kind {
+                        VirtualNicheKind::Slice => param.is_slice(),
+                        VirtualNicheKind::Tagged => param.tagged().is_some(),
+                        VirtualNicheKind::Product => param.recursive().is_some(),
+                    };
+                    if !matches {
+                        return false;
+                    }
+                    forwarded = true;
+                }
+                forwarded
+            }
+            _ => false,
+        }
+    }
+
     fn compute_virtual_niche_payloads(
         &self,
         sentinels: &BTreeMap<ValueId, VirtualSentinel>,
@@ -2858,8 +3014,7 @@ impl<'a> LowerEnv<'a> {
         use crate::plan::abi_flat::{
             LaneComponent, NichePayloadShape, ProductNode, SentinelOkPayload,
         };
-        use mires_jir_ssa::repr::{Proj, RCallee, RTerm};
-        use mires_object::jir::semantic::{CastKind, DropGlue, UnaryOp};
+        use mires_jir_ssa::repr::RTerm;
 
         let mut out = BTreeSet::new();
         if sentinels.is_empty() && virtuals.is_empty() {
@@ -2910,65 +3065,47 @@ impl<'a> LowerEnv<'a> {
                 };
                 let needs_clone =
                     crate::plan::abi_flat::niche_payload_needs_clone(self.table, payload);
-                let is_tagged = matches!(payload, NichePayloadShape::Tagged(_));
-                let is_slice = matches!(
-                    payload,
+                let kind = match payload {
+                    NichePayloadShape::Tagged(_) => VirtualNicheKind::Tagged,
                     NichePayloadShape::Product(ProductNode::Leaf { components, .. })
                         if components.as_slice()
                             == [
                                 LaneComponent::Buffer,
                                 LaneComponent::Offset,
                                 LaneComponent::Length,
-                            ]
-                );
-                let is_product = matches!(
-                    payload,
-                    NichePayloadShape::Product(ProductNode::Product { .. })
-                );
-                if !is_tagged && !is_slice && !is_product {
+                            ] =>
+                    {
+                        VirtualNicheKind::Slice
+                    }
+                    NichePayloadShape::Product(ProductNode::Product { .. }) => {
+                        VirtualNicheKind::Product
+                    }
+                    _ => continue,
+                };
+                let Some(aliases) = self.collect_virtual_niche_aliases(x, needs_clone) else {
                     continue;
-                }
+                };
                 let x_ty = self.func.values[x].ty;
-                let mut aliases = BTreeSet::from([x]);
-                let mut ok = true;
-                loop {
-                    let before = aliases.len();
-                    for b in &self.func.blocks {
-                        for use_op in b.all_ops() {
-                            let propagates = match &use_op.kind {
-                                OpKind::Move(src) if aliases.contains(src) => true,
-                                OpKind::Copy(src) if !needs_clone && aliases.contains(src) => true,
-                                _ => false,
-                            };
-                            if propagates {
-                                if let Some(res) = use_op.result {
-                                    if self.byte_view(res).is_some() {
-                                        ok = false;
-                                    } else {
-                                        aliases.insert(res);
-                                    }
-                                } else {
-                                    ok = false;
-                                }
-                            }
-                        }
-                    }
-                    if !ok || aliases.len() == before {
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
                 let target_matches_return = self
                     .target_abi()
                     .and_then(|sig| sig.result.as_ref())
                     .is_some_and(|res| {
                         res.ty == x_ty
-                            && ((is_slice && res.is_slice())
-                                || (is_tagged && res.tagged().is_some())
-                                || (is_product && res.recursive().is_some()))
+                            && match kind {
+                                VirtualNicheKind::Slice => res.is_slice(),
+                                VirtualNicheKind::Tagged => res.tagged().is_some(),
+                                VirtualNicheKind::Product => res.recursive().is_some(),
+                            }
                     });
+                let use_ctx = VirtualNicheUseCtx {
+                    aliases: &aliases,
+                    payload,
+                    needs_clone,
+                    kind,
+                    sentinels,
+                    virtuals,
+                };
+                let mut ok = true;
                 for b in &self.func.blocks {
                     for use_op in b.all_ops() {
                         let mut uses_alias = false;
@@ -2977,132 +3114,7 @@ impl<'a> LowerEnv<'a> {
                                 uses_alias = true;
                             }
                         });
-                        if !uses_alias {
-                            continue;
-                        }
-                        let allowed = match &use_op.kind {
-                            OpKind::Move(src) if aliases.contains(src) => true,
-                            OpKind::Copy(src) if !needs_clone && aliases.contains(src) => true,
-                            OpKind::Drop {
-                                root: Root::Value(r),
-                                path,
-                                glue: DropGlue::None,
-                            } if aliases.contains(r) && path.is_empty() => true,
-                            OpKind::Field { base, variant, .. } if aliases.contains(base) => {
-                                if is_product {
-                                    variant.is_none()
-                                } else {
-                                    is_tagged
-                                }
-                            }
-                            OpKind::Discriminant(base) if is_tagged && aliases.contains(base) => {
-                                true
-                            }
-                            OpKind::Unary {
-                                op: UnaryOp::PtrMetadata,
-                                v,
-                                ..
-                            } if is_slice && aliases.contains(v) => true,
-                            OpKind::BorrowView {
-                                root: Root::Value(root),
-                                path,
-                                ..
-                            }
-                            | OpKind::RawView {
-                                root: Root::Value(root),
-                                path,
-                                ..
-                            } if is_slice
-                                && aliases.contains(root)
-                                && crate::analysis::param_use::slice_path(path)
-                                && !path.iter().any(|p| matches!(p, Proj::Subslice { .. }))
-                                && path.len() > 1 =>
-                            {
-                                true
-                            }
-                            OpKind::Cast {
-                                kind:
-                                    CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
-                                v,
-                                to,
-                                ..
-                            } if is_slice
-                                && aliases.contains(v)
-                                && crate::analysis::param_use::is_sized_ptr_ty(self.table, *to) =>
-                            {
-                                true
-                            }
-                            OpKind::Aggregate {
-                                variant,
-                                active_field: None,
-                                fields,
-                                ..
-                            } => use_op.result.is_some_and(|agg_res| {
-                                if let Some(dst_vs) = sentinels.get(&agg_res) {
-                                    if *variant == dst_vs.shape.ok_variant {
-                                        if let SentinelOkPayload::Multi {
-                                            field: ok_f,
-                                            payload: dst_payload,
-                                        } = &dst_vs.shape.ok_payload
-                                        {
-                                            return dst_payload == payload
-                                                && fields.iter().enumerate().all(|(i, f)| {
-                                                    !aliases.contains(f) || i as u32 == *ok_f
-                                                });
-                                        }
-                                    }
-                                }
-                                if let Some(dst_vnp) = virtuals.get(&agg_res) {
-                                    if *variant == dst_vnp.shape.some_variant
-                                        && &dst_vnp.shape.payload == payload
-                                    {
-                                        return fields.iter().enumerate().all(|(i, f)| {
-                                            !aliases.contains(f)
-                                                || i as u32 == dst_vnp.shape.some_field
-                                        });
-                                    }
-                                }
-                                false
-                            }),
-                            OpKind::Call {
-                                callee: RCallee::Direct { item, .. },
-                                args,
-                                semantic,
-                                ..
-                            } if !semantic.is_host() => {
-                                let Some(sig) =
-                                    self.abi_plan().and_then(|abi| abi.call_signature(*item))
-                                else {
-                                    ok = false;
-                                    break;
-                                };
-                                let positions: Vec<(usize, &crate::plan::abi_flat::FlatParam)> =
-                                    sig.jir_param_positions().collect();
-                                let mut forwarded = false;
-                                for (pos, arg) in args.iter().enumerate() {
-                                    if !aliases.contains(arg) {
-                                        continue;
-                                    }
-                                    let Some((_, param)) =
-                                        positions.iter().find(|(p, _)| *p == pos)
-                                    else {
-                                        ok = false;
-                                        break;
-                                    };
-                                    let matches = (is_slice && param.is_slice())
-                                        || (is_tagged && param.tagged().is_some())
-                                        || (is_product && param.recursive().is_some());
-                                    if !matches {
-                                        ok = false;
-                                        break;
-                                    }
-                                    forwarded = true;
-                                }
-                                ok && forwarded
-                            }
-                            _ => false,
-                        };
-                        if !allowed {
+                        if uses_alias && !self.virtual_niche_use_allowed(use_op, &use_ctx) {
                             ok = false;
                             break;
                         }
@@ -3139,22 +3151,260 @@ impl<'a> LowerEnv<'a> {
         out
     }
 
+    fn deferred_sentinel_switch_site(
+        &self,
+        v: ValueId,
+        vs: &VirtualSentinel,
+        pred_counts: &[u32],
+    ) -> Option<DeferredSentinelSwitchSite> {
+        use crate::lower::plan::EdgeKey;
+        use mires_jir_ssa::repr::RTerm;
+        use mires_object::jir::semantic::{ConstTree, DropGlue};
+
+        let (call_block_u32, call_idx_u32) = self.def_loc(v)?;
+        let call_block = RBlockId(call_block_u32);
+        let call_idx = call_idx_u32 as usize;
+        let cb = &self.func.blocks[call_block];
+        let (sw_block, scan_start, unwind_block) = if cb.is_invoke_op(call_idx) {
+            let RTerm::Invoke { normal, unwind, .. } = &cb.term else {
+                return None;
+            };
+            if normal.block == unwind.block
+                || !normal.args.is_empty()
+                || !self.func.blocks[normal.block].params.is_empty()
+                || pred_counts.get(normal.block.0 as usize).copied() != Some(1)
+                || self
+                    .plan
+                    .copies
+                    .get(&EdgeKey::new(call_block, 0))
+                    .is_some_and(|c| !c.is_empty())
+            {
+                return None;
+            }
+            (normal.block, 0usize, Some(unwind.block))
+        } else if call_idx < cb.plain_ops.len() {
+            (call_block, call_idx + 1, None)
+        } else {
+            return None;
+        };
+
+        let sb = &self.func.blocks[sw_block];
+        let RTerm::Switch {
+            scrut: d,
+            scrut_ty,
+            cases,
+            default,
+        } = &sb.term
+        else {
+            return None;
+        };
+        if !self.plan.tag_values.contains(d) {
+            return None;
+        }
+        let (d_blk, d_idx) = self.def_loc(*d)?;
+        if RBlockId(d_blk) != sw_block
+            || (d_idx as usize) < scan_start
+            || (d_idx as usize) >= sb.plain_ops.len()
+        {
+            return None;
+        }
+        if !matches!(sb.plain_ops[d_idx as usize].kind, OpKind::Discriminant(base) if base == v) {
+            return None;
+        }
+
+        // Every op between the call and `Switch(d)` must be pure, non-throwing, non-clobbering,
+        // and must not use `v` except for `d = Discriminant(v)` or a no-op drop.
+        for (i, op) in sb.plain_ops.iter().enumerate().skip(scan_start) {
+            let pure_safe = matches!(
+                &op.kind,
+                OpKind::Discriminant(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Const(ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Str(_))
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            );
+            if !pure_safe {
+                return None;
+            }
+            let mut bad_v_use = false;
+            op.kind.for_each_use(|u| {
+                if u == v {
+                    let ok_use = i == d_idx as usize
+                        || matches!(
+                            &op.kind,
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if *r == v && path.is_empty()
+                        );
+                    if !ok_use {
+                        bad_v_use = true;
+                    }
+                }
+            });
+            if bad_v_use {
+                return None;
+            }
+        }
+
+        // Verify `Switch(d)` separates `ok_variant` and `err_variant` onto distinct targets.
+        let variants = value::enum_variants(self.table, vs.shape.ty);
+        let ok_vd = variants.get(vs.shape.ok_variant as usize)?;
+        let err_vd = variants.get(vs.shape.err_variant as usize)?;
+        let (_, bits) = self.table.int_info(*scrut_ty)?;
+        let mask_discr = |logical: i128| -> u128 {
+            if bits == 0 {
+                0
+            } else if bits < 128 {
+                (logical as u128) & ((1u128 << bits) - 1)
+            } else {
+                logical as u128
+            }
+        };
+        let ok_raw = mask_discr(ok_vd.logical_discr);
+        let err_raw = mask_discr(err_vd.logical_discr);
+        let ok_target = cases
+            .iter()
+            .find(|c| c.value == ok_raw)
+            .map_or(default.block, |c| c.target.block);
+        let err_target = cases
+            .iter()
+            .find(|c| c.value == err_raw)
+            .map_or(default.block, |c| c.target.block);
+        if ok_target == err_target {
+            return None;
+        }
+        Some(DeferredSentinelSwitchSite {
+            call_block,
+            sw_block,
+            discr: *d,
+            ok_target,
+            unwind_block,
+        })
+    }
+
+    fn audit_deferred_sentinel_uses(
+        &self,
+        v: ValueId,
+        vs: &VirtualSentinel,
+        site: &DeferredSentinelSwitchSite,
+    ) -> Option<bool> {
+        use mires_jir_ssa::repr::RTerm;
+        use mires_object::jir::semantic::DropGlue;
+
+        let mut err_used = false;
+        let mut err_field_blocks = BTreeSet::new();
+        for (bi, blk) in self.func.blocks.iter_enumerated() {
+            for op in blk.all_ops() {
+                let mut uses_d = false;
+                let mut uses_v = false;
+                op.kind.for_each_use(|u| {
+                    if u == site.discr {
+                        uses_d = true;
+                    }
+                    if u == v {
+                        uses_v = true;
+                    }
+                });
+                if uses_d {
+                    return None;
+                }
+                if uses_v {
+                    match &op.kind {
+                        OpKind::Discriminant(base)
+                            if *base == v
+                                && op.result == Some(site.discr)
+                                && bi == site.sw_block => {}
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue: DropGlue::None,
+                        } if *r == v && path.is_empty() => {}
+                        OpKind::Field {
+                            base,
+                            variant,
+                            field,
+                        } if *base == v => {
+                            let vi = variant.unwrap_or(0);
+                            if vi == vs.shape.err_variant
+                                && vs.shape.err_field.is_some_and(|(f, _)| f == *field)
+                            {
+                                err_used = true;
+                                err_field_blocks.insert(bi);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            // `v` must never appear in any terminator (no Phi flow, no direct Return/Throw).
+            let mut bad_term = false;
+            blk.term.for_each_use(|u| {
+                if u == v {
+                    bad_term = true;
+                }
+                if u == site.discr {
+                    let is_the_switch = bi == site.sw_block
+                        && matches!(&blk.term, RTerm::Switch { scrut, .. } if *scrut == site.discr)
+                        && blk
+                            .term
+                            .edges()
+                            .iter()
+                            .all(|(_, args)| !args.contains(&site.discr));
+                    if !is_the_switch {
+                        bad_term = true;
+                    }
+                }
+            });
+            if bad_term {
+                return None;
+            }
+        }
+
+        // Prove no `Field(v, err_variant, err_field)` is reachable without taking the `Err` edge.
+        if !err_field_blocks.is_empty() {
+            if err_field_blocks.contains(&site.call_block)
+                || err_field_blocks.contains(&site.sw_block)
+            {
+                return None;
+            }
+            let mut visited = BTreeSet::new();
+            let mut stack = vec![site.ok_target];
+            if let Some(ub) = site.unwind_block {
+                stack.push(ub);
+            }
+            while let Some(cur) = stack.pop() {
+                if cur == site.call_block || !visited.insert(cur) {
+                    continue;
+                }
+                if err_field_blocks.contains(&cur) {
+                    return None;
+                }
+                if let Some(b) = self.func.blocks.get(cur) {
+                    b.term.for_each_target(|t| {
+                        if t.block != site.call_block && !visited.contains(&t.block) {
+                            stack.push(t.block);
+                        }
+                    });
+                }
+            }
+        }
+        Some(err_used)
+    }
+
     /// Marks single-lane (`Zst`/`Single` `Ok`, non-ZST `Err`) `VirtualSentinel` call results whose
     /// `Err` capture can safely be deferred from the call site to the `Err` branch of the
     /// immediately following `Switch(Discriminant(v))`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "proves deferred $r1 capture soundness across call/invoke blocks, intervening pure ops, switch targets, and err-field reachability"
-    )]
     fn mark_deferred_sentinel_captures(
         &self,
         sentinels: &mut BTreeMap<ValueId, VirtualSentinel>,
         call_values: &BTreeSet<ValueId>,
     ) {
-        use crate::lower::plan::EdgeKey;
         use crate::plan::abi_flat::SentinelOkPayload;
-        use mires_jir_ssa::repr::RTerm;
-        use mires_object::jir::semantic::{ConstTree, DropGlue};
 
         if call_values.is_empty() {
             return;
@@ -3178,248 +3428,12 @@ impl<'a> LowerEnv<'a> {
             {
                 continue;
             }
-            let Some((call_block_u32, call_idx_u32)) = self.def_loc(v) else {
+            let Some(site) = self.deferred_sentinel_switch_site(v, vs, &pred_counts) else {
                 continue;
             };
-            let call_block = RBlockId(call_block_u32);
-            let call_idx = call_idx_u32 as usize;
-            let cb = &self.func.blocks[call_block];
-            let (sw_block, scan_start, unwind_block) = if cb.is_invoke_op(call_idx) {
-                let RTerm::Invoke { normal, unwind, .. } = &cb.term else {
-                    continue;
-                };
-                if normal.block == unwind.block
-                    || !normal.args.is_empty()
-                    || !self.func.blocks[normal.block].params.is_empty()
-                    || pred_counts.get(normal.block.0 as usize).copied() != Some(1)
-                    || self
-                        .plan
-                        .copies
-                        .get(&EdgeKey::new(call_block, 0))
-                        .is_some_and(|c| !c.is_empty())
-                {
-                    continue;
-                }
-                (normal.block, 0usize, Some(unwind.block))
-            } else if call_idx < cb.plain_ops.len() {
-                (call_block, call_idx + 1, None)
-            } else {
+            let Some(err_used) = self.audit_deferred_sentinel_uses(v, vs, &site) else {
                 continue;
             };
-
-            let sb = &self.func.blocks[sw_block];
-            let RTerm::Switch {
-                scrut: d,
-                scrut_ty,
-                cases,
-                default,
-            } = &sb.term
-            else {
-                continue;
-            };
-            if !self.plan.tag_values.contains(d) {
-                continue;
-            }
-            let Some((d_blk, d_idx)) = self.def_loc(*d) else {
-                continue;
-            };
-            if RBlockId(d_blk) != sw_block
-                || (d_idx as usize) < scan_start
-                || (d_idx as usize) >= sb.plain_ops.len()
-            {
-                continue;
-            }
-            if !matches!(sb.plain_ops[d_idx as usize].kind, OpKind::Discriminant(base) if base == v)
-            {
-                continue;
-            }
-
-            // Every op between the call and `Switch(d)` must be pure, non-throwing, non-clobbering,
-            // and must not use `v` except for `d = Discriminant(v)` or a no-op drop.
-            let mut intervening_ok = true;
-            for (i, op) in sb.plain_ops.iter().enumerate().skip(scan_start) {
-                let pure_safe = matches!(
-                    &op.kind,
-                    OpKind::Discriminant(_)
-                        | OpKind::Copy(_)
-                        | OpKind::Move(_)
-                        | OpKind::Const(
-                            ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Str(_)
-                        )
-                        | OpKind::Drop {
-                            glue: DropGlue::None,
-                            ..
-                        }
-                );
-                if !pure_safe {
-                    intervening_ok = false;
-                    break;
-                }
-                let mut bad_v_use = false;
-                op.kind.for_each_use(|u| {
-                    if u == v {
-                        let ok_use = i == d_idx as usize
-                            || matches!(
-                                &op.kind,
-                                OpKind::Drop {
-                                    root: Root::Value(r),
-                                    path,
-                                    glue: DropGlue::None,
-                                } if *r == v && path.is_empty()
-                            );
-                        if !ok_use {
-                            bad_v_use = true;
-                        }
-                    }
-                });
-                if bad_v_use {
-                    intervening_ok = false;
-                    break;
-                }
-            }
-            if !intervening_ok {
-                continue;
-            }
-
-            // Verify `Switch(d)` separates `ok_variant` and `err_variant` onto distinct targets.
-            let variants = value::enum_variants(self.table, vs.shape.ty);
-            let Some(ok_vd) = variants.get(vs.shape.ok_variant as usize) else {
-                continue;
-            };
-            let Some(err_vd) = variants.get(vs.shape.err_variant as usize) else {
-                continue;
-            };
-            let Some((_, bits)) = self.table.int_info(*scrut_ty) else {
-                continue;
-            };
-            let mask_discr = |logical: i128| -> u128 {
-                if bits == 0 {
-                    0
-                } else if bits < 128 {
-                    (logical as u128) & ((1u128 << bits) - 1)
-                } else {
-                    logical as u128
-                }
-            };
-            let ok_raw = mask_discr(ok_vd.logical_discr);
-            let err_raw = mask_discr(err_vd.logical_discr);
-            let ok_target = cases
-                .iter()
-                .find(|c| c.value == ok_raw)
-                .map_or(default.block, |c| c.target.block);
-            let err_target = cases
-                .iter()
-                .find(|c| c.value == err_raw)
-                .map_or(default.block, |c| c.target.block);
-            if ok_target == err_target {
-                continue;
-            }
-
-            // Audit every use of `d` and `v` across the entire function.
-            let mut uses_ok = true;
-            let mut err_used = false;
-            let mut err_field_blocks = BTreeSet::new();
-            for (bi, blk) in self.func.blocks.iter_enumerated() {
-                for op in blk.all_ops() {
-                    op.kind.for_each_use(|u| {
-                        if u == *d {
-                            uses_ok = false;
-                        }
-                    });
-                    let mut uses_v = false;
-                    op.kind.for_each_use(|u| {
-                        if u == v {
-                            uses_v = true;
-                        }
-                    });
-                    if uses_v {
-                        match &op.kind {
-                            OpKind::Discriminant(base)
-                                if *base == v && op.result == Some(*d) && bi == sw_block => {}
-                            OpKind::Drop {
-                                root: Root::Value(r),
-                                path,
-                                glue: DropGlue::None,
-                            } if *r == v && path.is_empty() => {}
-                            OpKind::Field {
-                                base,
-                                variant,
-                                field,
-                            } if *base == v => {
-                                let vi = variant.unwrap_or(0);
-                                if vi == vs.shape.err_variant
-                                    && vs.shape.err_field.is_some_and(|(f, _)| f == *field)
-                                {
-                                    err_used = true;
-                                    err_field_blocks.insert(bi);
-                                }
-                            }
-                            _ => {
-                                uses_ok = false;
-                            }
-                        }
-                    }
-                    if !uses_ok {
-                        break;
-                    }
-                }
-                if !uses_ok {
-                    break;
-                }
-                // `v` must never appear in any terminator (no Phi flow, no direct Return/Throw).
-                blk.term.for_each_use(|u| {
-                    if u == v {
-                        uses_ok = false;
-                    }
-                    if u == *d {
-                        let is_the_switch = bi == sw_block
-                            && matches!(&blk.term, RTerm::Switch { scrut, .. } if *scrut == *d)
-                            && blk.term.edges().iter().all(|(_, args)| !args.contains(d));
-                        if !is_the_switch {
-                            uses_ok = false;
-                        }
-                    }
-                });
-                if !uses_ok {
-                    break;
-                }
-            }
-            if !uses_ok {
-                continue;
-            }
-
-            // Prove no `Field(v, err_variant, err_field)` is reachable without taking the `Err` edge.
-            if !err_field_blocks.is_empty() {
-                if err_field_blocks.contains(&call_block) || err_field_blocks.contains(&sw_block) {
-                    continue;
-                }
-                let mut visited = BTreeSet::new();
-                let mut stack = vec![ok_target];
-                if let Some(ub) = unwind_block {
-                    stack.push(ub);
-                }
-                let mut reachable_from_non_err = false;
-                while let Some(cur) = stack.pop() {
-                    if cur == call_block || !visited.insert(cur) {
-                        continue;
-                    }
-                    if err_field_blocks.contains(&cur) {
-                        reachable_from_non_err = true;
-                        break;
-                    }
-                    if let Some(b) = self.func.blocks.get(cur) {
-                        b.term.for_each_target(|t| {
-                            if t.block != call_block && !visited.contains(&t.block) {
-                                stack.push(t.block);
-                            }
-                        });
-                    }
-                }
-                if reachable_from_non_err {
-                    continue;
-                }
-            }
-
             if let Some(VirtualSentinel {
                 rep:
                     VirtualSentinelRep::Slot {
@@ -3543,6 +3557,623 @@ impl<'a> LowerEnv<'a> {
     }
 }
 
+/// Mutually exclusive payload shape classification for virtual niche-product uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VirtualNicheKind {
+    Tagged,
+    Slice,
+    Product,
+}
+
+struct VirtualNicheUseCtx<'a> {
+    aliases: &'a BTreeSet<ValueId>,
+    payload: &'a crate::plan::abi_flat::NichePayloadShape,
+    needs_clone: bool,
+    kind: VirtualNicheKind,
+    sentinels: &'a BTreeMap<ValueId, VirtualSentinel>,
+    virtuals: &'a BTreeMap<ValueId, VirtualNicheProduct>,
+}
+
+struct DeferredSentinelSwitchSite {
+    call_block: RBlockId,
+    sw_block: RBlockId,
+    discr: ValueId,
+    ok_target: RBlockId,
+    unwind_block: Option<RBlockId>,
+}
+
+struct JsCxBuildArgs<'a> {
+    func: &'a Func,
+    plan: &'a Plan,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    opts: &'a Opts,
+    summary: &'a ItemSummary,
+    origins: Option<&'a OriginTable>,
+    origin_object: Option<&'a mires_object::object::Object>,
+    plans: &'a crate::lower::WholeProgramPlans<'a>,
+    phase: crate::lower::LoweringPhase<'a>,
+    call_retargets: &'a crate::lower::CallRetargets,
+    str_repr: crate::lower::StrWireRepr,
+    ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
+}
+
+/// Compact bitset of per-function value/cell facts discovered in [`scan_func_value_flags`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ValueFlagSummary(u8);
+
+impl ValueFlagSummary {
+    const NON_BASELINE_CARRIER: u8 = 1 << 0;
+    const U32_VALUE: u8 = 1 << 1;
+    const I64_VALUES: u8 = 1 << 2;
+    const I128_VALUES: u8 = 1 << 3;
+    const I64_ANALYSIS_SEED: u8 = 1 << 4;
+    const BOXED_CELL: u8 = 1 << 5;
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+struct ValueFlagScan {
+    value_flags: IndexVec<ValueId, u16>,
+    summary: ValueFlagSummary,
+}
+
+fn scan_func_value_flags(
+    func: &Func,
+    table: &TypeTable,
+    flat_plan: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+) -> ValueFlagScan {
+    let mut value_flags = IndexVec::from_elem(0u16, func.values.len());
+    let mut summary = ValueFlagSummary::default();
+    let classify_ty = |ty: TypeId, check_i64_seed: bool| -> (u16, bool, bool) {
+        use mires_object::jir::types::{AdtKind, EnumTagLayout, IntWidth, TypeKind};
+        let Some(desc) = table.get(ty) else {
+            return (0, false, false);
+        };
+        let zst = desc.layout.is_zst();
+        let mut flags = if zst { VF_ZST } else { 0 };
+        let mut is_u32 = false;
+        let mut i64_signed: Option<bool> = None;
+        let mut i128_signed: Option<bool> = None;
+        if let Some(int) = desc.js.int() {
+            if !int.signed && int.width == IntWidth::W32 {
+                is_u32 = true;
+            } else if int.width == IntWidth::W64 {
+                i64_signed = Some(int.signed);
+            } else if int.width == IntWidth::W128 {
+                i128_signed = Some(int.signed);
+            }
+        }
+        let peeled_desc = if desc.js.peeled == ty {
+            Some(desc)
+        } else {
+            table.get(desc.js.peeled)
+        };
+        if i64_signed.is_none() && i128_signed.is_none() {
+            if let Some(pd) = peeled_desc {
+                match pd.kind {
+                    TypeKind::Integer {
+                        signed,
+                        width: IntWidth::W64,
+                    } => {
+                        i64_signed = Some(signed);
+                    }
+                    TypeKind::Integer {
+                        signed,
+                        width: IntWidth::W128,
+                    } => {
+                        i128_signed = Some(signed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(signed) = i128_signed {
+            flags |= VF_I128;
+            if signed {
+                flags |= VF_I128_SIGNED;
+            }
+        }
+        let mut is_i64_seed = false;
+        if let Some(signed) = i64_signed {
+            flags |= VF_I64;
+            if signed {
+                flags |= VF_I64_SIGNED;
+            }
+            is_i64_seed = true;
+        } else if check_i64_seed {
+            if let Some(pd) = peeled_desc {
+                match &pd.kind {
+                    TypeKind::Array { element, .. } if i64_pair::is_i64(table, *element) => {
+                        is_i64_seed = true;
+                    }
+                    TypeKind::Adt {
+                        kind:
+                            AdtKind::Enum {
+                                tag_layout: EnumTagLayout::Niche(_),
+                                ..
+                            },
+                        ..
+                    } if !zst
+                        && !desc.js.crosses_transparent_union
+                        && i64_pair::null_niche_i64_info(table, ty).is_some() =>
+                    {
+                        is_i64_seed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !is_i64_seed {
+                if let Some(fp) = flat_plan {
+                    if fp.contains(table, ty)
+                        || value::pointee_of(table, ty)
+                            .is_some_and(|pt| fp.contains(table, pt) || i64_pair::is_i64(table, pt))
+                    {
+                        is_i64_seed = true;
+                    }
+                }
+            }
+        }
+        (flags, is_u32, is_i64_seed)
+    };
+    let mut last_ty: Option<(TypeId, u16, bool, bool)> = None;
+    for (vi, v) in func.values.iter().enumerate() {
+        if v.carrier != mires_jir_ssa::repr::Carrier::Baseline {
+            summary.set(ValueFlagSummary::NON_BASELINE_CARRIER);
+        }
+        let ty = v.ty;
+        let (flags, is_u32, is_i64_seed) = match last_ty {
+            Some((prev_ty, pf, pu, ps)) if prev_ty == ty => (pf, pu, ps),
+            _ => {
+                let res = classify_ty(ty, !summary.has(ValueFlagSummary::I64_ANALYSIS_SEED));
+                last_ty = Some((ty, res.0, res.1, res.2));
+                res
+            }
+        };
+        value_flags[ValueId(vi as u32)] = flags;
+        if is_u32 {
+            summary.set(ValueFlagSummary::U32_VALUE);
+        }
+        if (flags & VF_I128) != 0 {
+            summary.set(ValueFlagSummary::I128_VALUES);
+        }
+        if (flags & VF_I64) != 0 {
+            summary.set(ValueFlagSummary::I64_VALUES);
+            summary.set(ValueFlagSummary::I64_ANALYSIS_SEED);
+        } else if is_i64_seed {
+            summary.set(ValueFlagSummary::I64_ANALYSIS_SEED);
+        }
+    }
+
+    for c in &func.cells {
+        if c.boxed {
+            summary.set(ValueFlagSummary::BOXED_CELL);
+        }
+        if !summary.has(ValueFlagSummary::I64_ANALYSIS_SEED) {
+            let (_, _, is_i64_seed) = match last_ty {
+                Some((prev_ty, pf, pu, ps)) if prev_ty == c.ty => (pf, pu, ps),
+                _ => {
+                    let res = classify_ty(c.ty, true);
+                    last_ty = Some((c.ty, res.0, res.1, res.2));
+                    res
+                }
+            };
+            if is_i64_seed {
+                summary.set(ValueFlagSummary::I64_ANALYSIS_SEED);
+            }
+        }
+    }
+
+    ValueFlagScan {
+        value_flags,
+        summary,
+    }
+}
+
+struct OpFeatureScanInputs<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    bstr_check: bool,
+    check_map_keys: bool,
+    initial_byte_view_seed: bool,
+}
+
+/// Compact bitset of per-op feature gates discovered in [`scan_func_op_features`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct OpFeatureFlags(u16);
+
+impl OpFeatureFlags {
+    const INVOKE: u16 = 1 << 0;
+    const OVERFLOW_BINARY: u16 = 1 << 1;
+    const PTR_TO_INT_CANDIDATE: u16 = 1 << 2;
+    const COMPARE_BYTES: u16 = 1 << 3;
+    const ANY_CALL: u16 = 1 << 4;
+    const I64_BINARY: u16 = 1 << 5;
+    const BSWAP: u16 = 1 << 6;
+    const BYTE_VIEW_SEED: u16 = 1 << 7;
+    const MAP_CALL: u16 = 1 << 8;
+
+    #[inline]
+    fn set(&mut self, bit: u16) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+struct FuncOpFeatures {
+    defs: IndexVec<ValueId, Option<(u32, u32)>>,
+    flags: OpFeatureFlags,
+}
+
+fn scan_func_op_features(
+    inputs: OpFeatureScanInputs<'_>,
+    value_flags: &mut IndexVec<ValueId, u16>,
+) -> FuncOpFeatures {
+    let mut defs = IndexVec::from_elem(None, inputs.func.values.len());
+    let mut flags = OpFeatureFlags::default();
+    if inputs.initial_byte_view_seed {
+        flags.set(OpFeatureFlags::BYTE_VIEW_SEED);
+    }
+    for (b, block) in inputs.func.blocks.iter().enumerate() {
+        if matches!(block.term, mires_jir_ssa::repr::RTerm::Invoke { .. }) {
+            flags.set(OpFeatureFlags::INVOKE);
+        }
+        for (i, op) in block.all_ops().enumerate() {
+            if let Some(result) = op.result {
+                if result.0 as usize >= defs.len() {
+                    defs.resize(result.0 as usize + 1, None);
+                }
+                defs[result] = Some((b as u32, i as u32));
+                if matches!(
+                    op.kind,
+                    OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
+                ) {
+                    if let Some(slot) = value_flags.get_mut(result) {
+                        *slot &= !(VF_I64 | VF_I64_SIGNED | VF_I128 | VF_I128_SIGNED);
+                    }
+                }
+            }
+            match &op.kind {
+                OpKind::Const(
+                    mires_object::jir::semantic::ConstTree::SliceAddress { length: 0, .. }
+                    | mires_object::jir::semantic::ConstTree::Reference(_),
+                ) if inputs.bstr_check
+                    && !flags.has(OpFeatureFlags::BYTE_VIEW_SEED)
+                    && op.result.is_some() =>
+                {
+                    flags.set(OpFeatureFlags::BYTE_VIEW_SEED);
+                }
+                OpKind::Binary { op: bin, ty, .. } => {
+                    if op.result.is_some()
+                        && matches!(
+                            bin,
+                            mires_object::jir::semantic::BinaryOp::AddWithOverflow
+                                | mires_object::jir::semantic::BinaryOp::SubWithOverflow
+                                | mires_object::jir::semantic::BinaryOp::MulWithOverflow
+                        )
+                    {
+                        flags.set(OpFeatureFlags::OVERFLOW_BINARY);
+                    }
+                    if !flags.has(OpFeatureFlags::I64_BINARY)
+                        && op.result.is_some()
+                        && i64_pair::is_i64(inputs.table, *ty)
+                    {
+                        flags.set(OpFeatureFlags::I64_BINARY);
+                    }
+                }
+                OpKind::Cast { kind, .. } if op.result.is_some() => {
+                    use mires_object::jir::semantic::CastKind;
+                    if matches!(
+                        kind,
+                        CastKind::PointerExposeProvenance | CastKind::Transmute
+                    ) {
+                        flags.set(OpFeatureFlags::PTR_TO_INT_CANDIDATE);
+                    }
+                    if inputs.bstr_check
+                        && !flags.has(OpFeatureFlags::BYTE_VIEW_SEED)
+                        && matches!(
+                            kind,
+                            CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion
+                        )
+                    {
+                        flags.set(OpFeatureFlags::BYTE_VIEW_SEED);
+                    }
+                }
+                OpKind::RawView {
+                    root: mires_jir_ssa::repr::Root::Value(_),
+                    path,
+                    mutable: false,
+                } if inputs.bstr_check
+                    && !flags.has(OpFeatureFlags::BYTE_VIEW_SEED)
+                    && op.result.is_some()
+                    && path.as_slice() == [mires_jir_ssa::repr::Proj::Deref] =>
+                {
+                    flags.set(OpFeatureFlags::BYTE_VIEW_SEED);
+                }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } => {
+                    if !flags.has(OpFeatureFlags::BSWAP)
+                        && inputs.interns.str(*name) == Some("bswap")
+                    {
+                        flags.set(OpFeatureFlags::BSWAP);
+                    }
+                    if !flags.has(OpFeatureFlags::COMPARE_BYTES)
+                        && args.len() == 3
+                        && op.result.is_some()
+                        && inputs.interns.str(*name) == Some("compare_bytes")
+                    {
+                        flags.set(OpFeatureFlags::COMPARE_BYTES);
+                    }
+                    if op.result.is_some() && args.len() == 1 {
+                        flags.set(OpFeatureFlags::PTR_TO_INT_CANDIDATE);
+                        if inputs.bstr_check
+                            && !flags.has(OpFeatureFlags::BYTE_VIEW_SEED)
+                            && types.len() == 2
+                        {
+                            flags.set(OpFeatureFlags::BYTE_VIEW_SEED);
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    flags.set(OpFeatureFlags::ANY_CALL);
+                    if inputs.check_map_keys
+                        && !flags.has(OpFeatureFlags::MAP_CALL)
+                        && map_key_call_idx(callee, semantic, inputs.interns).is_some()
+                    {
+                        flags.set(OpFeatureFlags::MAP_CALL);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    FuncOpFeatures { defs, flags }
+}
+
+fn build_ident_ptr_world(
+    func: &Func,
+    plan: &Plan,
+    fn_ptr_world: Option<&crate::analysis::ptr_world::FnPtrWorld>,
+) -> (
+    BTreeMap<String, crate::analysis::ptr_world::ComponentSummary>,
+    BTreeSet<String>,
+) {
+    let mut ident_ptr_world: BTreeMap<String, crate::analysis::ptr_world::ComponentSummary> =
+        BTreeMap::new();
+    let mut boxed_cell_ident_names: BTreeSet<String> = BTreeSet::new();
+    if let Some(fpw) = fn_ptr_world {
+        for (&v, name) in &plan.names {
+            let s = fpw.summary_of(v);
+            ident_ptr_world
+                .entry(name.clone())
+                .and_modify(|prev| *prev = prev.join(s))
+                .or_insert(s);
+        }
+        for (&c, name) in &plan.cell_names {
+            let s = fpw.cell_summary_of(c);
+            ident_ptr_world
+                .entry(name.clone())
+                .and_modify(|prev| *prev = prev.join(s))
+                .or_insert(s);
+            if func.cells.get(c).is_some_and(|def| def.boxed) {
+                boxed_cell_ident_names.insert(name.clone());
+            }
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let (
+                    Some(res),
+                    OpKind::BorrowView {
+                        root: mires_jir_ssa::repr::Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: mires_jir_ssa::repr::Root::Cell(c),
+                        ..
+                    },
+                ) = (op.result, &op.kind)
+                {
+                    if let Some(name) = plan.cell_names.get(c) {
+                        let s = fpw.summary_of(res);
+                        ident_ptr_world
+                            .entry(name.clone())
+                            .and_modify(|prev| *prev = prev.join(s))
+                            .or_insert(s);
+                    }
+                }
+            }
+        }
+    }
+    (ident_ptr_world, boxed_cell_ident_names)
+}
+
+fn build_loc_files(
+    emit_locs: bool,
+    origins: Option<&OriginTable>,
+    interns: &Interns,
+) -> BTreeMap<StrId, Arc<str>> {
+    let mut loc_files: BTreeMap<StrId, Arc<str>> = BTreeMap::new();
+    if emit_locs {
+        if let Some(origins) = origins {
+            let mut cache_fact = |source: SourceFactId| {
+                let Some(fact) = interns.source_fact(source) else {
+                    return;
+                };
+                loc_files.entry(fact.file).or_insert_with(|| {
+                    interns
+                        .str(fact.file)
+                        .map_or_else(|| Arc::from(""), Arc::from)
+                });
+            };
+            if let Some(root) = origins.root {
+                cache_fact(root);
+            }
+            for origin in &origins.origins {
+                if let Some(source) = origin.source {
+                    cache_fact(source);
+                }
+            }
+        }
+    }
+    loc_files
+}
+
+fn build_dense_names<I: mires_object::index_vec::Idx + Ord>(
+    map: &BTreeMap<I, String>,
+    min_len: usize,
+) -> IndexVec<I, Option<&str>> {
+    if let Some((last, _)) = map.last_key_value() {
+        let mut names = IndexVec::from_elem(None, (last.index() + 1).max(min_len));
+        for (&id, name) in map {
+            names[id] = Some(name.as_str());
+        }
+        names
+    } else {
+        IndexVec::new()
+    }
+}
+
+struct PtrAndByteAnalyses {
+    byte_string_views: IndexVec<ValueId, Option<ByteView>>,
+    ptr_to_int: ptr::PtrToIntAnalysis,
+    scalar_compare_eq: ptr::ScalarCompareEqAnalysis,
+    unboxed_map_key_cells: IndexVec<CellId, bool>,
+    unboxed_map_key_views: IndexVec<ValueId, Option<CellId>>,
+}
+
+fn build_ptr_and_byte_analyses(
+    args: &JsCxBuildArgs<'_>,
+    op_features: &FuncOpFeatures,
+    carried_pairs: &BTreeMap<ValueId, rvalue::CarriedPair>,
+) -> PtrAndByteAnalyses {
+    let abi_plan = args.phase.abi().map(crate::lower::ActiveAbi::plan);
+    let target_abi = args.phase.abi().and_then(crate::lower::ActiveAbi::target);
+    let byte_string_views_map = if op_features.flags.has(OpFeatureFlags::BYTE_VIEW_SEED) {
+        compute_byte_string_views(
+            args.func,
+            args.plan,
+            args.table,
+            args.interns,
+            target_abi,
+            abi_plan,
+        )
+    } else {
+        BTreeMap::new()
+    };
+    let ptr_to_int = if op_features.flags.has(OpFeatureFlags::PTR_TO_INT_CANDIDATE) {
+        ptr::analyze_ptr_to_int(&ptr::PtrToIntInputs {
+            func: args.func,
+            plan: args.plan,
+            table: args.table,
+            interns: args.interns,
+            defs: &op_features.defs,
+            byte_views: &byte_string_views_map,
+            carried_pairs,
+            byte_views_plan: args.plans.byte_views,
+        })
+    } else {
+        ptr::PtrToIntAnalysis::default()
+    };
+    let byte_string_views = if let Some((&last, _)) = byte_string_views_map.last_key_value() {
+        let mut dense =
+            IndexVec::from_elem(None, (last.0 as usize + 1).max(args.func.values.len()));
+        for (v, bv) in byte_string_views_map {
+            dense[v] = Some(bv);
+        }
+        dense
+    } else {
+        IndexVec::new()
+    };
+    let scalar_compare_eq = if op_features.flags.has(OpFeatureFlags::COMPARE_BYTES) {
+        ptr::analyze_scalar_compare_eq(&ptr::ScalarCompareEqInputs {
+            func: args.func,
+            plan: args.plan,
+            table: args.table,
+            interns: args.interns,
+            opts: args.opts,
+            heap: args.plans.heap,
+            byte_views_plan: args.plans.byte_views,
+            defs: &op_features.defs,
+            byte_string_views: &byte_string_views,
+        })
+    } else {
+        ptr::ScalarCompareEqAnalysis::default()
+    };
+    let (unboxed_map_key_cells, unboxed_map_key_views) =
+        if op_features.flags.has(OpFeatureFlags::MAP_CALL) {
+            compute_unboxed_map_keys(args.func, args.plan, args.table, args.interns)
+        } else {
+            (IndexVec::new(), IndexVec::new())
+        };
+    PtrAndByteAnalyses {
+        byte_string_views,
+        ptr_to_int,
+        scalar_compare_eq,
+        unboxed_map_key_cells,
+        unboxed_map_key_views,
+    }
+}
+
+fn compute_local_u32_reprs(
+    args: &JsCxBuildArgs<'_>,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    carried_pairs: &BTreeMap<ValueId, rvalue::CarriedPair>,
+    i128_analysis: &i128_limbs::I128FuncAnalysis,
+    i64_analysis: &i64_pair::I64FuncAnalysis,
+    value_flags: &mut IndexVec<ValueId, u16>,
+) -> rvalue::LocalU32TypedArrays {
+    let range_smi_i31 = if args.opts.is_optimized() {
+        crate::opt::range::nonneg_i31_u32_values(
+            args.func,
+            args.table,
+            args.interns,
+            args.plans.bounds_facts,
+        )
+    } else {
+        BTreeSet::new()
+    };
+    let i64_pair_values: IndexVec<ValueId, bool> = value_flags
+        .iter()
+        .map(|&f| (f & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64)
+        .collect();
+    let u32_analysis = rvalue::compute_u32_reprs(&rvalue::U32ReprInputs {
+        func: args.func,
+        table: args.table,
+        interns: args.interns,
+        defs,
+        carried_pairs,
+        smi_u32_fields: args.plans.heap.smi_u32_fields(),
+        range_smi_i31: &range_smi_i31,
+        i64_pair_values: &i64_pair_values,
+        i128_limb_values: &i128_analysis.limb_values,
+        fused_be_bytes: &i64_analysis.fused_be_bytes,
+        native_vec_enabled: args.plans.heap.native_vec_enabled(),
+        optimized: args.opts.is_optimized(),
+    });
+    for (v, &repr) in u32_analysis.reprs.iter_enumerated() {
+        if repr != word32::U32Repr::Uint32 {
+            set_value_flag(value_flags, v, repr.to_flag_bits());
+        }
+    }
+    u32_analysis.local_ta
+}
+
 /// Initializer for an empty boxed scalar cell (`let c = ...;`).
 ///
 /// V8 allocates `[]` as `PACKED_SMI_ELEMENTS`; the cold `c[0] = float` elements transition into
@@ -3558,408 +4189,160 @@ pub(super) fn boxed_cell_empty_init(table: &TypeTable, ty: TypeId) -> Expr {
 }
 
 impl<'a> JsCx<'a> {
-    /// Constructs a lowering context with all whole-program driver and analysis plans upfront.
-    pub fn with_plans(
-        func: &'a Func,
-        plan: &'a Plan,
-        table: &'a TypeTable,
-        interns: &'a Interns,
-        opts: &'a Opts,
-        summary: &'a ItemSummary,
-        plans: ProgramPlans<'a>,
-    ) -> Self {
-        Self::with_plans_inner(func, plan, table, interns, opts, summary, plans, None)
+    /// Resolves an interned string or fails cleanly with a [`Decline`].
+    #[track_caller]
+    pub(super) fn interned_str(&self, id: StrId, op: OpClass, role: &str) -> Res<&'a str> {
+        require_interned_str(self.interns, id, op, role)
     }
 
-    /// Constructs a lowering context for an explicit [`crate::lower::LoweringPhase`], disabling
-    /// `Stmt::Loc` markers outside [`crate::lower::LoweringPhase::Final`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "phase-aware wrapper around with_plans until phase moves into ProgramPlans"
-    )]
-    pub(crate) fn with_plans_for_phase(
-        func: &'a Func,
+    /// Resolves a [`mires_object::jir::types::FieldKey`] via the intern table, failing loudly with
+    /// [`Decline`] if a named key's [`StrId`] is missing.
+    #[track_caller]
+    pub(super) fn field_key(
+        &self,
+        key: mires_object::jir::types::FieldKey,
+        op: OpClass,
+    ) -> Res<ResolvedFieldKey<'a>> {
+        match key {
+            mires_object::jir::types::FieldKey::Name(id) => Ok(ResolvedFieldKey::Name(
+                self.interned_str(id, op, "field name")?,
+            )),
+            mires_object::jir::types::FieldKey::Index(i) => Ok(ResolvedFieldKey::Index(i)),
+            mires_object::jir::types::FieldKey::Transparent => Ok(ResolvedFieldKey::Transparent),
+        }
+    }
+
+    /// Constructs a final-emission lowering context bound to a verified post-ABI function.
+    pub(crate) fn for_final(
+        func: &'a VerifiedFunc<AbiRewritten>,
         plan: &'a Plan,
-        table: &'a TypeTable,
-        interns: &'a Interns,
-        opts: &'a Opts,
-        summary: &'a ItemSummary,
-        plans: ProgramPlans<'a>,
-        phase: crate::lower::LoweringPhase<'_>,
+        input: &crate::lower::LowerInput<'a>,
+        phase: crate::lower::FinalPhase<'a>,
     ) -> Self {
-        Self::with_plans_inner(
-            func,
+        let phase = phase.for_target(input.name, func.item).into_phase();
+        Self::build_from_input(func.as_func(), plan, input, phase)
+    }
+
+    /// Constructs a non-final probe lowering context generic over any verified stage.
+    pub(crate) fn for_probe<S: FuncStage>(
+        func: &'a VerifiedFunc<S>,
+        plan: &'a Plan,
+        input: &crate::lower::LowerInput<'a>,
+    ) -> Self {
+        Self::build_from_input(
+            func.as_func(),
             plan,
-            table,
-            interns,
-            opts,
-            summary,
-            plans,
-            Some(phase),
+            input,
+            crate::lower::LoweringPhase::SizeProbe,
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "internal helper shared by with_plans and with_plans_for_phase with fused feature scan"
-    )]
-    fn with_plans_inner(
+    /// Constructs a lowering context for a `static` initializer sharing `&input.plans`.
+    pub(crate) fn for_static(
         func: &'a Func,
         plan: &'a Plan,
-        table: &'a TypeTable,
-        interns: &'a Interns,
-        opts: &'a Opts,
-        summary: &'a ItemSummary,
-        plans: ProgramPlans<'a>,
-        phase: Option<crate::lower::LoweringPhase<'_>>,
+        input: &crate::lower::LowerInput<'a>,
+        phase: crate::lower::LoweringPhase<'a>,
     ) -> Self {
-        let emit_locs = opts.source_map && phase.is_none_or(crate::lower::LoweringPhase::is_final);
+        Self::build_from_input(func, plan, input, phase.without_bigints())
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_raw_test(
+        func: &'a Func,
+        plan: &'a Plan,
+        input: &crate::lower::LowerInput<'a>,
+        phase: crate::lower::LoweringPhase<'a>,
+    ) -> Self {
+        let phase = phase.for_target(input.name, func.item);
+        Self::build_from_input(func, plan, input, phase)
+    }
+
+    fn build_from_input(
+        func: &'a Func,
+        plan: &'a Plan,
+        input: &crate::lower::LowerInput<'a>,
+        phase: crate::lower::LoweringPhase<'a>,
+    ) -> Self {
+        Self::build(JsCxBuildArgs {
+            func,
+            plan,
+            table: input.table,
+            interns: input.interns,
+            opts: input.opts,
+            summary: input.summary,
+            origins: input.origins,
+            origin_object: input.origin_object,
+            plans: input.plans,
+            phase,
+            call_retargets: input.call_retargets,
+            str_repr: input.str_repr,
+            ascii: input.ascii,
+        })
+    }
+
+    fn build(args: JsCxBuildArgs<'a>) -> Self {
+        let emit_locs = args.opts.source_map() && args.phase.is_final();
 
         // Single pass over `func.values` with single `table.get(ty)` per unique type (plus 1-entry
         // consecutive-type cache) to populate `value_flags` and collect cheap per-function gates.
-        let mut value_flags = IndexVec::from_elem(0u16, func.values.len());
-        let mut has_non_baseline_carrier = false;
-        let mut has_u32_value = false;
-        let mut has_i64_values = false;
-        let mut has_i128_values = false;
-        let mut has_i64_analysis_seed = false;
-        let flat_plan = plans.flat_i64_array.filter(|fp| !fp.is_empty());
-        let classify_ty = |ty: TypeId, check_i64_seed: bool| -> (u16, bool, bool) {
-            use mires_object::jir::types::{AdtKind, EnumTagLayout, IntWidth, TypeKind};
-            let Some(desc) = table.get(ty) else {
-                return (0, false, false);
-            };
-            let zst = desc.layout.is_zst();
-            let mut flags = if zst { VF_ZST } else { 0 };
-            let mut is_u32 = false;
-            let mut i64_signed: Option<bool> = None;
-            let mut i128_signed: Option<bool> = None;
-            if let Some(int) = desc.js.int {
-                if !int.signed && int.width == IntWidth::W32 {
-                    is_u32 = true;
-                } else if int.width == IntWidth::W64 {
-                    i64_signed = Some(int.signed);
-                } else if int.width == IntWidth::W128 {
-                    i128_signed = Some(int.signed);
-                }
-            }
-            let peeled_desc = if desc.js.peeled == ty {
-                Some(desc)
-            } else {
-                table.get(desc.js.peeled)
-            };
-            if i64_signed.is_none() && i128_signed.is_none() {
-                if let Some(pd) = peeled_desc {
-                    match pd.kind {
-                        TypeKind::Integer {
-                            signed,
-                            width: IntWidth::W64,
-                        } => {
-                            i64_signed = Some(signed);
-                        }
-                        TypeKind::Integer {
-                            signed,
-                            width: IntWidth::W128,
-                        } => {
-                            i128_signed = Some(signed);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(signed) = i128_signed {
-                flags |= VF_I128;
-                if signed {
-                    flags |= VF_I128_SIGNED;
-                }
-            }
-            let mut is_i64_seed = false;
-            if let Some(signed) = i64_signed {
-                flags |= VF_I64;
-                if signed {
-                    flags |= VF_I64_SIGNED;
-                }
-                is_i64_seed = true;
-            } else if check_i64_seed {
-                if let Some(pd) = peeled_desc {
-                    match &pd.kind {
-                        TypeKind::Array { element, .. } if i64_pair::is_i64(table, *element) => {
-                            is_i64_seed = true;
-                        }
-                        TypeKind::Adt {
-                            kind:
-                                AdtKind::Enum {
-                                    tag_layout: EnumTagLayout::Niche(_),
-                                    ..
-                                },
-                            ..
-                        } if !zst
-                            && !desc.js.crosses_transparent_union
-                            && i64_pair::null_niche_i64_info(table, ty).is_some() =>
-                        {
-                            is_i64_seed = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if !is_i64_seed {
-                    if let Some(fp) = flat_plan {
-                        if fp.contains(table, ty)
-                            || value::pointee_of(table, ty).is_some_and(|pt| {
-                                fp.contains(table, pt) || i64_pair::is_i64(table, pt)
-                            })
-                        {
-                            is_i64_seed = true;
-                        }
-                    }
-                }
-            }
-            (flags, is_u32, is_i64_seed)
-        };
-        let mut last_ty: Option<(TypeId, u16, bool, bool)> = None;
-        for (vi, v) in func.values.iter().enumerate() {
-            if v.carrier != mires_jir_ssa::repr::Carrier::Baseline {
-                has_non_baseline_carrier = true;
-            }
-            let ty = v.ty;
-            let (flags, is_u32, is_i64_seed) = match last_ty {
-                Some((prev_ty, pf, pu, ps)) if prev_ty == ty => (pf, pu, ps),
-                _ => {
-                    let res = classify_ty(ty, !has_i64_analysis_seed);
-                    last_ty = Some((ty, res.0, res.1, res.2));
-                    res
-                }
-            };
-            value_flags[ValueId(vi as u32)] = flags;
-            if is_u32 {
-                has_u32_value = true;
-            }
-            if (flags & VF_I128) != 0 {
-                has_i128_values = true;
-            }
-            if (flags & VF_I64) != 0 {
-                has_i64_values = true;
-                has_i64_analysis_seed = true;
-            } else if is_i64_seed {
-                has_i64_analysis_seed = true;
-            }
-        }
-
-        let mut has_boxed_cell = false;
-        for c in &func.cells {
-            if c.boxed {
-                has_boxed_cell = true;
-            }
-            if !has_i64_analysis_seed {
-                let (_, _, is_i64_seed) = match last_ty {
-                    Some((prev_ty, pf, pu, ps)) if prev_ty == c.ty => (pf, pu, ps),
-                    _ => {
-                        let res = classify_ty(c.ty, true);
-                        last_ty = Some((c.ty, res.0, res.1, res.2));
-                        res
-                    }
-                };
-                if is_i64_seed {
-                    has_i64_analysis_seed = true;
-                }
-            }
-        }
+        let flat_plan = args.plans.flat_i64_array.filter(|fp| !fp.is_empty());
+        let ValueFlagScan {
+            mut value_flags,
+            summary: val_summary,
+        } = scan_func_value_flags(args.func, args.table, flat_plan);
 
         // Fused `defs` + per-op feature pass over `func.blocks`.
-        let abi_plan = plans.active_abi.map(crate::lower::ActiveAbi::plan);
-        let target_abi = plans.active_abi.and_then(crate::lower::ActiveAbi::target);
-        let bstr_check = plans.str_repr.is_bytes()
-            && crate::opt::pass_config::PassConfig::from_opts(opts).bstr_opt();
-        let check_map_keys = opts.is_optimized() && has_boxed_cell;
-        let mut defs = IndexVec::from_elem(None, func.values.len());
-        let mut has_invoke = false;
-        let mut has_overflow_binary = false;
-        let mut has_ptr_to_int_candidate = false;
-        let mut has_compare_bytes = false;
-        let mut has_any_call = false;
-        let mut has_i64_binary = false;
-        let mut has_bswap = false;
-        let mut has_byte_view_seed =
+        let abi_plan = args.phase.abi().map(crate::lower::ActiveAbi::plan);
+        let target_abi = args.phase.abi().and_then(crate::lower::ActiveAbi::target);
+        let bstr_check = args.str_repr.is_bytes()
+            && crate::opt::pass_config::PassConfig::from_opts(args.opts).bstr_opt();
+        let check_map_keys =
+            args.opts.is_optimized() && val_summary.has(ValueFlagSummary::BOXED_CELL);
+        let initial_byte_view_seed =
             bstr_check && target_abi.is_some_and(|sig| !sig.byte_str_jir_positions().is_empty());
-        let mut has_map_call = false;
-        for (b, block) in func.blocks.iter().enumerate() {
-            if matches!(block.term, mires_jir_ssa::repr::RTerm::Invoke { .. }) {
-                has_invoke = true;
-            }
-            for (i, op) in block.all_ops().enumerate() {
-                if let Some(result) = op.result {
-                    if result.0 as usize >= defs.len() {
-                        defs.resize(result.0 as usize + 1, None);
-                    }
-                    defs[result] = Some((b as u32, i as u32));
-                    if matches!(
-                        op.kind,
-                        OpKind::BorrowView { .. }
-                            | OpKind::RawView { .. }
-                            | OpKind::SliceView { .. }
-                    ) {
-                        if let Some(slot) = value_flags.get_mut(result) {
-                            *slot &= !(VF_I64 | VF_I64_SIGNED | VF_I128 | VF_I128_SIGNED);
-                        }
-                    }
-                }
-                match &op.kind {
-                    OpKind::Const(
-                        mires_object::jir::semantic::ConstTree::SliceAddress { length: 0, .. }
-                        | mires_object::jir::semantic::ConstTree::Reference(_),
-                    ) if bstr_check && !has_byte_view_seed && op.result.is_some() => {
-                        has_byte_view_seed = true;
-                    }
-                    OpKind::Binary { op: bin, ty, .. } => {
-                        if op.result.is_some()
-                            && matches!(
-                                bin,
-                                mires_object::jir::semantic::BinaryOp::AddWithOverflow
-                                    | mires_object::jir::semantic::BinaryOp::SubWithOverflow
-                                    | mires_object::jir::semantic::BinaryOp::MulWithOverflow
-                            )
-                        {
-                            has_overflow_binary = true;
-                        }
-                        if !has_i64_binary && op.result.is_some() && i64_pair::is_i64(table, *ty) {
-                            has_i64_binary = true;
-                        }
-                    }
-                    OpKind::Cast { kind, .. } if op.result.is_some() => {
-                        use mires_object::jir::semantic::CastKind;
-                        if matches!(
-                            kind,
-                            CastKind::PointerExposeProvenance | CastKind::Transmute
-                        ) {
-                            has_ptr_to_int_candidate = true;
-                        }
-                        if bstr_check
-                            && !has_byte_view_seed
-                            && matches!(
-                                kind,
-                                CastKind::Transmute
-                                    | CastKind::PtrToPtr
-                                    | CastKind::PointerCoercion
-                            )
-                        {
-                            has_byte_view_seed = true;
-                        }
-                    }
-                    OpKind::RawView {
-                        root: mires_jir_ssa::repr::Root::Value(_),
-                        path,
-                        mutable: false,
-                    } if bstr_check
-                        && !has_byte_view_seed
-                        && op.result.is_some()
-                        && path.as_slice() == [mires_jir_ssa::repr::Proj::Deref] =>
-                    {
-                        has_byte_view_seed = true;
-                    }
-                    OpKind::Intrinsic {
-                        name, types, args, ..
-                    } => {
-                        if !has_bswap && interns.str(*name) == Some("bswap") {
-                            has_bswap = true;
-                        }
-                        if !has_compare_bytes
-                            && args.len() == 3
-                            && op.result.is_some()
-                            && interns.str(*name) == Some("compare_bytes")
-                        {
-                            has_compare_bytes = true;
-                        }
-                        if op.result.is_some() && args.len() == 1 {
-                            has_ptr_to_int_candidate = true;
-                            if bstr_check && !has_byte_view_seed && types.len() == 2 {
-                                has_byte_view_seed = true;
-                            }
-                        }
-                    }
-                    OpKind::Call {
-                        callee, semantic, ..
-                    } => {
-                        has_any_call = true;
-                        if check_map_keys
-                            && !has_map_call
-                            && map_key_call_idx(callee, semantic, interns).is_some()
-                        {
-                            has_map_call = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let op_features = scan_func_op_features(
+            OpFeatureScanInputs {
+                func: args.func,
+                table: args.table,
+                interns: args.interns,
+                bstr_check,
+                check_map_keys,
+                initial_byte_view_seed,
+            },
+            &mut value_flags,
+        );
 
-        let carried_pairs = if has_overflow_binary {
-            rvalue::carried_overflow_pairs(func, table)
+        let carried_pairs = if op_features.flags.has(OpFeatureFlags::OVERFLOW_BINARY) {
+            rvalue::carried_overflow_pairs(args.func, args.table)
         } else {
             BTreeMap::new()
         };
-        let effective_heap = plans
-            .heap
-            .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN);
-        let mut nested_clone = plans.nested_clone;
-        if effective_heap.native_string_enabled {
-            nested_clone.native_string = true;
-        }
-        if effective_heap.native_vec_enabled {
-            nested_clone.native_vec = true;
-        }
-        let byte_string_views_map = if has_byte_view_seed {
-            compute_byte_string_views(func, plan, table, interns, target_abi, abi_plan)
-        } else {
-            BTreeMap::new()
-        };
-        let ptr_to_int = if has_ptr_to_int_candidate {
-            ptr::analyze_ptr_to_int(
-                func,
-                plan,
-                table,
-                interns,
-                &defs,
-                &byte_string_views_map,
-                &carried_pairs,
-                plans.byte_views,
-            )
-        } else {
-            ptr::PtrToIntAnalysis::default()
-        };
-        let byte_string_views = if let Some((&last, _)) = byte_string_views_map.last_key_value() {
-            let mut dense = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.values.len()));
-            for (v, bv) in byte_string_views_map {
-                dense[v] = Some(bv);
-            }
-            dense
-        } else {
-            IndexVec::new()
-        };
-        let scalar_compare_eq = if has_compare_bytes {
-            ptr::analyze_scalar_compare_eq(
-                func,
-                plan,
-                table,
-                interns,
-                opts,
-                effective_heap,
-                plans.byte_views,
-                &defs,
-                &byte_string_views,
-            )
-        } else {
-            ptr::ScalarCompareEqAnalysis::default()
-        };
-        let (unboxed_map_key_cells, unboxed_map_key_views) = if has_map_call {
-            compute_unboxed_map_keys(func, plan, table, interns)
-        } else {
-            (IndexVec::new(), IndexVec::new())
-        };
+        let effective_heap = args.plans.heap;
+        let nested_clone = args.plans.nested_clone();
+        let PtrAndByteAnalyses {
+            byte_string_views,
+            ptr_to_int,
+            scalar_compare_eq,
+            unboxed_map_key_cells,
+            unboxed_map_key_views,
+        } = build_ptr_and_byte_analyses(&args, &op_features, &carried_pairs);
+        let FuncOpFeatures {
+            defs,
+            flags: op_flags,
+        } = op_features;
         // Run `i128_limbs` analysis BEFORE `i64_pair` analysis so `64 <-> 128` casts with a
         // limb-lowered 128-bit partner keep the 64-bit side in `i64_pair` instead of `bigint_native`.
-        let i128_analysis = if has_i128_values && i128_limbs::i128_limbs_enabled(opts) {
-            i128_limbs::analyze_i128_function(func, table, interns, &defs, &carried_pairs)
+        let i128_analysis = if val_summary.has(ValueFlagSummary::I128_VALUES)
+            && i128_limbs::i128_limbs_enabled(args.opts)
+        {
+            i128_limbs::analyze_i128_function(
+                args.func,
+                args.table,
+                args.interns,
+                &defs,
+                &carried_pairs,
+            )
         } else {
             i128_limbs::I128FuncAnalysis::default()
         };
@@ -3969,19 +4352,24 @@ impl<'a> JsCx<'a> {
                 set_value_flag(&mut value_flags, v, VF_I128_LIMBS);
             }
         }
-        let i64_analysis = if !carried_pairs.is_empty() || has_i64_analysis_seed || has_bswap {
+        let i64_analysis = if !carried_pairs.is_empty()
+            || val_summary.has(ValueFlagSummary::I64_ANALYSIS_SEED)
+            || op_flags.has(OpFeatureFlags::BSWAP)
+        {
             i64_pair::analyze_i64_function_with_flat(
-                func,
-                plan,
-                table,
-                interns,
-                &defs,
-                &carried_pairs,
-                abi_plan,
-                target_abi,
-                plans.flat_i64_array,
-                has_i128_limbs.then_some(&i128_analysis.limb_values),
-                &effective_heap.split_i64_fields,
+                &i64_pair::I64AnalysisInputs {
+                    func: args.func,
+                    plan: args.plan,
+                    table: args.table,
+                    interns: args.interns,
+                    defs: &defs,
+                    carried_pairs: &carried_pairs,
+                    abi: abi_plan,
+                    target_abi,
+                    i128_limb_values: has_i128_limbs.then_some(&i128_analysis.limb_values),
+                    split_i64_fields: effective_heap.split_i64_fields(),
+                },
+                args.plans.flat_i64_array,
             )
         } else {
             i64_pair::I64FuncAnalysis::default()
@@ -3991,39 +4379,33 @@ impl<'a> JsCx<'a> {
                 set_value_flag(&mut value_flags, v, VF_BIGINT_NATIVE);
             }
         }
-        let local_u32_ta = if has_u32_value {
-            let range_smi_i31 = if opts.is_optimized() {
-                crate::opt::range::nonneg_i31_u32_values(func, table, interns, plans.bounds_facts)
-            } else {
-                BTreeSet::new()
-            };
-            let i64_pair_values: IndexVec<ValueId, bool> = value_flags
-                .iter()
-                .map(|&f| (f & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64)
-                .collect();
-            let u32_analysis = rvalue::compute_u32_reprs(&rvalue::U32ReprInputs {
-                func,
-                table,
-                interns,
-                defs: &defs,
-                carried_pairs: &carried_pairs,
-                smi_u32_fields: &effective_heap.smi_u32_fields,
-                range_smi_i31: &range_smi_i31,
-                i64_pair_values: &i64_pair_values,
-                i128_limb_values: &i128_analysis.limb_values,
-                fused_be_bytes: &i64_analysis.fused_be_bytes,
-                native_vec_enabled: effective_heap.native_vec_enabled,
-                optimized: opts.is_optimized(),
-            });
-            for (v, &repr) in u32_analysis.reprs.iter_enumerated() {
-                if repr != word32::U32Repr::Uint32 {
-                    set_value_flag(&mut value_flags, v, repr.to_flag_bits());
-                }
-            }
-            u32_analysis.local_ta
+        let local_u32_ta = if val_summary.has(ValueFlagSummary::U32_VALUE) {
+            compute_local_u32_reprs(
+                &args,
+                &defs,
+                &carried_pairs,
+                &i128_analysis,
+                &i64_analysis,
+                &mut value_flags,
+            )
         } else {
             rvalue::LocalU32TypedArrays::default()
         };
+        let JsCxBuildArgs {
+            func,
+            plan,
+            table,
+            interns,
+            opts,
+            summary,
+            origins,
+            origin_object,
+            plans,
+            phase,
+            call_retargets,
+            str_repr,
+            ascii,
+        } = args;
         for &v in &plan.inline {
             set_value_flag(&mut value_flags, v, VF_INLINE);
         }
@@ -4032,26 +4414,11 @@ impl<'a> JsCx<'a> {
             .filter(|s| !s.is_empty())
             .map(|soa_plan| compute_soa_boxed(func, table, &mut value_flags, soa_plan))
             .unwrap_or_default();
-        let value_names = if let Some((&last, _)) = plan.names.last_key_value() {
-            let mut names = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.values.len()));
-            for (&v, name) in &plan.names {
-                names[v] = Some(name.as_str());
-            }
-            names
-        } else {
-            IndexVec::new()
-        };
-        let cell_names = if let Some((&last, _)) = plan.cell_names.last_key_value() {
-            let mut names = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.cells.len()));
-            for (&c, name) in &plan.cell_names {
-                names[c] = Some(name.as_str());
-            }
-            names
-        } else {
-            IndexVec::new()
-        };
+        let value_names = build_dense_names(&plan.names, func.values.len());
+        let cell_names = build_dense_names(&plan.cell_names, func.cells.len());
+        let has_i64_values = val_summary.has(ValueFlagSummary::I64_VALUES);
         let has_i64_ops = has_i64_values
-            || has_i64_binary
+            || op_flags.has(OpFeatureFlags::I64_BINARY)
             || !i64_analysis.null_niche_i64.values.is_empty()
             || !i64_analysis.fused_be_bytes.is_empty()
             || !i64_analysis.pair_arrays.is_empty();
@@ -4059,88 +4426,38 @@ impl<'a> JsCx<'a> {
             || !ptr_to_int.roots.is_empty()
             || !ptr_to_int.addr_diffs.is_empty()
             || !ptr_to_int.addr_zero_eqs.is_empty();
-        let utf16_chains = if effective_heap.utf16_str_enabled {
+        let utf16_chains = if effective_heap.utf16_str_enabled() {
             crate::analysis::utf16_str::analyze_func_utf16_chains(func, table, interns)
         } else {
             crate::analysis::utf16_str::Utf16FuncChains::default()
         };
-        let has_scalar_compare_eq_skipped = !scalar_compare_eq.skipped_ops.is_empty();
+        let mut env_flags = LowerEnvFlags::default();
+        env_flags.set_if(
+            LowerEnvFlags::NON_BASELINE_CARRIER,
+            val_summary.has(ValueFlagSummary::NON_BASELINE_CARRIER),
+        );
+        env_flags.set_if(LowerEnvFlags::INVOKE, op_flags.has(OpFeatureFlags::INVOKE));
+        env_flags.set_if(
+            LowerEnvFlags::ANY_CALL,
+            op_flags.has(OpFeatureFlags::ANY_CALL),
+        );
+        env_flags.set_if(LowerEnvFlags::I64_VALUES, has_i64_values);
+        env_flags.set_if(LowerEnvFlags::I64_OPS, has_i64_ops);
+        env_flags.set_if(LowerEnvFlags::I128_LIMBS, has_i128_limbs);
+        env_flags.set_if(LowerEnvFlags::PTR_TO_INT_OPS, has_ptr_to_int_ops);
+        env_flags.set_if(
+            LowerEnvFlags::SCALAR_COMPARE_EQ_SKIPPED,
+            !scalar_compare_eq.skipped_ops.is_empty(),
+        );
         let scalar_entries =
-            map_entry::ScalarEntryPlan::analyze(func, table, interns, plans.map_inline_ops);
-        let fn_ptr_world = plans.heap.and_then(|hp| {
-            let pw = hp.ptr_world()?;
+            map_entry::ScalarEntryPlan::analyze(func, table, interns, plans.repr.map_inline_ops);
+        let fn_ptr_world = plans.ptr_world().and_then(|pw| {
             let item_id = summary.key.item?;
-            Some(pw.resolve_func(item_id, func, interns, plans.items, hp))
+            Some(pw.resolve_func(item_id, func, interns, plans.items, effective_heap))
         });
-        let mut ident_ptr_world: BTreeMap<String, crate::analysis::ptr_world::ComponentSummary> =
-            BTreeMap::new();
-        let mut boxed_cell_ident_names: BTreeSet<String> = BTreeSet::new();
-        if let Some(ref fpw) = fn_ptr_world {
-            for (&v, name) in &plan.names {
-                let s = fpw.summary_of(v);
-                ident_ptr_world
-                    .entry(name.clone())
-                    .and_modify(|prev| *prev = prev.join(s))
-                    .or_insert(s);
-            }
-            for (&c, name) in &plan.cell_names {
-                let s = fpw.cell_summary_of(c);
-                ident_ptr_world
-                    .entry(name.clone())
-                    .and_modify(|prev| *prev = prev.join(s))
-                    .or_insert(s);
-                if func.cells.get(c).is_some_and(|def| def.boxed) {
-                    boxed_cell_ident_names.insert(name.clone());
-                }
-            }
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    if let (
-                        Some(res),
-                        OpKind::BorrowView {
-                            root: mires_jir_ssa::repr::Root::Cell(c),
-                            ..
-                        }
-                        | OpKind::RawView {
-                            root: mires_jir_ssa::repr::Root::Cell(c),
-                            ..
-                        },
-                    ) = (op.result, &op.kind)
-                    {
-                        if let Some(name) = plan.cell_names.get(c) {
-                            let s = fpw.summary_of(res);
-                            ident_ptr_world
-                                .entry(name.clone())
-                                .and_modify(|prev| *prev = prev.join(s))
-                                .or_insert(s);
-                        }
-                    }
-                }
-            }
-        }
-        let mut loc_files: BTreeMap<StrId, Arc<str>> = BTreeMap::new();
-        if emit_locs {
-            if let Some(origins) = plans.origins {
-                let mut cache_fact = |source: SourceFactId| {
-                    let Some(fact) = interns.source_fact(source) else {
-                        return;
-                    };
-                    loc_files.entry(fact.file).or_insert_with(|| {
-                        interns
-                            .str(fact.file)
-                            .map_or_else(|| Arc::from(""), Arc::from)
-                    });
-                };
-                if let Some(root) = origins.root {
-                    cache_fact(root);
-                }
-                for origin in &origins.origins {
-                    if let Some(source) = origin.source {
-                        cache_fact(source);
-                    }
-                }
-            }
-        }
+        let (ident_ptr_world, boxed_cell_ident_names) =
+            build_ident_ptr_world(func, plan, fn_ptr_world.as_ref());
+        let loc_files = build_loc_files(emit_locs, origins, interns);
         JsCx {
             env: LowerEnv {
                 func,
@@ -4149,32 +4466,15 @@ impl<'a> JsCx<'a> {
                 interns,
                 opts,
                 summary,
-                origins: plans.origins,
-                origin_object: plans.origin_object,
+                origins,
+                origin_object,
                 lazy_origins: std::cell::OnceCell::new(),
-                items: plans.items,
-                drop_glue: plans.drop_glue,
-                vtables: plans.vtables,
-                vtable_pics: plans.vtable_pics,
-                active_abi: plans.active_abi,
-                call_retargets: plans.call_retargets,
-                hoists_bigints: plans.hoists_bigints,
-                byte_views: plans.byte_views,
-                heap: plans.heap,
-                windowed_chunk_slice_params: plans.windowed_chunk_slice_params,
-                has_int_to_ptr: plans.has_int_to_ptr,
-                soa: plans.soa,
-                pod_flat: plans.pod_flat,
-                rc_cell_ops: plans.rc_cell_ops,
-                map_inline_ops: plans.map_inline_ops,
-                native_map_iters: plans.native_map_iters,
-                flat_i64_array: plans.flat_i64_array,
+                plans,
+                phase,
+                call_retargets,
                 nested_clone,
-                ascii: plans.ascii,
-                str_repr: plans.str_repr,
-                track_alloc_origins: plans.track_alloc_origins,
-                track_panic_unwind: plans.track_panic_unwind,
-                emit_locs,
+                ascii,
+                str_repr,
                 loc_files,
                 defs,
                 carried_pairs,
@@ -4187,50 +4487,19 @@ impl<'a> JsCx<'a> {
                 byte_string_views,
                 unboxed_map_key_cells,
                 unboxed_map_key_views,
-                erased_cast_info: ErasedCastInfo::Conservative,
                 i64_analysis,
                 i128_analysis,
-                has_non_baseline_carrier,
-                has_invoke,
-                has_any_call,
-                has_i64_values,
-                has_i64_ops,
-                has_i128_limbs,
-                has_ptr_to_int_ops,
-                has_scalar_compare_eq_skipped,
+                env_flags,
                 utf16_chains,
                 soa_boxed_cells,
                 scalar_entries,
                 fn_ptr_world,
                 ident_ptr_world,
                 boxed_cell_ident_names,
+                unique_ssa_idents: std::cell::OnceCell::new(),
             },
             state: EmitState::default(),
         }
-    }
-
-    /// Attaches whole-program ZST-erasure facts (`ErasedCastInfo`) to this lowering context.
-    pub(crate) fn set_erased_cast_info(&mut self, info: ErasedCastInfo<'a>) {
-        self.env.erased_cast_info = info;
-    }
-
-    /// Attaches whole-program ZST-to-non-ZST cast targets for selective `__rt.note_prefix`
-    /// elision (`None` restores the conservative default).
-    #[cfg(test)]
-    pub(crate) fn set_erased_cast_targets(&mut self, targets: Option<&'a BTreeSet<TypeId>>) {
-        self.env.erased_cast_info =
-            targets.map_or(ErasedCastInfo::Conservative, ErasedCastInfo::TargetsOnly);
-    }
-
-    /// Attaches full whole-program ZST-erasure facts (`erased_cast_targets` +
-    /// `non_arith_zst_erasers`, `None` restores the conservative default).
-    #[cfg(test)]
-    pub(crate) fn set_erased_cast_facts(
-        &mut self,
-        facts: Option<&'a ptr::cast_aggregate::ErasedCastFacts>,
-    ) {
-        self.env.erased_cast_info =
-            facts.map_or(ErasedCastInfo::Conservative, ErasedCastInfo::Facts);
     }
 
     #[cfg(test)]
@@ -4243,150 +4512,46 @@ impl<'a> JsCx<'a> {
         summary: &'a ItemSummary,
         origins: Option<&'a OriginTable>,
     ) -> Self {
-        Self::with_plans(
+        Self::for_test(
             func,
             plan,
             table,
             interns,
             opts,
             summary,
-            ProgramPlans {
+            TestLowerConfig {
                 origins,
-                ..ProgramPlans::for_opts(opts)
+                ..TestLowerConfig::default()
             },
         )
     }
 
+    /// Constructs a test lowering context against a finalized `&WholeProgramPlans` and phase.
     #[cfg(test)]
-    pub fn with_soa(mut self, soa: Option<&'a crate::plan::soa_vec::SoaPlan>) -> Self {
-        self.env.soa = soa;
-        for f in &mut self.env.value_flags {
-            *f &= !VF_SOA_BOXED;
-        }
-        self.env.soa_boxed_cells = soa
-            .filter(|s| !s.is_empty())
-            .map(|soa_plan| {
-                compute_soa_boxed(
-                    self.env.func,
-                    self.env.table,
-                    &mut self.env.value_flags,
-                    soa_plan,
-                )
-            })
-            .unwrap_or_default();
-        self
-    }
-
-    #[cfg(test)]
-    #[expect(
-        dead_code,
-        reason = "PodFlat test builder helper for JS op lowering unit tests"
-    )]
-    pub fn with_pod_flat(
-        mut self,
-        pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    pub fn for_test(
+        func: &'a Func,
+        plan: &'a Plan,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        opts: &'a Opts,
+        summary: &'a ItemSummary,
+        config: TestLowerConfig<'a>,
     ) -> Self {
-        self.env.pod_flat = pod_flat;
-        self.env.scalar_compare_eq = ptr::analyze_scalar_compare_eq(
-            self.env.func,
-            self.env.plan,
-            self.env.table,
-            self.env.interns,
-            self.env.opts,
-            self.env.heap(),
-            self.env.byte_views,
-            &self.env.defs,
-            &self.env.byte_string_views,
-        );
-        self.env.has_scalar_compare_eq_skipped = !self.env.scalar_compare_eq.skipped_ops.is_empty();
-        self.env.utf16_chains = if self.env.heap().utf16_str_enabled {
-            crate::analysis::utf16_str::analyze_func_utf16_chains(
-                self.env.func,
-                self.env.table,
-                self.env.interns,
-            )
-        } else {
-            crate::analysis::utf16_str::Utf16FuncChains::default()
-        };
-        self.state.direct_ref_copy_casts = None;
-        self.state.pod_flat_alias_fields = None;
-        self
-    }
-
-    /// The same context, carrying the whole-program Tier A typed-heap and `_boxes` plan.
-    #[cfg(test)]
-    pub fn with_heap(mut self, heap: Option<&'a crate::analysis::heap::HeapPlan>) -> Self {
-        self.env.heap = heap;
-        if self.env.heap().native_string_enabled {
-            self.env.nested_clone.native_string = true;
-        }
-        if self.env.heap().native_vec_enabled {
-            self.env.nested_clone.native_vec = true;
-        }
-        for slot in &mut self.env.value_flags {
-            *slot &= !word32::U32Repr::FLAG_MASK;
-        }
-        let range_smi_i31 = if self.env.opts.is_optimized() {
-            crate::opt::range::nonneg_i31_u32_values(
-                self.env.func,
-                self.env.table,
-                self.env.interns,
-                None,
-            )
-        } else {
-            BTreeSet::new()
-        };
-        let i64_pair_values: IndexVec<ValueId, bool> = self
-            .env
-            .value_flags
-            .iter()
-            .map(|&f| (f & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64)
-            .collect();
-        let u32_analysis = rvalue::compute_u32_reprs(&rvalue::U32ReprInputs {
-            func: self.env.func,
-            table: self.env.table,
-            interns: self.env.interns,
-            defs: &self.env.defs,
-            carried_pairs: &self.env.carried_pairs,
-            smi_u32_fields: &self.env.heap().smi_u32_fields,
-            range_smi_i31: &range_smi_i31,
-            i64_pair_values: &i64_pair_values,
-            i128_limb_values: &self.env.i128_analysis.limb_values,
-            fused_be_bytes: &self.env.i64_analysis.fused_be_bytes,
-            native_vec_enabled: self.env.heap().native_vec_enabled,
-            optimized: self.env.opts.is_optimized(),
-        });
-        for (v, &repr) in u32_analysis.reprs.iter_enumerated() {
-            if repr != word32::U32Repr::Uint32 {
-                set_value_flag(&mut self.env.value_flags, v, repr.to_flag_bits());
-            }
-        }
-        self.env.local_u32_ta = u32_analysis.local_ta;
-        self.env.scalar_compare_eq = ptr::analyze_scalar_compare_eq(
-            self.env.func,
-            self.env.plan,
-            self.env.table,
-            self.env.interns,
-            self.env.opts,
-            self.env.heap(),
-            self.env.byte_views,
-            &self.env.defs,
-            &self.env.byte_string_views,
-        );
-        self.env.has_scalar_compare_eq_skipped = !self.env.scalar_compare_eq.skipped_ops.is_empty();
-        self.env.utf16_chains = if self.env.heap().utf16_str_enabled {
-            crate::analysis::utf16_str::analyze_func_utf16_chains(
-                self.env.func,
-                self.env.table,
-                self.env.interns,
-            )
-        } else {
-            crate::analysis::utf16_str::Utf16FuncChains::default()
-        };
-        self.state.direct_ref_copy_casts = None;
-        self.state.direct_swap_bare_args = None;
-        self.state.ptr_use_index = None;
-        self
+        Self::build(JsCxBuildArgs {
+            func,
+            plan,
+            table,
+            interns,
+            opts,
+            summary,
+            origins: config.origins,
+            origin_object: config.origin_object,
+            plans: config.plans,
+            phase: config.phase,
+            call_retargets: config.call_retargets,
+            str_repr: config.str_repr,
+            ascii: config.ascii,
+        })
     }
 
     pub fn smi_i32_store(expr: Expr) -> Expr {
@@ -4403,7 +4568,7 @@ impl<'a> JsCx<'a> {
     /// non-RC raw allocations.
     pub(super) fn is_direct_ref_copy_cast(&mut self, value: ValueId) -> bool {
         let heap = self.env.heap();
-        if !heap.is_unregistered_typed_heap() || !self.env.byte_views.proxy_free() {
+        if !heap.is_unregistered_typed_heap() || !self.env.plans.byte_views.proxy_free() {
             return false;
         }
         let env = &self.env;
@@ -4414,7 +4579,7 @@ impl<'a> JsCx<'a> {
                     env.func,
                     env.table,
                     env.interns,
-                    env.pod_flat,
+                    env.plans.pod_flat,
                 )
             })
             .contains(&value)
@@ -4983,7 +5148,7 @@ impl<'a> JsCx<'a> {
 
     /// Records an expression when its defining JIR op is itself an allocation site.
     pub(super) fn record_allocation_origin(&mut self, value: ValueId, expression: &Expr) {
-        if !self.env.track_alloc_origins {
+        if !self.env.track_alloc_origins() {
             return;
         }
         let Some(op) = self.env.def_of(value) else {
@@ -5043,14 +5208,31 @@ impl<'a> JsCx<'a> {
     }
 
     /// Binds `expr` into a hoisted temporary in `stmts` unless it is already a simple atomic
-    /// expression (identifier or primitive literal) that is free and side-effect-free to re-read.
-    pub fn bind_atom(&mut self, expr: Expr, stmts: &mut Vec<Stmt>) -> Expr {
-        if ast_util::is_simple_atom(&expr) {
-            expr
-        } else {
-            let (bind, id) = self.temp(expr);
-            stmts.push(bind);
-            id
+    /// expression (identifier or primitive literal), returning a reusable [`Atom`] carrier.
+    pub fn bind_atom(&mut self, stmts: &mut Vec<Stmt>, expr: Expr) -> Atom {
+        match Atom::try_new(expr) {
+            Ok(atom) => atom,
+            Err(expr) => {
+                let (bind, name) = self.temp_var(expr);
+                stmts.push(bind);
+                Atom::ident(name)
+            }
+        }
+    }
+
+    /// Comma-sequence counterpart to [`Self::bind_atom`]: appends `$tN = expr` to `seq` unless
+    /// `expr` is already a simple atomic expression, returning a reusable [`Atom`] carrier.
+    pub fn bind_atom_seq(&mut self, seq: &mut Vec<Expr>, expr: Expr) -> Atom {
+        match Atom::try_new(expr) {
+            Ok(atom) => atom,
+            Err(expr) => {
+                let name = self.alloc_temp();
+                seq.push(jsast::assign(
+                    jsast::AssignTarget::ident(name.clone()),
+                    expr,
+                ));
+                Atom::ident(name)
+            }
         }
     }
 
@@ -5112,7 +5294,7 @@ impl<'a> JsCx<'a> {
         if let Some(shape) = by_value_opt_ref_target {
             by_value_opt_ref_relevant.insert(shape.ty, shape);
         }
-        if self.env.has_any_call {
+        if self.env.has_any_call() {
             if let Some(abi) = self.env.abi_plan() {
                 for block in &self.env.func.blocks {
                     for op in block.all_ops() {
@@ -5387,7 +5569,6 @@ mod phase_tests {
     use crate::jir::repr::{FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
-    use crate::lower::LoweringPhase;
 
     #[test]
     fn with_plans_for_phase_disables_loc_emission_outside_final() {
@@ -5403,20 +5584,16 @@ mod phase_tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: IntWidth::W32,
-                }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
             },
         });
         let file = interns.intern_str("probe.rs");
@@ -5446,37 +5623,46 @@ mod phase_tests {
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
         let func = b.finish();
 
-        let opts = crate::opts::Opts {
-            source_map: true,
-            ..crate::opts::Opts::default()
-        };
-        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let opts = crate::opts::Opts::default().with_source_map(true);
+        let verified_pre = func
+            .into_verified::<crate::jir::repr::PreAbi>(&interns.types)
+            .expect("verify pre-ABI");
+        let plan = crate::lower::fuse::plan(&verified_pre, None, &interns.types, &interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-
-        let build_cx = JsCx::with_plans_for_phase(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &opts,
-            &summary,
-            ProgramPlans::for_opts(&opts),
-            LoweringPhase::BuildOnly,
-        );
-        assert!(build_cx.loc_of_fact(fact).is_none());
-
-        let final_cx = JsCx::with_plans_for_phase(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &opts,
-            &summary,
-            ProgramPlans::for_opts(&opts),
-            LoweringPhase::Final {
-                abi: None,
-                bigints: None,
+        let body = crate::jir::Body::Static(mires_object::jir::semantic::StaticBody {
+            item: verified_pre.item,
+            ty: U32,
+            init: mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
             },
+            mutable: false,
+        });
+        let name = JsName::from("f");
+        let input = crate::lower::LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+
+        let probe_cx = JsCx::for_probe(&verified_pre, &plan, &input);
+        assert!(probe_cx.loc_of_fact(fact).is_none());
+
+        let verified_final = verified_pre.into_abi_rewritten_unchanged();
+        let final_cx = JsCx::for_final(
+            &verified_final,
+            &plan,
+            &input,
+            crate::lower::FinalPhase::default(),
         );
         let loc = final_cx
             .loc_of_fact(fact)

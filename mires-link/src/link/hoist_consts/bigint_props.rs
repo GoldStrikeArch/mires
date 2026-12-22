@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_object::jir::types::{AdtKind, FieldKey, TypeKind};
 use mires_object::opts::Opts;
 
-use crate::analysis::type_escape::TypeTableKey;
+use crate::ptr_key::TypeTableKey;
 
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jsast::{
@@ -19,7 +19,7 @@ use super::exclusions::{collect_js_text_tokens_and_strings, ProgramExclusions};
 use super::tables::{disqualify_non_lowered_refs, exact_int_lit};
 use super::{
     declare_binding, par_chunks, par_for_each_lowered_mut, rhs_may_be_packed_bigint_or_copy,
-    LocalBindingState, LoweredEntry, LoweredRow,
+    HoistRow, HoistSkippedSummary, LocalBindingState,
 };
 
 fn disqualify_raw_tokens<T>(text: &str, states: &mut BTreeMap<String, LocalBindingState<T>>) {
@@ -777,7 +777,7 @@ fn collect_typed_bigint_fields(
         Conflict,
     }
 
-    let mut seen_tables: BTreeSet<TypeTableKey> = BTreeSet::new();
+    let mut seen_tables: BTreeSet<TypeTableKey<'_>> = BTreeSet::new();
     let mut fields_map: BTreeMap<String, FieldSlot> = BTreeMap::new();
 
     for name in live {
@@ -885,7 +885,8 @@ fn item_retains_for_bigint(stmt: &Stmt) -> bool {
             if self.retained {
                 return;
             }
-            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Member(_, k), rhs)) = stmt {
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Member { prop: k, .. }, rhs)) = stmt {
+                let k = k.as_str();
                 if (!is_fixed_blacklisted_prop(k)
                     || k.ends_with("$lo")
                     || k.ends_with("$hi")
@@ -908,6 +909,7 @@ fn item_retains_for_bigint(stmt: &Stmt) -> bool {
             match expr {
                 Expr::Object(entries) => {
                     for (k, v) in entries {
+                        let k = k.as_str();
                         if !is_fixed_blacklisted_prop(k) && rhs_may_be_packed_bigint_or_copy(v, k) {
                             self.retained = true;
                             return;
@@ -1046,10 +1048,11 @@ impl BigIntPropStmtScan<'_, '_, '_> {
         }
     }
 
-    fn scan_object_entries(&mut self, entries: &[(String, Expr)], hoistable: bool) {
+    fn scan_object_entries(&mut self, entries: &[(jsast::PropKey, Expr)], hoistable: bool) {
         let mut seen_keys = BTreeSet::new();
         for (k, val) in entries {
-            if !seen_keys.insert(k.as_str()) {
+            let k = k.as_str();
+            if !seen_keys.insert(k) {
                 self.scanner.exclude_prop_and_base(k);
             }
             if is_fixed_blacklisted_prop(k) || self.scanner.is_excluded(k) {
@@ -1086,12 +1089,15 @@ impl Visit for BigIntPropStmtScan<'_, '_, '_> {
                         self.visit_expr(rhs);
                     }
                 }
-                AssignTarget::Member(lhs_obj, k) => {
+                AssignTarget::Member {
+                    object: lhs_obj,
+                    prop: k,
+                } => {
                     self.visit_expr(lhs_obj);
                     if is_pure_obj(lhs_obj) {
-                        self.scan_prop_rhs(k, rhs, self.in_hoistable_fn);
+                        self.scan_prop_rhs(k.as_str(), rhs, self.in_hoistable_fn);
                     } else {
-                        self.scanner.exclude_prop_and_base(k);
+                        self.scanner.exclude_prop_and_base(k.as_str());
                         self.visit_expr(rhs);
                     }
                 }
@@ -1128,8 +1134,12 @@ impl Visit for BigIntPropStmtScan<'_, '_, '_> {
     }
 
     fn visit_assign_target(&mut self, target: &AssignTarget) {
-        if let AssignTarget::Member(obj, k) = target {
-            self.scanner.exclude_prop_and_base(k);
+        if let AssignTarget::Member {
+            object: obj,
+            prop: k,
+        } = target
+        {
+            self.scanner.exclude_prop_and_base(k.as_str());
             self.visit_expr(obj);
             return;
         }
@@ -1647,7 +1657,7 @@ impl BigIntPropRewriter<'_> {
 
     fn expand_object_lit_with_hoists(
         &mut self,
-        entries: Vec<(String, Expr)>,
+        entries: Vec<(jsast::PropKey, Expr)>,
         out: &mut Vec<Stmt>,
     ) -> Expr {
         let needs_temp = |k: &str, v: &Expr| -> bool {
@@ -1673,29 +1683,37 @@ impl BigIntPropRewriter<'_> {
             true
         };
 
-        let last_hoist = entries.iter().rposition(|(k, v)| needs_temp(k, v));
+        let last_hoist = entries.iter().rposition(|(k, v)| needs_temp(k.as_str(), v));
 
         let mut new_entries = Vec::with_capacity(entries.len() + 4);
         for (idx, (k, mut v)) in entries.into_iter().enumerate() {
-            if let Some(&spec) = self.split_props.get(&k) {
+            if let Some(&spec) = self.split_props.get(k.as_str()) {
+                let k_str = k.as_str();
                 self.changed = true;
-                if let Some(limbs) = self.split_packed_or_ident_rhs(v.clone(), &k, spec) {
+                if let Some(limbs) = self.split_packed_or_ident_rhs(v.clone(), k_str, spec) {
                     if last_hoist.is_some_and(|lh| idx < lh) {
                         for (suf, limb) in spec.suffixes().iter().zip(limbs) {
                             if is_pure_literal(&limb) {
-                                new_entries.push((format!("{k}{suf}"), limb));
+                                new_entries.push((
+                                    jsast::PropKey::from_raw(format!("{k_str}{suf}")),
+                                    limb,
+                                ));
                             } else {
                                 let tmp = self.alloc_temp();
                                 out.push(Stmt::ExprStmt(jsast::assign(
                                     AssignTarget::ident(tmp.clone()),
                                     limb,
                                 )));
-                                new_entries.push((format!("{k}{suf}"), jsast::id(tmp)));
+                                new_entries.push((
+                                    jsast::PropKey::from_raw(format!("{k_str}{suf}")),
+                                    jsast::id(tmp),
+                                ));
                             }
                         }
                     } else {
                         for (suf, limb) in spec.suffixes().iter().zip(limbs) {
-                            new_entries.push((format!("{k}{suf}"), limb));
+                            new_entries
+                                .push((jsast::PropKey::from_raw(format!("{k_str}{suf}")), limb));
                         }
                     }
                 } else {
@@ -1707,7 +1725,7 @@ impl BigIntPropRewriter<'_> {
                     )));
                     let limbs = self.unpack_temp_to_limbs(&tmp, spec);
                     for (suf, limb) in spec.suffixes().iter().zip(limbs) {
-                        new_entries.push((format!("{k}{suf}"), limb));
+                        new_entries.push((jsast::PropKey::from_raw(format!("{k_str}{suf}")), limb));
                     }
                 }
             } else {
@@ -1781,7 +1799,7 @@ impl BigIntPropRewriter<'_> {
                 if let Some(Expr::Object(entries)) = init {
                     if entries
                         .iter()
-                        .any(|(k, _)| self.split_props.contains_key(k))
+                        .any(|(k, _)| self.split_props.contains_key(k.as_str()))
                     {
                         let new_obj = self.expand_object_lit_with_hoists(entries, out);
                         out.push(Stmt::Let(n, Some(new_obj)));
@@ -1794,7 +1812,7 @@ impl BigIntPropRewriter<'_> {
             Stmt::Return(Some(Expr::Object(entries))) => {
                 if entries
                     .iter()
-                    .any(|(k, _)| self.split_props.contains_key(k))
+                    .any(|(k, _)| self.split_props.contains_key(k.as_str()))
                 {
                     let new_obj = self.expand_object_lit_with_hoists(entries, out);
                     out.push(Stmt::Return(Some(new_obj)));
@@ -1822,7 +1840,7 @@ impl BigIntPropRewriter<'_> {
                 (AssignTarget::Ident(_), Expr::Object(entries))
                     if entries
                         .iter()
-                        .any(|(k, _)| self.split_props.contains_key(k)) =>
+                        .any(|(k, _)| self.split_props.contains_key(k.as_str())) =>
                 {
                     let Expr::Object(entries) = *rhs else {
                         unreachable!()
@@ -1831,11 +1849,17 @@ impl BigIntPropRewriter<'_> {
                     out.push(Stmt::ExprStmt(Expr::Assign(lhs, Box::new(new_obj))));
                     None
                 }
-                (AssignTarget::Member(lhs_obj, k), _) if self.split_props.contains_key(k) => {
-                    let spec = self.split_props[k];
+                (
+                    AssignTarget::Member {
+                        object: lhs_obj,
+                        prop: k,
+                    },
+                    _,
+                ) if self.split_props.contains_key(k.as_str()) => {
+                    let spec = self.split_props[k.as_str()];
                     let mut lhs_obj = (**lhs_obj).clone();
                     self.visit_expr_mut(&mut lhs_obj);
-                    let prop = k.clone();
+                    let prop = k.as_str().to_owned();
                     let rhs_val = *rhs;
                     self.changed = true;
                     let can_inline_ident = matches!(&rhs_val, Expr::Ident(v) if !ast_util::expr_mentions_ident(&lhs_obj, v));
@@ -1868,8 +1892,10 @@ impl BigIntPropRewriter<'_> {
                         }
                     };
                     for (suf, limb) in spec.suffixes().iter().zip(limbs) {
+                        let limb_prop = jsast::PropName::try_new(format!("{prop}{suf}"))
+                            .expect("suffixed bigint prop is never __proto__");
                         out.push(Stmt::ExprStmt(jsast::assign(
-                            AssignTarget::member(lhs_obj.clone(), format!("{prop}{suf}")),
+                            AssignTarget::member_prop(lhs_obj.clone(), limb_prop),
                             limb,
                         )));
                     }
@@ -1922,13 +1948,16 @@ impl VisitMut for BigIntPropRewriter<'_> {
                         && matches!(
                             src[next_idx].as_ref(),
                             Some(Stmt::ExprStmt(Expr::Assign(
-                                AssignTarget::Member(lhs_obj, prop),
+                                AssignTarget::Member {
+                                    object: lhs_obj,
+                                    prop,
+                                },
                                 rhs_val,
                             ))) if matches!(&**rhs_val, Expr::Ident(v2) if v2 == v)
                                 && is_pure_obj(lhs_obj)
                                 && !ast_util::expr_mentions_ident(lhs_obj, v)
                                 && expr_is_pure_local_pack(pack_rhs)
-                                && self.split_props.get(prop).is_some_and(|spec| {
+                                && self.split_props.get(prop.as_str()).is_some_and(|spec| {
                                     extract_pack_bigint_limbs(pack_rhs).is_some_and(|limbs| {
                                         spec.quad || !matches!(limbs, PackLimbs::Four(_))
                                     })
@@ -2036,12 +2065,14 @@ impl VisitMut for BigIntPropRewriter<'_> {
             Expr::Object(entries) => {
                 let mut new_entries = Vec::with_capacity(entries.len());
                 for (k, mut v) in std::mem::take(entries) {
-                    if let Some(&spec) = self.split_props.get(&k) {
+                    if let Some(&spec) = self.split_props.get(k.as_str()) {
+                        let k_str = k.as_str();
                         let limbs = self
-                            .split_packed_or_ident_rhs(v, &k, spec)
+                            .split_packed_or_ident_rhs(v, k_str, spec)
                             .expect("non-hoistable object literal split prop must be Const/Pack/MemberCopy/Ident");
                         for (suf, limb) in spec.suffixes().iter().zip(limbs) {
-                            new_entries.push((format!("{k}{suf}"), limb));
+                            new_entries
+                                .push((jsast::PropKey::from_raw(format!("{k_str}{suf}")), limb));
                         }
                         self.changed = true;
                     } else {
@@ -2066,10 +2097,10 @@ impl VisitMut for BigIntPropRewriter<'_> {
     }
 }
 
-pub(super) fn split_bigint_props(
+pub(super) fn split_bigint_props<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
-    lowered: &mut [LoweredRow],
+    lowered: &mut [R],
     exclusions: &ProgramExclusions,
     opts: &Opts,
 ) {
@@ -2083,7 +2114,10 @@ pub(super) fn split_bigint_props(
         insert_excluded_prop_and_base(&mut base_excluded, s);
     }
 
-    let allow_typed_mixed = !matches!(opts.profile, Some(mires_object::opts::Profile::ReleaseSize));
+    let allow_typed_mixed = !matches!(
+        opts.profile(),
+        Some(mires_object::opts::Profile::ReleaseSize)
+    );
     let typed_fields = if allow_typed_mixed {
         collect_typed_bigint_fields(table, live)
     } else {
@@ -2100,8 +2134,8 @@ pub(super) fn split_bigint_props(
             };
             let empty = BTreeMap::new();
             for row in &lowered[range.clone()] {
-                if let Some(item) = LoweredEntry::from_row(row).item() {
-                    scanner.scan_stmt(&item.decl, &empty);
+                if let Some(item) = row.entry().item() {
+                    scanner.scan_stmt(item.decl, &empty);
                 }
             }
             (scanner.hard_excluded, scanner.stats)
@@ -2168,21 +2202,24 @@ pub(super) fn split_bigint_props(
         return;
     }
 
-    let allow_bigint = opts.ecma_target.supports_bigint_literals();
-    par_for_each_lowered_mut(lowered, |item_name, item| {
-        let mut rewriter = BigIntPropRewriter {
-            split_props: &split_props,
-            allow_bigint,
-            temp_props: BTreeMap::new(),
-            used_idents: BTreeSet::new(),
-            single_read_locals: SingleReadLocals::default(),
-            added_temps: Vec::new(),
-            next_temp_id: 0,
-            changed: false,
-        };
-        rewriter.visit_stmt_mut(&mut item.decl);
-        if rewriter.changed {
-            item.refs = super::super::compile::refs_of(&item.decl, item_name);
+    let allow_bigint = opts.ecma_target().supports_bigint_literals();
+    par_for_each_lowered_mut(lowered, |item_name, mut item| {
+        let changed = item.decl.edit_if_changed(|decl| {
+            let mut rewriter = BigIntPropRewriter {
+                split_props: &split_props,
+                allow_bigint,
+                temp_props: BTreeMap::new(),
+                used_idents: BTreeSet::new(),
+                single_read_locals: SingleReadLocals::default(),
+                added_temps: Vec::new(),
+                next_temp_id: 0,
+                changed: false,
+            };
+            rewriter.visit_stmt_mut(decl);
+            rewriter.changed
+        });
+        if changed {
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
         }
     });
 }
@@ -2460,16 +2497,16 @@ impl FnLocalSafety {
     }
 }
 
-fn collect_bigint_table_candidates(
+fn collect_bigint_table_candidates<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
-    lowered: &[LoweredRow],
+    lowered: &[R],
     live: &BTreeSet<JsName>,
     exclusions: &ProgramExclusions,
 ) -> BTreeMap<String, Vec<(i32, i32)>> {
     let mut cand_tables: BTreeMap<String, Vec<(i32, i32)>> = BTreeMap::new();
     for row in lowered {
-        let entry = LoweredEntry::from_row(row);
-        let item_name = entry.name;
+        let entry = row.entry();
+        let item_name = entry.name();
         let Some(item) = entry.item() else { continue };
         if !live.contains(item_name) {
             continue;
@@ -2497,7 +2534,7 @@ fn collect_bigint_table_candidates(
                 _ => None,
             }
         }
-        let arr_opt = match &item.decl {
+        let arr_opt = match item.decl {
             Stmt::Const(n, init) | Stmt::Let(n, Some(init)) if n == item_name.as_str() => {
                 unwrap_array(init)
             }
@@ -2574,7 +2611,7 @@ impl Visit for PlainTableUseChecker<'_> {
         }
         match target {
             AssignTarget::Ident(id) => self.disqualify(id),
-            AssignTarget::Member(obj, _) => self.visit_expr(obj),
+            AssignTarget::Member { object: obj, .. } => self.visit_expr(obj),
             AssignTarget::Index(obj, idx) => {
                 self.visit_expr(obj);
                 self.visit_expr(idx);
@@ -2713,7 +2750,7 @@ impl AliasReadOnlyChecker<'_> {
                             self.checker.disqualified.insert(id.clone());
                         }
                     }
-                    AssignTarget::Member(obj, _) => self.visit_expr(obj),
+                    AssignTarget::Member { object: obj, .. } => self.visit_expr(obj),
                     AssignTarget::Index(obj, idx) => {
                         self.visit_expr(obj);
                         self.visit_expr(idx);
@@ -3135,10 +3172,20 @@ impl AliasReadOnlyChecker<'_> {
     }
 }
 
-fn filter_readonly_bigint_tables(
-    lowered: &[LoweredRow],
+fn filter_readonly_bigint_tables<R: HoistRow>(
+    lowered: &[R],
     cand_tables: &mut BTreeMap<String, Vec<(i32, i32)>>,
+    skipped: Option<&HoistSkippedSummary>,
 ) {
+    if let Some(skipped) = skipped {
+        for bound in skipped
+            .live_bound_idents
+            .iter()
+            .chain(skipped.dead_bound_idents.iter())
+        {
+            cand_tables.remove(bound);
+        }
+    }
     let valid_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
     if valid_names.is_empty() {
         return;
@@ -3150,13 +3197,13 @@ fn filter_readonly_bigint_tables(
             if disqualified.len() == valid_names.len() {
                 break;
             }
-            let entry = LoweredEntry::from_row(row);
-            let item_name = entry.name;
+            let entry = row.entry();
+            let item_name = entry.name();
             let Some(item) = entry.item() else { continue };
             if valid_names.contains(item_name.as_str()) {
                 continue;
             }
-            if let Some((fn_name, params, body)) = unwrap_top_level_fn_like(&item.decl) {
+            if let Some((fn_name, params, body)) = unwrap_top_level_fn_like(item.decl) {
                 let safety = FnLocalSafety::scan(fn_name, params, body);
                 for bound in &safety.all_bound_idents {
                     if valid_names.contains(bound) {
@@ -3183,7 +3230,7 @@ fn filter_readonly_bigint_tables(
                     cands: &valid_names,
                     disqualified: &mut disqualified,
                 }
-                .visit_stmt(&item.decl);
+                .visit_stmt(item.decl);
             }
         }
         disqualified
@@ -4141,33 +4188,37 @@ fn rewrite_fn_bigint_table_reads(
 /// helpers) of internal read-only module-level `BigInt` arrays directly into signed-`Int32`
 /// literals, allowing dead tables (e.g. SHA-512's `K64` `$ms$h...`) to be tree-shaken out
 /// completely.
-pub(super) fn fold_readonly_bigint_tables(
+pub(super) fn fold_readonly_bigint_tables<R: HoistRow>(
     table: &BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
+    lowered: &mut [R],
     live: &BTreeSet<JsName>,
     exclusions: &ProgramExclusions,
+    skipped: Option<&HoistSkippedSummary>,
 ) {
     let mut cand_tables = collect_bigint_table_candidates(table, lowered, live, exclusions);
     if cand_tables.is_empty() {
         return;
     }
-    filter_readonly_bigint_tables(lowered, &mut cand_tables);
+    filter_readonly_bigint_tables(lowered, &mut cand_tables, skipped);
     if cand_tables.is_empty() {
         return;
     }
     let valid_names: BTreeSet<String> = cand_tables.keys().cloned().collect();
 
-    par_for_each_lowered_mut(lowered, |item_name, item| {
+    par_for_each_lowered_mut(lowered, |item_name, mut item| {
         if !item.refs.iter().any(|r| valid_names.contains(r.as_str())) {
             return;
         }
-        let Some((fn_name, params, body)) = unwrap_top_level_fn_like_mut(&mut item.decl) else {
-            return;
-        };
-        let fn_name = fn_name.to_owned();
-        let params = params.to_vec();
-        if rewrite_fn_bigint_table_reads(&fn_name, &params, body, &cand_tables) {
-            item.refs = super::super::compile::refs_of(&item.decl, item_name);
+        let changed = item.decl.edit_if_changed(|decl| {
+            let Some((fn_name, params, body)) = unwrap_top_level_fn_like_mut(decl) else {
+                return false;
+            };
+            let fn_name = fn_name.to_owned();
+            let params = params.to_vec();
+            rewrite_fn_bigint_table_reads(&fn_name, &params, body, &cand_tables)
+        });
+        if changed {
+            *item.refs = super::super::compile::refs_of(item.decl.as_stmt(), item_name);
         }
     });
 }

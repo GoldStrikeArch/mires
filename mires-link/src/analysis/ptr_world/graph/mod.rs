@@ -1,0 +1,832 @@
+//! Per-function and per-partition pointer-world graph extraction and Phase-C local resolution.
+
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RCallee, ValueId};
+use mires_object::index_vec::{Idx, IndexVec};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{
+    Body, BodySemantic, CallSemantic, GlobalReference, ItemId, StandardOperation, VtableMethod,
+};
+use mires_object::jir::types::{TypeId, TypeTable};
+use mires_object::object::ItemKind;
+
+use crate::analysis::heap::{is_raw_alloc_shim_name, item_std_op, HeapPlan};
+use crate::analysis::reach::InterceptedOpPolicy;
+use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
+use crate::item::{JsName, LinkItem};
+use crate::jir::decline::Decline;
+use crate::lower::js::value;
+
+use super::solve::{classify_flags, propagate_non_world2};
+use super::{
+    ComponentByteView, ComponentFlags, ComponentSummary, FnPtrWorld, IndirectSlot, PtrNode,
+    PtrWorldKind, PtrWorldPartitionSummary, PtrWorldPlan,
+};
+
+mod builder;
+mod types;
+mod uf;
+
+use builder::LocalUfBuilder;
+use types::{collect_struct_defs_in_ty, leaf_unsized_tail_ty, static_name_hash};
+use uf::{LocalNodeId, LocalUf};
+
+pub(super) use types::{
+    const_tree_is_pure_scalar, field_node_for_type, is_direct_ptr_or_ref, single_ptr_field_tuple,
+    ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee, ty_is_thin_raw_ptr,
+    ty_may_carry_ptr,
+};
+
+/// Context describing which Tier-A / native hooks are intercepted (and therefore represent pure
+/// World-1 managed allocations rather than calling their raw-alloc fallback bodies).
+#[derive(Clone, Copy)]
+pub struct PtrSkipContext<'a> {
+    pub op_policy: InterceptedOpPolicy,
+    pub heap: Option<&'a HeapPlan>,
+}
+
+/// Abstraction over item lookup tables so [`LocalUfBuilder`] and [`resolve_func_ptr_world`]
+/// work uniformly against both whole-program `BTreeMap<JsName, LinkItem>` maps (Stage 1 /
+/// monolithic / verifier) and Phase-C [`crate::lower::js::host::ItemIndex`] tables.
+pub trait PtrItemLookup {
+    fn standard_op(&self, item: Option<ItemId>, link_name: &str) -> Option<StandardOperation>;
+    fn fn_sig_by_name<'a>(
+        &'a self,
+        link_name: &str,
+        fallback_table: &'a TypeTable,
+    ) -> Option<(&'a TypeTable, &'a [TypeId], TypeId)>;
+    fn fn_sig_by_id<'a>(
+        &'a self,
+        item: ItemId,
+        fallback_table: &'a TypeTable,
+    ) -> Option<(&'a TypeTable, &'a [TypeId], TypeId)>;
+}
+
+impl PtrItemLookup for BTreeMap<JsName, LinkItem> {
+    fn standard_op(&self, _item: Option<ItemId>, link_name: &str) -> Option<StandardOperation> {
+        self.get(link_name).and_then(|it| item_std_op(Some(it)))
+    }
+
+    fn fn_sig_by_name<'a>(
+        &'a self,
+        link_name: &str,
+        fallback_table: &'a TypeTable,
+    ) -> Option<(&'a TypeTable, &'a [TypeId], TypeId)> {
+        let it = self.get(link_name)?;
+        let sig = it.jir.fn_signature()?;
+        let t = it.jir.interns().map_or(fallback_table, |i| &i.types);
+        Some((t, &sig.arguments, sig.result))
+    }
+
+    fn fn_sig_by_id<'a>(
+        &'a self,
+        item: ItemId,
+        fallback_table: &'a TypeTable,
+    ) -> Option<(&'a TypeTable, &'a [TypeId], TypeId)> {
+        let it = self
+            .values()
+            .find(|it| it.jir.is_function() && it.jir.body_item_id() == Some(item))?;
+        let sig = it.jir.fn_signature()?;
+        let t = it.jir.interns().map_or(fallback_table, |i| &i.types);
+        Some((t, &sig.arguments, sig.result))
+    }
+}
+
+impl PtrItemLookup for crate::lower::js::host::ItemIndex {
+    fn standard_op(&self, item: Option<ItemId>, _link_name: &str) -> Option<StandardOperation> {
+        item.and_then(|id| self.get(&id)).and_then(|e| e.standard)
+    }
+
+    fn fn_sig_by_name<'a>(
+        &'a self,
+        _link_name: &str,
+        _fallback_table: &'a TypeTable,
+    ) -> Option<(&'a TypeTable, &'a [TypeId], TypeId)> {
+        None
+    }
+
+    fn fn_sig_by_id<'a>(
+        &'a self,
+        item: ItemId,
+        fallback_table: &'a TypeTable,
+    ) -> Option<(&'a TypeTable, &'a [TypeId], TypeId)> {
+        let entry = self.get(&item)?;
+        Some((fallback_table, &entry.arguments, entry.result?))
+    }
+}
+
+impl<'a> PtrSkipContext<'a> {
+    pub fn from_heap(heap: &'a HeapPlan) -> Self {
+        Self {
+            op_policy: InterceptedOpPolicy::from_heap(heap, heap.fat_str()),
+            heap: Some(heap),
+        }
+    }
+
+    pub const fn baseline() -> Self {
+        Self {
+            op_policy: InterceptedOpPolicy::baseline(),
+            heap: None,
+        }
+    }
+
+    pub(super) fn call_is_intercepted<I: PtrItemLookup>(
+        &self,
+        op: &Op,
+        func: &Func,
+        interns: &Interns,
+        items: &I,
+    ) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        let table = &interns.types;
+        let std_op = match semantic {
+            CallSemantic::Standard(std_op) => Some(*std_op),
+            CallSemantic::Ordinary | CallSemantic::GlobalAllocator | CallSemantic::RawParts => {
+                match callee {
+                    RCallee::Direct { item, link_name } => interns
+                        .str(*link_name)
+                        .and_then(|n| items.standard_op(Some(*item), n)),
+                    _ => None,
+                }
+            }
+            CallSemantic::Host(_) => return false,
+        };
+        let Some(std_op) = std_op else {
+            return false;
+        };
+        if !self.op_policy.skips_hook_in_reachability(std_op) {
+            return false;
+        }
+        if let Some(heap) = self.heap {
+            if is_vec_std_op(std_op) {
+                if let Some(vec_ty) = call_vec_ty(std_op, table, func, args, op.result) {
+                    return heap.is_native_vec_ty(table, vec_ty);
+                }
+            }
+            if matches!(
+                std_op,
+                StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice
+            ) {
+                if let Some(rc_inner_ty) = op
+                    .result
+                    .and_then(|r| func.ty(r))
+                    .and_then(|ty| value::pointee_of(table, ty))
+                {
+                    if heap.is_rc_retyped(table.peeled(rc_inner_ty)) {
+                        return false;
+                    }
+                    if let Some(tail) = leaf_unsized_tail_ty(table, rc_inner_ty) {
+                        if heap.is_rc_retyped(table.peeled(tail)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn is_vec_std_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::VecNew
+            | StandardOperation::VecWithCapacity
+            | StandardOperation::VecLen
+            | StandardOperation::VecCapacity
+            | StandardOperation::VecPush
+            | StandardOperation::VecPushMut
+            | StandardOperation::VecClear
+            | StandardOperation::VecReserve
+            | StandardOperation::VecReserveExact
+            | StandardOperation::VecShrinkToFit
+            | StandardOperation::VecTruncate
+            | StandardOperation::VecResize
+            | StandardOperation::VecAsSlice
+            | StandardOperation::VecAsMutSlice
+            | StandardOperation::VecPop
+            | StandardOperation::VecIsEmpty
+            | StandardOperation::VecRemove
+            | StandardOperation::VecSwapRemove
+            | StandardOperation::VecFromElem
+            | StandardOperation::VecExtendFromSlice
+            | StandardOperation::VecExtendFromVec
+            | StandardOperation::VecClone
+            | StandardOperation::VecIndex
+            | StandardOperation::VecIndexMut
+            | StandardOperation::VecRangeIndex
+            | StandardOperation::VecRangeIndexMut
+            | StandardOperation::VecFromBoxArray
+            | StandardOperation::VecIter
+            | StandardOperation::VecIterMut
+            | StandardOperation::VecReplace
+            | StandardOperation::VecMemSwap
+            | StandardOperation::VecDrop
+            | StandardOperation::VecFromEncodeUtf16
+            | StandardOperation::VecExtendEncodeUtf16
+            | StandardOperation::NativeVecNew
+            | StandardOperation::NativeVecWithCapacity
+            | StandardOperation::NativeVecFromElemZeroed
+            | StandardOperation::NativeVecFromArray
+            | StandardOperation::NativeVecFromRawParts
+            | StandardOperation::NativeVecCapacity
+            | StandardOperation::NativeVecAsPtr
+            | StandardOperation::NativeVecAsMutPtr
+            | StandardOperation::NativeVecAsSlice
+            | StandardOperation::NativeVecAsMutSlice
+            | StandardOperation::NativeVecReserve
+            | StandardOperation::NativeVecReserveExact
+            | StandardOperation::NativeVecTryReserve
+            | StandardOperation::NativeVecTryReserveExact
+            | StandardOperation::NativeVecShrinkTo
+            | StandardOperation::NativeVecTryShrinkTo
+            | StandardOperation::NativeVecGrowOne
+            | StandardOperation::NativeVecPush
+            | StandardOperation::NativeVecPushMut
+            | StandardOperation::NativeVecPop
+            | StandardOperation::NativeVecIntoBoxedSlice
+    )
+}
+
+fn call_vec_ty(
+    op: StandardOperation,
+    table: &TypeTable,
+    func: &Func,
+    args: &[ValueId],
+    result: Option<ValueId>,
+) -> Option<TypeId> {
+    match op {
+        StandardOperation::VecNew
+        | StandardOperation::VecWithCapacity
+        | StandardOperation::VecFromElem
+        | StandardOperation::VecFromBoxArray
+        | StandardOperation::VecFromEncodeUtf16
+        | StandardOperation::NativeVecNew
+        | StandardOperation::NativeVecWithCapacity
+        | StandardOperation::NativeVecFromElemZeroed
+        | StandardOperation::NativeVecFromArray
+        | StandardOperation::NativeVecFromRawParts => result.and_then(|r| func.ty(r)),
+        _ => args
+            .first()
+            .and_then(|&a| func.ty(a))
+            .map(|ty| value::pointee_of(table, table.peeled(ty)).unwrap_or(ty)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RawAllocOpKind {
+    Alloc,
+    AllocZeroed,
+    Realloc,
+    Dealloc,
+}
+
+/// Recognizes leaf raw allocator shims (`__rust_alloc*` / `__rg_alloc*` / `alloc*` / `w2_alloc*`),
+/// matching `lower/js/call/mod.rs::try_specialized_raw_alloc_helper` 1:1 (including exact arity).
+///
+/// Rust wrapper functions with JIR bodies (`alloc::alloc::alloc`, `Global::alloc_impl`, etc.) are
+/// intentionally NOT matched here so callers link normally through `FnParam`/`FnRet` to the
+/// wrapper's inner leaf allocator site (keeping Stage 1, witness verification, and Phase C identical).
+pub(super) fn classify_raw_alloc_call(
+    callee: &RCallee,
+    interns: &Interns,
+    arg_count: usize,
+) -> Option<RawAllocOpKind> {
+    let classify_by_name = |s: &str| {
+        if s.contains("dealloc") {
+            RawAllocOpKind::Dealloc
+        } else if s.contains("realloc") {
+            RawAllocOpKind::Realloc
+        } else if s.contains("zeroed") {
+            RawAllocOpKind::AllocZeroed
+        } else {
+            RawAllocOpKind::Alloc
+        }
+    };
+    let classify_sym = |sym: &str| match sym {
+        "__rust_alloc" | "__rg_alloc" | "alloc" | "w2_alloc" => Some(RawAllocOpKind::Alloc),
+        "__rust_alloc_zeroed" | "__rg_alloc_zeroed" | "alloc_zeroed" | "w2_alloc_zeroed" => {
+            Some(RawAllocOpKind::AllocZeroed)
+        }
+        "__rust_realloc" | "__rg_realloc" | "realloc" | "w2_realloc" => {
+            Some(RawAllocOpKind::Realloc)
+        }
+        "__rust_dealloc" | "__rg_dealloc" | "dealloc" | "w2_dealloc" => {
+            Some(RawAllocOpKind::Dealloc)
+        }
+        _ if is_raw_alloc_shim_name(sym) => Some(classify_by_name(sym)),
+        _ => None,
+    };
+    let kind = match callee {
+        RCallee::Foreign { symbol, .. } => interns.str(*symbol).and_then(classify_sym),
+        RCallee::Runtime { member, .. } => interns.str(*member).and_then(classify_sym),
+        RCallee::Direct { link_name, .. } => interns.str(*link_name).and_then(classify_sym),
+        RCallee::Indirect { .. } | RCallee::Virtual { .. } | RCallee::Nop => None,
+    }?;
+    let expected_arity = match kind {
+        RawAllocOpKind::Alloc | RawAllocOpKind::AllocZeroed => 2,
+        RawAllocOpKind::Realloc => 4,
+        RawAllocOpKind::Dealloc => 3,
+    };
+    (arg_count == expected_arity).then_some(kind)
+}
+
+/// Extracts the canonical [`PtrWorldPartitionSummary`] contribution of one single item.
+pub fn extract_single_item_ptr_world<F: Borrow<Func>>(
+    name: &JsName,
+    items: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    roots: &BTreeSet<JsName>,
+    skip: &PtrSkipContext<'_>,
+) -> PtrWorldPartitionSummary {
+    let mut summary = PtrWorldPartitionSummary::default();
+    extract_one_item_into(name, items, funcs, roots, skip, &mut summary);
+    summary
+}
+
+/// Extracts the canonical, partition-local [`PtrWorldPartitionSummary`] for `reachable` items.
+///
+/// Used identically by both monolithic linking and ThinLTO Stage 1.
+pub fn extract_partition_ptr_world<F: Borrow<Func>>(
+    items: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    reachable: &BTreeSet<JsName>,
+    roots: &BTreeSet<JsName>,
+    skip: &PtrSkipContext<'_>,
+) -> PtrWorldPartitionSummary {
+    let mut summary = PtrWorldPartitionSummary::default();
+    for name in reachable {
+        extract_one_item_into(name, items, funcs, roots, skip, &mut summary);
+    }
+    summary
+}
+
+fn extract_one_item_into<F: Borrow<Func>>(
+    name: &JsName,
+    items: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    roots: &BTreeSet<JsName>,
+    skip: &PtrSkipContext<'_>,
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let Some(item) = items.get(name) else {
+        return;
+    };
+    if let Some(heap) = skip.heap {
+        if heap.skips_hook(Some(item)) {
+            return;
+        }
+    }
+    match item.kind {
+        ItemKind::Vtable => extract_vtable_into(item, summary),
+        ItemKind::Static => extract_static_into(name, item, summary),
+        ItemKind::Fn => extract_fn_into(name, item, items, funcs, roots, skip, summary),
+        ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
+    }
+}
+
+fn extract_vtable_into(item: &LinkItem, summary: &mut PtrWorldPartitionSummary) {
+    let Some(Body::Vtable(vt)) = item.jir.body() else {
+        return;
+    };
+    if let Some(drop_ref) = vt.drop_in_place {
+        summary.add_edge(
+            PtrNode::FnParam {
+                item: drop_ref.item,
+                param_idx: 0,
+            },
+            PtrNode::DynVtableSlot {
+                trait_def: vt.trait_ref,
+                vtable_slot: 0,
+                slot: IndirectSlot::Param(0),
+            },
+        );
+    }
+    for (idx, method) in vt.methods.iter().enumerate() {
+        if let VtableMethod::Method(mref) = method {
+            let vslot = 3 + idx as u32;
+            summary
+                .vtable_methods
+                .insert((vt.trait_ref, vslot, mref.item));
+        }
+    }
+}
+
+fn extract_static_into(name: &JsName, item: &LinkItem, summary: &mut PtrWorldPartitionSummary) {
+    let snode = PtrNode::Static {
+        name_hash: static_name_hash(name.as_str()),
+    };
+    summary.add_flags(
+        snode,
+        ComponentFlags::from_bits(ComponentFlags::HAS_W1_SOURCE),
+    );
+    let (Some(Body::Static(sb)), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+        return;
+    };
+    let table = &interns.types;
+    let mut sdefs = BTreeSet::new();
+    collect_struct_defs_in_ty(table, sb.ty, &mut sdefs);
+    for d in sdefs {
+        summary.record_struct_node(d, snode);
+    }
+    let _ = visit_const_tree_refs(&sb.init, &mut |cref| {
+        if let ConstTreeRef::Global(GlobalReference::Static(sref))
+        | ConstTreeRef::StaticAccess(sref) = cref
+        {
+            if let Some(sname) = interns.str(sref.link_name) {
+                summary.add_edge(
+                    snode,
+                    PtrNode::Static {
+                        name_hash: static_name_hash(sname),
+                    },
+                );
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+fn extract_fn_into<F: Borrow<Func>>(
+    name: &JsName,
+    item: &LinkItem,
+    items: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    roots: &BTreeSet<JsName>,
+    skip: &PtrSkipContext<'_>,
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let func_opt = funcs
+        .get(name)
+        .and_then(|r| r.as_ref().ok())
+        .map(Borrow::borrow);
+    let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) else {
+        // Non-JIR JS fallback body or declined function: mark opaque fallback if live.
+        if !item.js.is_empty() || item.synthesized.is_some() {
+            if let (Some(item_id), Some(sig)) = (item.jir.body_item_id(), item.jir.fn_signature()) {
+                summary.has_opaque_fallback = true;
+                for pi in 0..sig.arguments.len() {
+                    if let Ok(idx) = u16::try_from(pi) {
+                        summary.add_edge(
+                            PtrNode::FnParam {
+                                item: item_id,
+                                param_idx: idx,
+                            },
+                            PtrNode::OpaqueExternal,
+                        );
+                    }
+                }
+                summary.add_edge(PtrNode::FnRet { item: item_id }, PtrNode::OpaqueExternal);
+            }
+        }
+        return;
+    };
+
+    let table = &interns.types;
+    let mut memo = BTreeMap::new();
+    let item_id = func.item;
+    let param_count = u16::try_from(func.params().len()).unwrap_or(u16::MAX);
+    summary.record_item(item_id, param_count);
+
+    let out = LocalUfBuilder::build(item_id, func, interns, items, skip, &mut memo, true);
+    let mut uf = out.uf;
+    let stored_ptr_deps = out.stored_ptr_deps;
+
+    // Exported / root functions expose pointer-typed params and return to the host.
+    let is_export_or_root = roots.contains(name)
+        || matches!(
+            item.jir.semantic(),
+            Some(
+                BodySemantic::JsExport
+                    | BodySemantic::JsExportUnchecked
+                    | BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+            )
+        );
+    if is_export_or_root {
+        taint_export_or_root_fn(item_id, func, table, &mut memo, &mut uf);
+    }
+
+    emit_local_uf_summary(item_id, param_count, &mut uf, &stored_ptr_deps, summary);
+}
+
+fn taint_export_or_root_fn(
+    item_id: ItemId,
+    func: &Func,
+    table: &TypeTable,
+    memo: &mut BTreeMap<TypeId, bool>,
+    uf: &mut LocalUf,
+) {
+    for (pi, &p) in func.params().iter().enumerate() {
+        if func.ty(p).is_some_and(|t| ty_may_carry_ptr(table, t, memo)) {
+            if let Ok(idx) = u16::try_from(pi) {
+                uf.link_node(
+                    uf.val(p),
+                    PtrNode::FnParam {
+                        item: item_id,
+                        param_idx: idx,
+                    },
+                );
+                uf.link_node(uf.val(p), PtrNode::OpaqueExternal);
+            }
+        }
+    }
+    if ty_may_carry_ptr(table, func.sig.result, memo) {
+        let ret_id = uf.canonical(PtrNode::FnRet { item: item_id });
+        let opq_id = uf.canonical(PtrNode::OpaqueExternal);
+        uf.union(ret_id, opq_id);
+    }
+}
+
+fn emit_local_uf_summary(
+    item_id: ItemId,
+    param_count: u16,
+    uf: &mut LocalUf,
+    stored_ptr_deps: &[(LocalNodeId, LocalNodeId)],
+    summary: &mut PtrWorldPartitionSummary,
+) {
+    let mut dep_roots: BTreeSet<LocalNodeId> = BTreeSet::new();
+    for &(outer_id, inner_id) in stored_ptr_deps {
+        dep_roots.insert(uf.find(outer_id));
+        dep_roots.insert(uf.find(inner_id));
+    }
+    let mut class_roots: BTreeSet<LocalNodeId> = BTreeSet::new();
+    for idx in uf.indices() {
+        class_roots.insert(uf.find(idx));
+    }
+    let mut next_local_id = 0u32;
+    let mut root_to_rep: BTreeMap<LocalNodeId, PtrNode> = BTreeMap::new();
+    for root in class_roots {
+        let (flags, mut cnodes, structs) = uf.take_class_data(root);
+        cnodes.sort();
+        cnodes.dedup();
+        let rep = if let Some(&first) = cnodes.first() {
+            for &other in &cnodes[1..] {
+                summary.add_edge(first, other);
+            }
+            first
+        } else if !flags.is_empty() || !structs.is_empty() || dep_roots.contains(&root) {
+            let lid = next_local_id;
+            next_local_id += 1;
+            PtrNode::LocalClass {
+                item: item_id,
+                local_id: lid,
+            }
+        } else {
+            continue;
+        };
+        root_to_rep.insert(root, rep);
+        summary.add_flags(rep, flags);
+        summary.record_item_node(item_id, param_count, rep);
+        for def in structs {
+            summary.record_struct_node(def, rep);
+        }
+    }
+    for &(outer_id, inner_id) in stored_ptr_deps {
+        let outer_r = uf.find(outer_id);
+        let inner_r = uf.find(inner_id);
+        if let (Some(&outer_rep), Some(&inner_rep)) =
+            (root_to_rep.get(&outer_r), root_to_rep.get(&inner_r))
+        {
+            summary.add_stored_ptr_dep(outer_rep, inner_rep);
+        }
+    }
+}
+
+/// Dense index of a function-local equivalence class during Phase-C resolution.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct LocalClassId(u32);
+
+impl Idx for LocalClassId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("LocalClassId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Resolves per-`ValueId` and per-alloc-site summaries for `func` during Phase C lowering.
+///
+/// Works identically before or after Phase O (`inline`, `sroa`, `abi_flat`).
+pub(super) fn resolve_func_ptr_world<I: PtrItemLookup>(
+    plan: &PtrWorldPlan,
+    item_id: ItemId,
+    func: &Func,
+    interns: &Interns,
+    items: &I,
+    heap: &HeapPlan,
+) -> FnPtrWorld {
+    let table = &interns.types;
+    let mut memo = BTreeMap::new();
+    let skip = PtrSkipContext::from_heap(heap);
+
+    let known_item = plan.item_summaries.get(&item_id).copied();
+    let param_nodes_aligned =
+        known_item.is_some_and(|(pc, _)| usize::from(pc) == func.params().len());
+
+    let out = LocalUfBuilder::build(
+        item_id,
+        func,
+        interns,
+        items,
+        &skip,
+        &mut memo,
+        param_nodes_aligned,
+    );
+    let mut uf = out.uf;
+    let stored_ptr_deps = out.stored_ptr_deps;
+
+    let mut class_roots: BTreeSet<LocalNodeId> = BTreeSet::new();
+    for idx in uf.indices() {
+        class_roots.insert(uf.find(idx));
+    }
+
+    // If `abi_flat` changed parameter arity (or `item_id` is a synthetic clone), seed pointer
+    // params with the item's pre-flattening join summary (or `opaque_summary` if unknown).
+    let fallback_param_summary = known_item
+        .map(|(_, s)| s)
+        .unwrap_or_else(|| plan.opaque_summary());
+
+    let mut unaligned_param_roots: BTreeSet<LocalNodeId> = BTreeSet::new();
+    if !param_nodes_aligned {
+        for &p in func.params() {
+            if func
+                .ty(p)
+                .is_some_and(|t| ty_may_carry_ptr(table, t, &mut memo))
+            {
+                unaligned_param_roots.insert(uf.find(uf.val(p)));
+            }
+        }
+    }
+
+    let mut root_to_class: IndexVec<LocalNodeId, Option<LocalClassId>> =
+        IndexVec::from_elem(None, uf.len());
+    let mut class_to_root: IndexVec<LocalClassId, LocalNodeId> =
+        IndexVec::with_capacity(class_roots.len());
+    let mut class_summaries: IndexVec<LocalClassId, ComponentSummary> =
+        IndexVec::with_capacity(class_roots.len());
+
+    for root in class_roots {
+        let final_s = resolve_local_class_summary(
+            plan,
+            &uf,
+            root,
+            unaligned_param_roots.contains(&root),
+            fallback_param_summary,
+        );
+        let cid = class_summaries.push(final_s);
+        let rcid = class_to_root.push(root);
+        debug_assert_eq!(cid, rcid);
+        root_to_class[root] = Some(cid);
+    }
+
+    if !stored_ptr_deps.is_empty() {
+        let initial_not_w2: IndexVec<LocalClassId, bool> = class_summaries
+            .iter()
+            .map(|s| !s.world.is_world2_linear())
+            .collect();
+        let class_deps = stored_ptr_deps.iter().filter_map(|&(outer_id, inner_id)| {
+            let outer_r = uf.find(outer_id);
+            let inner_r = uf.find(inner_id);
+            Some((root_to_class[outer_r]?, root_to_class[inner_r]?))
+        });
+        let final_not_w2 = propagate_non_world2(initial_not_w2, class_deps);
+        for (cid, &is_not_w2) in final_not_w2.iter_enumerated() {
+            if is_not_w2 && class_summaries[cid].world.is_world2_linear() {
+                let root = class_to_root[cid];
+                let s = &mut class_summaries[cid];
+                let mut downgraded_flags = uf.flags_of(root);
+                downgraded_flags.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                downgraded_flags.set_if(ComponentFlags::MAY_BE_RAW_ALLOC, s.may_be_raw_alloc);
+                downgraded_flags.set_if(ComponentFlags::HAS_INT_TO_PTR, s.has_int_to_ptr);
+                downgraded_flags.set_if(ComponentFlags::TOUCHES_RAW_BYTES, s.touches_raw_bytes);
+                let touched_opaque = uf
+                    .nodes_of(root)
+                    .iter()
+                    .any(|n| matches!(n, PtrNode::OpaqueExternal));
+                *s = classify_flags(downgraded_flags, touched_opaque, plan.config, false);
+            }
+        }
+    }
+
+    let mut val_summaries = IndexVec::with_capacity(func.values.len());
+    let mut func_join = ComponentSummary::pure_world1();
+    for v_idx in 0..func.values.len() {
+        let vid = ValueId::new(v_idx);
+        let root = uf.find(uf.val(vid));
+        let s = root_to_class[root]
+            .map(|cid| class_summaries[cid])
+            .unwrap_or_else(ComponentSummary::pure_world1);
+        val_summaries.push(s);
+        if func
+            .ty(vid)
+            .is_some_and(|t| ty_may_carry_ptr(table, t, &mut memo))
+        {
+            func_join = func_join.join(s);
+        }
+    }
+    let mut cell_summaries = IndexVec::with_capacity(func.cells.len());
+    for c_idx in 0..func.cells.len() {
+        let cid = CellId::new(c_idx);
+        let root = uf.find(uf.cell(cid));
+        let s = root_to_class[root]
+            .map(|lcid| class_summaries[lcid])
+            .unwrap_or_else(ComponentSummary::pure_world1);
+        cell_summaries.push(s);
+        if ty_may_carry_ptr(table, func.cells[cid].ty, &mut memo) {
+            func_join = func_join.join(s);
+        }
+    }
+    if let Some((_, item_s)) = known_item {
+        func_join = func_join.join(item_s);
+    }
+
+    FnPtrWorld {
+        val_summaries,
+        cell_summaries,
+        func_join,
+        default_summary: func_join,
+    }
+}
+
+fn resolve_local_class_summary(
+    plan: &PtrWorldPlan,
+    uf: &LocalUf,
+    root: LocalNodeId,
+    is_unaligned_param: bool,
+    fallback_param_summary: ComponentSummary,
+) -> ComponentSummary {
+    let flags = uf.flags_of(root);
+    let mut acc: Option<ComponentSummary> = None;
+    let mut touched_opaque = false;
+    for node in uf.nodes_of(root) {
+        if matches!(node, PtrNode::OpaqueExternal) {
+            touched_opaque = true;
+        }
+        if let Some(s) = plan.node_summary(node) {
+            acc = Some(match acc {
+                Some(prev) => prev.join(s),
+                None => s,
+            });
+        }
+    }
+    if is_unaligned_param {
+        acc = Some(match acc {
+            Some(prev) => prev.join(fallback_param_summary),
+            None => fallback_param_summary,
+        });
+    }
+    let mut local_s = classify_flags(flags, touched_opaque, plan.config, false);
+    match acc {
+        Some(prev) => {
+            // A callee receiving a solved `World2Linear` or `scalar_only_raw_alloc` parameter
+            // has no local raw-alloc site, so `local_s` classifies as `World1Managed`. Joining
+            // `World2Linear` with `World1Managed` would spuriously downgrade it to
+            // `MixedStraddling`. Only degrade when a disqualifying local flag appeared.
+            let keep_w2 = prev.world.is_world2_linear()
+                && !touched_opaque
+                && !flags.has(
+                    ComponentFlags::HAS_W1_SOURCE
+                        | ComponentFlags::HAS_NON_LINEAR_POINTEE
+                        | ComponentFlags::HAS_UNSUPPORTED_W2_OP,
+                )
+                && (!flags.has(ComponentFlags::HAS_BYTE_DEREF)
+                    || plan.config.global_byte_view.raw_byte_derefs());
+            let keep_raw_u8 = prev.scalar_only_raw_alloc
+                && !touched_opaque
+                && !flags.has(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+            // Conversely, if the whole-program solver already downgraded `prev` out of
+            // `World2Linear` (e.g. via cross-component `stored_ptr_deps` or cross-function
+            // `has_w1_source`), a purely local `World2Linear` classification must not inject
+            // `needs_w2_guard: true` into `prev` under `World2Mode::Off`.
+            if !prev.world.is_world2_linear() && local_s.world.is_world2_linear() {
+                let mut downgraded = flags;
+                downgraded.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                local_s = classify_flags(downgraded, touched_opaque, plan.config, false);
+            }
+            let mut merged = prev.join(local_s);
+            if keep_w2 {
+                merged.world = PtrWorldKind::World2Linear;
+                merged.byte_view = ComponentByteView::ProxyFreeElideScalar;
+                merged.scalar_only_raw_alloc = false;
+            } else if keep_raw_u8 {
+                merged.scalar_only_raw_alloc = true;
+            }
+            merged
+        }
+        None => local_s,
+    }
+}

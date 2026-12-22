@@ -23,10 +23,11 @@ use mires_object::index_vec::IndexVec;
 use crate::analysis::graph::natural_loops;
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm, SwitchCase,
-    ValueDef, ValueId,
+    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm,
+    SwitchCase, ValueDef, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
+use crate::jir::types::IntWidth;
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, Cfg};
@@ -86,7 +87,7 @@ struct Precond {
     op: PrecondOp,
     rhs: PrecondOperand,
     int_ty: TypeId,
-    bytes: u8,
+    width: IntWidth,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,7 +121,24 @@ fn width_max(bits: u32) -> u128 {
 
 /// Runs witness-verified loop versioning over eligible natural loops in `func`.
 /// Returns `true` iff at least one loop was versioned.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "raw &mut Func wrapper kept for unit tests and direct callers"
+    )
+)]
 pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<AnchoredWitness>) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| run_tracked(fm, table, witnesses));
+    changed
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for witness-verified loop versioning (`bce-hoist`).
+pub(crate) fn run_tracked(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    witnesses: &mut Vec<AnchoredWitness>,
+) -> bool {
     if func.blocks.len() <= 1 {
         return false;
     }
@@ -183,31 +201,18 @@ pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<AnchoredWitne
         }) {
             continue;
         }
-        let is_invariant = |v: ValueId| -> bool {
-            let db = init_def_block[v];
-            !loop_blocks.contains(&db) && cfg.doms.dominates(db, pred_block)
+        let loop_ctx = LoopContext {
+            func,
+            table,
+            cfg: &cfg,
+            header,
+            pred_block,
+            loop_blocks: &loop_blocks,
+            defs: &init_defs,
+            def_block: &init_def_block,
         };
-        let trip_guard = find_trip_guard(
-            func,
-            table,
-            &cfg,
-            header,
-            &loop_blocks,
-            &init_defs,
-            &init_args,
-            &is_invariant,
-        );
-        let (preconds, _, hoistable_checks) = synthesize_preconds(
-            func,
-            table,
-            &cfg,
-            header,
-            &loop_blocks,
-            &init_defs,
-            &init_def_block,
-            trip_guard,
-            &is_invariant,
-        );
+        let trip_guard = find_trip_guard(&loop_ctx, &init_args);
+        let (preconds, _, hoistable_checks) = synthesize_preconds(&loop_ctx, trip_guard);
         if preconds.is_empty() || preconds.len() > MAX_PRECONDS_PER_LOOP || hoistable_checks == 0 {
             continue;
         }
@@ -269,7 +274,7 @@ pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<AnchoredWitne
 }
 
 fn version_one_loop(
-    func: &mut Func,
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     cfg: &Cfg,
     bool_ty: TypeId,
@@ -298,10 +303,6 @@ fn version_one_loop(
     }
 
     let (defs, def_block) = index_defs(func);
-    let is_invariant = |v: ValueId| -> bool {
-        let db = def_block[v];
-        !loop_blocks.contains(&db) && cfg.doms.dominates(db, pred_block)
-    };
 
     // Check LCSSA closure feasibility for any loop-defined value used outside `loop_blocks`.
     let Some(lcssa_plan) = plan_lcssa_exits(func, cfg, loop_blocks, &def_block) else {
@@ -309,30 +310,23 @@ fn version_one_loop(
     };
 
     // Synthesize loop-invariant preconditions.
-    let trip_guard = find_trip_guard(
+    let loop_ctx = LoopContext {
         func,
         table,
         cfg,
         header,
+        pred_block,
         loop_blocks,
-        &defs,
-        &init_args,
-        &is_invariant,
-    );
-    let (preconds, guard_origin, _) = synthesize_preconds(
-        func,
-        table,
-        cfg,
-        header,
-        loop_blocks,
-        &defs,
-        &def_block,
-        trip_guard,
-        &is_invariant,
-    );
+        defs: &defs,
+        def_block: &def_block,
+    };
+    let trip_guard = find_trip_guard(&loop_ctx, &init_args);
+    let (preconds, guard_origin, _) = synthesize_preconds(&loop_ctx, trip_guard);
     if preconds.is_empty() || preconds.len() > MAX_PRECONDS_PER_LOOP {
         return false;
     }
+
+    let func = func.raw_mut();
 
     // Step 1: Apply LCSSA exit block params on external exit blocks before cloning so both the
     // original slow loop and the cloned fast loop pass matching exit arguments.
@@ -452,7 +446,7 @@ fn version_one_loop(
                     result: Some(cv),
                     kind: OpKind::Const(ConstTree::Scalar {
                         bits,
-                        bytes: pc.bytes,
+                        width: pc.width,
                     }),
                     origin: guard_origin,
                 });
@@ -471,7 +465,7 @@ fn version_one_loop(
                     result: Some(cv),
                     kind: OpKind::Const(ConstTree::Scalar {
                         bits,
-                        bytes: pc.bytes,
+                        width: pc.width,
                     }),
                     origin: guard_origin,
                 });
@@ -640,7 +634,7 @@ fn const_u128(
     v: ValueId,
 ) -> Option<u128> {
     match def_kind(func, defs, peel_copy(func, defs, v)) {
-        Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => Some(mask(*bits, *bytes)),
+        Some(OpKind::Const(ConstTree::Scalar { bits, width })) => Some(mask(*bits, width.bytes())),
         _ => None,
     }
 }
@@ -737,20 +731,36 @@ fn apply_lcssa_plan(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "inspects loop header switch guard against header params and invariant limit"
-)]
-fn find_trip_guard(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
+/// Read-only loop analysis context shared by [`find_trip_guard`] and [`synthesize_preconds`].
+struct LoopContext<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    cfg: &'a Cfg,
     header: RBlockId,
-    loop_blocks: &BTreeSet<RBlockId>,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
-    init_args: &[ValueId],
-    is_invariant: &impl Fn(ValueId) -> bool,
-) -> Option<TripGuard> {
+    pred_block: RBlockId,
+    loop_blocks: &'a BTreeSet<RBlockId>,
+    defs: &'a IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    def_block: &'a IndexVec<ValueId, RBlockId>,
+}
+
+impl LoopContext<'_> {
+    fn is_invariant(&self, v: ValueId) -> bool {
+        let db = self.def_block[v];
+        !self.loop_blocks.contains(&db) && self.cfg.doms.dominates(db, self.pred_block)
+    }
+}
+
+fn find_trip_guard(cx: &LoopContext<'_>, init_args: &[ValueId]) -> Option<TripGuard> {
+    let LoopContext {
+        func,
+        table,
+        cfg,
+        header,
+        loop_blocks,
+        defs,
+        ..
+    } = *cx;
+    let is_invariant = |v: ValueId| cx.is_invariant(v);
     let guard_blk = match &func.blocks[header].term {
         RTerm::Switch { .. } => header,
         RTerm::Goto(target)
@@ -1398,24 +1408,24 @@ fn dominating_iv_ge_const(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "synthesizes loop-invariant bitmask, trip-limit, strided, backward, and sum-cancel preconditions"
-)]
-#[expect(
     clippy::too_many_lines,
     reason = "single-pass synthesis across bitmask, trip-limit, strided/backward constant-limit, and sum-cancel families"
 )]
 fn synthesize_preconds(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
-    header: RBlockId,
-    loop_blocks: &BTreeSet<RBlockId>,
-    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
-    def_block: &IndexVec<ValueId, RBlockId>,
+    cx: &LoopContext<'_>,
     trip_guard: Option<TripGuard>,
-    is_invariant: &impl Fn(ValueId) -> bool,
 ) -> (Vec<Precond>, OriginId, usize) {
+    let LoopContext {
+        func,
+        table,
+        cfg,
+        header,
+        loop_blocks,
+        defs,
+        def_block,
+        ..
+    } = *cx;
+    let is_invariant = &|v: ValueId| cx.is_invariant(v);
     let mut preconds: Vec<Precond> = Vec::new();
     let mut seen: BTreeSet<Precond> = BTreeSet::new();
     let mut push = |p: Precond| {
@@ -1423,20 +1433,22 @@ fn synthesize_preconds(
             preconds.push(p);
         }
     };
-    let mut const_len_guards: Vec<(ValueId, u128, TypeId, u8)> = Vec::new();
-    let mut record_const_len_guard = |len_p: ValueId, max_idx: u128, int_ty: TypeId, bytes: u8| {
-        if let Some(entry) =
-            const_len_guards
-                .iter_mut()
-                .find(|(existing_len, _, existing_ty, _)| {
-                    *existing_ty == int_ty && same_invariant_len(func, defs, *existing_len, len_p)
-                })
-        {
-            entry.1 = entry.1.max(max_idx);
-        } else {
-            const_len_guards.push((len_p, max_idx, int_ty, bytes));
-        }
-    };
+    let mut const_len_guards: Vec<(ValueId, u128, TypeId, IntWidth)> = Vec::new();
+    let mut record_const_len_guard =
+        |len_p: ValueId, max_idx: u128, int_ty: TypeId, width: IntWidth| {
+            if let Some(entry) =
+                const_len_guards
+                    .iter_mut()
+                    .find(|(existing_len, _, existing_ty, _)| {
+                        *existing_ty == int_ty
+                            && same_invariant_len(func, defs, *existing_len, len_p)
+                    })
+            {
+                entry.1 = entry.1.max(max_idx);
+            } else {
+                const_len_guards.push((len_p, max_idx, int_ty, width));
+            }
+        };
 
     let mut first_origin = OriginId(0);
     let mut saw_origin = false;
@@ -1498,7 +1510,9 @@ fn synthesize_preconds(
             if !(8..=64).contains(&bits) {
                 continue;
             }
-            let bytes = (bits / 8) as u8;
+            let Some(width) = IntWidth::from_bits(bits) else {
+                continue;
+            };
             let len_p = peel_copy(func, defs, len);
             if !is_invariant(len_p) || const_u128(func, defs, len_p).is_some() {
                 continue;
@@ -1525,7 +1539,7 @@ fn synthesize_preconds(
                         if let Some(mc) = const_u128(func, defs, mask_v) {
                             let m = mc.min(max);
                             if m < max {
-                                record_const_len_guard(len_p, m, int_ty, bytes);
+                                record_const_len_guard(len_p, m, int_ty, width);
                                 check_hoisted = true;
                             }
                         } else if !is_len_minus_one(func, defs, mask_v, len_p) {
@@ -1534,7 +1548,7 @@ fn synthesize_preconds(
                                 op: PrecondOp::Lt,
                                 rhs: PrecondOperand::Val(len_p),
                                 int_ty,
-                                bytes,
+                                width,
                             });
                             check_hoisted = true;
                         }
@@ -1545,7 +1559,7 @@ fn synthesize_preconds(
                 if let Some(max_idx) =
                     peel_bitmask_const_upper_bound(func, table, defs, idx_p, int_ty, bits)
                 {
-                    record_const_len_guard(len_p, max_idx, int_ty, bytes);
+                    record_const_len_guard(len_p, max_idx, int_ty, width);
                     check_hoisted = true;
                 }
             }
@@ -1568,7 +1582,7 @@ fn synthesize_preconds(
                                 .and_then(|v| v.checked_add(d))
                                 .filter(|&m| m < max)
                             {
-                                record_const_len_guard(len_p, max_idx, int_ty, bytes);
+                                record_const_len_guard(len_p, max_idx, int_ty, width);
                                 trip_triggered = true;
                                 check_hoisted = true;
                             }
@@ -1580,7 +1594,7 @@ fn synthesize_preconds(
                                 if ge_proven && sub_k <= iv_max {
                                     let max_idx = iv_max - sub_k;
                                     if max_idx < max {
-                                        record_const_len_guard(len_p, max_idx, int_ty, bytes);
+                                        record_const_len_guard(len_p, max_idx, int_ty, width);
                                         trip_triggered = true;
                                         check_hoisted = true;
                                     }
@@ -1597,7 +1611,7 @@ fn synthesize_preconds(
                                 op: needed_op,
                                 rhs: PrecondOperand::Val(len_p),
                                 int_ty,
-                                bytes,
+                                width,
                             });
                             trip_triggered = true;
                             check_hoisted = true;
@@ -1662,7 +1676,7 @@ fn synthesize_preconds(
                                                 op: PrecondOp::Le,
                                                 rhs: PrecondOperand::Val(sub_base),
                                                 int_ty,
-                                                bytes,
+                                                width,
                                             });
                                         }
                                         push(Precond {
@@ -1670,7 +1684,7 @@ fn synthesize_preconds(
                                             op: PrecondOp::Le,
                                             rhs: PrecondOperand::Val(hi_v),
                                             int_ty,
-                                            bytes,
+                                            width,
                                         });
                                         if !same_invariant_len(func, defs, hi_v, len_p) {
                                             push(Precond {
@@ -1678,7 +1692,7 @@ fn synthesize_preconds(
                                                 op: needed_op,
                                                 rhs: PrecondOperand::Val(len_p),
                                                 int_ty,
-                                                bytes,
+                                                width,
                                             });
                                         }
                                         if tg.bits == 32 {
@@ -1692,7 +1706,7 @@ fn synthesize_preconds(
                                                     op: PrecondOp::Le,
                                                     rhs: PrecondOperand::Const(max_hi),
                                                     int_ty,
-                                                    bytes,
+                                                    width,
                                                 });
                                             }
                                         }
@@ -1711,44 +1725,45 @@ fn synthesize_preconds(
         }
     }
 
-    for (len_p, max_idx, int_ty, bytes) in const_len_guards {
+    for (len_p, max_idx, int_ty, width) in const_len_guards {
         push(Precond {
             lhs: PrecondOperand::Const(max_idx),
             op: PrecondOp::Lt,
             rhs: PrecondOperand::Val(len_p),
             int_ty,
-            bytes,
+            width,
         });
     }
 
     if trip_triggered {
         if let Some(tg) = trip_guard {
-            let bytes = (tg.bits / 8) as u8;
-            let init_le_lim_static = iv_init_const == Some(0)
-                || iv_init_const.zip(tg.lim_const).is_some_and(|(a, b)| a <= b);
-            if !init_le_lim_static {
-                let lhs = match iv_init_const {
-                    Some(c) => PrecondOperand::Const(c),
-                    None => PrecondOperand::Val(tg.iv_init),
-                };
-                push(Precond {
-                    lhs,
-                    op: PrecondOp::Le,
-                    rhs: tg.lim_operand(),
-                    int_ty: tg.int_ty,
-                    bytes,
-                });
-            }
-            if tg.bits == 32 {
-                let max_lim = (i32::MAX as u128).saturating_sub(SAFE_I31_HEADROOM.max(tg.k));
-                if tg.lim_const.is_none() {
+            if let Some(width) = IntWidth::from_bits(tg.bits) {
+                let init_le_lim_static = iv_init_const == Some(0)
+                    || iv_init_const.zip(tg.lim_const).is_some_and(|(a, b)| a <= b);
+                if !init_le_lim_static {
+                    let lhs = match iv_init_const {
+                        Some(c) => PrecondOperand::Const(c),
+                        None => PrecondOperand::Val(tg.iv_init),
+                    };
                     push(Precond {
-                        lhs: PrecondOperand::Val(tg.lim),
+                        lhs,
                         op: PrecondOp::Le,
-                        rhs: PrecondOperand::Const(max_lim),
+                        rhs: tg.lim_operand(),
                         int_ty: tg.int_ty,
-                        bytes,
+                        width,
                     });
+                }
+                if tg.bits == 32 {
+                    let max_lim = (i32::MAX as u128).saturating_sub(SAFE_I31_HEADROOM.max(tg.k));
+                    if tg.lim_const.is_none() {
+                        push(Precond {
+                            lhs: PrecondOperand::Val(tg.lim),
+                            op: PrecondOp::Le,
+                            rhs: PrecondOperand::Const(max_lim),
+                            int_ty: tg.int_ty,
+                            width,
+                        });
+                    }
                 }
             }
         }
@@ -1765,7 +1780,7 @@ mod tests {
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
     use crate::jir::types::{
-        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
     };
     use crate::opt::{range, witness};
 
@@ -1777,26 +1792,14 @@ mod tests {
     const REF_SLICE_U8: TypeId = TypeId(5);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn make_table() -> TypeTable {
         let mut t = TypeTable::new();
         let sized = LayoutFacts::unknown(true);
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -1818,7 +1821,7 @@ mod tests {
             js: base_js(BOOL),
         });
         let mut u8_js = base_js(U8);
-        u8_js.int = Some(IntFacts {
+        u8_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W8,
         });
@@ -1841,7 +1844,7 @@ mod tests {
             js: base_js(SLICE_U8),
         });
         let mut ref_js = base_js(REF_SLICE_U8);
-        ref_js.pointer_form = Some(PointerForm::FatSlice);
+        ref_js.shape = JsShape::Pointer(PointerForm::FatSlice);
         t.insert(TypeDescriptor {
             id: REF_SLICE_U8,
             name: None,
@@ -1925,7 +1928,10 @@ mod tests {
 
         let two = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -1987,7 +1993,10 @@ mod tests {
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2163,7 +2172,10 @@ mod tests {
 
         let two = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2225,7 +2237,10 @@ mod tests {
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2389,37 +2404,55 @@ mod tests {
         );
         let c0 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c16 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c1 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c2 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c3 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 3,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c4 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 4,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2594,31 +2627,46 @@ mod tests {
         );
         let c16 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c64 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 64,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c1 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c2 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c15 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 15,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2759,13 +2807,19 @@ mod tests {
         });
         let c0 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
         let c1 = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             O,
         );
@@ -2920,25 +2974,37 @@ mod tests {
             );
             let c0 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
             let c1 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
             let c18 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 18, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 18,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
             let m31 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 31, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 31,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -2946,7 +3012,7 @@ mod tests {
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: 257,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 U32,
                 O,
@@ -3141,13 +3207,19 @@ mod tests {
             );
             let c0 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
             let c1 = b.op(
                 e,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 O,
             );
@@ -3155,7 +3227,7 @@ mod tests {
                 e,
                 OpKind::Const(ConstTree::Scalar {
                     bits: 258,
-                    bytes: 4,
+                    width: IntWidth::W32,
                 }),
                 U32,
                 O,

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::build;
+use crate::build_cmd;
 use crate::cli::{
     ChunkSpec, EcmaTarget, LinkCliOptions, MinifyMode, OutputFormat, Profile, ProfileSelection,
     RuntimeDelivery, RuntimeMode,
@@ -52,6 +52,10 @@ impl LinkInputs {
 }
 
 /// Fully resolved settings for a `cargo mires link` invocation (before on-disk input validation).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "resolved CLI config with orthogonal optimizer, sidecar, and verbosity flags"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedLinkConfig {
     pub out: PathBuf,
@@ -178,7 +182,7 @@ impl ReadyLinkPlan {
         let manifest_path = find_artifact_manifest(&cfg.out);
         let mut runtime_file: Option<PathBuf> = None;
         if let Some(shim_spec) = cfg.runtime.shim_module() {
-            if let Some(shim_rel) = build::external_shim_relative_path_str(shim_spec) {
+            if let Some(shim_rel) = build_cmd::external_shim_relative_path_str(shim_spec) {
                 if let Some(manifest) = manifest_path.as_deref() {
                     let out_shim_path = cfg.out_dir.join(&shim_rel);
                     if let Some(parent) = out_shim_path.parent() {
@@ -186,7 +190,7 @@ impl ReadyLinkPlan {
                             io_err(format!("failed to create `{}`", parent.display()), err)
                         })?;
                     }
-                    build::emit_external_runtime(
+                    build_cmd::emit_external_runtime(
                         &mires_link,
                         cfg.format,
                         cfg.minify.is_enabled(),

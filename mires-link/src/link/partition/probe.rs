@@ -20,7 +20,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use mires_object::jir::summary::{ItemSummary, ThinFlags, THIN_SUMMARY_FORMAT};
+use mires_object::index_vec::IndexVec;
+use mires_object::jir::summary::{ItemSummary, ThinFlags};
 use mires_object::object::ItemKind;
 
 use crate::diag::Sink;
@@ -28,8 +29,8 @@ use crate::item::{JsName, LinkItem};
 use crate::opts::Opts;
 
 use super::{
-    collect_zero_arg_callees, decode_name_set, is_core_or_alloc_item, BaselineLowerer, PartitionId,
-    Stage1ProbeInput, Stage1ThinScan,
+    collect_zero_arg_callees, decode_name_set, is_core_or_alloc_item, BaselineLowerer, EntryIdx,
+    PartitionId, Stage1ProbeInput, Stage1ThinScan,
 };
 
 const MAX_PROBE_CANDIDATES: usize = 64;
@@ -43,10 +44,6 @@ const MAX_PROBE_SINK_BUDGET: usize = 1024;
 const MAX_PROBE_TOTAL_NAMES: usize = 1800;
 const MAX_PROBE_TYPE_ID_ANCHORS: usize = 16;
 const HARD_PROBE_CAP: usize = 3072;
-
-const UNREACHED: u32 = u32::MAX;
-const ROOT_PARENT: u32 = u32::MAX;
-const NO_SINK_SLOT: u32 = u32::MAX;
 
 /// Executes the fast Stage 1 `fat_str = true` cold probe and returns verified minimal witness
 /// function sets on success, or `None` to fail closed to full Stage 1 analysis.
@@ -64,13 +61,13 @@ where
 {
     let str_prov_debug = crate::env::knob_enabled(crate::env::EnvKnob::StrProvDebug);
     let Some(plan) =
-        plan_stage1_probe_targets(table, reachable, &opts.roots, thin_scan, &part_id_of)
+        plan_stage1_probe_targets(table, reachable, opts.roots(), thin_scan, &part_id_of)
     else {
         if str_prov_debug {
             eprintln!(
                 "[probe-debug] plan_stage1_probe_targets returned None (sinks={} any_type_id={})",
                 thin_scan.sink_candidates.len(),
-                thin_scan.any_type_id
+                thin_scan.any_type_id()
             );
         }
         return None;
@@ -95,7 +92,7 @@ where
         probe_names: &plan.probe_names,
         complete_candidates: &plan.complete_candidates,
         s2_core_and_alloc_ids: &thin_scan.core_and_alloc_ids,
-        need_type_id_fold: thin_scan.any_type_id,
+        need_type_id_fold: thin_scan.any_type_id(),
         total_thin_type_id_fns: thin_scan.total_type_id_fns,
         probe_thin_type_id_fns,
         opts,
@@ -119,15 +116,15 @@ struct Stage1ProbePlan {
 }
 
 struct DenseReachGraph<'a> {
-    entries: Vec<(&'a JsName, &'a LinkItem)>,
-    name_to_idx: HashMap<&'a str, u32>,
-    is_fn_body: Vec<bool>,
-    is_diverging: Vec<bool>,
-    op_count: Vec<u16>,
-    dist: Vec<u32>,
-    parent: Vec<u32>,
-    sink_indices: Vec<u32>,
-    callers_by_sink: Vec<Vec<u32>>,
+    entries: IndexVec<EntryIdx, (&'a JsName, &'a LinkItem)>,
+    name_to_idx: HashMap<&'a str, EntryIdx>,
+    is_fn_body: IndexVec<EntryIdx, bool>,
+    is_diverging: IndexVec<EntryIdx, bool>,
+    op_count: IndexVec<EntryIdx, u16>,
+    dist: IndexVec<EntryIdx, Option<u32>>,
+    parent: IndexVec<EntryIdx, Option<EntryIdx>>,
+    sink_indices: Vec<EntryIdx>,
+    callers_by_sink: Vec<Vec<EntryIdx>>,
 }
 
 impl<'a> DenseReachGraph<'a> {
@@ -137,53 +134,49 @@ impl<'a> DenseReachGraph<'a> {
         extra_roots: &[String],
         thin_scan: &Stage1ThinScan,
     ) -> Option<Self> {
-        let mut entries: Vec<(&'a JsName, &'a LinkItem)> = Vec::with_capacity(reachable.len());
+        let mut raw_entries: Vec<(&'a JsName, &'a LinkItem)> = Vec::with_capacity(reachable.len());
         for name in reachable {
             if let Some(pair) = table.get_key_value(name) {
-                entries.push(pair);
+                raw_entries.push(pair);
             }
         }
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        entries.dedup_by(|a, b| a.0 == b.0);
-        let n = entries.len();
+        raw_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        raw_entries.dedup_by(|a, b| a.0 == b.0);
+        let n = raw_entries.len();
         if n == 0 || u32::try_from(n).is_err() {
             return None;
         }
+        let entries: IndexVec<EntryIdx, (&'a JsName, &'a LinkItem)> = IndexVec::from(raw_entries);
 
-        let mut name_to_idx: HashMap<&'a str, u32> = HashMap::with_capacity(n);
-        let mut is_fn_body = Vec::with_capacity(n);
-        let mut is_diverging = Vec::with_capacity(n);
-        let mut is_non_std_fn_body = Vec::with_capacity(n);
-        let mut op_count = Vec::with_capacity(n);
+        let mut name_to_idx: HashMap<&'a str, EntryIdx> = HashMap::with_capacity(n);
+        let mut is_fn_body: IndexVec<EntryIdx, bool> = IndexVec::with_capacity(n);
+        let mut is_diverging: IndexVec<EntryIdx, bool> = IndexVec::with_capacity(n);
+        let mut is_non_std_fn_body: IndexVec<EntryIdx, bool> = IndexVec::with_capacity(n);
+        let mut op_count: IndexVec<EntryIdx, u16> = IndexVec::with_capacity(n);
 
-        for (idx, &(name, item)) in entries.iter().enumerate() {
-            name_to_idx.insert(name.as_str(), idx as u32);
+        for (idx, &(name, item)) in entries.iter_enumerated() {
+            name_to_idx.insert(name.as_str(), idx);
             let fn_body = item.kind == ItemKind::Fn && item.jir.has_body();
-            let valid_thin = item
-                .jir
-                .summary()
-                .and_then(ItemSummary::thin)
-                .filter(|t| t.format == THIN_SUMMARY_FORMAT);
+            let valid_thin = item.jir.summary().and_then(ItemSummary::thin);
             is_fn_body.push(fn_body);
             is_diverging.push(
                 fn_body && valid_thin.is_some_and(|t| t.flags.contains(ThinFlags::IS_DIVERGING)),
             );
             is_non_std_fn_body
                 .push(fn_body && !is_core_or_alloc_item(item, &thin_scan.core_and_alloc_ids));
-            let ops = valid_thin.map_or(u16::MAX, |t| t.op_count);
+            let ops = valid_thin.map_or(u16::MAX, |t| t.op_count());
             op_count.push(ops);
         }
 
-        let mut sink_slot_of = vec![NO_SINK_SLOT; n];
-        let mut sink_indices: Vec<u32> = Vec::new();
+        let mut sink_slot_of: IndexVec<EntryIdx, Option<usize>> = IndexVec::from_elem(None, n);
+        let mut sink_indices: Vec<EntryIdx> = Vec::new();
         for sink_name in &thin_scan.sink_candidates {
             let Some(&idx) = name_to_idx.get(sink_name.as_str()) else {
                 continue;
             };
-            let usize_idx = idx as usize;
-            if is_fn_body[usize_idx] && sink_slot_of[usize_idx] == NO_SINK_SLOT {
-                let slot = sink_indices.len() as u32;
-                sink_slot_of[usize_idx] = slot;
+            if is_fn_body[idx] && sink_slot_of[idx].is_none() {
+                let slot = sink_indices.len();
+                sink_slot_of[idx] = Some(slot);
                 sink_indices.push(idx);
             }
         }
@@ -192,39 +185,38 @@ impl<'a> DenseReachGraph<'a> {
         }
 
         let extra_root_set: BTreeSet<&str> = extra_roots.iter().map(String::as_str).collect();
-        let mut dist = vec![UNREACHED; n];
-        let mut parent = vec![ROOT_PARENT; n];
-        let mut queue: VecDeque<u32> = VecDeque::new();
-        for (idx, &(name, item)) in entries.iter().enumerate() {
+        let mut dist: IndexVec<EntryIdx, Option<u32>> = IndexVec::from_elem(None, n);
+        let mut parent: IndexVec<EntryIdx, Option<EntryIdx>> = IndexVec::from_elem(None, n);
+        let mut queue: VecDeque<EntryIdx> = VecDeque::new();
+        for (idx, &(name, item)) in entries.iter_enumerated() {
             if item.linkage.is_root() || extra_root_set.contains(name.as_str()) {
-                dist[idx] = 0;
-                queue.push_back(idx as u32);
+                dist[idx] = Some(0);
+                queue.push_back(idx);
             }
         }
         if queue.is_empty() {
             return None;
         }
 
-        let mut callers_by_sink: Vec<Vec<u32>> = vec![Vec::new(); sink_indices.len()];
+        let mut callers_by_sink: Vec<Vec<EntryIdx>> = vec![Vec::new(); sink_indices.len()];
         while let Some(cur) = queue.pop_front() {
-            let cur_usize = cur as usize;
-            let cur_dist = dist[cur_usize];
-            let cur_is_non_std_fn = is_non_std_fn_body[cur_usize];
-            let (_, item) = entries[cur_usize];
+            let cur_dist = dist[cur].expect("queued node has distance");
+            let cur_is_non_std_fn = is_non_std_fn_body[cur];
+            let (_, item) = entries[cur];
             for dep in &item.refs {
                 let Some(&dep_idx) = name_to_idx.get(dep.as_str()) else {
                     continue;
                 };
-                let dep_usize = dep_idx as usize;
                 if cur_is_non_std_fn {
-                    let slot = sink_slot_of[dep_usize];
-                    if slot != NO_SINK_SLOT && cur != dep_idx {
-                        callers_by_sink[slot as usize].push(cur);
+                    if let Some(slot) = sink_slot_of[dep_idx] {
+                        if cur != dep_idx {
+                            callers_by_sink[slot].push(cur);
+                        }
                     }
                 }
-                if dist[dep_usize] == UNREACHED {
-                    dist[dep_usize] = cur_dist.saturating_add(1);
-                    parent[dep_usize] = cur;
+                if dist[dep_idx].is_none() {
+                    dist[dep_idx] = Some(cur_dist.saturating_add(1));
+                    parent[dep_idx] = Some(cur);
                     queue.push_back(dep_idx);
                 }
             }
@@ -245,15 +237,15 @@ impl<'a> DenseReachGraph<'a> {
 }
 
 struct ClosureScratch {
-    stamp: Vec<u32>,
+    stamp: IndexVec<EntryIdx, u32>,
     generation: u32,
-    queue: VecDeque<u32>,
+    queue: VecDeque<EntryIdx>,
 }
 
 impl ClosureScratch {
     fn new(n: usize) -> Self {
         Self {
-            stamp: vec![0; n],
+            stamp: IndexVec::from_elem(0, n),
             generation: 0,
             queue: VecDeque::new(),
         }
@@ -263,19 +255,19 @@ impl ClosureScratch {
         &mut self,
         graph: &DenseReachGraph<'_>,
         table: &BTreeMap<JsName, LinkItem>,
-        seed: u32,
+        seed: EntryIdx,
         limit: usize,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<Vec<EntryIdx>> {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.stamp.fill(0);
+            self.stamp.as_mut_slice().fill(0);
             self.generation = 1;
         }
         let gen_id = self.generation;
         self.queue.clear();
 
         let mut visited = Vec::with_capacity(limit.min(16));
-        self.stamp[seed as usize] = gen_id;
+        self.stamp[seed] = gen_id;
         visited.push(seed);
         if visited.len() > limit {
             return None;
@@ -283,18 +275,17 @@ impl ClosureScratch {
         self.queue.push_back(seed);
 
         while let Some(cur) = self.queue.pop_front() {
-            let (_, item) = graph.entries[cur as usize];
+            let (_, item) = graph.entries[cur];
             for dep in &item.refs {
                 if let Some(&dep_idx) = graph.name_to_idx.get(dep.as_str()) {
-                    let dep_usize = dep_idx as usize;
                     // Skip diverging callees (`panic*`, `assert_unsafe_precondition`, etc.): a
                     // diverging function has zero `Return` terminators so its exact return-flow
                     // summary is zero, and `probe_fat_str_witness` soundly treats it as closed.
-                    if !graph.is_fn_body[dep_usize] || graph.is_diverging[dep_usize] {
+                    if !graph.is_fn_body[dep_idx] || graph.is_diverging[dep_idx] {
                         continue;
                     }
-                    if self.stamp[dep_usize] != gen_id {
-                        self.stamp[dep_usize] = gen_id;
+                    if self.stamp[dep_idx] != gen_id {
+                        self.stamp[dep_idx] = gen_id;
                         visited.push(dep_idx);
                         if visited.len() > limit {
                             return None;
@@ -313,13 +304,13 @@ impl ClosureScratch {
     }
 }
 
-type SinkRankKey = (bool, usize, u16, u32, u32);
-type CallerRankKey = (u16, u32, u32);
+type SinkRankKey = (bool, usize, u16, u32, EntryIdx);
+type CallerRankKey = (u16, Option<u32>, EntryIdx);
 
 #[derive(Clone, Copy)]
 struct RankedSink {
     slot: usize,
-    idx: u32,
+    idx: EntryIdx,
     closure_len: Option<usize>,
     op_count: u16,
     dist: u32,
@@ -368,15 +359,13 @@ where
     let mut by_crate: BTreeMap<CrateDiversityKey<'_>, BTreeMap<P, Vec<RankedSink>>> =
         BTreeMap::new();
     for (slot, &sink_idx) in graph.sink_indices.iter().enumerate() {
-        let usize_idx = sink_idx as usize;
-        let d = graph.dist[usize_idx];
-        if d == UNREACHED {
+        let Some(d) = graph.dist[sink_idx] else {
             continue;
-        }
+        };
         let closure_len = scratch
             .expand_s2_fn_closure(graph, table, sink_idx, MAX_PROBE_CALLEE_CLOSURE)
             .map(|c| c.len());
-        let (_, item) = graph.entries[usize_idx];
+        let (_, item) = graph.entries[sink_idx];
         let pid = part_id_of(item);
         by_crate
             .entry(defining_crate_key(item))
@@ -387,7 +376,7 @@ where
                 slot,
                 idx: sink_idx,
                 closure_len,
-                op_count: graph.op_count[usize_idx],
+                op_count: graph.op_count[sink_idx],
                 dist: d,
             });
     }
@@ -447,9 +436,9 @@ where
 
 fn rank_diverse_callers<P, F>(
     graph: &DenseReachGraph<'_>,
-    raw_callers: &[u32],
+    raw_callers: &[EntryIdx],
     part_id_of: &F,
-) -> Vec<u32>
+) -> Vec<EntryIdx>
 where
     P: Ord,
     F: Fn(&LinkItem) -> P,
@@ -457,14 +446,11 @@ where
     if raw_callers.is_empty() {
         return Vec::new();
     }
-    let caller_key = |c: u32| -> CallerRankKey {
-        let u = c as usize;
-        (graph.op_count[u], graph.dist[u], c)
-    };
+    let caller_key = |c: EntryIdx| -> CallerRankKey { (graph.op_count[c], graph.dist[c], c) };
 
-    let mut by_crate: BTreeMap<CrateDiversityKey<'_>, BTreeMap<P, Vec<u32>>> = BTreeMap::new();
+    let mut by_crate: BTreeMap<CrateDiversityKey<'_>, BTreeMap<P, Vec<EntryIdx>>> = BTreeMap::new();
     for &c in raw_callers {
-        let (_, item) = graph.entries[c as usize];
+        let (_, item) = graph.entries[c];
         let pid = part_id_of(item);
         by_crate
             .entry(defining_crate_key(item))
@@ -474,10 +460,10 @@ where
             .push(c);
     }
 
-    let mut crate_queues: Vec<(CallerRankKey, CrateDiversityKey<'_>, VecDeque<u32>)> =
+    let mut crate_queues: Vec<(CallerRankKey, CrateDiversityKey<'_>, VecDeque<EntryIdx>)> =
         Vec::with_capacity(by_crate.len());
     for (crate_key, part_map) in by_crate {
-        let mut part_queues: Vec<(CallerRankKey, VecDeque<u32>)> =
+        let mut part_queues: Vec<(CallerRankKey, VecDeque<EntryIdx>)> =
             Vec::with_capacity(part_map.len());
         for mut callers in part_map.into_values() {
             callers.sort_unstable_by_key(|&c| caller_key(c));
@@ -526,38 +512,42 @@ where
 }
 
 struct ProbeBudgetState {
-    probe_in: Vec<bool>,
-    probe_list: Vec<u32>,
-    complete_in: Vec<bool>,
-    complete_list: Vec<u32>,
-    count_stamp: Vec<u32>,
+    probe_in: IndexVec<EntryIdx, bool>,
+    probe_list: Vec<EntryIdx>,
+    complete_in: IndexVec<EntryIdx, bool>,
+    complete_list: Vec<EntryIdx>,
+    count_stamp: IndexVec<EntryIdx, u32>,
     count_gen: u32,
 }
 
 impl ProbeBudgetState {
     fn new(n: usize) -> Self {
         Self {
-            probe_in: vec![false; n],
+            probe_in: IndexVec::from_elem(false, n),
             probe_list: Vec::new(),
-            complete_in: vec![false; n],
+            complete_in: IndexVec::from_elem(false, n),
             complete_list: Vec::new(),
-            count_stamp: vec![0; n],
+            count_stamp: IndexVec::from_elem(0, n),
             count_gen: 0,
         }
     }
 
-    fn try_commit(&mut self, probe_add: &[u32], complete_add: &[u32], budget: usize) -> bool {
+    fn try_commit(
+        &mut self,
+        probe_add: &[EntryIdx],
+        complete_add: &[EntryIdx],
+        budget: usize,
+    ) -> bool {
         self.count_gen = self.count_gen.wrapping_add(1);
         if self.count_gen == 0 {
-            self.count_stamp.fill(0);
+            self.count_stamp.as_mut_slice().fill(0);
             self.count_gen = 1;
         }
         let gen_id = self.count_gen;
         let mut marginal = 0usize;
         for &idx in probe_add.iter().chain(complete_add.iter()) {
-            let u = idx as usize;
-            if !self.probe_in[u] && self.count_stamp[u] != gen_id {
-                self.count_stamp[u] = gen_id;
+            if !self.probe_in[idx] && self.count_stamp[idx] != gen_id {
+                self.count_stamp[idx] = gen_id;
                 marginal += 1;
             }
         }
@@ -565,44 +555,40 @@ impl ProbeBudgetState {
             return false;
         }
         for &idx in probe_add {
-            let u = idx as usize;
-            if !self.probe_in[u] {
-                self.probe_in[u] = true;
+            if !self.probe_in[idx] {
+                self.probe_in[idx] = true;
                 self.probe_list.push(idx);
             }
         }
         for &idx in complete_add {
-            let u = idx as usize;
-            if !self.probe_in[u] {
-                self.probe_in[u] = true;
+            if !self.probe_in[idx] {
+                self.probe_in[idx] = true;
                 self.probe_list.push(idx);
             }
-            if !self.complete_in[u] {
-                self.complete_in[u] = true;
+            if !self.complete_in[idx] {
+                self.complete_in[idx] = true;
                 self.complete_list.push(idx);
             }
         }
         true
     }
 
-    fn force_add_probe(&mut self, idx: u32) {
-        let u = idx as usize;
-        if !self.probe_in[u] {
-            self.probe_in[u] = true;
+    fn force_add_probe(&mut self, idx: EntryIdx) {
+        if !self.probe_in[idx] {
+            self.probe_in[idx] = true;
             self.probe_list.push(idx);
         }
     }
 }
 
-fn root_fn_chain(graph: &DenseReachGraph<'_>, start: u32) -> Vec<u32> {
+fn root_fn_chain(graph: &DenseReachGraph<'_>, start: EntryIdx) -> Vec<EntryIdx> {
     let mut chain = Vec::new();
-    let mut cur = start;
-    while cur != ROOT_PARENT {
-        let u = cur as usize;
-        if graph.is_fn_body[u] {
-            chain.push(cur);
+    let mut cur = Some(start);
+    while let Some(idx) = cur {
+        if graph.is_fn_body[idx] {
+            chain.push(idx);
         }
-        cur = graph.parent[u];
+        cur = graph.parent[idx];
     }
     chain
 }
@@ -619,23 +605,22 @@ fn expand_small_direct_callees(
     table: &BTreeMap<JsName, LinkItem>,
     scratch: &mut ClosureScratch,
     budget: &mut ProbeBudgetState,
-    fn_idx: u32,
+    fn_idx: EntryIdx,
     limits: CalleeExpandLimits,
 ) {
-    let (_, item) = graph.entries[fn_idx as usize];
-    let mut callee_closures: Vec<(usize, u16, u32, Vec<u32>)> = Vec::new();
+    let (_, item) = graph.entries[fn_idx];
+    let mut callee_closures: Vec<(usize, u16, EntryIdx, Vec<EntryIdx>)> = Vec::new();
     for dep in &item.refs {
         let Some(&dep_idx) = graph.name_to_idx.get(dep.as_str()) else {
             continue;
         };
-        let dep_u = dep_idx as usize;
-        if !graph.is_fn_body[dep_u] || budget.complete_in[dep_u] {
+        if !graph.is_fn_body[dep_idx] || budget.complete_in[dep_idx] {
             continue;
         }
         if let Some(closure) =
             scratch.expand_s2_fn_closure(graph, table, dep_idx, limits.closure_limit)
         {
-            callee_closures.push((closure.len(), graph.op_count[dep_u], dep_idx, closure));
+            callee_closures.push((closure.len(), graph.op_count[dep_idx], dep_idx, closure));
         }
     }
     callee_closures.sort_unstable_by_key(|&(len, ops, idx, _)| (len, ops, idx));
@@ -676,7 +661,7 @@ where
             selected_sinks.len()
         );
         for (i, s) in selected_sinks.iter().take(15).enumerate() {
-            let (nm, it) = graph.entries[s.idx as usize];
+            let (nm, it) = graph.entries[s.idx];
             let callers = graph.callers_by_sink[s.slot].len();
             eprintln!(
                 "  sink#{i}: closure={:?} ops={} dist={} callers={} crate={} name={}",
@@ -698,7 +683,7 @@ where
     };
 
     let mut budget = ProbeBudgetState::new(n);
-    let mut committed_small_sinks: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut committed_small_sinks: Vec<(EntryIdx, Vec<EntryIdx>)> = Vec::new();
 
     // Pass 1: commit diverse sinks, their shortest root paths, and small closures first so
     // caller expansion on early sinks never starves later crates.
@@ -738,7 +723,7 @@ where
     // `str::as_ptr`, `String::as_str`, slice helpers). Track committed small-closure 1-hop
     // wrappers so Pass 3 can also sample their 2-hop callers (e.g. trait-method facades around a
     // byte-slice pointer sink).
-    let mut small_wrapper_callers: Vec<u32> = Vec::new();
+    let mut small_wrapper_callers: Vec<EntryIdx> = Vec::new();
     for round in 0..MAX_CALLERS_PER_SINK {
         for (_, callers) in &committed_small_sinks {
             let Some(&caller_idx) = callers.get(round) else {
@@ -773,13 +758,14 @@ where
     if !small_wrapper_callers.is_empty() && budget.probe_list.len() < MAX_PROBE_TOTAL_NAMES {
         small_wrapper_callers.sort_unstable();
         small_wrapper_callers.dedup();
-        let mut wrapper_slot_of = vec![NO_SINK_SLOT; n];
+        let mut wrapper_slot_of: IndexVec<EntryIdx, Option<usize>> = IndexVec::from_elem(None, n);
         for (slot, &w_idx) in small_wrapper_callers.iter().enumerate() {
-            wrapper_slot_of[w_idx as usize] = slot as u32;
+            wrapper_slot_of[w_idx] = Some(slot);
         }
-        let mut callers_by_wrapper: Vec<Vec<u32>> = vec![Vec::new(); small_wrapper_callers.len()];
-        for (idx, &(_, item)) in graph.entries.iter().enumerate() {
-            if graph.dist[idx] == UNREACHED
+        let mut callers_by_wrapper: Vec<Vec<EntryIdx>> =
+            vec![Vec::new(); small_wrapper_callers.len()];
+        for (idx, &(_, item)) in graph.entries.iter_enumerated() {
+            if graph.dist[idx].is_none()
                 || !graph.is_fn_body[idx]
                 || is_core_or_alloc_item(item, &thin_scan.core_and_alloc_ids)
             {
@@ -789,13 +775,14 @@ where
                 let Some(&dep_idx) = graph.name_to_idx.get(dep.as_str()) else {
                     continue;
                 };
-                let slot = wrapper_slot_of[dep_idx as usize];
-                if slot != NO_SINK_SLOT && idx as u32 != dep_idx {
-                    callers_by_wrapper[slot as usize].push(idx as u32);
+                if let Some(slot) = wrapper_slot_of[dep_idx] {
+                    if idx != dep_idx {
+                        callers_by_wrapper[slot].push(idx);
+                    }
                 }
             }
         }
-        let ranked_hop2: Vec<Vec<u32>> = callers_by_wrapper
+        let ranked_hop2: Vec<Vec<EntryIdx>> = callers_by_wrapper
             .into_iter()
             .map(|raw| rank_diverse_callers(&graph, &raw, part_id_of))
             .filter(|v| !v.is_empty())
@@ -805,7 +792,7 @@ where
                 let Some(&caller_idx) = callers.get(round) else {
                     continue;
                 };
-                if budget.probe_in[caller_idx as usize] {
+                if budget.probe_in[caller_idx] {
                     continue;
                 }
                 let chain = root_fn_chain(&graph, caller_idx);
@@ -832,8 +819,10 @@ where
         }
     }
 
-    if thin_scan.any_type_id {
-        let mut anchors: Vec<(u16, u32)> = (0..n)
+    if thin_scan.any_type_id() {
+        let mut anchors: Vec<(u16, EntryIdx)> = graph
+            .entries
+            .indices()
             .filter_map(|idx| {
                 if !graph.is_fn_body[idx] {
                     return None;
@@ -842,7 +831,7 @@ where
                 let thin = item.jir.summary()?.thin()?;
                 thin.flags
                     .contains(ThinFlags::HAS_TYPE_ID)
-                    .then_some((thin.op_count, idx as u32))
+                    .then_some((thin.op_count(), idx))
             })
             .collect();
         anchors.sort_unstable();
@@ -854,15 +843,15 @@ where
     let mut probe_set: BTreeSet<JsName> = budget
         .probe_list
         .iter()
-        .map(|&idx| graph.entries[idx as usize].0.clone())
+        .map(|&idx| graph.entries[idx].0.clone())
         .collect();
     let complete_candidates: BTreeSet<JsName> = budget
         .complete_list
         .iter()
-        .map(|&idx| graph.entries[idx as usize].0.clone())
+        .map(|&idx| graph.entries[idx].0.clone())
         .collect();
 
-    if thin_scan.any_type_id {
+    if thin_scan.any_type_id() {
         let seeds_vec: Vec<JsName> = probe_set.iter().cloned().collect();
         probe_set.extend(collect_zero_arg_callees(table, &seeds_vec));
     }
@@ -888,7 +877,7 @@ mod tests {
     use mires_object::jir::hash::Hash128;
     use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId};
     use mires_object::jir::summary::{
-        ItemClass, ItemSummary, ThinFlags, ThinSummary, THIN_SUMMARY_FORMAT,
+        ItemClass, ItemSummary, ThinFlags, ThinFnSummary, ThinSummary, ThinSummaryKind,
     };
 
     use crate::diag::Sink;
@@ -898,7 +887,7 @@ mod tests {
     use super::{plan_stage1_probe_targets, run_stage1_fat_str_probe, MAX_PROBE_TYPE_ID_ANCHORS};
     use crate::link::partition::{
         partition_id_for, BaselineLowerer, ItemMetaFacts, MissBatchInput, MissBatchOutput,
-        Stage1FullAnalysis, Stage1ProbeInput, Stage1ThinScan,
+        Stage1FullAnalysis, Stage1ProbeInput, Stage1ThinFlags, Stage1ThinScan,
     };
 
     const CORE_CRATE_ID: u64 = 1;
@@ -919,20 +908,20 @@ mod tests {
     fn mk_fn(spec: FnSpec<'_>) -> LinkItem {
         let js_name = JsName::new(spec.name.to_owned());
         let h = Hash128::of(spec.name.as_bytes());
-        let thin = ThinSummary {
-            format: THIN_SUMMARY_FORMAT,
-            flags: spec.flags,
-            inline_hint: InlineHint::None,
-            block_count: 1,
-            op_count: spec.op_count,
-            est_bytes: 32,
-            param_count: spec.params as u8,
-            call_edges: Vec::new(),
-            dyn_disqualified_traits: Vec::new(),
-            vtable_fact: None,
-            enum_escape_types: Vec::new(),
-            drop_glue_ty: None,
-        };
+        let thin = ThinSummary::new(
+            spec.flags,
+            32,
+            ThinSummaryKind::Function(ThinFnSummary {
+                inline_hint: InlineHint::None,
+                block_count: 1,
+                op_count: spec.op_count,
+                param_count: spec.params as u8,
+                call_edges: Vec::new(),
+                dyn_disqualified_traits: Vec::new(),
+                enum_escape_types: Vec::new(),
+                drop_glue_ty: None,
+            }),
+        );
         let summary = ItemSummary::synthetic_available(
             js_name.clone(),
             Some(ItemId {
@@ -977,13 +966,17 @@ mod tests {
         any_type_id: bool,
         total_type_id_fns: usize,
     ) -> Stage1ThinScan {
+        let mut flags = Stage1ThinFlags::EMPTY;
+        flags.set(Stage1ThinFlags::ALL_VALID_THIN, true);
+        flags.set(Stage1ThinFlags::ALL_HAVE_ABI, true);
+        flags.set(
+            Stage1ThinFlags::ANY_NON_STD_STR_PROV_SINK,
+            !sink_names.is_empty(),
+        );
+        flags.set(Stage1ThinFlags::ANY_TYPE_ID, any_type_id);
         Stage1ThinScan {
             core_and_alloc_ids: [CORE_CRATE_ID].into_iter().collect(),
-            all_valid_thin: true,
-            all_have_abi: true,
-            any_panic_error: false,
-            any_non_std_str_prov_sink: !sink_names.is_empty(),
-            any_type_id,
+            flags,
             total_type_id_fns,
             sink_candidates: sink_names
                 .iter()

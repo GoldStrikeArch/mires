@@ -36,6 +36,7 @@ use crate::jir::decline::Decline;
 use crate::jir::repr::Func;
 use crate::jir::types::{TypeId, TypeTable};
 use crate::opts::Opts;
+use crate::ptr_key::TypeTableKey;
 
 use discover::{
     assign_soa_layouts, audit_live_items, audit_live_items_with_pod_flat, collect_any_soa_mentions,
@@ -539,13 +540,13 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> SoaPlan {
     let debug = soa_debug();
-    if !opts.is_optimized() || !heap.native_vec_enabled {
+    if !opts.is_optimized() || !heap.native_vec_enabled() {
         if debug {
             eprintln!(
                 "[soa] disabled: opt={:?} profile={:?} native_vec={}",
                 opts.optimizer_mode(),
-                opts.profile,
-                heap.native_vec_enabled
+                opts.profile(),
+                heap.native_vec_enabled()
             );
         }
         return SoaPlan::default();
@@ -585,7 +586,7 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
             else {
                 continue;
             };
-            if !seen_tables.insert(crate::analysis::type_escape::TypeTableKey::of(types)) {
+            if !seen_tables.insert(TypeTableKey::of(types)) {
                 continue;
             }
             for desc in types.iter() {

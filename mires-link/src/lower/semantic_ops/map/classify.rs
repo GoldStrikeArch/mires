@@ -6,15 +6,15 @@ use crate::jir::interns::Interns;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntWidth, NominalAbi,
-    PinnedBoundary, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind,
+    TypeTable, WireEnumRepr,
 };
 use crate::jsast::{self, Expr};
-use crate::lower::js::ast_util::TypedArrayKind;
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
 
 use super::{
-    EntryKeyEncoding, MapEntryMeta, MapLowerConfig, MapOp, MapRewriteOpts, NativeCollectionKind,
-    Tier1KeyKind, Tier1Layout, Tier1ValKind,
+    EntryKeyEncoding, EntryValLayout, MapEntryMeta, MapLowerConfig, MapOp, MapStorage,
+    NativeCollectionKind, Tier1KeyKind, Tier1Layout, Tier1ValKind, TypedArrayKind,
 };
 
 /// Classifies `ty` (after transparent peeling) as one of the native JS `Map`/`Set` families.
@@ -109,9 +109,9 @@ pub(crate) fn is_supported_hasher_ty(
 pub(crate) fn value_is_provably_non_undefined(
     table: &TypeTable,
     raw_ty: TypeId,
-    fat_str: bool,
+    str_repr: crate::lower::StrWireRepr,
 ) -> bool {
-    let _ = fat_str;
+    let _ = str_repr;
     value_is_provably_non_undefined_rec(table, raw_ty, 8, false)
 }
 
@@ -165,30 +165,32 @@ fn value_is_provably_non_undefined_rec(
             ..
         } => match table.enum_repr(peeled) {
             Some(
-                EnumRepr::Number { .. }
-                | EnumRepr::Tag { fieldless: true }
-                | EnumRepr::IntTag { fieldless: true },
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
             ) => true,
-            Some(repr @ (EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. })) => {
+            Some(
+                repr @ EnumRepr::Specialized(
+                    SpecializedEnumRepr::NullNiche { .. }
+                    | SpecializedEnumRepr::SentinelNiche { .. },
+                ),
+            ) => {
                 let Some((_, some_variant, some_field)) = repr.niche_variants() else {
                     return false;
                 };
                 table
-                    .variants(peeled)
-                    .get(some_variant as usize)
-                    .and_then(|v| v.fields.get(some_field as usize))
+                    .variant(peeled, some_variant)
+                    .and_then(|v| v.fields.get(some_field))
                     .is_some_and(|f| {
                         value_is_provably_non_undefined_rec(table, f.ty, depth - 1, true)
                     })
             }
-            Some(repr @ EnumRepr::ErrBox { .. }) => {
+            Some(repr @ EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. })) => {
                 let Some((ok_variant, ok_field, _, _)) = repr.err_box_variants() else {
                     return false;
                 };
                 table
-                    .variants(peeled)
-                    .get(ok_variant as usize)
-                    .and_then(|v| v.fields.get(ok_field as usize))
+                    .variant(peeled, ok_variant)
+                    .and_then(|v| v.fields.get(ok_field))
                     .is_some_and(|f| {
                         value_is_provably_non_undefined_rec(table, f.ty, depth - 1, true)
                     })
@@ -396,22 +398,48 @@ pub(super) fn walk_string_leaves(
     Some(())
 }
 
+/// Signedness/boolean representation of one element inside a [`PackedTupleSpec`].
+///
+/// Replaces paired `(signed, is_bool)` flags so the impossible `(signed: true, is_bool: true)`
+/// state is unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PackedElemKind {
+    Bool,
+    Unsigned,
+    Signed,
+}
+
+/// Width and signedness metadata for one element of a [`PackedTupleSpec`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PackedElemSpec {
+    pub(crate) bits: u8,
+    pub(crate) kind: PackedElemKind,
+}
+
+impl PackedElemSpec {
+    #[inline]
+    pub(crate) const fn is_bool(self) -> bool {
+        matches!(self.kind, PackedElemKind::Bool)
+    }
+
+    #[inline]
+    pub(crate) const fn is_signed(self) -> bool {
+        matches!(self.kind, PackedElemKind::Signed)
+    }
+}
+
 /// Bit-packing metadata for a 2-tuple of scalar integer/`char`/`bool` primitives whose total
 /// bit width is at most 52 bits (bijective into an exact IEEE-754 non-negative integer).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PackedTupleSpec {
-    pub(crate) a_bits: u8,
-    pub(crate) b_bits: u8,
-    pub(crate) a_signed: bool,
-    pub(crate) b_signed: bool,
-    pub(crate) a_bool: bool,
-    pub(crate) b_bool: bool,
+    pub(crate) a: PackedElemSpec,
+    pub(crate) b: PackedElemSpec,
 }
 
 impl PackedTupleSpec {
     #[inline]
     pub(super) const fn total_bits(self) -> u8 {
-        self.a_bits + self.b_bits
+        self.a.bits + self.b.bits
     }
 
     #[inline]
@@ -569,20 +597,36 @@ pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<K
     }
 }
 
-fn classify_packed_elem(table: &TypeTable, ty: TypeId) -> Option<(u8, bool, bool)> {
+fn classify_packed_elem(table: &TypeTable, ty: TypeId) -> Option<PackedElemSpec> {
     let desc = table.get(ty)?;
     if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.has_own_drop() {
         return None;
     }
     match desc.kind {
-        TypeKind::Bool => Some((1, false, true)),
-        TypeKind::Char => Some((21, false, false)),
-        TypeKind::Integer { signed, width } => match width {
-            IntWidth::W8 => Some((8, signed, false)),
-            IntWidth::W16 => Some((16, signed, false)),
-            IntWidth::W32 => Some((32, signed, false)),
-            _ => None,
-        },
+        TypeKind::Bool => Some(PackedElemSpec {
+            bits: 1,
+            kind: PackedElemKind::Bool,
+        }),
+        TypeKind::Char => Some(PackedElemSpec {
+            bits: 21,
+            kind: PackedElemKind::Unsigned,
+        }),
+        TypeKind::Integer { signed, width } => {
+            let bits = match width {
+                IntWidth::W8 => 8,
+                IntWidth::W16 => 16,
+                IntWidth::W32 => 32,
+                _ => return None,
+            };
+            Some(PackedElemSpec {
+                bits,
+                kind: if signed {
+                    PackedElemKind::Signed
+                } else {
+                    PackedElemKind::Unsigned
+                },
+            })
+        }
         _ => None,
     }
 }
@@ -606,17 +650,11 @@ pub(super) fn classify_key_for(
     }
     match &desc.kind {
         TypeKind::Tuple(elems) if elems.len() == 2 => {
-            let (a_bits, a_signed, a_bool) = classify_packed_elem(table, elems[0])?;
-            let (b_bits, b_signed, b_bool) = classify_packed_elem(table, elems[1])?;
-            if a_bits + b_bits <= 52 {
-                Some(KeyKind::PackedIntTuple(PackedTupleSpec {
-                    a_bits,
-                    b_bits,
-                    a_signed,
-                    b_signed,
-                    a_bool,
-                    b_bool,
-                }))
+            let a = classify_packed_elem(table, elems[0])?;
+            let b = classify_packed_elem(table, elems[1])?;
+            let spec = PackedTupleSpec { a, b };
+            if spec.total_bits() <= 52 {
+                Some(KeyKind::PackedIntTuple(spec))
             } else {
                 None
             }
@@ -699,7 +737,9 @@ pub(crate) fn classify_tier1_layout(
         let v_desc = table.get(table.peeled(raw_v_ty))?;
         if v_desc.layout.is_zst() {
             Tier1ValKind::None
-        } else if let Some(ta) = TypedArrayKind::from_native_vec_elem(table, interns, raw_v_ty) {
+        } else if let Some(ta) = crate::analysis::heap::native_vec_ta_kind(table, interns, raw_v_ty)
+            .and_then(TypedArrayKind::from_raw_kind)
+        {
             Tier1ValKind::Typed(ta)
         } else {
             Tier1ValKind::JsArray
@@ -718,7 +758,7 @@ pub(crate) fn classify_entry_meta(
     cx: &LowerCx<'_>,
     kind: NativeCollectionKind,
     map_ty: TypeId,
-    opts: MapRewriteOpts,
+    storage: MapStorage,
     cfg: MapLowerConfig,
 ) -> Option<MapEntryMeta> {
     if !matches!(
@@ -736,7 +776,7 @@ pub(crate) fn classify_entry_meta(
             is_bool: validated.k_desc.kind == TypeKind::Bool,
         },
         KeyKind::PackedIntTuple(spec) => EntryKeyEncoding::PackedTuple(spec),
-        KeyKind::StrRef if !cx.fat_str => EntryKeyEncoding::Direct { is_bool: false },
+        KeyKind::StrRef if !cx.str_repr.is_fat() => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::OwnedString if cx.native_string_enabled => EntryKeyEncoding::NativeString,
         KeyKind::OwnedU16Vec if cx.utf16_str_enabled && cx.native_vec_enabled => {
             EntryKeyEncoding::NativeUtf16StrVec
@@ -748,17 +788,24 @@ pub(crate) fn classify_entry_meta(
         KeyKind::U8SliceRef => EntryKeyEncoding::U8SliceRef,
         _ => return None,
     };
+    let val_layout = if v_desc.layout.is_zst() {
+        EntryValLayout::Zst {
+            align: v_desc.layout.align().unwrap_or(1).max(1),
+        }
+    } else if v_desc.js.is_indirect {
+        EntryValLayout::Indirect
+    } else {
+        EntryValLayout::Direct
+    };
     Some(MapEntryMeta {
         map_ty,
         occ_variant,
         vac_variant,
         key_is_indirect: validated.k_desc.js.is_indirect,
-        val_is_indirect: v_desc.js.is_indirect,
-        val_is_zst: v_desc.layout.is_zst(),
-        val_align: v_desc.layout.align().unwrap_or(1).max(1),
+        val_layout,
         preserve_key: cfg.preserve_key,
         key_encoding,
-        tier1: opts.tier1,
+        tier1: storage.tier1_layout(),
     })
 }
 

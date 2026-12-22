@@ -79,10 +79,7 @@ fn hoists_nested_loop_lookup_table_to_module_const() {
             ))),
         ])],
     );
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (table, lowered, defined, live, added) = test_run(opts, vec![("crc", fn_stmt)]);
     assert!(added);
     assert_eq!(table.len(), 1);
@@ -98,7 +95,7 @@ fn hoists_nested_loop_lookup_table_to_module_const() {
     assert!(item.refs.contains(hc_name));
     let rendered = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&item.decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Latest,
     );
     assert!(
@@ -110,7 +107,7 @@ fn hoists_nested_loop_lookup_table_to_module_const() {
 
 #[test]
 fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
-    let loc = Expr::Object(vec![
+    let loc = jsast::object(vec![
         ("filename".to_owned(), Expr::Str("lib.rs".to_owned())),
         ("line".to_owned(), Expr::Num(42.0)),
         ("col".to_owned(), Expr::Num(7.0)),
@@ -139,11 +136,9 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
             ),
         ])],
     );
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ecma_target: EcmaTarget::Es2018,
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_ecma_target(EcmaTarget::Es2018);
     let (table, lowered, _, _, added) = test_run(opts, vec![("demo", fn_stmt.clone())]);
     assert!(added);
     // Expect 1 constant (loc) and 1 unreachable helper function ($ur_0); BigInt constants are
@@ -159,7 +154,7 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
     };
     let rendered = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(&item.decl),
-        jsast::Style::Compact,
+        jsast::Style::compact(),
         EcmaTarget::Es2018,
     );
     assert!(
@@ -176,10 +171,8 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
     );
 
     // Optimizer off must NOT hoist anything.
-    let off_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::Opts::default()
-    };
+    let off_opts =
+        crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::default());
     let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("demo", fn_stmt)]);
     assert!(!off_added);
     assert!(off_table.is_empty());
@@ -189,7 +182,7 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
 fn hoists_capture_free_zero_factory_arrows_to_module_const() {
     let zero_factory = Expr::Arrow(
         Vec::new(),
-        ArrowBody::Expr(Box::new(Expr::Object(vec![
+        ArrowBody::Expr(Box::new(jsast::object(vec![
             ("_0".to_owned(), Expr::Str(String::new())),
             ("_1".to_owned(), Expr::Num(0.0)),
         ]))),
@@ -202,10 +195,7 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
             vec![Expr::Ident("p".to_owned()), Expr::Num(4.0), zero_factory],
         )))],
     );
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (table, lowered, _, _, added) = test_run(opts, vec![("push", fn_stmt.clone())]);
     assert!(added);
     assert_eq!(table.len(), 1);
@@ -222,10 +212,8 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
     assert!(rendered.contains(hc_name.as_str()));
     assert!(!rendered.contains("=>"));
 
-    let off_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::Opts::default()
-    };
+    let off_opts =
+        crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::default());
     let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("push", fn_stmt)]);
     assert!(!off_added);
     assert!(off_table.is_empty());
@@ -283,7 +271,7 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
     let make_fn = jsast::function(
         "make_searcher",
         vec!["lo".to_owned(), "hi".to_owned()],
-        vec![Stmt::Return(Some(Expr::Object(vec![
+        vec![Stmt::Return(Some(jsast::object(vec![
             ("needle".to_owned(), Expr::Str("ab".to_owned())),
             (
                 "byteset".to_owned(),
@@ -374,11 +362,9 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         },
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ecma_target: EcmaTarget::Es2018,
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_ecma_target(EcmaTarget::Es2018);
     let _ = run(
         &mut table,
         &mut lowered,
@@ -409,7 +395,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
         vec![
             Stmt::Let(
                 "v".to_owned(),
-                Some(Expr::Object(vec![(
+                Some(jsast::object(vec![(
                     "TAG".to_owned(),
                     Expr::Str("Alpha".to_owned()),
                 )])),
@@ -492,10 +478,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
         },
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let _ = run(
         &mut table,
         &mut lowered,
@@ -513,10 +496,8 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
     assert!(rendered.contains("case \"Leaked\":"), "{rendered}");
     assert!(rendered.contains("case \"FromRaw\":"), "{rendered}");
 
-    let off_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::Opts::default()
-    };
+    let off_opts =
+        crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::default());
     let (_, off_lowered, _, _, _) = test_run(off_opts, vec![("use_internal", fn_a)]);
     let off_js = jsast::stmt_to_string(&off_lowered[0].1.as_ref().unwrap().decl);
     assert!(off_js.contains("\"Alpha\""), "{off_js}");
@@ -557,17 +538,8 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: size == 0,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(id)
         },
     };
     interns.intern_type(mk_desc(unit_ty, TypeKind::Tuple(Vec::new()), 0));
@@ -579,7 +551,7 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         },
         8,
     );
-    u64_desc.js.int = Some(IntFacts {
+    u64_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W64,
     });
@@ -599,15 +571,17 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         TypeKind::Adt {
             def: def_of(10),
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: extern_struct_key,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(ts_key),
                     ty: u64_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     ));
@@ -616,45 +590,52 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         TypeKind::Adt {
             def: def_of(11),
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: go_key,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: stop_key,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         1,
     );
-    enum_desc.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: true });
+    enum_desc.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: true,
+        });
     interns.intern_type(enum_desc);
     interns.intern_type(mk_desc(
         cb_struct_ty,
         TypeKind::Adt {
             def: def_of(12),
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: cb_struct_key,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(cb_ts_key),
                     ty: u64_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     ));
@@ -663,19 +644,21 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         TypeKind::Adt {
             def: def_of(13),
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![VariantDescriptor {
+                variants: mires_object::index_vec::IndexVec::from(vec![VariantDescriptor {
                     name: cb_done_key,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
                     logical_discr: 0,
-                }],
+                }]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
                     mires_object::jir::types::IntWidth::W8,
                 ),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         1,
     ));
@@ -877,17 +860,15 @@ fn collect_js_text_tokens_and_strings_handles_comments_templates_escapes_and_lo_
     let make_fn = jsast::function(
         "mk",
         vec![],
-        vec![Stmt::Return(Some(Expr::Object(vec![
+        vec![Stmt::Return(Some(jsast::object(vec![
             ("foo".to_owned(), Expr::BigInt("42".to_owned())),
             ("bar".to_owned(), Expr::BigInt("42".to_owned())),
         ])))],
     );
     let (_, lowered, _, _, _) = test_run(
-        crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ecma_target: EcmaTarget::Es2018,
-            ..crate::opts::Opts::default()
-        },
+        crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_ecma_target(EcmaTarget::Es2018),
         vec![
             ("mk", make_fn),
             (
@@ -962,7 +943,7 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
     let fn_maker = jsast::function(
         "mk",
         vec!["lo".to_owned(), "hi".to_owned()],
-        vec![Stmt::Return(Some(Expr::Object(vec![
+        vec![Stmt::Return(Some(jsast::object(vec![
             ("signed_bad".to_owned(), signed_pack),
             ("split_ok".to_owned(), valid_pack),
             ("byteset".to_owned(), Expr::BigInt("1".to_owned())),
@@ -988,11 +969,9 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
     );
 
     let (_, lowered, _, _, _) = test_run(
-        crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ecma_target: EcmaTarget::Es2018,
-            ..crate::opts::Opts::default()
-        },
+        crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_ecma_target(EcmaTarget::Es2018),
         vec![("mk", fn_maker), ("capture_temp", fn_capture)],
     );
     let mk_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1022,7 +1001,7 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
 #[test]
 fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
     let make_slice = || {
-        Expr::Object(vec![
+        jsast::object(vec![
             (
                 "$b".to_owned(),
                 jsast::array(
@@ -1099,10 +1078,7 @@ fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
     );
 
     let (consts, lowered, _, _, _) = test_run(
-        crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::Opts::default()
-        },
+        crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on()),
         vec![("read_iota", fn_ro), ("write_iota", fn_mut)],
     );
     let ro_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1159,11 +1135,9 @@ fn speed_profile_wraps_readonly_hoisted_and_static_int_tables_in_typed_arrays() 
         ],
     );
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
     let (table, lowered, _, _, _) = test_run(
         speed_opts,
         vec![
@@ -1294,11 +1268,9 @@ fn speed_profile_hoists_small_loop_const_arrays_and_skips_mutable_or_escaping() 
         ],
     );
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
     let (table, lowered, _, _, added) = test_run(speed_opts, vec![("tokenize", fn_tokenize)]);
     assert!(added, "expected hoisted const items");
     let fn_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1389,11 +1361,9 @@ fn hoists_and_deduplicates_inline_u8_luts_to_module_scope() {
         ))],
     );
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let speed_opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
     let (table, lowered, _, _, added) = test_run(
         speed_opts,
         vec![
@@ -1490,7 +1460,7 @@ fn make_entities_table_expr(buf_names: &[String]) -> Expr {
             .enumerate()
             .map(|(i, buf)| {
                 jsast::array(vec![
-                    Expr::Object(vec![
+                    jsast::object(vec![
                         ("$b".to_owned(), Expr::Ident(buf.clone())),
                         ("$o".to_owned(), Expr::Num(0.0)),
                         ("$l".to_owned(), Expr::Num((i + 3) as f64)),
@@ -1614,7 +1584,7 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
             Stmt::Let("t".to_owned(), Some(entities_lit)),
             Stmt::Let(
                 "s".to_owned(),
-                Some(Expr::Object(vec![
+                Some(jsast::object(vec![
                     ("$b".to_owned(), Expr::Ident("t".to_owned())),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$l".to_owned(), Expr::Num(8.0)),
@@ -1661,11 +1631,9 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
     let added = run(
         &mut table,
         &mut lowered,
@@ -1862,10 +1830,7 @@ fn nested_const_table_rejects_mutable_static_local_and_shadowed_const_refs() {
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let added = run(
         &mut table,
         &mut lowered,
@@ -2058,10 +2023,7 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
         lowered.push(make_lowered_row(name, jsast::function(name, params, body)));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let added = run(
         &mut table,
         &mut lowered,
@@ -2107,7 +2069,7 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
     let tagged_table = jsast::array(
         (0..8)
             .map(|i| {
-                Expr::Object(vec![
+                jsast::object(vec![
                     (
                         "TAG".to_owned(),
                         Expr::Str(if i % 2 == 0 { "Alpha" } else { "Beta" }.to_owned()),
@@ -2140,10 +2102,7 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
     live.insert(fn_name);
     lowered.push(make_lowered_row("check_tag", fn_tagged));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let added = run(
         &mut table,
         &mut lowered,
@@ -2171,11 +2130,8 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
 
 #[test]
 fn location_hoists_with_bstr_bytes_const() {
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
-    let loc_expr = Expr::Object(vec![
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+    let loc_expr = jsast::object(vec![
         (
             "filename".to_owned(),
             jsast::rt_call("bstr_bytes", vec![jsast::string("src/main.rs")]),
@@ -2303,10 +2259,7 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
         ],
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -2405,7 +2358,7 @@ fn bigint_props_block_arrow_unpack_temp_does_not_poison_property() {
     let make_fn = jsast::function(
         "make_builder",
         vec!["lo".to_owned(), "hi".to_owned()],
-        vec![Stmt::Return(Some(Expr::Object(vec![
+        vec![Stmt::Return(Some(jsast::object(vec![
             (
                 "fold_seed".to_owned(),
                 pack(Expr::Ident("lo".to_owned()), Expr::Ident("hi".to_owned())),
@@ -2477,11 +2430,9 @@ fn bigint_props_block_arrow_unpack_temp_does_not_poison_property() {
         ],
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ecma_target: EcmaTarget::Es2018,
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_ecma_target(EcmaTarget::Es2018);
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -2686,10 +2637,7 @@ fn deduplicates_pure_const_items_and_seeds_table_dedup_respecting_exports_and_mu
     live.insert(user_name);
     lowered.push(make_lowered_row("use_all", user_fn));
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let added = run(
         &mut table,
         &mut lowered,
@@ -2738,7 +2686,7 @@ fn deduplicates_pure_const_items_and_seeds_table_dedup_respecting_exports_and_mu
 #[test]
 fn deduplicates_shared_location_filenames_into_single_fn_const() {
     let mk_loc = |path: &str, line: f64, col: f64| {
-        Expr::Object(vec![
+        jsast::object(vec![
             (
                 "filename".to_owned(),
                 jsast::rt_call("bstr_bytes", vec![jsast::string(path)]),
@@ -2757,10 +2705,7 @@ fn deduplicates_shared_location_filenames_into_single_fn_const() {
             mk_loc("crates/regex/src/unique.rs", 7.0, 1.0),
         ])))],
     );
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (table, lowered, defined, live, added) = test_run(opts, vec![("panic_sites", fn_sites)]);
     assert!(added);
 
@@ -3043,14 +2988,14 @@ fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_t
         .collect();
     let static_struct_aa = Stmt::Let(
         "$aa".to_owned(),
-        Some(Expr::Object(vec![
+        Some(jsast::object(vec![
             (
                 "trie".to_owned(),
-                Expr::Object(vec![("tag".to_owned(), Expr::Num(1.0))]),
+                jsast::object(vec![("tag".to_owned(), Expr::Num(1.0))]),
             ),
             (
                 "scalars16".to_owned(),
-                Expr::Object(vec![
+                jsast::object(vec![
                     ("$b".to_owned(), jsast::array(unsorted_pairs)),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$l".to_owned(), Expr::Num(20.0)),
@@ -3069,7 +3014,7 @@ fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_t
     let small_u64s: Vec<Expr> = (0..12u64).map(|i| Expr::BigInt(i.to_string())).collect();
     let static_struct_d8 = Stmt::Let(
         "$d8".to_owned(),
-        Some(Expr::Object(vec![
+        Some(jsast::object(vec![
             ("pow10".to_owned(), jsast::array(large_u64s.clone())),
             ("small".to_owned(), jsast::array(small_u64s)),
         ])),
@@ -3118,7 +3063,7 @@ fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_t
         vec!["i".to_owned()],
         vec![Stmt::Return(Some(jsast::array(vec![
             jsast::index(jsast::id("$ro_u8"), jsast::id("i")),
-            Expr::Object(vec![
+            jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&large_slice_name)),
                 ("$o".to_owned(), Expr::Num(0.0)),
                 ("$l".to_owned(), Expr::Num(40.0)),
@@ -3170,12 +3115,10 @@ fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_t
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSize),
-        ecma_target: EcmaTarget::Latest,
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSize))
+        .with_ecma_target(EcmaTarget::Latest);
     let added = run(
         &mut table,
         &mut lowered,
@@ -3461,11 +3404,9 @@ fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_pl
         LinkJir::default(),
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSize),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSize));
     let _ = run(
         &mut table,
         &mut lowered,
@@ -3563,7 +3504,7 @@ fn pools_small_immutable_byte_and_int_slice_backing_arrays_in_use_order_with_ded
             .iter()
             .map(|&idx| {
                 jsast::array(vec![
-                    Expr::Object(vec![
+                    jsast::object(vec![
                         ("$b".to_owned(), jsast::id(&byte_names[idx])),
                         ("$o".to_owned(), Expr::Num(0.0)),
                         ("$l".to_owned(), Expr::Num(byte_data[idx].len() as f64)),
@@ -3601,7 +3542,7 @@ fn pools_small_immutable_byte_and_int_slice_backing_arrays_in_use_order_with_ded
         jsast::array(
             (0..20)
                 .map(|i| {
-                    Expr::Object(vec![
+                    jsast::object(vec![
                         ("$b".to_owned(), jsast::id(&int_names[i])),
                         ("$o".to_owned(), Expr::Num(0.0)),
                         ("$l".to_owned(), Expr::Num(int_data[i].len() as f64)),
@@ -3623,11 +3564,9 @@ fn pools_small_immutable_byte_and_int_slice_backing_arrays_in_use_order_with_ded
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSize),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSize));
     let added = run(
         &mut table,
         &mut lowered,
@@ -3787,7 +3726,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
         let mut uses: Vec<Expr> = good_names
             .iter()
             .map(|name| {
-                Expr::Object(vec![
+                jsast::object(vec![
                     ("$b".to_owned(), jsast::id(name)),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$l".to_owned(), Expr::Num(3.0)),
@@ -3831,7 +3770,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
                 AssignTarget::index(jsast::id(&bad_specs[0].0), Expr::Num(0.0)),
                 Box::new(Expr::Num(99.0)),
             )));
-            uses.push(Expr::Object(vec![
+            uses.push(jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[0].0)),
                 ("$o".to_owned(), Expr::Num(0.0)),
                 ("$l".to_owned(), Expr::Num(3.0)),
@@ -3839,19 +3778,19 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
             // Bare escape bad1.
             uses.push(jsast::id(&bad_specs[1].0));
             // $o != 0 on bad2.
-            uses.push(Expr::Object(vec![
+            uses.push(jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[2].0)),
                 ("$o".to_owned(), Expr::Num(1.0)),
                 ("$l".to_owned(), Expr::Num(3.0)),
             ]));
             // $l != 3 on bad3.
-            uses.push(Expr::Object(vec![
+            uses.push(jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[3].0)),
                 ("$o".to_owned(), Expr::Num(0.0)),
                 ("$l".to_owned(), Expr::Num(2.0)),
             ]));
             // Exported bad4.
-            uses.push(Expr::Object(vec![
+            uses.push(jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[4].0)),
                 ("$o".to_owned(), Expr::Num(0.0)),
                 ("$l".to_owned(), Expr::Num(3.0)),
@@ -3860,7 +3799,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
             let shadow_fn = jsast::function(
                 "shadow_user",
                 vec![bad_specs[5].0.clone()],
-                vec![Stmt::Return(Some(Expr::Object(vec![
+                vec![Stmt::Return(Some(jsast::object(vec![
                     ("$b".to_owned(), jsast::id(&bad_specs[5].0)),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$l".to_owned(), Expr::Num(3.0)),
@@ -3874,7 +3813,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
             defined.insert(sh_name.clone());
             live.insert(sh_name);
             lowered.push(make_lowered_row("shadow_user", shadow_fn));
-            uses.push(Expr::Object(vec![
+            uses.push(jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[5].0)),
                 ("$o".to_owned(), Expr::Num(0.0)),
                 ("$l".to_owned(), Expr::Num(3.0)),
@@ -3883,7 +3822,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
             stmts.push(Stmt::ExprStmt(Expr::Assign(
                 AssignTarget::index(
                     jsast::member(
-                        Expr::Object(vec![
+                        jsast::object(vec![
                             ("$b".to_owned(), jsast::id(&bad_specs[6].0)),
                             ("$o".to_owned(), Expr::Num(0.0)),
                             ("$l".to_owned(), Expr::Num(3.0)),
@@ -3899,7 +3838,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
                 "void {}",
                 bad_specs[7].0
             ))));
-            uses.push(Expr::Object(vec![
+            uses.push(jsast::object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[7].0)),
                 ("$o".to_owned(), Expr::Num(0.0)),
                 ("$l".to_owned(), Expr::Num(3.0)),
@@ -3921,11 +3860,9 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
 
     // Case 1: 16 good + 8 bad -> only the 16 good pool into `$sp_b`, ALL 8 bad stay intact!
     let (mut table, mut lowered, mut defined, mut live, good_names) = build_fixture(16, true);
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSize),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSize));
     assert!(run(
         &mut table,
         &mut lowered,
@@ -3968,15 +3905,14 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
     // Case 3: Chunked build -> pooling must be disabled.
     let (mut table_chunk, mut lowered_chunk, mut defined_chunk, mut live_chunk, _) =
         build_fixture(16, false);
-    let chunked_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSize),
-        module: mires_object::opts::EsmConfig {
-            chunks: vec![("lazy".to_owned(), "use_slices".to_owned())],
-            ..mires_object::opts::EsmConfig::default()
-        },
-        ..crate::opts::Opts::default()
-    };
+    let chunked_opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSize))
+        .try_with_chunks(vec![(
+            mires_object::opts::ChunkName::parse("lazy").unwrap(),
+            "use_slices".to_owned(),
+        )])
+        .unwrap();
     let _ = run(
         &mut table_chunk,
         &mut lowered_chunk,
@@ -4089,11 +4025,9 @@ fn hoists_and_deduplicates_pod_dag_literals_across_helpers_and_functions() {
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
     let added = run(
         &mut table,
         &mut lowered,
@@ -4284,10 +4218,7 @@ fn fold_readonly_bigint_tables_handles_outlined_arrows_es2018_and_coalesced_loca
         ),
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -4498,10 +4429,7 @@ fn fold_readonly_bigint_tables_invalidates_loops_branches_try_catch_and_arrow_es
         ],
     );
 
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -4604,10 +4532,7 @@ fn hoists_const_bstr_bytes_data_slot_out_of_loop() {
         ],
     );
 
-    let opts = Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
     let (table, lowered, defined, live, added) = test_run(opts, vec![("scan", loop_fn)]);
     assert!(added);
 
@@ -4665,19 +4590,7 @@ fn hoists_const_bstr_bytes_data_slot_out_of_loop() {
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
         layout: crate::jir::types::LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
-        js: crate::jir::types::JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: unit,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: crate::jir::types::JsFacts::plain(unit),
     });
     let item = ItemId {
         definition: DefinitionId {
@@ -4724,7 +4637,7 @@ fn hoists_const_bstr_bytes_data_slot_out_of_loop() {
 fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
     use super::{
         item_may_be_rewritten_by_hoist_consts, prescan_item_for_hoist_consts, run_sparse,
-        HoistPreScan, HoistSkippedSummary, SparseLoweredRow,
+        HoistPreScan, HoistSkippedSummary,
     };
 
     let mk_fn_link = |name: &str, refs: BTreeSet<JsName>| LinkItem {
@@ -4790,7 +4703,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
     };
     let bstr_const = |s: &str| jsast::rt_call("bstr_bytes_const", vec![jsast::string(s)]);
     let bstr_slot = |s: &str| {
-        Expr::Object(vec![
+        jsast::object(vec![
             (
                 mires_jsast::ptr::BUF.to_owned(),
                 Expr::Member(Box::new(bstr_const(s)), mires_jsast::ptr::BUF.to_owned()),
@@ -4818,11 +4731,9 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
         (EcmaTarget::Es2018, false),
         (EcmaTarget::Latest, true),
     ] {
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ecma_target,
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_ecma_target(ecma_target);
 
         let clone_helper_name = format!("{}demo", crate::lower::js::value::LARGE_ENUM_CLONE_PREFIX);
 
@@ -4896,7 +4807,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                 jsast::function(
                     "pure_tuple_slice_copy",
                     vec!["x".to_owned(), "s".to_owned()],
-                    vec![Stmt::Return(Some(Expr::Object(vec![
+                    vec![Stmt::Return(Some(jsast::object(vec![
                         (
                             "_0".to_owned(),
                             Expr::Member(Box::new(Expr::Ident("x".to_owned())), "_0".to_owned()),
@@ -5053,7 +4964,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                             jsast::id("pure_arith"),
                             vec![
                                 bstr_const("sep"),
-                                Expr::Object(vec![
+                                jsast::object(vec![
                                     ("filename".to_owned(), Expr::Str("src/common.rs".to_owned())),
                                     ("line".to_owned(), Expr::Num(10.0)),
                                     ("col".to_owned(), Expr::Num(1.0)),
@@ -5076,7 +4987,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                             vec![
                                 bstr_const("sep"),
                                 bstr_slot(" "),
-                                Expr::Object(vec![
+                                jsast::object(vec![
                                     ("filename".to_owned(), Expr::Str("src/common.rs".to_owned())),
                                     ("line".to_owned(), Expr::Num(20.0)),
                                     ("col".to_owned(), Expr::Num(2.0)),
@@ -5095,7 +5006,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                     vec![
                         Stmt::Let(
                             "o".to_owned(),
-                            Some(Expr::Object(vec![
+                            Some(jsast::object(vec![
                                 ("clean_bi".to_owned(), Expr::BigInt("11".to_owned())),
                                 ("leaked_bi_prop".to_owned(), Expr::BigInt("22".to_owned())),
                             ])),
@@ -5136,14 +5047,14 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                         vec![
                             SwitchCase::single(
                                 Expr::Str("EncodedTag".to_owned()),
-                                vec![Stmt::Return(Some(Expr::Object(vec![(
+                                vec![Stmt::Return(Some(jsast::object(vec![(
                                     "TAG".to_owned(),
                                     Expr::Str("EncodedTag".to_owned()),
                                 )])))],
                             ),
                             SwitchCase::single(
                                 Expr::Str("LeakedTag".to_owned()),
-                                vec![Stmt::Return(Some(Expr::Object(vec![(
+                                vec![Stmt::Return(Some(jsast::object(vec![(
                                     "TAG".to_owned(),
                                     Expr::Str("LeakedTag".to_owned()),
                                 )])))],
@@ -5178,7 +5089,8 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
         let mut sparse_defined = full_defined.clone();
         let mut sparse_live = full_live.clone();
         let mut skipped_summary = HoistSkippedSummary::default();
-        let mut sparse_rows: Vec<SparseLoweredRow> = Vec::with_capacity(items.len());
+        let mut sparse_rows: Vec<crate::link::compile::PhaseCRow<()>> =
+            Vec::with_capacity(items.len());
         // Snapshot the pre-dropped JS text and refs of every skipped item, just as Wave 3 streams
         // hoist-free items to JS strings and drops their `jsast::Stmt` trees before Stage 6.
         let mut streamed_snapshots: BTreeMap<JsName, (String, BTreeSet<JsName>)> = BTreeMap::new();
@@ -5206,7 +5118,17 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
             ) {
                 HoistPreScan::Retain => {
                     assert!(may_rewrite);
-                    sparse_rows.push(SparseLoweredRow::Retained(Box::new(row)));
+                    let (js_name, result, stats, alloc) = row;
+                    sparse_rows.push(crate::link::compile::PhaseCRow::Retained(Box::new(
+                        crate::link::compile::LoweredRow {
+                            name: js_name,
+                            result: result.map(|item| {
+                                crate::link::compile::LoweredBody::from_item(item, false)
+                            }),
+                            stats,
+                            alloc,
+                        },
+                    )));
                 }
                 HoistPreScan::Skip(facts) => {
                     assert!(!may_rewrite);
@@ -5221,9 +5143,11 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                     // Drop `lowered_res` (`LoweredItem` + `jsast::Stmt`) immediately!
                     drop(lowered_res);
                     streamed_snapshots.insert(js_name.clone(), (rendered, refs));
-                    sparse_rows.push(SparseLoweredRow::Streamed {
+                    sparse_rows.push(crate::link::compile::PhaseCRow::Streamed {
                         name: js_name,
                         has_dts,
+                        commit: (),
+                        facts: None,
                     });
                 }
             }
@@ -5290,22 +5214,22 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
             let full_item = full_row.1.as_ref().unwrap();
             let full_js = jsast::stmt_to_string(&full_item.decl);
             match sparse_row {
-                SparseLoweredRow::Retained(row) => {
-                    assert_eq!(row.0, full_row.0);
-                    let sparse_item = row.1.as_ref().unwrap();
+                crate::link::compile::PhaseCRow::Retained(row) => {
+                    assert_eq!(row.name, full_row.0);
+                    let sparse_item = row.result.as_ref().unwrap();
                     assert_eq!(
-                        jsast::stmt_to_string(&sparse_item.decl),
+                        jsast::stmt_to_string(sparse_item.decl.as_stmt()),
                         full_js,
                         "retained AST mismatch for {}",
-                        row.0
+                        row.name
                     );
                     assert_eq!(
                         sparse_item.refs, full_item.refs,
                         "retained refs mismatch for {}",
-                        row.0
+                        row.name
                     );
                 }
-                SparseLoweredRow::Streamed { name, .. } => {
+                crate::link::compile::PhaseCRow::Streamed { name, .. } => {
                     assert_eq!(*name, full_row.0);
                     let (streamed_js, streamed_refs) = &streamed_snapshots[name];
                     assert_eq!(
@@ -5317,7 +5241,9 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
                         "streamed item `{name}` refs unexpectedly changed under full hoist_consts::run"
                     );
                 }
-                SparseLoweredRow::Declined => unreachable!("fixture has no declined items"),
+                crate::link::compile::PhaseCRow::Declined { .. } => {
+                    unreachable!("fixture has no declined items")
+                }
             }
         }
 
@@ -5416,12 +5342,12 @@ fn compact_const_tables_promotes_small_release_speed_u8_slice_consts_to_typed_ar
             "use_consts",
             vec![],
             vec![Stmt::Return(Some(jsast::array(vec![
-                Expr::Object(vec![
+                jsast::object(vec![
                     ("$b".to_owned(), jsast::id(&small_ok)),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$l".to_owned(), Expr::Num(8.0)),
                 ]),
-                Expr::Object(vec![
+                jsast::object(vec![
                     ("$b".to_owned(), jsast::id(&tiny_skip)),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$l".to_owned(), Expr::Num(3.0)),
@@ -5438,21 +5364,19 @@ fn compact_const_tables_promotes_small_release_speed_u8_slice_consts_to_typed_ar
         live.insert(fn_name);
         lowered.push(make_lowered_row("use_consts", use_fn));
 
-        let opts = Opts {
-            profile: Some(profile),
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_profile(Some(profile));
         let exclusions = collect_program_exclusions(&table, &lowered, &live);
         let mutated = BTreeSet::new();
-        let _ = super::tables::compact_const_tables(
-            &table,
-            &mut lowered,
-            &defined,
-            &live,
-            &exclusions,
-            &mutated,
-            &opts,
-        );
+        let mut const_items = BTreeSet::new();
+        let state = super::HoistProgramState {
+            table: &mut table,
+            defined: &mut defined,
+            live: &mut live,
+            const_items: &mut const_items,
+            exclusions: &exclusions,
+            mutated_idents: &mutated,
+        };
+        let _ = super::tables::compact_const_tables(&mut lowered, &state, &opts, None);
         let find_js = |target: &str| {
             jsast::stmt_to_string(
                 &lowered
@@ -5515,34 +5439,13 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
     let hasher_ty = TypeId(4);
     let other_ty = TypeId(5);
     let plain_int_js = |id: TypeId, width: IntWidth| JsFacts {
-        int: Some(IntFacts {
+        shape: mires_object::jir::types::JsShape::Int(IntFacts {
             signed: false,
             width,
         }),
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        ..JsFacts::plain(id)
     };
-    let plain_adt_js = |id: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let plain_adt_js = JsFacts::plain;
     interns.intern_type(TypeDescriptor {
         id: u64_ty,
         name: None,
@@ -5587,9 +5490,11 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
                 local_hash: 1,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_hasher,
-                fields: vec![
+                fields: mires_object::index_vec::IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(f_acc),
                         ty: u64_ty,
@@ -5605,9 +5510,9 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
                         ty: u64_ty,
                         offset: 24,
                     },
-                ],
+                ]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(16).unwrap()),
         js: plain_adt_js(hasher_ty),
@@ -5621,15 +5526,17 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
                 local_hash: 2,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_other,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(f_conflict),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: plain_adt_js(other_ty),
@@ -5687,7 +5594,7 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
             ]),
             jsast::assign_stmt(
                 AssignTarget::ident("h"),
-                Expr::Object(vec![
+                jsast::object(vec![
                     (
                         "acc_u64".to_owned(),
                         jsast::call(jsast::id("seed_fn"), vec![]),
@@ -5785,11 +5692,9 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
     let mut lowered_size = vec![make_lowered_row("run_hasher", f_decl.clone())];
     let mut lowered = vec![make_lowered_row("run_hasher", f_decl)];
     let exclusions = collect_program_exclusions(&table, &lowered, &live);
-    let size_opts = Opts {
-        profile: Some(mires_object::opts::Profile::ReleaseSize),
-        ecma_target: EcmaTarget::Es2020,
-        ..Opts::default()
-    };
+    let size_opts = Opts::default()
+        .with_profile(Some(mires_object::opts::Profile::ReleaseSize))
+        .with_ecma_target(EcmaTarget::Es2020);
     super::bigint_props::split_bigint_props(
         &table,
         &live,
@@ -5805,11 +5710,9 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
         "expected ReleaseSize to skip typed mixed properties (sponge_u128 live across write, acc_u64 plain read/write):\n{size_split_js}"
     );
 
-    let opts = Opts {
-        profile: Some(mires_object::opts::Profile::ReleaseSpeed),
-        ecma_target: EcmaTarget::Es2020,
-        ..Opts::default()
-    };
+    let opts = Opts::default()
+        .with_profile(Some(mires_object::opts::Profile::ReleaseSpeed))
+        .with_ecma_target(EcmaTarget::Es2020);
     super::bigint_props::split_bigint_props(&table, &live, &mut lowered, &exclusions, &opts);
     let split_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
 
@@ -5847,9 +5750,10 @@ fn splits_quad_u128_and_typed_mixed_u64_struct_props_preserving_node_semantics()
 fn fuses_single_read_packed_temp_into_split_prop_and_fails_closed() {
     use crate::item::LinkJir;
     use crate::jir::ItemSummary;
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        TypeDescriptor,
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructMeta, TypeDescriptor,
     };
     use std::num::NonZeroU64;
 
@@ -5858,17 +5762,8 @@ fn fuses_single_read_packed_temp_into_split_prop_and_fails_closed() {
     let st_ty = TypeId(2);
     let align16 = NonZeroU64::new(16).expect("non-zero");
     let zero_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(id)
     };
     interns.intern_type(TypeDescriptor {
         id: u128_ty,
@@ -5897,15 +5792,17 @@ fn fuses_single_read_packed_temp_into_split_prop_and_fails_closed() {
                 local_hash: 99,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: st_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(sponge_key),
                     ty: u128_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, align16),
         js: zero_js(st_ty, None),
@@ -6241,11 +6138,9 @@ fn fuses_single_read_packed_temp_into_split_prop_and_fails_closed() {
         lowered.push(make_lowered_row(name, decl));
     }
     let exclusions = collect_program_exclusions(&table, &lowered, &live);
-    let opts = Opts {
-        profile: Some(mires_object::opts::Profile::ReleaseSpeed),
-        ecma_target: EcmaTarget::Es2020,
-        ..Opts::default()
-    };
+    let opts = Opts::default()
+        .with_profile(Some(mires_object::opts::Profile::ReleaseSpeed))
+        .with_ecma_target(EcmaTarget::Es2020);
     super::bigint_props::split_bigint_props(&table, &live, &mut lowered, &exclusions, &opts);
 
     let js_of = |name: &str| {
@@ -6355,7 +6250,7 @@ fn folds_known_immutable_typed_array_guards_and_fails_closed() {
         let fb = rt_call(
             "array_ref",
             vec![
-                Expr::Object(vec![
+                jsast::object(vec![
                     ("$b".to_owned(), b()),
                     ("$o".to_owned(), Expr::Num(0.0)),
                     ("$w".to_owned(), Expr::Num(len as f64)),
@@ -6558,14 +6453,16 @@ fn folds_known_immutable_typed_array_guards_and_fails_closed() {
 
     let exclusions = collect_program_exclusions(&table, &lowered, &live);
     let mutated = BTreeSet::new();
-    super::tables::fold_known_typed_array_guards(
-        &table,
-        &mut lowered,
-        &defined,
-        &live,
-        &exclusions,
-        &mutated,
-    );
+    let mut const_items = BTreeSet::new();
+    let state = super::HoistProgramState {
+        table: &mut table,
+        defined: &mut defined,
+        live: &mut live,
+        const_items: &mut const_items,
+        exclusions: &exclusions,
+        mutated_idents: &mutated,
+    };
+    super::tables::fold_known_typed_array_guards(&mut lowered, &state);
 
     let js_of = |name: &str| {
         let row = lowered

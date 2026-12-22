@@ -1,0 +1,469 @@
+//! Exhaustive single-source `StandardOperation` address-observation dispatch tables.
+
+use mires_object::jir::semantic::StandardOperation;
+
+use crate::analysis::reach::InterceptedOpPolicy;
+
+use super::StdOpArgAddrMode;
+
+/// Whether `op` can be intercepted at call sites under any `InterceptedOpPolicy` configuration.
+pub(crate) const fn is_ever_intercepted_std_op(op: StandardOperation) -> bool {
+    InterceptedOpPolicy::all_intercepted().is_intercepted_call_site(op)
+}
+
+/// Whether `op` is a global-allocator `Rc`/`Arc`/`RefCell`/`Mutex`/`RwLock` op that may be
+/// lowered via `rc_cell` promotion or stdlib MIR whose address-observation contract is governed
+/// by the audited [`std_op_addr_free_arg_mode`] / [`std_op_deep_param0_addr_mode`] tables.
+pub(super) const fn is_rc_cell_std_op(op: StandardOperation) -> bool {
+    use StandardOperation as S;
+    matches!(
+        op,
+        S::RcNew
+            | S::RcClone
+            | S::RcDeref
+            | S::RcDrop
+            | S::RcFromVec
+            | S::RcFromSliceCopy
+            | S::RcFromBox
+            | S::RcFromStr
+            | S::RcFromString
+            | S::RcSameAlloc
+            | S::RefCellNew
+            | S::RefCellBorrow
+            | S::RefCellBorrowMut
+            | S::RefCellIntoInner
+            | S::RefCellGetMut
+            | S::RefCellReplace
+            | S::RefCellRefDeref
+            | S::RefCellRefMutDeref
+            | S::RefCellRefMutDerefMut
+            | S::MutexNew
+            | S::MutexLock
+            | S::MutexTryLock
+            | S::MutexIntoInner
+            | S::MutexGetMut
+            | S::MutexIsPoisoned
+            | S::MutexClearPoison
+            | S::MutexGuardDeref
+            | S::MutexGuardDerefMut
+            | S::RwLockNew
+            | S::RwLockRead
+            | S::RwLockTryRead
+            | S::RwLockWrite
+            | S::RwLockTryWrite
+            | S::RwLockIntoInner
+            | S::RwLockGetMut
+            | S::RwLockIsPoisoned
+            | S::RwLockClearPoison
+            | S::RwLockReadGuardDeref
+            | S::RwLockWriteGuardDeref
+            | S::RwLockWriteGuardDerefMut
+    )
+}
+
+/// Exhaustive single-source address-observation table for [`StandardOperation`] arguments.
+///
+/// Only operations whose lowered JS/runtime implementation is guaranteed never to read `_boxes`
+/// or `$bo`/`$ps`/`$f`/`$es` on `arg_idx` (and never to store `arg_idx` into escaping memory)
+/// return `NoAddrNoRet` / `NoAddrMayRet`. Every other operation fails closed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive single-source StandardOperation address-observation dispatch table"
+)]
+pub(crate) const fn std_op_addr_free_arg_mode(
+    op: StandardOperation,
+    arg_idx: usize,
+) -> StdOpArgAddrMode {
+    use StandardOperation as S;
+    use StdOpArgAddrMode as M;
+    match op {
+        // Receiver-only Vec / NativeVec operations: arg 0 is `&Vec` / `&mut Vec` (the header
+        // struct, whose buffer/slice/ptr returns point into the separate heap allocation, never
+        // into the `Vec` header itself). Element/slice arguments (`arg_idx >= 1`) may carry
+        // references that escape into the Vec, so they fail closed.
+        S::NativeVecCapacity
+        | S::NativeVecAsPtr
+        | S::NativeVecAsMutPtr
+        | S::NativeVecAsSlice
+        | S::NativeVecAsMutSlice
+        | S::NativeVecReserve
+        | S::NativeVecReserveExact
+        | S::NativeVecTryReserve
+        | S::NativeVecTryReserveExact
+        | S::NativeVecShrinkTo
+        | S::NativeVecTryShrinkTo
+        | S::NativeVecGrowOne
+        | S::NativeVecPush
+        | S::NativeVecPushMut
+        | S::NativeVecPop
+        | S::NativeVecIntoBoxedSlice
+        | S::VecAsSlice
+        | S::VecResize
+        | S::VecLen
+        | S::VecCapacity
+        | S::VecPush
+        | S::VecPushMut
+        | S::VecClear
+        | S::VecReserve
+        | S::VecReserveExact
+        | S::VecAsMutSlice
+        | S::VecPop
+        | S::VecIsEmpty
+        | S::VecRemove
+        | S::VecIndex
+        | S::VecIndexMut
+        | S::VecDrop
+        | S::VecShrinkToFit
+        | S::VecTruncate
+        | S::VecSwapRemove
+        | S::VecExtendFromSlice
+        | S::VecExtendFromVec
+        | S::VecClone
+        | S::VecRangeIndex
+        | S::VecRangeIndexMut
+        | S::VecIter
+        | S::VecIterMut
+        | S::VecReplace
+        | S::SliceSwap => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Swaps two `Vec` headers in place without observing either header's address.
+        S::VecMemSwap => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Receiver-only String / NativeString operations (arg 0 is `&String`/`&mut String`).
+        S::NativeStrAsStr
+        | S::NativeStrLen
+        | S::NativeStrCapacity
+        | S::NativeStrClear
+        | S::NativeStrTruncate
+        | S::NativeStrPop
+        | S::NativeStrReserve
+        | S::NativeStrShrinkTo
+        | S::NativeStrPush
+        | S::NativeStrToAsciiLowercase
+        | S::NativeStrToAsciiUppercase
+        | S::NativeStrRepeat
+        | S::NativeStrExtendWithin
+        | S::NativeStrFromStr
+        | S::StringAsStr
+        | S::StringLen
+        | S::StringCapacity
+        | S::StringPush
+        | S::StringClear
+        | S::StringDrop
+        | S::StringFmtWriteChar
+        | S::F64FromStr
+        | S::F32FromStr
+        | S::F64SpecToString
+        | S::IntToString
+        | S::BoolToString
+        | S::CharToString => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // String/str mutations copying bytes from a `&str` source without retaining its pointer.
+        S::NativeStrPushStr | S::NativeStrCloneFrom | S::StringPushStr | S::StringFmtWriteStr => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        S::NativeStrReplaceSlice => {
+            if arg_idx == 0 || arg_idx == 3 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Read-only str/byte-slice inspections and allocations copying bytes out.
+        S::StrToLowercase
+        | S::StrToUppercase
+        | S::StrFromUtf16
+        | S::StrFromUtf16Lossy
+        | S::StrEncodeUtf16
+        | S::EncodeUtf16Next
+        | S::EncodeUtf16SizeHint
+        | S::EncodeUtf16Count
+        | S::VecFromEncodeUtf16
+        | S::VecExtendEncodeUtf16
+        | S::StrEqIgnoreAsciiCase
+        | S::StrTrimAscii
+        | S::StrTrimAsciiStart
+        | S::StrTrimAsciiEnd
+        | S::StrReplace
+        | S::StrReplacen
+        | S::StrSplitOnce
+        | S::StrRsplitOnce
+        | S::StrChars
+        | S::CharsNext
+        | S::CharsNextBack
+        | S::CharsCount
+        | S::CharsAsStr
+        | S::CharsSizeHint
+        | S::SliceContainsU8
+        | S::SliceStartsWithU8
+        | S::SliceEndsWithU8
+        | S::SliceStartsWithU16
+        | S::SliceEndsWithU16
+        | S::SliceEqU16
+        | S::SliceCmpU16
+        | S::StrLen
+        | S::StrIsCharBoundary
+        | S::StrStartsWith
+        | S::StrEndsWith
+        | S::StrFind
+        | S::StrRFind
+        | S::StrContains
+        | S::StrEq
+        | S::StrCmp
+        | S::StrPartialCmp
+        | S::StrIsAscii
+        | S::SliceIsAscii
+        | S::StrByteAt
+        | S::BstrEq
+        | S::BstrCmp
+        | S::BstrStartsWith
+        | S::BstrEndsWith
+        | S::BstrContains
+        | S::BstrFindChar
+        | S::BstrRfindChar
+        | S::BstrFindStr
+        | S::BstrRfindStr => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Subslice str ops: may return a subslice carrying arg 0's provenance under `fat_str`.
+        S::StrTrim
+        | S::StrTrimStart
+        | S::StrTrimEnd
+        | S::StrIndex
+        | S::StrGet
+        | S::StrSliceUnchecked => {
+            if arg_idx == 0 {
+                M::NoAddrMayRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        S::StrStripPrefix | S::StrStripSuffix => match arg_idx {
+            0 => M::NoAddrMayRet,
+            1 => M::NoAddrNoRet,
+            _ => M::MayObserveOrEscape,
+        },
+
+        // Native BTreeMap and iterator receivers: arg 0 is `&self`/`&mut self` (header struct;
+        // returned `&K`/`&V` point into heap map nodes, never into the map/iterator header).
+        // Key/value arguments fail closed so custom `Ord` impls or stored refs stay tracked.
+        S::BTreeMapLen
+        | S::BTreeMapIsEmpty
+        | S::BTreeMapClear
+        | S::BTreeMapContainsKey
+        | S::BTreeMapGet
+        | S::BTreeMapGetMut
+        | S::BTreeMapInsert
+        | S::BTreeMapRemove
+        | S::BTreeMapDrop
+        | S::BTreeMapIter
+        | S::BTreeMapKeys
+        | S::BTreeMapValues
+        | S::BTreeMapIntoIter
+        | S::BTreeMapClone
+        | S::BTreeMapIterNext
+        | S::BTreeMapIterNextBack
+        | S::BTreeMapIterSizeHint
+        | S::BTreeMapIterLen
+        | S::BTreeMapIterClone
+        | S::BTreeMapKeysNext
+        | S::BTreeMapKeysNextBack
+        | S::BTreeMapKeysSizeHint
+        | S::BTreeMapKeysLen
+        | S::BTreeMapKeysClone
+        | S::BTreeMapValuesNext
+        | S::BTreeMapValuesNextBack
+        | S::BTreeMapValuesSizeHint
+        | S::BTreeMapValuesLen
+        | S::BTreeMapValuesClone
+        | S::BTreeMapIntoIterNext
+        | S::BTreeMapIntoIterNextBack
+        | S::BTreeMapIntoIterSizeHint
+        | S::BTreeMapIntoIterLen
+        | S::BTreeMapIntoIterDrop => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Receiver-only `RefCell`/`Mutex`/`RwLock` borrow/lock/get_mut ops: never observe
+        // `&self`'s address and only return a guard or reference carrying `&self`.
+        S::RefCellBorrow
+        | S::RefCellBorrowMut
+        | S::RefCellGetMut
+        | S::MutexLock
+        | S::MutexTryLock
+        | S::MutexGetMut
+        | S::RwLockRead
+        | S::RwLockTryRead
+        | S::RwLockWrite
+        | S::RwLockTryWrite
+        | S::RwLockGetMut => {
+            if arg_idx == 0 {
+                M::NoAddrMayRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Read/clear poison flags on `mires-std` `Mutex`/`RwLock`: scalar only, never return ref.
+        S::MutexIsPoisoned | S::MutexClearPoison | S::RwLockIsPoisoned | S::RwLockClearPoison => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Global-allocator `Rc`/`Arc` clone, deref, and drop (`backend/src/jir/classify.rs::rc_op`
+        // guarantees ZST `Global` allocator): reads the inner `NonNull<RcInner<T>>` without
+        // observing the outer `&Rc`/`&mut Rc` slot address and never returns a reference into
+        // `&Rc` itself. `std_op_deep_param0_addr_mode` stays fail-closed for `RefToWrappedAgg`.
+        S::RcClone | S::RcDeref | S::RcDrop => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Everything else fails closed (allocators, raw-parts conversions, formatters, sorts,
+        // `SliceToVec`, `BoxDrop`, `TypeId`, constructors with no ref args).
+        S::TypedAlloc
+        | S::TypedRealloc
+        | S::TypedDealloc
+        | S::BoxNew
+        | S::TypedDeallocRaw
+        | S::RcAllocSlice
+        | S::ArcAllocSlice
+        | S::NativeVecNew
+        | S::NativeVecWithCapacity
+        | S::NativeVecFromElemZeroed
+        | S::NativeVecFromArray
+        | S::NativeVecFromRawParts
+        | S::NativeStrNew
+        | S::NativeStrWithCapacity
+        | S::NativeStrFromVec
+        | S::NativeStrIntoBytes
+        | S::VecNew
+        | S::VecWithCapacity
+        | S::VecFromElem
+        | S::VecFromBoxArray
+        | S::SliceToVec
+        | S::StringNew
+        | S::StringWithCapacity
+        | S::BTreeMapNew
+        | S::BTreeMapIterDefault
+        | S::BTreeMapKeysDefault
+        | S::BTreeMapValuesDefault
+        | S::BTreeMapIntoIterDefault
+        | S::FormatArgsNew
+        | S::FormatArgumentNewDisplay
+        | S::FormatArgumentNewLowerHex
+        | S::FormatArgumentNewUpperHex
+        | S::FormatArgsToString
+        | S::StringFmtWriteFmt
+        | S::SliceSort
+        | S::SliceSortCmp
+        | S::SliceReverse
+        | S::RcNew
+        | S::RcFromVec
+        | S::RcFromSliceCopy
+        | S::RcFromBox
+        | S::RcFromStr
+        | S::RcFromString
+        | S::RefCellNew
+        | S::RefCellIntoInner
+        | S::MutexNew
+        | S::MutexIntoInner
+        | S::RwLockNew
+        | S::RwLockIntoInner
+        | S::TypeIdEq
+        | S::TypeIdPartialEq
+        | S::TypeIdPartialNe
+        | S::PanicHasCustomHook
+        | S::PanicHookInstall
+        | S::SliceRevSwap
+        | S::SliceAlignTo
+        | S::SliceCmp
+        | S::PtrSwapNonOverlapping
+        | S::PartialOrdLt
+        | S::ZipNew => M::MayObserveOrEscape,
+        S::BoxDrop | S::RefCellReplace => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        S::RcSameAlloc => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut => {
+            if arg_idx == 0 {
+                M::NoAddrMayRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+    }
+}
+
+/// Deep-pointee `param 0` address-observation mode for [`StandardOperation`] guard deref ops
+/// receiving `&Guard` / `&mut Guard` in `AddrTrackState::RefToWrappedAgg`.
+pub(crate) const fn std_op_deep_param0_addr_mode(op: StandardOperation) -> StdOpArgAddrMode {
+    use StandardOperation as S;
+    use StdOpArgAddrMode as M;
+    match op {
+        S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut => M::NoAddrMayRet,
+        _ => M::MayObserveOrEscape,
+    }
+}

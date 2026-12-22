@@ -30,20 +30,245 @@ use super::{
     LoopHoistAnalysis,
 };
 
+/// Exception-handling nesting context during [`FusedLoopScan`].
+///
+/// Replaces the `(in_try_any: bool, in_try_body: bool)` pair so the illegal
+/// `(in_try_any: false, in_try_body: true)` state is unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TryScope {
+    /// Outside any `try { .. } catch { .. }`.
+    #[default]
+    Outside,
+    /// Inside a `catch` handler not enclosed by any outer `try` body.
+    CatchOnly,
+    /// Inside a `try` body (including nested `catch` handlers inside an outer `try` body).
+    TryBody,
+}
+
+impl TryScope {
+    #[inline]
+    const fn in_try_any(self) -> bool {
+        !matches!(self, Self::Outside)
+    }
+
+    #[inline]
+    const fn in_try_body(self) -> bool {
+        matches!(self, Self::TryBody)
+    }
+
+    #[inline]
+    const fn enter_try_body(self) -> Self {
+        Self::TryBody
+    }
+
+    #[inline]
+    const fn enter_catch_handler(self) -> Self {
+        match self {
+            Self::TryBody => Self::TryBody,
+            Self::Outside | Self::CatchOnly => Self::CatchOnly,
+        }
+    }
+}
+
+/// Compact bitset of downward-inherited AST-walk activity flags for [`ScanScope`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScanFlags(u8);
+
+impl ScanFlags {
+    const WRITES: u8 = 1 << 0;
+    const PROP_READS: u8 = 1 << 1;
+    const UNWINDOW: u8 = 1 << 2;
+    const MUT_NONDIV: u8 = 1 << 3;
+    const IN_THROW: u8 = 1 << 4;
+    const IN_RAW_ARRAY_TERNARY: u8 = 1 << 5;
+
+    const FULL_LOOP: Self =
+        Self(Self::WRITES | Self::PROP_READS | Self::UNWINDOW | Self::MUT_NONDIV);
+
+    #[inline]
+    const fn contains(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    const fn with(self, bit: u8) -> Self {
+        Self(self.0 | bit)
+    }
+
+    #[inline]
+    const fn without(self, bit: u8) -> Self {
+        Self(self.0 & !bit)
+    }
+}
+
+/// Immutable, `Copy` downward-propagated lexical/control-flow scope passed by value through
+/// [`FusedLoopScan`] recursion, eliminating manual save/restore bookkeeping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScanScope {
+    flags: ScanFlags,
+    try_scope: TryScope,
+}
+
+impl ScanScope {
+    const FULL_LOOP: Self = Self {
+        flags: ScanFlags::FULL_LOOP,
+        try_scope: TryScope::Outside,
+    };
+
+    const fn refresh_after_field_hoist(need_reads: bool) -> Self {
+        let mut flags = ScanFlags(ScanFlags::MUT_NONDIV | ScanFlags::IN_THROW);
+        if need_reads {
+            flags = flags.with(ScanFlags::PROP_READS);
+        }
+        Self {
+            flags,
+            try_scope: TryScope::Outside,
+        }
+    }
+
+    #[inline]
+    const fn writes_active(self) -> bool {
+        self.flags.contains(ScanFlags::WRITES)
+    }
+
+    #[inline]
+    const fn prop_reads_active(self) -> bool {
+        self.flags.contains(ScanFlags::PROP_READS)
+    }
+
+    #[inline]
+    const fn unwindow_active(self) -> bool {
+        self.flags.contains(ScanFlags::UNWINDOW)
+    }
+
+    #[inline]
+    const fn mut_nondiv_active(self) -> bool {
+        self.flags.contains(ScanFlags::MUT_NONDIV)
+    }
+
+    #[inline]
+    const fn in_throw(self) -> bool {
+        self.flags.contains(ScanFlags::IN_THROW)
+    }
+
+    #[inline]
+    const fn in_raw_array_ternary(self) -> bool {
+        self.flags.contains(ScanFlags::IN_RAW_ARRAY_TERNARY)
+    }
+
+    #[inline]
+    const fn in_try_body(self) -> bool {
+        self.try_scope.in_try_body()
+    }
+
+    #[inline]
+    const fn without_mut_nondiv(mut self) -> Self {
+        self.flags = self.flags.without(ScanFlags::MUT_NONDIV);
+        self
+    }
+
+    #[inline]
+    const fn without_prop_reads(mut self) -> Self {
+        self.flags = self.flags.without(ScanFlags::PROP_READS);
+        self
+    }
+
+    #[inline]
+    const fn enter_diverging_branch(mut self) -> Self {
+        if !self.try_scope.in_try_any() {
+            self.flags = self.flags.without(ScanFlags::WRITES);
+        }
+        self.flags = self.flags.without(ScanFlags::PROP_READS);
+        if !self.try_scope.in_try_body() {
+            self.flags = self.flags.without(ScanFlags::MUT_NONDIV);
+        }
+        self
+    }
+
+    #[inline]
+    const fn enter_throw(mut self) -> Self {
+        self.flags = self.flags.with(ScanFlags::IN_THROW);
+        self
+    }
+
+    #[inline]
+    const fn enter_try_body(mut self) -> Self {
+        self.try_scope = self.try_scope.enter_try_body();
+        self
+    }
+
+    #[inline]
+    const fn enter_catch_handler(mut self) -> Self {
+        self.try_scope = self.try_scope.enter_catch_handler();
+        self
+    }
+
+    #[inline]
+    const fn enter_hoisted_window(mut self) -> Self {
+        self.flags = self
+            .flags
+            .without(ScanFlags::PROP_READS)
+            .without(ScanFlags::UNWINDOW);
+        self
+    }
+
+    #[inline]
+    const fn enter_raw_array_ternary(mut self) -> Self {
+        self.flags = self.flags.with(ScanFlags::IN_RAW_ARRAY_TERNARY);
+        self
+    }
+}
+
+/// Monotone summary of mutating calls seen in a loop.
+///
+/// Replaces the `(has_mutating_call: bool, has_mutating_call_all: bool)` pair so the illegal
+/// `(has_mutating_call: true, has_mutating_call_all: false)` state is unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum MutatingCallSeen {
+    /// No mutating call seen anywhere in the loop.
+    #[default]
+    None,
+    /// Seen only on definitely-diverging paths outside `try` bodies.
+    DivergingOnly,
+    /// Seen on a non-diverging path (or inside a `try` body).
+    NonDiverging,
+}
+
+impl MutatingCallSeen {
+    #[inline]
+    fn note(&mut self, mut_nondiv_active: bool) {
+        if mut_nondiv_active {
+            *self = Self::NonDiverging;
+        } else if *self == Self::None {
+            *self = Self::DivergingOnly;
+        }
+    }
+
+    #[inline]
+    const fn has_any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    const fn has_nondiv(self) -> bool {
+        matches!(self, Self::NonDiverging)
+    }
+
+    #[inline]
+    const fn needs_check(self, mut_nondiv_active: bool) -> bool {
+        match self {
+            Self::None => true,
+            Self::DivergingOnly => mut_nondiv_active,
+            Self::NonDiverging => false,
+        }
+    }
+}
+
 /// Single-pass borrowed-key loop scanner fusing all candidate, write, read, unwindow, call,
 /// nested-loop, and alias-presence analyses that previously required 10+ full-loop AST walks.
 struct FusedLoopScan<'a> {
     local_names: &'a HashSet<String>,
     readonly_callees: Option<&'a BTreeSet<JsName>>,
-    // Active-scope tracking flags preserving exact per-visitor semantics.
-    writes_active: bool,
-    prop_reads_active: bool,
-    unwindow_active: bool,
-    mut_nondiv_active: bool,
-    in_try_any: bool,
-    in_try_body: bool,
-    in_throw: bool,
-    in_raw_array_ternary: bool,
     // Collected borrowed results (converted to owned `String` at most once per unique key).
     assigned_in_loop: HashSet<&'a str>,
     assigned_in_loop_closure: HashSet<String>,
@@ -55,9 +280,8 @@ struct FusedLoopScan<'a> {
     unwindow_target_idents: HashSet<&'a str>,
     unwindow_assigned_fields: Vec<(&'a str, &'a str, &'a str)>,
     ident_copy_srcs: Vec<&'a str>,
+    mutating_call: MutatingCallSeen,
     has_non_panic: bool,
-    has_mutating_call: bool,
-    has_mutating_call_all: bool,
     has_nested_loop: bool,
     has_window_op: bool,
 }
@@ -70,14 +294,6 @@ impl<'a> FusedLoopScan<'a> {
         Self {
             local_names,
             readonly_callees,
-            writes_active: true,
-            prop_reads_active: true,
-            unwindow_active: true,
-            mut_nondiv_active: true,
-            in_try_any: false,
-            in_try_body: false,
-            in_throw: false,
-            in_raw_array_ternary: false,
             assigned_in_loop: HashSet::new(),
             assigned_in_loop_closure: HashSet::new(),
             props_written_in_loop: HashSet::new(),
@@ -88,9 +304,8 @@ impl<'a> FusedLoopScan<'a> {
             unwindow_target_idents: HashSet::new(),
             unwindow_assigned_fields: Vec::new(),
             ident_copy_srcs: Vec::new(),
+            mutating_call: MutatingCallSeen::None,
             has_non_panic: false,
-            has_mutating_call: false,
-            has_mutating_call_all: false,
             has_nested_loop: false,
             has_window_op: false,
         }
@@ -109,8 +324,8 @@ impl<'a> FusedLoopScan<'a> {
     }
 
     #[inline]
-    fn record_assign_meta(&mut self, dst: &'a str, rhs: &'a Expr) {
-        if self.unwindow_active {
+    fn record_assign_meta(&mut self, dst: &'a str, rhs: &'a Expr, scope: ScanScope) {
+        if scope.unwindow_active() {
             if let Some((Expr::Ident(obj), prop)) = static_prop_access(rhs) {
                 if is_hoistable_field_prop(prop) {
                     self.unwindow_assigned_fields
@@ -126,56 +341,39 @@ impl<'a> FusedLoopScan<'a> {
     }
 
     #[inline]
-    fn note_mutating_call(&mut self) {
-        self.has_mutating_call_all = true;
-        if self.mut_nondiv_active {
-            self.has_mutating_call = true;
-        }
+    fn note_mutating_call(&mut self, scope: ScanScope) {
+        self.mutating_call.note(scope.mut_nondiv_active());
     }
 
-    fn scan_stmts(&mut self, stmts: &'a [Stmt]) {
+    fn scan_stmts(&mut self, stmts: &'a [Stmt], scope: ScanScope) {
         for (i, stmt) in stmts.iter().enumerate() {
-            let skip_mut_stmt = !self.in_try_body
+            let skip_mut_stmt = !scope.in_try_body()
                 && matches!(stmt, Stmt::ExprStmt(_))
                 && matches!(stmts.get(i + 1), Some(Stmt::Throw(_)));
-            if skip_mut_stmt {
-                let prev = self.mut_nondiv_active;
-                self.mut_nondiv_active = false;
-                self.scan_stmt(stmt);
-                self.mut_nondiv_active = prev;
+            let stmt_scope = if skip_mut_stmt {
+                scope.without_mut_nondiv()
             } else {
-                self.scan_stmt(stmt);
-            }
+                scope
+            };
+            self.scan_stmt(stmt, stmt_scope);
         }
     }
 
-    fn scan_if_branch(&mut self, branch: &'a [Stmt]) {
-        let div = (self.writes_active || self.prop_reads_active || self.mut_nondiv_active)
+    fn scan_if_branch(&mut self, branch: &'a [Stmt], scope: ScanScope) {
+        let div = (scope.writes_active() || scope.prop_reads_active() || scope.mut_nondiv_active())
             && stmts_definitely_diverge(branch);
-        if !div {
-            self.scan_stmts(branch);
-            return;
-        }
-        let prev_w = self.writes_active;
-        let prev_pr = self.prop_reads_active;
-        let prev_m = self.mut_nondiv_active;
-        if !self.in_try_any {
-            self.writes_active = false;
-        }
-        self.prop_reads_active = false;
-        if !self.in_try_body {
-            self.mut_nondiv_active = false;
-        }
-        self.scan_stmts(branch);
-        self.writes_active = prev_w;
-        self.prop_reads_active = prev_pr;
-        self.mut_nondiv_active = prev_m;
+        let branch_scope = if div {
+            scope.enter_diverging_branch()
+        } else {
+            scope
+        };
+        self.scan_stmts(branch, branch_scope);
     }
 
-    fn scan_stmt(&mut self, stmt: &'a Stmt) {
+    fn scan_stmt(&mut self, stmt: &'a Stmt, scope: ScanScope) {
         match stmt {
             Stmt::FunctionDecl { .. } => {
-                if self.writes_active {
+                if scope.writes_active() {
                     collect_written_idents_stmts_with(
                         std::slice::from_ref(stmt),
                         &mut self.assigned_in_loop_closure,
@@ -184,94 +382,84 @@ impl<'a> FusedLoopScan<'a> {
                 }
             }
             Stmt::Let(dst, init) => {
-                if self.writes_active {
+                if scope.writes_active() {
                     self.assigned_in_loop.insert(dst.as_str());
                 }
                 if let Some(rhs) = init {
-                    self.record_assign_meta(dst.as_str(), rhs);
-                    self.scan_expr(rhs);
+                    self.record_assign_meta(dst.as_str(), rhs, scope);
+                    self.scan_expr(rhs, scope);
                 }
             }
             Stmt::Const(dst, rhs) => {
-                if self.writes_active {
+                if scope.writes_active() {
                     self.assigned_in_loop.insert(dst.as_str());
                 }
-                self.record_assign_meta(dst.as_str(), rhs);
-                self.scan_expr(rhs);
+                self.record_assign_meta(dst.as_str(), rhs, scope);
+                self.scan_expr(rhs, scope);
             }
             Stmt::Lets(decls) => {
                 for (dst, init) in decls {
-                    if self.writes_active {
+                    if scope.writes_active() {
                         self.assigned_in_loop.insert(dst.as_str());
                     }
                     if let Some(rhs) = init {
-                        self.record_assign_meta(dst.as_str(), rhs);
-                        self.scan_expr(rhs);
+                        self.record_assign_meta(dst.as_str(), rhs, scope);
+                        self.scan_expr(rhs, scope);
                     }
                 }
             }
-            Stmt::ExprStmt(e) => self.scan_expr(e),
+            Stmt::ExprStmt(e) => self.scan_expr(e, scope),
             Stmt::Return(opt) => {
                 if let Some(e) = opt {
-                    self.scan_expr(e);
+                    self.scan_expr(e, scope);
                 }
             }
             Stmt::Throw(e) => {
-                if self.in_try_body {
-                    self.scan_expr(e);
+                let throw_scope = if scope.in_try_body() {
+                    scope
                 } else {
-                    let prev = self.in_throw;
-                    self.in_throw = true;
-                    self.scan_expr(e);
-                    self.in_throw = prev;
-                }
+                    scope.enter_throw()
+                };
+                self.scan_expr(e, throw_scope);
             }
             Stmt::If(c, a, b) => {
-                self.scan_expr(c);
-                self.scan_if_branch(a);
+                self.scan_expr(c, scope);
+                self.scan_if_branch(a, scope);
                 if let Some(eb) = b {
-                    self.scan_if_branch(eb);
+                    self.scan_if_branch(eb, scope);
                 }
             }
             Stmt::Switch(disc, cases) => {
-                self.scan_expr(disc);
+                self.scan_expr(disc, scope);
+                let test_scope = scope.without_prop_reads();
                 for case in cases {
-                    let prev_pr = self.prop_reads_active;
-                    self.prop_reads_active = false;
                     for t in case.tests() {
-                        self.scan_expr(t);
+                        self.scan_expr(t, test_scope);
                     }
-                    self.prop_reads_active = prev_pr;
-                    self.scan_stmts(case.body());
+                    self.scan_stmts(case.body(), scope);
                 }
             }
             Stmt::LoopForever(b) => {
                 self.has_nested_loop = true;
-                self.scan_stmts(b);
+                self.scan_stmts(b, scope);
             }
             Stmt::While(c, b) => {
                 self.has_nested_loop = true;
-                self.scan_expr(c);
-                self.scan_stmts(b);
+                self.scan_expr(c, scope);
+                self.scan_stmts(b, scope);
             }
-            Stmt::Block(b) => self.scan_stmts(b),
-            Stmt::Labeled(_, inner) => self.scan_stmt(inner),
+            Stmt::Block(b) => self.scan_stmts(b, scope),
+            Stmt::Labeled(_, inner) => self.scan_stmt(inner, scope),
             Stmt::TryCatch {
                 body,
                 binding,
                 handler,
             } => {
-                if self.writes_active {
+                if scope.writes_active() {
                     self.assigned_in_loop.insert(binding.as_str());
                 }
-                let prev_any = self.in_try_any;
-                let prev_body = self.in_try_body;
-                self.in_try_any = true;
-                self.in_try_body = true;
-                self.scan_stmts(body);
-                self.in_try_body = prev_body;
-                self.scan_stmts(handler);
-                self.in_try_any = prev_any;
+                self.scan_stmts(body, scope.enter_try_body());
+                self.scan_stmts(handler, scope.enter_catch_handler());
             }
             Stmt::Break(_)
             | Stmt::Continue(_)
@@ -281,23 +469,23 @@ impl<'a> FusedLoopScan<'a> {
         }
     }
 
-    fn scan_assign_target(&mut self, target: &'a AssignTarget) {
+    fn scan_assign_target(&mut self, target: &'a AssignTarget, scope: ScanScope) {
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(obj, _) => self.scan_expr(obj),
+            AssignTarget::Member { object: obj, .. } => self.scan_expr(obj, scope),
             AssignTarget::Index(obj, key) => {
-                self.scan_expr(obj);
-                self.scan_expr(key);
+                self.scan_expr(obj, scope);
+                self.scan_expr(key, scope);
             }
         }
     }
 
-    fn scan_call_expr(&mut self, callee: &'a Expr, args: &'a [ArgOrElem]) {
+    fn scan_call_expr(&mut self, callee: &'a Expr, args: &'a [ArgOrElem], scope: ScanScope) {
         let shim = rt_shim_member(callee);
         match shim {
             Some(ShimHelper::Unwindow) => {
                 self.has_window_op = true;
-                if self.unwindow_active {
+                if scope.unwindow_active() {
                     if let Some(ArgOrElem::Value(arg0)) = args.first() {
                         if let Some((Expr::Ident(obj), prop)) = static_prop_access(arg0) {
                             if is_hoistable_field_prop(prop) {
@@ -316,12 +504,12 @@ impl<'a> FusedLoopScan<'a> {
         }
         let is_panic = is_panic_callee(callee);
         let has_spread = args.iter().any(|a| a.as_value().is_none());
-        if !self.in_throw {
+        if !scope.in_throw() {
             if is_panic {
-                if self.in_try_body || has_spread {
+                if scope.in_try_body() || has_spread {
                     self.has_non_panic = true;
-                    if !self.in_raw_array_ternary {
-                        self.note_mutating_call();
+                    if !scope.in_raw_array_ternary() {
+                        self.note_mutating_call(scope);
                     }
                 }
             } else {
@@ -329,9 +517,8 @@ impl<'a> FusedLoopScan<'a> {
                 if !self.has_non_panic && (!pure_math_or_char || has_spread) {
                     self.has_non_panic = true;
                 }
-                if !self.in_raw_array_ternary
-                    && (!self.has_mutating_call_all
-                        || (self.mut_nondiv_active && !self.has_mutating_call))
+                if !scope.in_raw_array_ternary()
+                    && self.mutating_call.needs_check(scope.mut_nondiv_active())
                 {
                     let is_readonly_rt =
                         matches!(shim, Some(ShimHelper::Unwindow | ShimHelper::ArrayRef));
@@ -359,21 +546,21 @@ impl<'a> FusedLoopScan<'a> {
                             && !is_pure_array_check
                             && !is_readonly_user)
                     {
-                        self.note_mutating_call();
+                        self.note_mutating_call(scope);
                     }
                 }
             }
         }
-        self.scan_expr(callee);
+        self.scan_expr(callee, scope);
         for a in args {
-            self.scan_expr(a.expr());
+            self.scan_expr(a.expr(), scope);
         }
     }
 
-    fn scan_expr(&mut self, expr: &'a Expr) {
+    fn scan_expr(&mut self, expr: &'a Expr, scope: ScanScope) {
         match expr {
             Expr::Arrow(..) => {
-                if self.writes_active {
+                if scope.writes_active() {
                     collect_written_idents_expr(expr, &mut self.assigned_in_loop_closure);
                 }
             }
@@ -385,15 +572,15 @@ impl<'a> FusedLoopScan<'a> {
             | Expr::Null
             | Expr::Ident(_) => {}
             Expr::Raw(_) => {
-                if !self.in_throw {
+                if !scope.in_throw() {
                     self.has_non_panic = true;
-                    if !self.in_raw_array_ternary {
-                        self.note_mutating_call();
+                    if !scope.in_raw_array_ternary() {
+                        self.note_mutating_call(scope);
                     }
                 }
             }
             Expr::Member(obj, prop) => {
-                if self.prop_reads_active {
+                if scope.prop_reads_active() {
                     if let Expr::Ident(id) = obj.as_ref() {
                         if is_hoistable_field_prop(prop) {
                             *self
@@ -408,11 +595,11 @@ impl<'a> FusedLoopScan<'a> {
                         }
                     }
                 }
-                self.scan_expr(obj);
+                self.scan_expr(obj, scope);
             }
             Expr::Index(obj, key) => {
                 if let Expr::Str(prop) = key.as_ref() {
-                    if self.prop_reads_active {
+                    if scope.prop_reads_active() {
                         if let Expr::Ident(id) = obj.as_ref() {
                             if is_hoistable_field_prop(prop) {
                                 *self
@@ -427,30 +614,30 @@ impl<'a> FusedLoopScan<'a> {
                             }
                         }
                     }
-                    self.scan_expr(obj);
+                    self.scan_expr(obj, scope);
                 } else {
-                    self.scan_expr(obj);
-                    self.scan_expr(key);
+                    self.scan_expr(obj, scope);
+                    self.scan_expr(key, scope);
                 }
             }
             Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                 let is_plain_assign = matches!(expr, Expr::Assign(..));
                 match lhs {
                     AssignTarget::Ident(dst) => {
-                        if self.writes_active {
+                        if scope.writes_active() {
                             self.assigned_in_loop.insert(dst.as_str());
                         }
                         if is_plain_assign {
-                            self.record_assign_meta(dst.as_str(), rhs);
+                            self.record_assign_meta(dst.as_str(), rhs, scope);
                         }
                     }
-                    AssignTarget::Member(obj, prop) => {
+                    AssignTarget::Member { object: obj, prop } => {
                         self.any_prop_name_written.insert(prop.as_str());
                         if let Expr::Ident(id) = obj.as_ref() {
                             self.props_written_in_loop
                                 .insert((id.as_str(), prop.as_str()));
                         }
-                        self.scan_expr(obj);
+                        self.scan_expr(obj, scope);
                     }
                     AssignTarget::Index(obj, key) => {
                         if let Expr::Str(prop) = key.as_ref() {
@@ -463,10 +650,10 @@ impl<'a> FusedLoopScan<'a> {
                             self.any_prop_name_written
                                 .insert(DYNAMIC_PROP_WRITE_WILDCARD);
                         }
-                        self.scan_assign_target(lhs);
+                        self.scan_assign_target(lhs, scope);
                     }
                 }
-                self.scan_expr(rhs);
+                self.scan_expr(rhs, scope);
             }
             Expr::Cond(c, t, e) => {
                 let is_hoisted_window = matches!(
@@ -481,71 +668,100 @@ impl<'a> FusedLoopScan<'a> {
                     None
                 };
                 if let Some(p) = raw_arr_p {
-                    if self.unwindow_active && !is_hoisted_window {
+                    if scope.unwindow_active() && !is_hoisted_window {
                         self.unwindow_target_idents.insert(p);
                     }
                 }
-                let prev_pr = self.prop_reads_active;
-                let prev_uw = self.unwindow_active;
-                let prev_ra = self.in_raw_array_ternary;
+                let mut child_scope = scope;
                 if is_hoisted_window {
-                    self.prop_reads_active = false;
-                    self.unwindow_active = false;
+                    child_scope = child_scope.enter_hoisted_window();
                 }
                 if raw_arr_p.is_some() {
-                    self.in_raw_array_ternary = true;
+                    child_scope = child_scope.enter_raw_array_ternary();
                 }
-                self.scan_expr(c);
-                self.scan_expr(t);
-                self.scan_expr(e);
-                self.prop_reads_active = prev_pr;
-                self.unwindow_active = prev_uw;
-                self.in_raw_array_ternary = prev_ra;
+                self.scan_expr(c, child_scope);
+                self.scan_expr(t, child_scope);
+                self.scan_expr(e, child_scope);
             }
-            Expr::Call(callee, args) => self.scan_call_expr(callee, args),
+            Expr::Call(callee, args) => self.scan_call_expr(callee, args, scope),
             Expr::New(callee, args) => {
-                if !self.in_throw {
+                if !scope.in_throw() {
                     self.has_non_panic = true;
-                    if !self.in_raw_array_ternary {
-                        self.note_mutating_call();
+                    if !scope.in_raw_array_ternary() {
+                        self.note_mutating_call(scope);
                     }
                 }
-                self.scan_expr(callee);
+                self.scan_expr(callee, scope);
                 for a in args {
-                    self.scan_expr(a.expr());
+                    self.scan_expr(a.expr(), scope);
                 }
             }
-            Expr::Unary(_, inner) => self.scan_expr(inner),
+            Expr::Unary(_, inner) => self.scan_expr(inner, scope),
             Expr::Binary(_, l, r) => {
-                self.scan_expr(l);
-                self.scan_expr(r);
+                self.scan_expr(l, scope);
+                self.scan_expr(r, scope);
             }
             Expr::Array(elems) => {
                 for e in elems {
-                    self.scan_expr(e.expr());
+                    self.scan_expr(e.expr(), scope);
                 }
             }
             Expr::Object(entries) => {
                 for (_, v) in entries {
-                    self.scan_expr(v);
+                    self.scan_expr(v, scope);
                 }
             }
             Expr::Seq(items) => {
                 for item in items {
-                    self.scan_expr(item);
+                    self.scan_expr(item, scope);
                 }
             }
         }
     }
 }
 
+/// Compact summary bitset for a scanned loop in [`ScannedLoop`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScannedLoopFlags(u8);
+
+impl ScannedLoopFlags {
+    const NESTED_LOOP: u8 = 1 << 0;
+    const WINDOW_OP: u8 = 1 << 1;
+    const MUTATING_CALL_ALL: u8 = 1 << 2;
+    const INV_IDENT_COPY: u8 = 1 << 3;
+
+    #[inline]
+    fn set_if(&mut self, bit: u8, cond: bool) {
+        if cond {
+            self.0 |= bit;
+        }
+    }
+
+    #[inline]
+    const fn has_nested_loop(self) -> bool {
+        (self.0 & Self::NESTED_LOOP) != 0
+    }
+
+    #[inline]
+    const fn has_window_op(self) -> bool {
+        (self.0 & Self::WINDOW_OP) != 0
+    }
+
+    #[inline]
+    const fn has_mutating_call_all(self) -> bool {
+        (self.0 & Self::MUTATING_CALL_ALL) != 0
+    }
+
+    #[inline]
+    const fn has_inv_ident_copy(self) -> bool {
+        (self.0 & Self::INV_IDENT_COPY) != 0
+    }
+}
+
 struct ScannedLoop {
     analysis: LoopHoistAnalysis,
     slice_prop_reads: HashMap<(String, String), usize>,
-    has_nested_loop: bool,
-    has_window_op: bool,
-    has_mutating_call_all: bool,
-    has_inv_ident_copy: bool,
+    flags: ScannedLoopFlags,
 }
 
 fn scan_loop(
@@ -558,10 +774,10 @@ fn scan_loop(
     let lp = stmts[loop_idx].as_loop().expect("loop");
     let mut scan = FusedLoopScan::new(local_names, readonly_callees);
     if let Some(c) = lp.cond {
-        scan.scan_expr(c);
+        scan.scan_expr(c, ScanScope::FULL_LOOP);
         scan.flush_unwindow_phase();
     }
-    scan.scan_stmts(lp.body);
+    scan.scan_stmts(lp.body, ScanScope::FULL_LOOP);
     scan.flush_unwindow_phase();
 
     let mut assigned_in_loop = scan.assigned_in_loop_closure;
@@ -578,11 +794,20 @@ fn scan_loop(
         .ident_copy_srcs
         .iter()
         .any(|src| !assigned_in_loop.contains(*src));
+    let has_mutating_call = scan.mutating_call.has_nondiv();
+    let mut flags = ScannedLoopFlags::default();
+    flags.set_if(ScannedLoopFlags::NESTED_LOOP, scan.has_nested_loop);
+    flags.set_if(ScannedLoopFlags::WINDOW_OP, scan.has_window_op);
+    flags.set_if(
+        ScannedLoopFlags::MUTATING_CALL_ALL,
+        scan.mutating_call.has_any(),
+    );
+    flags.set_if(ScannedLoopFlags::INV_IDENT_COPY, has_inv_ident_copy);
 
     // When the loop has a mutating call and no slice-property reads, neither field hoisting,
     // slice hoisting, nor window hoisting can fire: skip allocating the remaining maps and
     // computing `loop_non_null`.
-    if scan.has_mutating_call && scan.slice_prop_reads.is_empty() {
+    if has_mutating_call && scan.slice_prop_reads.is_empty() {
         return ScannedLoop {
             analysis: LoopHoistAnalysis {
                 assigned_in_loop,
@@ -595,10 +820,7 @@ fn scan_loop(
                 loop_non_null: HashSet::new(),
             },
             slice_prop_reads: HashMap::new(),
-            has_nested_loop: scan.has_nested_loop,
-            has_window_op: scan.has_window_op,
-            has_mutating_call_all: scan.has_mutating_call_all,
-            has_inv_ident_copy,
+            flags,
         };
     }
 
@@ -607,7 +829,7 @@ fn scan_loop(
         .into_iter()
         .map(|(o, p)| (o.to_owned(), p.to_owned()))
         .collect();
-    let field_prop_reads: HashMap<(String, String), usize> = if scan.has_mutating_call {
+    let field_prop_reads: HashMap<(String, String), usize> = if has_mutating_call {
         HashMap::new()
     } else {
         scan.field_prop_reads
@@ -620,7 +842,7 @@ fn scan_loop(
         .into_iter()
         .map(|((o, p), n)| ((o.to_owned(), p.to_owned()), n))
         .collect();
-    let unwindow_field_reads: HashSet<(String, String)> = if scan.has_mutating_call {
+    let unwindow_field_reads: HashSet<(String, String)> = if has_mutating_call {
         HashSet::new()
     } else {
         scan.unwindow_field_reads
@@ -662,14 +884,11 @@ fn scan_loop(
             field_prop_reads,
             unwindow_field_reads,
             has_non_panic: scan.has_non_panic,
-            has_mutating_call: scan.has_mutating_call,
+            has_mutating_call,
             loop_non_null,
         },
         slice_prop_reads,
-        has_nested_loop: scan.has_nested_loop,
-        has_window_op: scan.has_window_op,
-        has_mutating_call_all: scan.has_mutating_call_all,
-        has_inv_ident_copy,
+        flags,
     }
 }
 
@@ -691,14 +910,11 @@ fn refresh_after_field_hoist(
     }
     collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
     let mut scan = FusedLoopScan::new(local_names, readonly_callees);
-    scan.writes_active = false;
-    scan.prop_reads_active = need_reads;
-    scan.unwindow_active = false;
-    scan.in_throw = true;
+    let scope = ScanScope::refresh_after_field_hoist(need_reads);
     if let Some(c) = lp.cond {
-        scan.scan_expr(c);
+        scan.scan_expr(c, scope);
     }
-    scan.scan_stmts(lp.body);
+    scan.scan_stmts(lp.body, scope);
     for p in scan.any_prop_name_written {
         analysis.any_prop_name_written.insert(p.to_owned());
     }
@@ -736,9 +952,9 @@ fn hoist_loop_field_props(
     if scanned.analysis.has_mutating_call {
         return (false, false);
     }
-    let has_nested_loop = scanned.has_nested_loop;
-    let may_alias_prop_without_hoist = scanned.has_inv_ident_copy
-        && (!scanned.slice_prop_reads.is_empty() || scanned.has_window_op);
+    let has_nested_loop = scanned.flags.has_nested_loop();
+    let may_alias_prop_without_hoist = scanned.flags.has_inv_ident_copy()
+        && (!scanned.slice_prop_reads.is_empty() || scanned.flags.has_window_op());
     let mut mutated_loop = false;
     let mut ran_alias_prop = false;
     for round in 0..2 {
@@ -1133,7 +1349,7 @@ pub(super) fn hoist_loop_props(
         );
     }
 
-    let mut scanned = if initial_scan.has_nested_loop {
+    let mut scanned = if initial_scan.flags.has_nested_loop() {
         let mut extra_inner_non_null: HashSet<String> = HashSet::new();
         let mut pre_mutated = false;
 
@@ -1155,7 +1371,7 @@ pub(super) fn hoist_loop_props(
                     extra_inner_non_null.insert(nn.clone());
                 }
             }
-            if initial_scan.has_window_op {
+            if initial_scan.flags.has_window_op() {
                 let before_len = pre_hoisted_stmts.len();
                 hoist_loop_window_ops(
                     &mut stmts[i],
@@ -1227,7 +1443,7 @@ pub(super) fn hoist_loop_props(
             state.invalidate_effects(
                 initial_scan.analysis.assigned_in_loop,
                 initial_scan.analysis.any_prop_name_written,
-                initial_scan.has_mutating_call_all,
+                initial_scan.flags.has_mutating_call_all(),
             );
             if !pre_hoisted_stmts.is_empty() {
                 let inserted = pre_hoisted_stmts.len();
@@ -1264,7 +1480,7 @@ pub(super) fn hoist_loop_props(
         );
     }
     let mut ran_window_hoist = false;
-    if !scanned.analysis.has_mutating_call && scanned.has_window_op {
+    if !scanned.analysis.has_mutating_call && scanned.flags.has_window_op() {
         let before_len = pre_hoisted_stmts.len();
         hoist_loop_window_ops(&mut stmts[i], &scanned.analysis, cx, &mut pre_hoisted_stmts);
         ran_window_hoist = pre_hoisted_stmts.len() != before_len;
@@ -1283,7 +1499,7 @@ pub(super) fn hoist_loop_props(
                 || stmts_have_mutating_call(lp.body, cx.local_names, cx.readonly_callees, false)
         })
     } else {
-        scanned.has_mutating_call_all
+        scanned.flags.has_mutating_call_all()
     };
     state.invalidate_effects(
         scanned.analysis.assigned_in_loop,
@@ -1504,7 +1720,7 @@ impl<'a> SlicePropReadCollector<'a> {
     fn visit_assign_target(&mut self, target: &'a AssignTarget) {
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(obj, _) => self.visit_expr(obj),
+            AssignTarget::Member { object: obj, .. } => self.visit_expr(obj),
             AssignTarget::Index(obj, key) => {
                 self.visit_expr(obj);
                 self.visit_expr(key);
@@ -1893,5 +2109,56 @@ mod fused_scan_tests {
         assert!(stmts_have_mutating_call(arg_body, &local_names, None, true));
         assert!(arg_scan.analysis.has_non_panic);
         assert!(arg_scan.analysis.has_mutating_call);
+    }
+
+    #[test]
+    fn scan_scope_try_nesting_and_mutating_call_lattice() {
+        let base = ScanScope::FULL_LOOP;
+        assert!(base.writes_active() && base.prop_reads_active() && base.unwindow_active());
+        assert!(base.mut_nondiv_active() && !base.in_throw() && !base.in_try_body());
+
+        // Outside try: catch handler enters CatchOnly (in_try_any, !in_try_body).
+        let catch_only = base.enter_catch_handler();
+        assert_eq!(catch_only.try_scope, TryScope::CatchOnly);
+        assert!(catch_only.try_scope.in_try_any() && !catch_only.in_try_body());
+
+        // Inside try body: nested catch handler preserves TryBody.
+        let in_try = base.enter_try_body();
+        assert_eq!(in_try.try_scope, TryScope::TryBody);
+        assert_eq!(in_try.enter_catch_handler().try_scope, TryScope::TryBody);
+
+        // Diverging branch suppression respects TryScope lattice:
+        // - Outside: clears writes, prop_reads, mut_nondiv
+        let div_out = base.enter_diverging_branch();
+        assert!(
+            !div_out.writes_active()
+                && !div_out.prop_reads_active()
+                && !div_out.mut_nondiv_active()
+        );
+        // - CatchOnly: keeps writes, clears prop_reads and mut_nondiv
+        let div_catch = catch_only.enter_diverging_branch();
+        assert!(
+            div_catch.writes_active()
+                && !div_catch.prop_reads_active()
+                && !div_catch.mut_nondiv_active()
+        );
+        // - TryBody: keeps writes and mut_nondiv, clears prop_reads
+        let div_try = in_try.enter_diverging_branch();
+        assert!(
+            div_try.writes_active() && !div_try.prop_reads_active() && div_try.mut_nondiv_active()
+        );
+
+        // MutatingCallSeen monotone lattice.
+        let mut seen = MutatingCallSeen::None;
+        assert!(!seen.has_any() && !seen.has_nondiv() && seen.needs_check(false));
+        seen.note(false);
+        assert_eq!(seen, MutatingCallSeen::DivergingOnly);
+        assert!(seen.has_any() && !seen.has_nondiv());
+        assert!(!seen.needs_check(false) && seen.needs_check(true));
+        seen.note(true);
+        assert_eq!(seen, MutatingCallSeen::NonDiverging);
+        assert!(seen.has_any() && seen.has_nondiv() && !seen.needs_check(true));
+        seen.note(false);
+        assert_eq!(seen, MutatingCallSeen::NonDiverging);
     }
 }

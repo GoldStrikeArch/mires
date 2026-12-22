@@ -468,7 +468,10 @@ mod tests {
         let cell_ptr_copy = b.op(entry, OpKind::Copy(cell_ptr), U32, O);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
             U32,
             O,
         );

@@ -68,17 +68,13 @@ fn base_desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: size == 0,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     }
 }
@@ -90,7 +86,7 @@ fn int_desc(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
         TypeKind::Integer { signed, width },
         u64::from(width.bytes()),
     );
-    d.js.int = Some(IntFacts { signed, width });
+    d.js.shape = mires_object::jir::types::JsShape::Int(IntFacts { signed, width });
     d
 }
 
@@ -98,15 +94,19 @@ fn tuple_desc(id: TypeId, elems: Vec<TypeId>, size: u64) -> TypeDescriptor {
     let mut d = base_desc(id, TypeKind::Tuple(elems.clone()), size);
     d.js.is_indirect = true;
     d.js.needs_clone = true;
-    d.js.fields = elems
-        .into_iter()
-        .enumerate()
-        .map(|(i, ty)| FieldDescriptor {
-            key: FieldKey::Index(i as u32),
-            ty,
-            offset: (i as u64) * 8,
-        })
-        .collect();
+    d.js.shape = mires_object::jir::types::JsShape::PositionalFields(
+        mires_object::index_vec::IndexVec::from(
+            elems
+                .into_iter()
+                .enumerate()
+                .map(|(i, ty)| FieldDescriptor {
+                    key: FieldKey::Index(i as u32),
+                    ty,
+                    offset: (i as u64) * 8,
+                })
+                .collect::<Vec<_>>(),
+        ),
+    );
     d
 }
 
@@ -144,12 +144,10 @@ fn with_speed_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
     b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
     let func = b.finish();
     let interns = test_interns();
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("test"), None);
     let mut cx = JsCx::new(
         &func,
@@ -186,13 +184,11 @@ fn emit_fn(
 }
 
 fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> String {
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(profile),
-        ..Opts::default()
-    };
-    let plan = fuse::plan(func, None, &interns.types, interns, &opts);
-    let structured = structure::structure(func, &plan, &interns.types).expect("structure");
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(profile));
+    let plan = fuse::plan_raw(func, None, &interns.types, interns, &opts);
+    let structured = structure::structure_raw(func, &plan, &interns.types).expect("structure");
     let summary = ItemSummary::synthetic_available(JsName::from(name), None);
     let body = Body::Function(FnBody {
         item: func.item,
@@ -202,6 +198,14 @@ fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> Str
         signature: func.sig.clone(),
     });
     let js_name = JsName::new(name.to_owned());
+    let _plans_1 = crate::lower::WholeProgramPlans {
+        items: crate::lower::js::host::EMPTY_ITEMS,
+        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
@@ -210,19 +214,20 @@ fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> Str
         interns,
         table: &interns.types,
         opts: &opts,
-        items: crate::lower::js::host::EMPTY_ITEMS,
-        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-        heap: None,
-        nested_clone: crate::lower::NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_1,
+        ascii: None,
     };
-    let lowered = function::lower(&input, func, &plan, structured.region)
-        .unwrap_or_else(|d| panic!("lowering `{name}` declined: {d}"));
+    let lowered = function::lower_raw(
+        &input,
+        func,
+        &plan,
+        structured.region,
+        crate::lower::LoweringPhase::SizeProbe,
+    )
+    .unwrap_or_else(|d| panic!("lowering `{name}` declined: {d}"));
     jsast::stmt_to_string(&lowered.decl)
 }
 
@@ -785,19 +790,28 @@ fn parallel_4lane_phi_swap_and_cycle_safe_assign_in_node() {
 
     let z0 = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 16 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: mires_object::jir::types::IntWidth::W128,
+        }),
         U128,
         NO_ORIGIN,
     );
     let o1 = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 16 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: mires_object::jir::types::IntWidth::W128,
+        }),
         U128,
         NO_ORIGIN,
     );
     let i0 = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         U32,
         NO_ORIGIN,
     );
@@ -840,7 +854,10 @@ fn parallel_4lane_phi_swap_and_cycle_safe_assign_in_node() {
     );
     let one_u = b.op(
         body,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
         U32,
         NO_ORIGIN,
     );
@@ -923,13 +940,11 @@ fn es2018_bigint_hoisting_and_signed_elision_safety_in_node() {
     b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(mixed)));
     let func = b.finish();
 
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
-    let structured = structure::structure(&func, &plan, &interns.types).expect("structure");
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+    let structured = structure::structure_raw(&func, &plan, &interns.types).expect("structure");
     let names = crate::lower::bigint::BigIntNames::allocate(&BTreeMap::new(), &[])
         .expect("empty program has no prefix collision");
     let summary = ItemSummary::synthetic_available(JsName::from("add_hoisted"), None);
@@ -941,6 +956,18 @@ fn es2018_bigint_hoisting_and_signed_elision_safety_in_node() {
         signature: func.sig.clone(),
     });
     let js_name = JsName::new("add_hoisted".to_owned());
+    let _plans_2 = crate::lower::WholeProgramPlans {
+        items: crate::lower::js::host::EMPTY_ITEMS,
+        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let _phase_2 = crate::lower::LoweringPhase::Final {
+        abi: None,
+        bigints: Some(&names),
+    };
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
@@ -949,21 +976,14 @@ fn es2018_bigint_hoisting_and_signed_elision_safety_in_node() {
         interns: &interns,
         table: &interns.types,
         opts: &opts,
-        items: crate::lower::js::host::EMPTY_ITEMS,
-        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::Final {
-            abi: None,
-            bigints: Some(&names),
-        },
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-        heap: None,
-        nested_clone: crate::lower::NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_2,
+        ascii: None,
     };
-    let mut lowered = function::lower(&input, &func, &plan, structured.region).expect("lower");
+    let mut lowered =
+        function::lower_raw(&input, &func, &plan, structured.region, _phase_2).expect("lower");
     crate::lower::bigint::hoist(&mut lowered.decl, &names, &mut lowered.bigints);
     let js = jsast::stmt_to_string(&lowered.decl);
     // ES2018 safety: no raw `32n`/`64n`/`96n` BigInt literals when hoisting is active!
@@ -1118,7 +1138,10 @@ fn rfc8439_poly1305_128bit_mac_kernel_zero_bigints_in_node() {
     let c128 = |b: &mut FuncBuilder, bits: u128| {
         b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits, bytes: 16 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: mires_object::jir::types::IntWidth::W128,
+            }),
             U128,
             NO_ORIGIN,
         )
@@ -1128,7 +1151,7 @@ fn rfc8439_poly1305_128bit_mac_kernel_zero_bigints_in_node() {
             e,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(bits),
-                bytes: 8,
+                width: mires_object::jir::types::IntWidth::W64,
             }),
             U64,
             NO_ORIGIN,
@@ -1139,7 +1162,7 @@ fn rfc8439_poly1305_128bit_mac_kernel_zero_bigints_in_node() {
             e,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(bits),
-                bytes: 4,
+                width: mires_object::jir::types::IntWidth::W32,
             }),
             U32,
             NO_ORIGIN,
@@ -1554,7 +1577,7 @@ fn carried_overflow_unary_bitwise_and_narrow_casts_in_node() {
         e2,
         OpKind::Const(ConstTree::Scalar {
             bits: 16,
-            bytes: 16,
+            width: mires_object::jir::types::IntWidth::W128,
         }),
         U128,
         NO_ORIGIN,

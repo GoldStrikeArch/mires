@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     AbiSignature, BasicBlock, BlockId, Body, BodySemantic, BorrowKind, Call, CallSemantic, Callee,
@@ -14,10 +15,11 @@ use mires_object::jir::semantic::{
     StaticPath, StaticRef, Terminator, TypeId, Unwind,
 };
 use mires_object::jir::types::{
-    AdtKind, AdtMeta, BoundaryKind, CoroutineDesc, DropKind, EnumRepr, EnumTagLayout,
-    FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts, NominalAbi,
-    PinnedBoundary, PointerForm, SavedLocal, SavedLocalId, SpecializedEnumRepr, TransparentField,
-    TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+    AdtKind, CoroutineDesc, DropKind, EnumBoundaryKind, EnumMeta, EnumRepr, EnumTagLayout,
+    FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+    NominalAbi, PinnedBoundary, PointerForm, SavedLocal, SavedLocalId, SpecializedEnumRepr,
+    StructBoundaryKind, StructMeta, TransparentField, TypeDescriptor, TypeKind, VariantDescriptor,
+    VariantIdx, WireEnumRepr,
 };
 use mires_object::object::ItemKind;
 
@@ -27,19 +29,7 @@ use crate::opts::Profile;
 use super::*;
 
 fn base_facts(id: TypeId) -> JsFacts {
-    JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    }
+    JsFacts::plain(id)
 }
 
 fn unit_desc(id: TypeId) -> TypeDescriptor {
@@ -54,7 +44,7 @@ fn unit_desc(id: TypeId) -> TypeDescriptor {
 
 fn u32_desc(id: TypeId) -> TypeDescriptor {
     let mut js = base_facts(id);
-    js.int = Some(IntFacts {
+    js.shape = JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W32,
     });
@@ -80,7 +70,7 @@ fn option_desc(
     let mut js = base_facts(id);
     js.is_indirect = true;
     js.needs_clone = true;
-    js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     TypeDescriptor {
         id,
         name: None,
@@ -90,28 +80,30 @@ fn option_desc(
                 local_hash: 100,
             },
             args: vec![payload_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: none_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: some_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: payload_ty,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js,
@@ -120,7 +112,7 @@ fn option_desc(
 
 fn ref_desc(id: TypeId, pointee: TypeId, form: PointerForm) -> TypeDescriptor {
     let mut js = base_facts(id);
-    js.pointer_form = Some(form);
+    js.shape = JsShape::Pointer(form);
     TypeDescriptor {
         id,
         name: None,
@@ -236,10 +228,7 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     let reachable = vec![f_int.clone(), f_exp];
 
     // OptimizerMode::Off makes zero decisions.
-    let off_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::Opts::default()
-    };
+    let off_opts = crate::opts::Opts::default();
     let off_plan = specialize_table(
         &mut table.clone(),
         &reachable,
@@ -250,11 +239,9 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     assert!(off_plan.is_empty());
 
     // ReleaseSize runs the same unified pipeline when optimizer == On.
-    let size_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSize),
-        ..crate::opts::Opts::default()
-    };
+    let size_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSize));
     let size_plan = specialize_table(
         &mut table.clone(),
         &reachable,
@@ -265,11 +252,9 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     assert!(!size_plan.is_empty());
 
     // ReleaseSpeed specializes bottom-up and protects exported boundary enum.
-    let spd_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let spd_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = specialize_table(
         &mut table,
         &reachable,
@@ -280,16 +265,16 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     assert_eq!(
         plan.decisions.get(&t_opt_u32),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1)
         })
     );
     assert_eq!(
         plan.decisions.get(&t_opt_opt_u32),
         Some(&SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 0,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
         })
     );
     assert_eq!(plan.sentinel_none.as_ref().map(JsName::as_str), Some("$sn"));
@@ -308,13 +293,13 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     assert!(!updated.is_indirect(t_opt_unit));
     assert!(updated.is_primitive_enum(t_opt_unit));
     assert_eq!(
-        updated.get(t_ref_opt_u32).unwrap().js.pointer_form,
+        updated.get(t_ref_opt_u32).unwrap().js.pointer_form(),
         Some(PointerForm::Slot),
         "&Option<u32> must cascade Thin -> Slot when Option<u32> becomes NullNiche"
     );
     assert_eq!(
         updated.enum_repr(t_exported_opt),
-        Some(EnumRepr::Tag { fieldless: false })
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
     );
 }
 
@@ -330,7 +315,7 @@ fn payload_enum_desc(
     let mut js = base_facts(id);
     js.is_indirect = true;
     js.needs_clone = true;
-    js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     TypeDescriptor {
         id,
         name: None,
@@ -340,32 +325,34 @@ fn payload_enum_desc(
                 local_hash: def_hash,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: v0_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: v0_ty,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: v1_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: v1_ty,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js,
@@ -382,11 +369,9 @@ fn js_value_desc(id: TypeId) -> TypeDescriptor {
                 local_hash: 900,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
             kind: mires_object::jir::types::AdtKind::Opaque,
-            meta: mires_object::jir::types::AdtMeta {
-                boundary: PinnedBoundary::Host,
-                ..Default::default()
-            },
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: base_facts(id),
@@ -948,11 +933,9 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
         f_poll.clone(),
         f_panic.clone(),
     ];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let mut table_unspec = table.clone();
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
 
@@ -964,8 +947,8 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
     assert_eq!(
         plan.decisions.get(&t_opt_u32),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1)
         }),
         "internal Option<u32> must get NullNiche"
     );
@@ -1032,7 +1015,7 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
         ..
     } = &mut zst_prefix_opt.kind
     {
-        variants[1].fields = vec![
+        variants[VariantIdx(1)].fields = IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Name(s_f0),
                 ty: t_unit,
@@ -1043,7 +1026,7 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
                 ty: t_u32,
                 offset: 4,
             },
-        ];
+        ]);
     }
 
     for desc in [
@@ -1077,20 +1060,18 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     );
     let reachable = vec![f_int.clone(), f_exp.clone()];
 
-    let spd_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let spd_opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let mut t1 = table.clone();
     let plan = specialize_table(&mut t1, &reachable, &reachable, &BTreeSet::new(), &spd_opts);
 
     assert_eq!(
         plan.decisions.get(&t_opt_js),
         Some(&SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 0,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
         }),
         "Option<JsValue> must use SentinelNiche (host JsValue cannot equal private $sn)"
     );
@@ -1102,16 +1083,16 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     assert_eq!(
         plan.decisions.get(&t_opt_u32),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
         })
     );
     assert_eq!(
         plan.decisions.get(&t_opt_opt_u32),
         Some(&SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 0,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
         }),
         "Option<Option<u32>> must use SentinelNiche (inner NullNiche inhabits null, not $sn)"
     );
@@ -1123,9 +1104,9 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     assert_eq!(
         plan.decisions.get(&t_zst_prefix_opt),
         Some(&SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(1),
         }),
         "2-variant enum with leading ZST field must use SentinelNiche at some_field=1"
     );
@@ -1144,12 +1125,15 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     assert!(!updated.is_indirect(t_opt_js));
     assert!(!updated.needs_clone(t_opt_js));
     assert_eq!(
-        updated.get(t_ref_opt_js).unwrap().js.pointer_form,
+        updated.get(t_ref_opt_js).unwrap().js.pointer_form(),
         Some(PointerForm::Slot),
         "&Option<JsValue> must cascade Thin -> Slot"
     );
     assert_eq!(
-        updated.field(t_zst_prefix_opt, Some(1), 1).unwrap().key,
+        updated
+            .field(t_zst_prefix_opt, Some(VariantIdx(1)), FieldIdx(1))
+            .unwrap()
+            .key,
         FieldKey::Transparent,
         "SentinelNiche some_field projection must be FieldKey::Transparent"
     );
@@ -1170,11 +1154,14 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     );
 
     // Chunked mode must disable SentinelNiche cleanly (falls back to IntTag, no sentinel item).
-    let mut chunked_opts = spd_opts.clone();
-    chunked_opts.module = crate::opts::EsmConfig {
-        chunks: vec![("extra".to_owned(), "exported_fn".to_owned())],
-        ..crate::opts::EsmConfig::default()
-    };
+    let chunked_opts = spd_opts.clone().with_module(
+        crate::opts::EsmConfig::default()
+            .try_with_chunks(vec![(
+                crate::opts::ChunkName::parse("extra").unwrap(),
+                "exported_fn".to_owned(),
+            )])
+            .unwrap(),
+    );
     let mut t_chunked = table.clone();
     let plan_chunked = specialize_table(
         &mut t_chunked,
@@ -1195,8 +1182,7 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     assert!(plan_chunked.sentinel_items().is_empty());
 
     // Attribute-discovered chunks in ESM mode must also disable SentinelNiche.
-    let mut discovered_opts = spd_opts;
-    discovered_opts.module = crate::opts::EsmConfig::default();
+    let discovered_opts = spd_opts.with_module(crate::opts::EsmConfig::default());
     let mut t_discovered = table;
     t_discovered
         .get_mut(&JsName::new("exported_fn".to_owned()))
@@ -1224,7 +1210,6 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.fields = fields.clone();
         TypeDescriptor {
             id,
             name: None,
@@ -1234,8 +1219,13 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Struct { name, fields },
-                meta: mires_object::jir::types::AdtMeta::default(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
+                },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -1255,11 +1245,10 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
         };
         let mut js = base_facts(id);
         js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: raw_ty,
         });
         js.peeled = raw_ty;
-        js.fields = vec![field.clone()];
         TypeDescriptor {
             id,
             name: None,
@@ -1269,15 +1258,15 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
                     local_hash: def_hash,
                 },
                 args: vec![key_ty, val_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: hm_name,
-                    fields: vec![field],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: BoundaryKind::HostHashMap,
-                    ..Default::default()
+                    fields: IndexVec::from(vec![field]),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostHashMap,
+                        ..Default::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
@@ -1383,11 +1372,10 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
         js.is_indirect = true;
         js.needs_clone = true;
         js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: inner,
         });
         js.peeled = inner;
-        js.fields = vec![field.clone()];
         TypeDescriptor {
             id,
             name: None,
@@ -1397,13 +1385,12 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
                     local_hash: def_hash,
                 },
                 args: vec![inner],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: c2_cell,
-                    fields: vec![field],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    ..Default::default()
+                    fields: IndexVec::from(vec![field]),
+                    meta: StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
@@ -1419,7 +1406,6 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.fields = vec![field.clone()];
         TypeDescriptor {
             id,
             name: None,
@@ -1429,13 +1415,12 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
                     local_hash: def_hash,
                 },
                 args: vec![val_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: c2_entry,
-                    fields: vec![field],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary: PinnedBoundary::Host,
-                    ..Default::default()
+                    fields: IndexVec::from(vec![field]),
+                    meta: StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
@@ -1445,15 +1430,15 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
 
     // `t_opt_exp_val` omits `BoundaryKind::Option` to verify `MapEntry` field peeling alone excludes it.
     let opt_exp = option_desc(t_opt_exp_val, t_exp_val, c2_none, c2_some, c2_f0);
-    // `t_opt_nested_val` has `BoundaryKind::Option` with no `MapEntry` descriptor.
+    // `t_opt_nested_val` has `EnumBoundaryKind::Option` with no `MapEntry` descriptor.
     let mut opt_nested = option_desc(t_opt_nested_val, t_nested_val, c2_none, c2_some, c2_f0);
-    opt_nested.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::Option;
+    opt_nested.enum_meta_mut().unwrap().boundary_kind = EnumBoundaryKind::Option;
     // `t_opt_zst` would become `IntTag { fieldless: true }` if not excluded.
     let mut opt_zst = option_desc(t_opt_zst, t_unit, c2_none, c2_some, c2_f0);
-    opt_zst.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::Option;
+    opt_zst.enum_meta_mut().unwrap().boundary_kind = EnumBoundaryKind::Option;
     // `t_opt_int_val` belongs only to an internal non-exported `HostHashMap`.
     let mut opt_int = option_desc(t_opt_int_val, t_int_val, c2_none, c2_some, c2_f0);
-    opt_int.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::Option;
+    opt_int.enum_meta_mut().unwrap().boundary_kind = EnumBoundaryKind::Option;
 
     for desc in [
         unit_desc(t_unit),
@@ -1510,11 +1495,9 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
         dummy_item("internal_map_fn", shared_cgu2, t_int_hm, false),
     );
     let reachable = vec![f_exp_direct, f_exp_nested, f_internal.clone()];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
 
@@ -1533,19 +1516,19 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
     assert_eq!(
         plan.decisions.get(&t_opt_int_val),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
         }),
         "internal non-exported HostHashMap must keep full NullNiche optimization on Option<InternalVal>"
     );
     let updated_cgu2 = &table[&f_internal].jir.interns().unwrap().types;
     assert_eq!(
         updated_cgu2.enum_repr(t_opt_exp_val),
-        Some(EnumRepr::Tag { fieldless: false })
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
     );
     assert_eq!(
         updated_cgu2.enum_repr(t_opt_zst),
-        Some(EnumRepr::Tag { fieldless: false })
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
     );
 }
 
@@ -1750,16 +1733,14 @@ fn unified_closure_markers_preserve_internal_enum_specialization_and_protect_uno
         .filter(|n| n.as_str() != "drop_cl_disp")
         .cloned()
         .collect();
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     let null_niche = Some(&SpecializedEnumRepr::NullNiche {
-        none_variant: 0,
-        some_variant: 1,
+        none_variant: VariantIdx(0),
+        some_variant: VariantIdx(1),
     });
     assert_eq!(
         plan.decisions.get(&t_opt_once),
@@ -1987,16 +1968,14 @@ fn module_ops_markers_preserve_internal_enums_and_protect_unoffered_inits() {
         .filter(|n| n.as_str() != "cl_once_unoffered")
         .cloned()
         .collect();
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     let null_niche = Some(&SpecializedEnumRepr::NullNiche {
-        none_variant: 0,
-        some_variant: 1,
+        none_variant: VariantIdx(0),
+        some_variant: VariantIdx(1),
     });
     assert_eq!(
         plan.decisions.get(&t_opt_init),
@@ -2045,7 +2024,7 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
     interns.intern_type(unit_desc(t_unit));
     interns.intern_type(u32_desc(t_u32));
     let mut raw_ptr_js = base_facts(t_raw_ptr);
-    raw_ptr_js.pointer_form = Some(PointerForm::Slot);
+    raw_ptr_js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.intern_type(TypeDescriptor {
         id: t_raw_ptr,
         name: None,
@@ -2067,7 +2046,6 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.fields = fields.clone();
         TypeDescriptor {
             id,
             name: Some(vname),
@@ -2077,13 +2055,12 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: vname,
-                    fields,
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi,
-                    ..Default::default()
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap()),
@@ -2203,7 +2180,10 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
                     },
                     value: Rvalue::Use(Operand {
                         kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(vec![
-                            ConstTree::Scalar { bits: 7, bytes: 4 },
+                            ConstTree::Scalar {
+                                bits: 7,
+                                width: IntWidth::W32,
+                            },
                         ]))),
                         ty: t_const_wrap,
                     }),
@@ -2250,18 +2230,16 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     // 1. `Rc` is erased to `*const u32`, and `&Rc` cascades `Thin -> Slot`.
     assert_eq!(
         plan.newtype_erasures.get(&t_rc),
         Some(&TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_raw_ptr
         })
     );
@@ -2271,7 +2249,7 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
     assert!(!updated.needs_clone(t_rc));
     assert_eq!(updated.pointer_form(t_ref_rc), Some(PointerForm::Slot));
     assert_eq!(
-        updated.field(t_rc, None, 0).map(|f| f.key),
+        updated.field(t_rc, None, FieldIdx(0)).map(|f| f.key),
         Some(FieldKey::Transparent)
     );
 
@@ -2294,7 +2272,7 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
     assert_eq!(
         plan.newtype_erasures.get(&t_const_wrap),
         Some(&TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_u32
         })
     );
@@ -2309,7 +2287,10 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
     };
     assert_eq!(
         op.kind,
-        OperandKind::Constant(Constant::Memory(ConstTree::Scalar { bits: 7, bytes: 4 }))
+        OperandKind::Constant(Constant::Memory(ConstTree::Scalar {
+            bits: 7,
+            width: IntWidth::W32,
+        }))
     );
 }
 
@@ -2333,42 +2314,42 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
-        let variants = vec![
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let variants = IndexVec::from(vec![
             VariantDescriptor {
                 name: v_names[0],
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_f0),
                     ty: t_u32,
                     offset: 4,
-                }],
+                }]),
                 logical_discr: 0,
             },
             VariantDescriptor {
                 name: v_names[1],
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_f0),
                     ty: t_u32,
                     offset: 4,
-                }],
+                }]),
                 logical_discr: 1,
             },
             VariantDescriptor {
                 name: v_names[2],
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 2,
             },
             VariantDescriptor {
                 name: v_names[3],
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 3,
             },
             VariantDescriptor {
                 name: v_names[4],
-                fields: Vec::new(),
+                fields: IndexVec::new(),
                 logical_discr: 4,
             },
-        ];
+        ]);
         TypeDescriptor {
             id,
             name: None,
@@ -2378,13 +2359,15 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
                     variants,
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -2482,11 +2465,9 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert!(plan.immutable_int_tag_enums.contains(&t_immut_enum));
@@ -2544,9 +2525,11 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
                 local_hash: 400,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: s_ptr,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(s_ptr),
                         ty: t_u32,
@@ -2557,9 +2540,9 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
                         ty: t_unit,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: rc_js,
@@ -2568,7 +2551,7 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
     let mut opt_js = base_facts(t_opt_rc);
     opt_js.is_indirect = true;
     opt_js.needs_clone = true;
-    opt_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(TypeDescriptor {
         id: t_opt_rc,
         name: None,
@@ -2578,30 +2561,32 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
                 local_hash: 401,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_none,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_some,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: t_rc,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
-            },
-            meta: AdtMeta {
-                boundary_kind: BoundaryKind::Option,
-                ..Default::default()
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..Default::default()
+                },
             },
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
@@ -2613,7 +2598,7 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
     let mut cf_js = base_facts(t_cf);
     cf_js.is_indirect = true;
     cf_js.needs_clone = true;
-    cf_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    cf_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(TypeDescriptor {
         id: t_cf,
         name: None,
@@ -2623,32 +2608,34 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
                 local_hash: 402,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_cont,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: t_never,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_brk,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: t_u32,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: cf_js,
@@ -2659,7 +2646,7 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -2669,32 +2656,34 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_v0,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: t_u32,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_v1,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: t_u32,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -2792,11 +2781,9 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     let updated = &table[&fn_name].jir.interns().unwrap().types;
@@ -2812,7 +2799,9 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
     assert!(
         matches!(
             updated.enum_repr(t_cf),
-            Some(EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. })
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::NullNiche { .. } | SpecializedEnumRepr::SentinelNiche { .. }
+            ))
         ),
         "single-inhabited-variant enum must unbox to niche repr, got {:?}",
         updated.enum_repr(t_cf)
@@ -2851,7 +2840,6 @@ fn large_enum_clone_helper_uses_specialized_reachable_interns() {
     let mut payload_js = base_facts(t_payload);
     payload_js.is_indirect = true;
     payload_js.needs_clone = true;
-    payload_js.fields = payload_fields.clone();
     interns.intern_type(TypeDescriptor {
         id: t_payload,
         name: None,
@@ -2861,34 +2849,36 @@ fn large_enum_clone_helper_uses_specialized_reachable_interns() {
                 local_hash: 500,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: s_f0,
-                fields: payload_fields,
+                fields: IndexVec::from(payload_fields),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: payload_js,
     });
 
-    let variants: Vec<VariantDescriptor> = (0..9u32)
+    let variants: IndexVec<VariantIdx, VariantDescriptor> = (0..9u32)
         .map(|i| {
             let name = interns.intern_str(&format!("Var{i}"));
             VariantDescriptor {
                 name,
                 logical_discr: i128::from(i),
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_p0),
                     ty: if i == 0 { t_payload } else { t_u32 },
                     offset: 0,
-                }],
+                }]),
             }
         })
         .collect();
     let mut big_js = base_facts(t_big);
     big_js.needs_clone = true;
     big_js.is_indirect = true;
-    big_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    big_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(TypeDescriptor {
         id: t_big,
         name: None,
@@ -2898,13 +2888,15 @@ fn large_enum_clone_helper_uses_specialized_reachable_interns() {
                 local_hash: 501,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
                 variants,
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: big_js,
@@ -2946,11 +2938,9 @@ fn large_enum_clone_helper_uses_specialized_reachable_interns() {
     table.insert(live_name.clone(), mk_item(live_name.as_str(), spec_interns));
 
     let reachable = vec![live_name];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
     assert!(
         matches!(
@@ -3008,7 +2998,7 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -3018,37 +3008,39 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_a,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: t_u32,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_b,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: t_u32,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
                         VariantDescriptor {
                             name: v_c,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 2,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -3068,7 +3060,7 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -3078,24 +3070,26 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_a,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: v_b,
-                            fields: some_fields,
+                            fields: IndexVec::from(some_fields),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -3217,11 +3211,9 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert!(
@@ -3235,17 +3227,17 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
     assert_eq!(
         plan.decisions.get(&t_trailing_zst),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
         }),
         "trailing ZST field at some_field == 0 must qualify for NullNiche"
     );
     assert_eq!(
         plan.decisions.get(&t_leading_zst),
         Some(&SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(1),
         }),
         "leading ZST field at some_field == 1 must keep SentinelNiche"
     );
@@ -3254,7 +3246,10 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
     assert!(updated.needs_clone(t_mut_3));
     assert!(!updated.is_indirect(t_trailing_zst));
     assert_eq!(
-        updated.field(t_trailing_zst, Some(1), 0).unwrap().key,
+        updated
+            .field(t_trailing_zst, Some(VariantIdx(1)), FieldIdx(0))
+            .unwrap()
+            .key,
         FieldKey::Transparent
     );
 }
@@ -3290,7 +3285,7 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
     interns.intern_type(unit_desc(t_unit));
     interns.intern_type(u32_desc(t_u32));
     let mut u64_js = base_facts(t_u64);
-    u64_js.int = Some(IntFacts {
+    u64_js.shape = JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W64,
     });
@@ -3316,7 +3311,6 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.fields = fields.clone();
         TypeDescriptor {
             id,
             name: Some(vname),
@@ -3326,13 +3320,12 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: vname,
-                    fields,
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi,
-                    ..Default::default()
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(align).unwrap()),
@@ -3437,7 +3430,7 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
         NominalAbi::Transparent,
     );
     outer_transp_desc.js.transparent = Some(TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: t_c_wrap,
     });
     outer_transp_desc.js.peeled = t_c_wrap;
@@ -3454,7 +3447,10 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
     let static_body = Body::Static(StaticBody {
         item: static_item_id,
         ty: t_static_wrap,
-        init: ConstTree::Aggregate(vec![ConstTree::Scalar { bits: 11, bytes: 4 }]),
+        init: ConstTree::Aggregate(vec![ConstTree::Scalar {
+            bits: 11,
+            width: IntWidth::W32,
+        }]),
         mutable: false,
     });
 
@@ -3519,14 +3515,17 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
                 mk_assign(
                     1,
                     t_lazy,
-                    ConstTree::Aggregate(vec![ConstTree::Scalar { bits: 42, bytes: 4 }]),
+                    ConstTree::Aggregate(vec![ConstTree::Scalar {
+                        bits: 42,
+                        width: IntWidth::W32,
+                    }]),
                 ),
                 mk_assign(
                     2,
                     t_trans,
                     ConstTree::Aggregate(vec![ConstTree::Scalar {
                         bits: 0x1_0000_0005,
-                        bytes: 8,
+                        width: IntWidth::W64,
                     }]),
                 ),
                 mk_assign(
@@ -3534,7 +3533,10 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
                     t_tagged,
                     ConstTree::Aggregate(vec![
                         ConstTree::Unit,
-                        ConstTree::Scalar { bits: 99, bytes: 4 },
+                        ConstTree::Scalar {
+                            bits: 99,
+                            width: IntWidth::W32,
+                        },
                     ]),
                 ),
                 mk_assign(
@@ -3542,7 +3544,7 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
                     t_outer,
                     ConstTree::Aggregate(vec![ConstTree::Aggregate(vec![ConstTree::Scalar {
                         bits: 7,
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }])]),
                 ),
                 // Mismatched arity (0 fields for 1-field struct) -> must keep BadArity un-erased.
@@ -3565,7 +3567,10 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
                 mk_assign(
                     7,
                     t_outer_transp,
-                    ConstTree::Aggregate(vec![ConstTree::Scalar { bits: 55, bytes: 4 }]),
+                    ConstTree::Aggregate(vec![ConstTree::Scalar {
+                        bits: 55,
+                        width: IntWidth::W32,
+                    }]),
                 ),
             ],
             terminator: Terminator::Return,
@@ -3620,38 +3625,36 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
     );
     let reachable = vec![fn_name.clone(), static_js.clone()];
     let offered = vec![fn_name.clone(), static_js];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert_eq!(
         plan.newtype_erasures.get(&t_lazy),
         Some(&TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_u32
         })
     );
     assert_eq!(
         plan.newtype_erasures.get(&t_trans),
         Some(&TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_u64
         })
     );
     assert_eq!(
         plan.newtype_erasures.get(&t_tagged),
         Some(&TransparentField {
-            field: 1,
+            field: FieldIdx(1),
             ty: t_u32
         })
     );
     assert_eq!(
         plan.newtype_erasures.get(&t_outer),
         Some(&TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_lazy
         })
     );
@@ -3681,19 +3684,40 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
         },
         other => panic!("expected assign at stmt {idx}, got {other:?}"),
     };
-    assert_eq!(const_tree_at(0), ConstTree::Scalar { bits: 42, bytes: 4 });
+    assert_eq!(
+        const_tree_at(0),
+        ConstTree::Scalar {
+            bits: 42,
+            width: IntWidth::W32,
+        }
+    );
     assert_eq!(
         const_tree_at(1),
         ConstTree::Scalar {
             bits: 0x1_0000_0005,
-            bytes: 8
+            width: IntWidth::W64,
         }
     );
-    assert_eq!(const_tree_at(2), ConstTree::Scalar { bits: 99, bytes: 4 });
-    assert_eq!(const_tree_at(3), ConstTree::Scalar { bits: 7, bytes: 4 });
+    assert_eq!(
+        const_tree_at(2),
+        ConstTree::Scalar {
+            bits: 99,
+            width: IntWidth::W32,
+        }
+    );
+    assert_eq!(
+        const_tree_at(3),
+        ConstTree::Scalar {
+            bits: 7,
+            width: IntWidth::W32,
+        }
+    );
     assert_eq!(
         const_tree_at(6),
-        ConstTree::Aggregate(vec![ConstTree::Scalar { bits: 55, bytes: 4 }]),
+        ConstTree::Aggregate(vec![ConstTree::Scalar {
+            bits: 55,
+            width: IntWidth::W32,
+        }]),
         "pre-existing backend-transparent OuterTransparent(CWrap) must NOT strip CWrap's Aggregate"
     );
 
@@ -3718,7 +3742,7 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
         mires_jir_ssa::repr::RTerm::Return(None),
     );
     let dummy_func = fb.finish();
-    let plan_fn = crate::lower::fuse::plan(
+    let plan_fn = crate::lower::fuse::plan_raw(
         &dummy_func,
         None,
         &updated_interns.types,
@@ -3748,7 +3772,10 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
         .const_expr(
             &ConstTree::Aggregate(vec![
                 ConstTree::Unit,
-                ConstTree::Scalar { bits: 99, bytes: 4 },
+                ConstTree::Scalar {
+                    bits: 99,
+                    width: IntWidth::W32,
+                },
             ]),
             t_tagged,
         )
@@ -3763,7 +3790,7 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
         .const_i64_pair(
             &ConstTree::Aggregate(vec![ConstTree::Scalar {
                 bits: 0x1_0000_0005,
-                bytes: 8,
+                width: IntWidth::W64,
             }]),
             t_trans,
         )
@@ -3837,7 +3864,6 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.fields = fields.clone();
         TypeDescriptor {
             id,
             name: Some(vname),
@@ -3847,13 +3873,12 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: vname,
-                    fields,
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi,
-                    ..Default::default()
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap()),
@@ -4000,11 +4025,9 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
     );
     let reachable = vec![internal_name, exported_name];
     let offered = reachable.clone();
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert!(
@@ -4014,7 +4037,7 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
     assert_eq!(
         plan.newtype_erasures.get(&t_inner_id),
         Some(&TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_u32
         }),
         "internal #[repr(C)] wrapper (ArcInner/CacheLine) must NOT poison inner newtypes"
@@ -4022,8 +4045,8 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
     assert_eq!(
         plan.decisions.get(&t_inner_opt),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1)
         }),
         "internal #[repr(C)] wrapper must NOT poison inner Option<InnerLazyId> NullNiche"
     );
@@ -4060,7 +4083,7 @@ fn err_box_selection_nesting_and_chunked_fallback() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -4070,28 +4093,30 @@ fn err_box_selection_nesting_and_chunked_fallback() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: inner,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -4102,7 +4127,7 @@ fn err_box_selection_nesting_and_chunked_fallback() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -4112,32 +4137,34 @@ fn err_box_selection_nesting_and_chunked_fallback() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_ok,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: ok_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_err,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: err_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                    result_ok_variant: Some(0),
+                    result_ok_variant: Some(VariantIdx(0)),
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -4182,11 +4209,9 @@ fn err_box_selection_nesting_and_chunked_fallback() {
 
     let reachable = vec![fn_name.clone()];
     let mut table = mk_table(Arc::new(interns.clone()));
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
 
     assert_eq!(plan.err_box_ctor.as_ref().map(JsName::as_str), Some("$er"));
@@ -4194,36 +4219,36 @@ fn err_box_selection_nesting_and_chunked_fallback() {
     assert_eq!(
         plan.decisions.get(&t_res_u32),
         Some(&SpecializedEnumRepr::ErrBox {
-            ok_variant: 0,
-            ok_field: 0,
-            err_variant: 1,
-            err_field: 0,
+            ok_variant: VariantIdx(0),
+            ok_field: FieldIdx(0),
+            err_variant: VariantIdx(1),
+            err_field: FieldIdx(0),
         })
     );
     assert_eq!(
         plan.decisions.get(&t_opt_res_u32),
         Some(&SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
         }),
         "Option<Result<u32, u32>> must stay NullNiche because ErrBox(u32) cannot inhabit null"
     );
     assert_eq!(
         plan.decisions.get(&t_res_opt_u32),
         Some(&SpecializedEnumRepr::ErrBox {
-            ok_variant: 0,
-            ok_field: 0,
-            err_variant: 1,
-            err_field: 0,
+            ok_variant: VariantIdx(0),
+            ok_field: FieldIdx(0),
+            err_variant: VariantIdx(1),
+            err_field: FieldIdx(0),
         }),
         "Result<Option<u32>, u32> must specialize to ErrBox because Option<u32> cannot inhabit $er"
     );
     assert_eq!(
         plan.decisions.get(&t_opt_res_opt_u32),
         Some(&SpecializedEnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 0,
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
         }),
         "Option<Result<Option<u32>, u32>> must upgrade to SentinelNiche because inner may be null"
     );
@@ -4236,11 +4261,15 @@ fn err_box_selection_nesting_and_chunked_fallback() {
     let updated = &table[&fn_name].jir.interns().unwrap().types;
     assert_eq!(updated.err_box_ctor(), Some("$er"));
     assert_eq!(
-        updated.field(t_res_u32, Some(0), 0).map(|f| f.key),
+        updated
+            .field(t_res_u32, Some(VariantIdx(0)), FieldIdx(0))
+            .map(|f| f.key),
         Some(FieldKey::Transparent)
     );
     assert_eq!(
-        updated.field(t_res_u32, Some(1), 0).map(|f| f.key),
+        updated
+            .field(t_res_u32, Some(VariantIdx(1)), FieldIdx(0))
+            .map(|f| f.key),
         Some(FieldKey::Name(s_0))
     );
     assert!(!updated.is_indirect(t_res_u32));
@@ -4251,11 +4280,14 @@ fn err_box_selection_nesting_and_chunked_fallback() {
     // Chunked builds must fail closed for ErrBox (falling back to IntTag) to avoid cross-chunk
     // constructor identity drift.
     let mut chunked_table = mk_table(Arc::new(interns));
-    let mut chunked_opts = opts;
-    chunked_opts
-        .module
-        .chunks
-        .push(("c1".to_owned(), fn_name.as_str().to_owned()));
+    let chunked_opts = opts.with_module(
+        crate::opts::EsmConfig::default()
+            .try_with_chunks(vec![(
+                crate::opts::ChunkName::parse("c1").unwrap(),
+                fn_name.as_str().to_owned(),
+            )])
+            .unwrap(),
+    );
     let chunked_plan = specialize_table(
         &mut chunked_table,
         &reachable,
@@ -4318,7 +4350,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     let t_res_union = TypeId(31);
 
     let mut i32_js = base_facts(t_i32);
-    i32_js.int = Some(IntFacts {
+    i32_js.shape = JsShape::Int(IntFacts {
         signed: true,
         width: IntWidth::W32,
     });
@@ -4354,9 +4386,11 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 700,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_struct,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(s_0),
                         ty: t_i32,
@@ -4367,9 +4401,9 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                         ty: t_err,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: struct_js,
@@ -4377,7 +4411,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
 
     // Fieldless enum (primitive JS number/string tag).
     let mut fieldless_js = base_facts(t_fieldless);
-    fieldless_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+    fieldless_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
     interns.intern_type(TypeDescriptor {
         id: t_fieldless,
         name: None,
@@ -4387,24 +4421,26 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 701,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_a,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_b,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
         js: fieldless_js,
@@ -4414,7 +4450,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     let mut poly_js = base_facts(t_poly_enum);
     poly_js.is_indirect = true;
     poly_js.needs_clone = true;
-    poly_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    poly_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(TypeDescriptor {
         id: t_poly_enum,
         name: None,
@@ -4424,20 +4460,22 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 702,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_a,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: t_i32,
                             offset: 4,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_b,
-                        fields: vec![
+                        fields: IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: t_i32,
@@ -4448,15 +4486,15 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                                 ty: t_struct,
                                 offset: 8,
                             },
-                        ],
+                        ]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: poly_js,
@@ -4467,7 +4505,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     wrap_js.is_indirect = true;
     wrap_js.needs_clone = true;
     wrap_js.transparent = Some(TransparentField {
-        field: 0,
+        field: FieldIdx(0),
         ty: t_poly_enum,
     });
     wrap_js.peeled = t_poly_enum;
@@ -4480,15 +4518,17 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 703,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_wrap,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Transparent,
                     ty: t_poly_enum,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: wrap_js,
@@ -4498,7 +4538,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     let mut single_boxed_js = base_facts(t_single_boxed);
     single_boxed_js.is_indirect = true;
     single_boxed_js.needs_clone = true;
-    single_boxed_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    single_boxed_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(TypeDescriptor {
         id: t_single_boxed,
         name: None,
@@ -4508,11 +4548,13 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 704,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_a,
-                        fields: vec![
+                        fields: IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: t_i32,
@@ -4523,24 +4565,24 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                                 ty: t_err,
                                 offset: 4,
                             },
-                        ],
+                        ]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_b,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: t_never,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: single_boxed_js,
@@ -4551,7 +4593,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     let mut single_unboxed_js = base_facts(t_single_unboxed_poly);
     single_unboxed_js.is_indirect = true;
     single_unboxed_js.needs_clone = true;
-    single_unboxed_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    single_unboxed_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(TypeDescriptor {
         id: t_single_unboxed_poly,
         name: None,
@@ -4561,32 +4603,34 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 705,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_a,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: t_poly_enum,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_b,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: t_never,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: single_unboxed_js,
@@ -4605,15 +4649,17 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                 local_hash: 706,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Union {
                 name: s_union,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_0),
                     ty: t_i32,
                     offset: 0,
-                }],
+                }]),
+                opaque: false,
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: union_js,
@@ -4623,7 +4669,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -4633,28 +4679,30 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: inner,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(20, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -4665,7 +4713,7 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -4675,32 +4723,34 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
                     local_hash: def_hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_ok,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: ok_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_err,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: err_ty,
                                 offset: 4,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
-                    result_ok_variant: Some(0),
+                    result_ok_variant: Some(VariantIdx(0)),
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
             js,
@@ -4814,11 +4864,9 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     };
 
     let reachable = vec![fn_name.clone()];
-    let opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::Opts::default()
-    };
+    let opts = crate::opts::Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
 
     let mut table_whole = mk_table(Arc::new(interns.clone()));
     let whole_plan = specialize_table(
@@ -4849,10 +4897,10 @@ fn err_box_requires_monomorphic_ok_payload_and_matches_dense_solver() {
     );
 
     let err_box = SpecializedEnumRepr::ErrBox {
-        ok_variant: 0,
-        ok_field: 0,
-        err_variant: 1,
-        err_field: 0,
+        ok_variant: VariantIdx(0),
+        ok_field: FieldIdx(0),
+        err_variant: VariantIdx(1),
+        err_field: FieldIdx(0),
     };
     let int_tag = SpecializedEnumRepr::IntTag { fieldless: false };
 
@@ -4930,7 +4978,7 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         js: base_facts(t_f64),
     });
     let mut u64_js = base_facts(t_u64);
-    u64_js.int = Some(IntFacts {
+    u64_js.shape = JsShape::Int(IntFacts {
         signed: false,
         width: IntWidth::W64,
     });
@@ -4945,7 +4993,7 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         js: u64_js,
     });
     let mut i64_js = base_facts(t_i64);
-    i64_js.int = Some(IntFacts {
+    i64_js.shape = JsShape::Int(IntFacts {
         signed: true,
         width: IntWidth::W64,
     });
@@ -4964,7 +5012,7 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         let mut js = base_facts(id);
         js.is_indirect = true;
         js.needs_clone = true;
-        js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         TypeDescriptor {
             id,
             name: None,
@@ -4974,13 +5022,15 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
                     local_hash: hash,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants,
+                    variants: IndexVec::from(variants),
                     tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
             js,
@@ -5000,17 +5050,17 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         vec![
             VariantDescriptor {
                 name: s_f64,
-                fields: vec![f_desc(s_0, t_f64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_f64)]),
                 logical_discr: 0,
             },
             VariantDescriptor {
                 name: s_u64,
-                fields: vec![f_desc(s_0, t_u64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_u64)]),
                 logical_discr: 1,
             },
             VariantDescriptor {
                 name: s_i64,
-                fields: vec![f_desc(s_0, t_i64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_i64)]),
                 logical_discr: 2,
             },
         ],
@@ -5023,12 +5073,12 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         vec![
             VariantDescriptor {
                 name: s_f64,
-                fields: vec![f_desc(s_0, t_f64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_f64)]),
                 logical_discr: 0,
             },
             VariantDescriptor {
                 name: s_u64,
-                fields: vec![f_desc(s_0, t_f64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_f64)]),
                 logical_discr: 1,
             },
         ],
@@ -5041,12 +5091,12 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         vec![
             VariantDescriptor {
                 name: s_f64,
-                fields: vec![f_desc(s_0, t_f64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_f64)]),
                 logical_discr: 0,
             },
             VariantDescriptor {
                 name: s_u64,
-                fields: vec![f_desc(s_0, t_u64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_u64)]),
                 logical_discr: 1,
             },
         ],
@@ -5059,12 +5109,12 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
         vec![
             VariantDescriptor {
                 name: s_f64,
-                fields: vec![f_desc(s_0, t_f64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_f64)]),
                 logical_discr: 0,
             },
             VariantDescriptor {
                 name: s_u64,
-                fields: vec![f_desc(s_0, t_u64), f_desc(s_0f, t_i64)],
+                fields: IndexVec::from(vec![f_desc(s_0, t_u64), f_desc(s_0f, t_i64)]),
                 logical_discr: 1,
             },
         ],
@@ -5159,10 +5209,7 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
 
     let reachable = vec![fn_internal.clone(), fn_export];
     let offered = reachable.clone();
-    let opts = Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        ..Opts::default()
-    };
+    let opts = Opts::default().with_optimized();
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     // ThinLTO subset rewrite must produce identical rewritten keys.

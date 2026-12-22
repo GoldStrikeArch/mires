@@ -17,8 +17,8 @@ use crate::analysis::effects::{
 use crate::analysis::graph::natural_loops;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root,
-    ValueId,
+    BlockTarget, Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlock, RBlockId, RCallee,
+    RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
@@ -92,8 +92,29 @@ pub fn run(
 
 /// Runs LICM with explicit control over dynamic shadow witness emission
 /// (`MIRES_DYNAMIC_WITNESS=1`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "raw &mut Func LICM wrapper used by unit tests and ssa_fuzz"
+    )
+)]
 pub(crate) fn run_with_dynamic_witness(
     func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    emit_dynamic_witness: bool,
+) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| {
+        run_tracked_with_dynamic_witness(fm, table, interns, effects, emit_dynamic_witness)
+    });
+    changed
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for LICM with explicit dynamic shadow witness control.
+pub(crate) fn run_tracked_with_dynamic_witness(
+    func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     effects: Option<&EffectsSummaries>,
@@ -205,53 +226,36 @@ pub(crate) fn run_with_dynamic_witness(
                 let is_guaranteed_exec = op_idx < guar_limit;
 
                 pending_consts.clear();
-                if !operands_invariant_or_single_helper(
-                    func,
-                    table,
-                    op,
-                    &def_block,
-                    &defs,
-                    &use_counts,
-                    &val_flags,
-                    &moved_vals,
-                    &loop_blocks,
-                    &loop_fx,
-                    &hoisted_sites,
-                    &mut pending_consts,
-                ) {
-                    continue;
-                }
-
-                if !can_hoist_op(
+                let hoist_ctx = LoopHoistCtx {
                     func,
                     table,
                     interns,
                     effects,
-                    &cfg,
-                    &defs,
-                    &val_flags,
-                    &entry_params,
+                    cfg: &cfg,
+                    defs: &defs,
+                    def_block: &def_block,
+                    use_counts: &use_counts,
+                    val_flags: &val_flags,
+                    moved_vals: &moved_vals,
+                    entry_params: &entry_params,
                     func_has_drop,
-                    &loop_fx,
+                    loop_blocks: &loop_blocks,
+                    loop_fx: &loop_fx,
                     dom_anchor,
-                    op,
-                    res,
-                    is_guaranteed_exec,
-                ) {
+                    hoisted_sites: &hoisted_sites,
+                };
+                if !operands_invariant_or_single_helper(&hoist_ctx, op, &mut pending_consts) {
+                    continue;
+                }
+
+                if !can_hoist_op(&hoist_ctx, op, res, is_guaranteed_exec) {
                     continue;
                 }
 
                 if emit_shadows {
-                    if let Some(site) = build_licm_shadow_site(
-                        func,
-                        table,
-                        interns,
-                        bb,
-                        op,
-                        res,
-                        &pending_consts,
-                        shadow_seq,
-                    ) {
+                    if let Some(site) =
+                        build_licm_shadow_site(&hoist_ctx, bb, op, res, &pending_consts, shadow_seq)
+                    {
                         loop_new_shadows.push((bb, op_idx, site));
                         shadow_seq += 1;
                     }
@@ -290,7 +294,7 @@ pub(crate) fn run_with_dynamic_witness(
         );
         for &bb in &touched_blocks {
             let mut keep_idx = 0usize;
-            func.blocks[bb].plain_ops.retain(|_| {
+            func.plain_ops_mut(bb).retain(|_| {
                 let keep = !hoisted_sites.contains(&(bb, keep_idx));
                 keep_idx += 1;
                 keep
@@ -300,13 +304,13 @@ pub(crate) fn run_with_dynamic_witness(
         // Install hoisted ops into the existing or lazily split preheader.
         let target_pre = match preheader {
             Preheader::Existing(pred) => {
-                func.blocks[pred].plain_ops.extend(hoisted_ops);
+                func.plain_ops_mut(pred).extend(hoisted_ops);
                 touched_blocks.insert(pred);
                 pred
             }
             Preheader::SplitSwitchEdge { pred, arm } => {
                 let new_bb = RBlockId(func.blocks.len() as u32);
-                let orig_target = match &mut func.blocks[pred].term {
+                let orig_target = match func.term_mut(pred) {
                     RTerm::Switch { cases, default, .. } => {
                         let slot = match arm {
                             SwitchArm::Case(ci) => &mut cases[ci].target,
@@ -318,7 +322,7 @@ pub(crate) fn run_with_dynamic_witness(
                         unreachable!("invariant: SplitSwitchEdge predecessor terminates in Switch")
                     }
                 };
-                let pushed = func.blocks.push(RBlock {
+                let pushed = func.blocks_mut().push(RBlock {
                     params: Vec::new(),
                     plain_ops: hoisted_ops,
                     term: RTerm::Goto(orig_target),
@@ -356,7 +360,7 @@ pub(crate) fn run_with_dynamic_witness(
     }
 
     if !hoisted_moved_vals.is_empty() {
-        for block in &mut func.blocks {
+        for block in func.blocks_mut() {
             for op in &mut block.plain_ops {
                 if let OpKind::Move(src) = op.kind {
                     if hoisted_moved_vals.contains(&src) {
@@ -368,7 +372,7 @@ pub(crate) fn run_with_dynamic_witness(
     }
 
     if !all_shadows.is_empty()
-        && dynamic_witness::materialize_licm_checks(func, table, interns, all_shadows)
+        && dynamic_witness::materialize_licm_checks(func.raw_mut(), table, interns, all_shadows)
     {
         changed = true;
     }
@@ -376,20 +380,36 @@ pub(crate) fn run_with_dynamic_witness(
     changed
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs an LICM dynamic shadow check site with optional interns for JsString classification"
-)]
+struct LoopHoistCtx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    effects: Option<&'a EffectsSummaries>,
+    cfg: &'a Cfg,
+    defs: &'a DefsTable,
+    def_block: &'a IndexVec<ValueId, Option<RBlockId>>,
+    use_counts: &'a IndexVec<ValueId, u32>,
+    val_flags: &'a IndexVec<ValueId, u8>,
+    moved_vals: &'a IndexVec<ValueId, bool>,
+    entry_params: &'a BTreeSet<ValueId>,
+    func_has_drop: bool,
+    loop_blocks: &'a BTreeSet<RBlockId>,
+    loop_fx: &'a LoopEffects,
+    dom_anchor: RBlockId,
+    hoisted_sites: &'a BTreeSet<(RBlockId, usize)>,
+}
+
 fn build_licm_shadow_site(
-    func: &Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
+    ctx: &LoopHoistCtx<'_>,
     bb: RBlockId,
     op: &Op,
     res: ValueId,
     pending_consts: &[(RBlockId, usize, ValueId)],
     seq: usize,
 ) -> Option<LicmShadowSite> {
+    let func = ctx.func;
+    let table = ctx.table;
+    let interns = ctx.interns;
     let pass = shadow_checked_licm_pass(func, table, interns, op)?;
     let res_def = func.values[res];
     if res_def.carrier != Carrier::Baseline
@@ -852,24 +872,24 @@ fn is_primitive_const(op: &Op) -> bool {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks loop invariance and collects single-use helper operands without allocations"
-)]
 fn operands_invariant_or_single_helper(
-    func: &Func,
-    table: &TypeTable,
+    ctx: &LoopHoistCtx<'_>,
     op: &Op,
-    def_block: &IndexVec<ValueId, Option<RBlockId>>,
-    defs: &DefsTable,
-    use_counts: &IndexVec<ValueId, u32>,
-    val_flags: &IndexVec<ValueId, u8>,
-    moved_vals: &IndexVec<ValueId, bool>,
-    loop_blocks: &BTreeSet<RBlockId>,
-    loop_fx: &LoopEffects,
-    hoisted_sites: &BTreeSet<(RBlockId, usize)>,
     pending_helpers: &mut Vec<(RBlockId, usize, ValueId)>,
 ) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        def_block,
+        defs,
+        use_counts,
+        val_flags,
+        moved_vals,
+        loop_blocks,
+        loop_fx,
+        hoisted_sites,
+        ..
+    } = *ctx;
     // A single-use immutable `BorrowView` (e.g. a `PointerForm::Slot` field borrow) whose sole
     // consumer is `Deref(ptr)` can hoist right before the `Deref` into the preheader so `fuse.rs`
     // folds both into one direct field load with zero `{$b, $o}` slot allocation.
@@ -957,26 +977,20 @@ fn operands_invariant_or_single_helper(
     ok
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "soundness predicate consults function IR, types, effects, dominators, and loop summaries"
-)]
-fn can_hoist_op(
-    func: &Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    effects: Option<&EffectsSummaries>,
-    cfg: &Cfg,
-    defs: &DefsTable,
-    val_flags: &IndexVec<ValueId, u8>,
-    entry_params: &BTreeSet<ValueId>,
-    func_has_drop: bool,
-    loop_fx: &LoopEffects,
-    dom_anchor: RBlockId,
-    op: &Op,
-    res: ValueId,
-    is_guaranteed_exec: bool,
-) -> bool {
+fn can_hoist_op(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exec: bool) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        cfg,
+        defs,
+        val_flags,
+        entry_params,
+        func_has_drop,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
     let res_def = func.values[res];
     match &op.kind {
         OpKind::Unary { op: un, v, .. } => {
@@ -1213,45 +1227,26 @@ fn can_hoist_op(
                 _ => false,
             }
         }
-        OpKind::Call { .. } => can_hoist_call(
-            func,
-            table,
-            interns,
-            effects,
-            cfg,
-            defs,
-            entry_params,
-            func_has_drop,
-            loop_fx,
-            dom_anchor,
-            op,
-            res,
-            is_guaranteed_exec,
-        ),
+        OpKind::Call { .. } => can_hoist_call(ctx, op, res, is_guaranteed_exec),
 
         _ => false,
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "soundness predicate for hoisting pure/read-only calls consults loop and dominator summaries"
-)]
-fn can_hoist_call(
-    func: &Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    effects: Option<&EffectsSummaries>,
-    cfg: &Cfg,
-    defs: &DefsTable,
-    entry_params: &BTreeSet<ValueId>,
-    func_has_drop: bool,
-    loop_fx: &LoopEffects,
-    dom_anchor: RBlockId,
-    op: &Op,
-    res: ValueId,
-    is_guaranteed_exec: bool,
-) -> bool {
+fn can_hoist_call(ctx: &LoopHoistCtx<'_>, op: &Op, res: ValueId, is_guaranteed_exec: bool) -> bool {
+    let LoopHoistCtx {
+        func,
+        table,
+        interns,
+        effects,
+        cfg,
+        defs,
+        entry_params,
+        func_has_drop,
+        loop_fx,
+        dom_anchor,
+        ..
+    } = *ctx;
     let res_def = func.values[res];
     let OpKind::Call { semantic, args, .. } = &op.kind else {
         return false;
@@ -1503,8 +1498,8 @@ mod tests {
     use crate::jir::repr::{FuncBuilder, SwitchCase};
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
     use crate::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-        TypeDescriptor,
+        AdtKind, EnumMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind, StructMeta, TypeDescriptor,
     };
 
     const U32: TypeId = TypeId(1);
@@ -1518,19 +1513,7 @@ mod tests {
     const ORIGIN: OriginId = OriginId(0);
 
     fn base_js(id: TypeId) -> JsFacts {
-        JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        }
+        JsFacts::plain(id)
     }
 
     fn builder(args: Vec<TypeId>, result: TypeId) -> FuncBuilder {
@@ -1559,7 +1542,7 @@ mod tests {
         let align8 = std::num::NonZeroU64::new(8).expect("non-zero");
 
         let mut u32_js = base_js(U32);
-        u32_js.int = Some(IntFacts {
+        u32_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W32,
         });
@@ -1594,7 +1577,7 @@ mod tests {
             (REF_MUT_U32, U32, PointerForm::Slot, true),
         ] {
             let mut js = base_js(id);
-            js.pointer_form = Some(form);
+            js.shape = JsShape::Pointer(form);
             table.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -1606,7 +1589,7 @@ mod tests {
                 js,
             });
         }
-        let pair_fields = vec![
+        let pair_fields = IndexVec::from(vec![
             FieldDescriptor {
                 key: FieldKey::Name(StrId(0)),
                 ty: U32,
@@ -1617,11 +1600,10 @@ mod tests {
                 ty: U32,
                 offset: 4,
             },
-        ];
+        ]);
         let mut pair_js = base_js(PAIR);
         pair_js.is_indirect = true;
         pair_js.needs_clone = true;
-        pair_js.fields = pair_fields.clone();
         table.insert(TypeDescriptor {
             id: PAIR,
             name: None,
@@ -1631,11 +1613,13 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: StrId(2),
                     fields: pair_fields,
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align4),
             js: pair_js,
@@ -1651,7 +1635,10 @@ mod tests {
         let slice = b.param(REF_SLICE_U32, ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1675,7 +1662,10 @@ mod tests {
         );
         let one = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1713,7 +1703,10 @@ mod tests {
 
         let step = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1768,7 +1761,10 @@ mod tests {
         let pair_ref = b.param(REF_PAIR, ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1802,7 +1798,10 @@ mod tests {
 
         let ten = b.op(
             header,
-            OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 10,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1844,7 +1843,10 @@ mod tests {
         b.effect(body, OpKind::StoreThrough { ptr: b_ref, v: sum }, ORIGIN);
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1888,7 +1890,10 @@ mod tests {
         b.effect(entry, OpKind::CellAlloc(cell), ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1938,7 +1943,10 @@ mod tests {
         let slice = b.param(REF_SLICE_U32, ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -1984,7 +1992,10 @@ mod tests {
 
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -2027,7 +2038,7 @@ mod tests {
         const REF_SLICE_U8: TypeId = TypeId(13);
 
         let mut u8_js = base_js(U8);
-        u8_js.int = Some(IntFacts {
+        u8_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W8,
         });
@@ -2050,7 +2061,7 @@ mod tests {
             js: base_js(STR),
         });
         let mut ref_str_js = base_js(REF_STR);
-        ref_str_js.pointer_form = Some(PointerForm::Str);
+        ref_str_js.shape = JsShape::Pointer(PointerForm::Str);
         table.insert(TypeDescriptor {
             id: REF_STR,
             name: None,
@@ -2069,7 +2080,7 @@ mod tests {
             js: base_js(SLICE_U8),
         });
         let mut ref_slice_u8_js = base_js(REF_SLICE_U8);
-        ref_slice_u8_js.pointer_form = Some(PointerForm::FatSlice);
+        ref_slice_u8_js.shape = JsShape::Pointer(PointerForm::FatSlice);
         table.insert(TypeDescriptor {
             id: REF_SLICE_U8,
             name: None,
@@ -2090,7 +2101,10 @@ mod tests {
         let elem_ptr = b.param(REF_U32, ORIGIN);
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -2182,7 +2196,10 @@ mod tests {
         );
         let one = b.op(
             body,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             ORIGIN,
         );
@@ -2402,7 +2419,6 @@ mod tests {
         use crate::descriptor::{Descriptor, JsOp, MemberRoot, ReturnKind};
         use crate::jir::origin::CallerLocation;
         use crate::jir::semantic::HostPayload;
-        use crate::jir::types::BoundaryKind;
 
         const JS_STRING: TypeId = TypeId(20);
         const JS_OBJECT: TypeId = TypeId(21);
@@ -2413,10 +2429,10 @@ mod tests {
         interns.types = test_table();
         let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
         for (ty_id, bk, hash) in [
-            (JS_STRING, BoundaryKind::JsString, 100u64),
-            (JS_OBJECT, BoundaryKind::JsObject, 101u64),
-            (JS_ARRAY, BoundaryKind::JsArray, 102u64),
-            (JS_VALUE, BoundaryKind::HostAny, 103u64),
+            (JS_STRING, StructBoundaryKind::JsString, 100u64),
+            (JS_OBJECT, StructBoundaryKind::JsObject, 101u64),
+            (JS_ARRAY, StructBoundaryKind::JsArray, 102u64),
+            (JS_VALUE, StructBoundaryKind::HostAny, 103u64),
         ] {
             let name = interns.intern_str("Host");
             interns.types.insert(TypeDescriptor {
@@ -2428,13 +2444,15 @@ mod tests {
                         local_hash: hash,
                     },
                     args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
                     kind: AdtKind::Struct {
                         name,
-                        fields: Vec::new(),
-                    },
-                    meta: AdtMeta {
-                        boundary_kind: bk,
-                        ..AdtMeta::default()
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: bk,
+                            ..StructMeta::default()
+                        },
                     },
                 },
                 layout: LayoutFacts::sized(4, align4),
@@ -2463,7 +2481,10 @@ mod tests {
             let out_ptr = b.param(REF_MUT_U32, ORIGIN);
             let zero = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 ORIGIN,
             );
@@ -2519,7 +2540,10 @@ mod tests {
             b.effect(body, OpKind::StoreThrough { ptr: out_ptr, v: i }, ORIGIN);
             let one = b.op(
                 body,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 ORIGIN,
             );
@@ -2586,7 +2610,7 @@ mod tests {
         let mut table = test_table();
         const RAW_U32: TypeId = TypeId(90);
         let mut raw_js = base_js(RAW_U32);
-        raw_js.pointer_form = Some(PointerForm::Slot);
+        raw_js.shape = JsShape::Pointer(PointerForm::Slot);
         table.insert(TypeDescriptor {
             id: RAW_U32,
             name: None,
@@ -2609,7 +2633,10 @@ mod tests {
             let n = b.param(U32, ORIGIN);
             let zero = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 ORIGIN,
             );
@@ -2669,7 +2696,10 @@ mod tests {
             );
             let one = b.op(
                 body,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 ORIGIN,
             );
@@ -2711,7 +2741,10 @@ mod tests {
             let n = b.param(U32, ORIGIN);
             let zero = b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 ORIGIN,
             );
@@ -2770,7 +2803,10 @@ mod tests {
             );
             let one = b.op(
                 body,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
                 U32,
                 ORIGIN,
             );
@@ -2805,11 +2841,277 @@ mod tests {
         }
     }
 
+    fn assert_pre_loop_written_field_does_not_hoist(table: &TypeTable) {
+        // 1. `OpKind::Field { base: pair, .. }` where `&mut pair.0` was taken before the loop
+        //    (`FLAG_WRITTEN` on `pair`, not directly in `loop_fx.mutated_values`) and written via
+        //    `StoreThrough` inside the loop (`!loop_fx.is_memory_clean()`).
+        let mut b = builder(vec![U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let init = b.param(U32, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+        let pair = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![init, init],
+            },
+            PAIR,
+            ORIGIN,
+        );
+        let f0_mut = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(pair),
+                path: vec![Proj::Field { field: 0, ty: U32 }],
+                mutable: true,
+            },
+            REF_MUT_U32,
+            ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        let acc = b.block_param(header, U32, ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+
+        let body = b.block();
+        let exit = b.block();
+        let read_f0 = b.op(
+            header,
+            OpKind::Field {
+                base: pair,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            ORIGIN,
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        b.effect(body, OpKind::StoreThrough { ptr: f0_mut, v: i }, ORIGIN);
+        let next_acc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: read_f0,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-LICM verifies");
+        assert!(
+            !run(&mut func, table, None, None),
+            "Field on pre-loop mutably borrowed value must not hoist across loop StoreThrough"
+        );
+        assert!(func.blocks[header]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(read_f0)));
+    }
+
+    fn assert_pre_loop_written_discriminant_does_not_hoist(
+        table: &TypeTable,
+        maybe_u32: TypeId,
+        ref_mut_maybe: TypeId,
+    ) {
+        // 2. Sibling guard: `OpKind::Discriminant(val)` where `&mut val` was taken before the loop
+        //    and overwritten via `StoreThrough` inside the loop.
+        let mut b = builder(vec![U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let init = b.param(U32, ORIGIN);
+        let n = b.param(U32, ORIGIN);
+        let some_v = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: maybe_u32,
+                variant: 1,
+                active_field: None,
+                fields: vec![init],
+            },
+            maybe_u32,
+            ORIGIN,
+        );
+        let none_v = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: maybe_u32,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            maybe_u32,
+            ORIGIN,
+        );
+        let mut_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(some_v),
+                path: Vec::new(),
+                mutable: true,
+            },
+            ref_mut_maybe,
+            ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let header = b.block();
+        let i = b.block_param(header, U32, ORIGIN);
+        let acc = b.block_param(header, U32, ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+        );
+
+        let body = b.block();
+        let exit = b.block();
+        let discr = b.op(header, OpKind::Discriminant(some_v), U32, ORIGIN);
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        b.effect(
+            body,
+            OpKind::StoreThrough {
+                ptr: mut_ref,
+                v: none_v,
+            },
+            ORIGIN,
+        );
+        let next_acc = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: discr,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            ORIGIN,
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-LICM verifies");
+        assert!(
+            !run(&mut func, table, None, None),
+            "Discriminant on pre-loop mutably borrowed value must not hoist across loop StoreThrough"
+        );
+        assert!(func.blocks[header]
+            .plain_ops
+            .iter()
+            .any(|op| op.result == Some(discr)));
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "builds paired Field and Discriminant loop fixtures for FLAG_WRITTEN soundness checks"
-    )]
     fn field_and_discriminant_of_pre_loop_written_value_do_not_hoist_past_loop_store() {
         let mut table = test_table();
         let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
@@ -2827,34 +3129,36 @@ mod tests {
                     local_hash: 91,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         mires_object::jir::types::VariantDescriptor {
                             name: StrId(11),
                             logical_discr: 0,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                         },
                         mires_object::jir::types::VariantDescriptor {
                             name: StrId(12),
                             logical_discr: 1,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(StrId(13)),
                                 ty: U32,
                                 offset: 4,
-                            }],
+                            }]),
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::default(),
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, align4),
             js: enum_js,
         });
         let mut ref_mut_maybe_js = base_js(REF_MUT_MAYBE);
-        ref_mut_maybe_js.pointer_form = Some(PointerForm::Thin);
+        ref_mut_maybe_js.shape = JsShape::Pointer(PointerForm::Thin);
         table.insert(TypeDescriptor {
             id: REF_MUT_MAYBE,
             name: None,
@@ -2866,258 +3170,7 @@ mod tests {
             js: ref_mut_maybe_js,
         });
 
-        // 1. `OpKind::Field { base: pair, .. }` where `&mut pair.0` was taken before the loop
-        //    (`FLAG_WRITTEN` on `pair`, not directly in `loop_fx.mutated_values`) and written via
-        //    `StoreThrough` inside the loop (`!loop_fx.is_memory_clean()`).
-        {
-            let mut b = builder(vec![U32, U32], U32);
-            let entry = FuncBuilder::ENTRY;
-            let init = b.param(U32, ORIGIN);
-            let n = b.param(U32, ORIGIN);
-            let pair = b.op(
-                entry,
-                OpKind::Aggregate {
-                    ty: PAIR,
-                    variant: 0,
-                    active_field: None,
-                    fields: vec![init, init],
-                },
-                PAIR,
-                ORIGIN,
-            );
-            let f0_mut = b.op(
-                entry,
-                OpKind::BorrowView {
-                    root: Root::Value(pair),
-                    path: vec![Proj::Field { field: 0, ty: U32 }],
-                    mutable: true,
-                },
-                REF_MUT_U32,
-                ORIGIN,
-            );
-            let zero = b.op(
-                entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
-                U32,
-                ORIGIN,
-            );
-            let header = b.block();
-            let i = b.block_param(header, U32, ORIGIN);
-            let acc = b.block_param(header, U32, ORIGIN);
-            b.terminate(
-                entry,
-                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
-            );
-
-            let body = b.block();
-            let exit = b.block();
-            let read_f0 = b.op(
-                header,
-                OpKind::Field {
-                    base: pair,
-                    variant: None,
-                    field: 0,
-                },
-                U32,
-                ORIGIN,
-            );
-            let cond = b.op(
-                header,
-                OpKind::Binary {
-                    op: BinaryOp::Lt,
-                    l: i,
-                    r: n,
-                    ty: U32,
-                },
-                BOOL,
-                ORIGIN,
-            );
-            b.terminate(
-                header,
-                RTerm::Switch {
-                    scrut: cond,
-                    scrut_ty: BOOL,
-                    cases: vec![SwitchCase::bare(1, body)],
-                    default: BlockTarget::bare(exit),
-                },
-            );
-
-            b.effect(body, OpKind::StoreThrough { ptr: f0_mut, v: i }, ORIGIN);
-            let next_acc = b.op(
-                body,
-                OpKind::Binary {
-                    op: BinaryOp::Add,
-                    l: acc,
-                    r: read_f0,
-                    ty: U32,
-                },
-                U32,
-                ORIGIN,
-            );
-            let one = b.op(
-                body,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
-                U32,
-                ORIGIN,
-            );
-            let next_i = b.op(
-                body,
-                OpKind::Binary {
-                    op: BinaryOp::Add,
-                    l: i,
-                    r: one,
-                    ty: U32,
-                },
-                U32,
-                ORIGIN,
-            );
-            b.terminate(
-                body,
-                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
-            );
-            b.terminate(exit, RTerm::Return(Some(acc)));
-
-            let mut func = b.finish();
-            func.verify(&table).expect("pre-LICM verifies");
-            assert!(
-                !run(&mut func, &table, None, None),
-                "Field on pre-loop mutably borrowed value must not hoist across loop StoreThrough"
-            );
-            assert!(func.blocks[header]
-                .plain_ops
-                .iter()
-                .any(|op| op.result == Some(read_f0)));
-        }
-
-        // 2. Sibling guard: `OpKind::Discriminant(val)` where `&mut val` was taken before the loop
-        //    and overwritten via `StoreThrough` inside the loop.
-        {
-            let mut b = builder(vec![U32, U32], U32);
-            let entry = FuncBuilder::ENTRY;
-            let init = b.param(U32, ORIGIN);
-            let n = b.param(U32, ORIGIN);
-            let some_v = b.op(
-                entry,
-                OpKind::Aggregate {
-                    ty: MAYBE_U32,
-                    variant: 1,
-                    active_field: None,
-                    fields: vec![init],
-                },
-                MAYBE_U32,
-                ORIGIN,
-            );
-            let none_v = b.op(
-                entry,
-                OpKind::Aggregate {
-                    ty: MAYBE_U32,
-                    variant: 0,
-                    active_field: None,
-                    fields: Vec::new(),
-                },
-                MAYBE_U32,
-                ORIGIN,
-            );
-            let mut_ref = b.op(
-                entry,
-                OpKind::BorrowView {
-                    root: Root::Value(some_v),
-                    path: Vec::new(),
-                    mutable: true,
-                },
-                REF_MUT_MAYBE,
-                ORIGIN,
-            );
-            let zero = b.op(
-                entry,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
-                U32,
-                ORIGIN,
-            );
-            let header = b.block();
-            let i = b.block_param(header, U32, ORIGIN);
-            let acc = b.block_param(header, U32, ORIGIN);
-            b.terminate(
-                entry,
-                RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
-            );
-
-            let body = b.block();
-            let exit = b.block();
-            let discr = b.op(header, OpKind::Discriminant(some_v), U32, ORIGIN);
-            let cond = b.op(
-                header,
-                OpKind::Binary {
-                    op: BinaryOp::Lt,
-                    l: i,
-                    r: n,
-                    ty: U32,
-                },
-                BOOL,
-                ORIGIN,
-            );
-            b.terminate(
-                header,
-                RTerm::Switch {
-                    scrut: cond,
-                    scrut_ty: BOOL,
-                    cases: vec![SwitchCase::bare(1, body)],
-                    default: BlockTarget::bare(exit),
-                },
-            );
-
-            b.effect(
-                body,
-                OpKind::StoreThrough {
-                    ptr: mut_ref,
-                    v: none_v,
-                },
-                ORIGIN,
-            );
-            let next_acc = b.op(
-                body,
-                OpKind::Binary {
-                    op: BinaryOp::Add,
-                    l: acc,
-                    r: discr,
-                    ty: U32,
-                },
-                U32,
-                ORIGIN,
-            );
-            let one = b.op(
-                body,
-                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
-                U32,
-                ORIGIN,
-            );
-            let next_i = b.op(
-                body,
-                OpKind::Binary {
-                    op: BinaryOp::Add,
-                    l: i,
-                    r: one,
-                    ty: U32,
-                },
-                U32,
-                ORIGIN,
-            );
-            b.terminate(
-                body,
-                RTerm::Goto(BlockTarget::new(header, vec![next_i, next_acc])),
-            );
-            b.terminate(exit, RTerm::Return(Some(acc)));
-
-            let mut func = b.finish();
-            func.verify(&table).expect("pre-LICM verifies");
-            assert!(
-                !run(&mut func, &table, None, None),
-                "Discriminant on pre-loop mutably borrowed value must not hoist across loop StoreThrough"
-            );
-            assert!(func.blocks[header]
-                .plain_ops
-                .iter()
-                .any(|op| op.result == Some(discr)));
-        }
+        assert_pre_loop_written_field_does_not_hoist(&table);
+        assert_pre_loop_written_discriminant_does_not_hoist(&table, MAYBE_U32, REF_MUT_MAYBE);
     }
 }

@@ -8,9 +8,9 @@ use mires_jsast::ptr;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
 use mires_object::jir::types::{
-    AllocatorIdentity, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, JsFacts,
-    LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, RepresentationCandidate,
-    TransparentField, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
+    EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, JsFacts, LayoutFacts, NominalAbi,
+    PinnedBoundary, PointerForm, TransparentField, TypeDescriptor, TypeId, TypeKind,
+    VariantDescriptor, VariantIdx,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -145,17 +145,13 @@ impl TestTypes {
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::zst(),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -168,17 +164,13 @@ impl TestTypes {
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -193,17 +185,13 @@ impl TestTypes {
             kind: TypeKind::Integer { signed, width },
             layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts { signed, width }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: width == mires_object::jir::types::IntWidth::W8,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts { signed, width }),
             },
         })
     }
@@ -216,48 +204,12 @@ impl TestTypes {
     ) {
         use mires_object::jir::types::{SpecializedEnumRepr, WireEnumRepr};
         match repr {
-            EnumRepr::Number { width, signed } => (WireEnumRepr::Number { width, signed }, None),
-            EnumRepr::Tag { fieldless } => (WireEnumRepr::Tag { fieldless }, None),
-            EnumRepr::State => (WireEnumRepr::State, None),
-            EnumRepr::IntTag { fieldless } => (
-                WireEnumRepr::Tag { fieldless },
-                Some(SpecializedEnumRepr::IntTag { fieldless }),
-            ),
-            EnumRepr::NullNiche {
-                none_variant,
-                some_variant,
-            } => (
-                WireEnumRepr::Tag { fieldless: false },
-                Some(SpecializedEnumRepr::NullNiche {
-                    none_variant,
-                    some_variant,
-                }),
-            ),
-            EnumRepr::SentinelNiche {
-                none_variant,
-                some_variant,
-                some_field,
-            } => (
-                WireEnumRepr::Tag { fieldless: false },
-                Some(SpecializedEnumRepr::SentinelNiche {
-                    none_variant,
-                    some_variant,
-                    some_field,
-                }),
-            ),
-            EnumRepr::ErrBox {
-                ok_variant,
-                ok_field,
-                err_variant,
-                err_field,
-            } => (
-                WireEnumRepr::Tag { fieldless: false },
-                Some(SpecializedEnumRepr::ErrBox {
-                    ok_variant,
-                    ok_field,
-                    err_variant,
-                    err_field,
-                }),
+            EnumRepr::Wire(w) => (w, None),
+            EnumRepr::Specialized(s) => (
+                WireEnumRepr::Tag {
+                    fieldless: matches!(s, SpecializedEnumRepr::IntTag { fieldless: true }),
+                },
+                Some(s),
             ),
         }
     }
@@ -278,33 +230,29 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: BoundaryKind::HostAny,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::HostAny,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: u32_ty,
                 }),
                 peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -317,17 +265,13 @@ impl TestTypes {
             kind: TypeKind::Str,
             layout: LayoutFacts::default(),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: str_id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
         let ref_id = self.id();
@@ -340,17 +284,13 @@ impl TestTypes {
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: ref_id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Str),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Str),
             },
         })
     }
@@ -363,17 +303,13 @@ impl TestTypes {
             kind: TypeKind::Slice(elem),
             layout: LayoutFacts::default(),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: slice_id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
         let ref_id = self.id();
@@ -386,17 +322,13 @@ impl TestTypes {
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: ref_id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::FatSlice),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice),
             },
         })
     }
@@ -414,45 +346,45 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![inner],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(s_0),
-                                ty: inner,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_0),
+                                    ty: inner,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary_kind: BoundaryKind::Option,
-                    ..Default::default()
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: !repr.is_null_or_sentinel_niche(),
                 needs_clone: !repr.is_null_or_sentinel_niche(),
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: Some(wire_repr),
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Enum(wire_repr),
             },
         });
         if let Some(spec) = spec_repr {
@@ -473,49 +405,53 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![ok, err],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_ok,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(s_0),
-                                ty: ok,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_0),
+                                    ty: ok,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_err,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(s_0),
-                                ty: err,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_0),
+                                    ty: err,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
-                    result_ok_variant: Some(0),
+                    result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
                     tag_key: None,
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary_kind: BoundaryKind::Result,
-                    ..Default::default()
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Result,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Enum(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                ),
             },
         })
     }
@@ -531,17 +467,13 @@ impl TestTypes {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: ptr_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         });
         let inner_ty = self.plain_struct(
@@ -572,31 +504,32 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_vec,
-                    fields: fields.clone(),
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    candidate: RepresentationCandidate::Vec,
-                    allocator: AllocatorIdentity::Global,
-                    boundary_kind: BoundaryKind::Vec,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(fields),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields,
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -618,31 +551,28 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_string,
-                    fields: fields.clone(),
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    candidate: RepresentationCandidate::String,
-                    allocator: AllocatorIdentity::Global,
-                    boundary_kind: BoundaryKind::String,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(fields),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields,
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -666,28 +596,26 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_name,
-                    fields: fds.clone(),
+                    fields: mires_object::index_vec::IndexVec::from(fds),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(
                 (fields.len().max(1) * 4) as u64,
                 std::num::NonZeroU64::new(4).unwrap(),
             ),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: fds,
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -712,17 +640,15 @@ impl TestTypes {
                 std::num::NonZeroU64::new(4).unwrap(),
             ),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields,
+                shape: mires_object::jir::types::JsShape::PositionalFields(
+                    mires_object::index_vec::IndexVec::from(fields),
+                ),
             },
         })
     }
@@ -739,17 +665,13 @@ impl TestTypes {
             kind: TypeKind::Reference { pointee, mutable },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(form),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(form),
             },
         })
     }
@@ -765,17 +687,13 @@ impl TestTypes {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         })
     }
@@ -797,33 +715,29 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![inner],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: BoundaryKind::TypedPromise,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::TypedPromise,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: promise_ty,
                 }),
                 peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -852,38 +766,31 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![key_ty, val_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: v_name,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: if variant_name == "JsBTreeMapEntries" {
-                        BoundaryKind::JsBTreeMapEntries
-                    } else {
-                        BoundaryKind::JsMapEntries
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind:
+                            mires_object::jir::types::StructBoundaryKind::JsBTreeMapEntries,
+                        ..mires_object::jir::types::StructMeta::default()
                     },
-                    ..Default::default()
                 },
             },
             layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: vec_ty,
                 }),
                 peeled: vec_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -955,29 +862,27 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![key_ty, val_ty, unit_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_hm,
-                    fields: fields.clone(),
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary_kind: BoundaryKind::StdHashMap,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(fields),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::StdHashMap,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields,
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -999,33 +904,29 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![key_ty, val_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_hm,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: BoundaryKind::HostHashMap,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::HostHashMap,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: raw_map,
                 }),
                 peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -1046,34 +947,32 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![inner],
+                abi: NominalAbi::Transparent,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_box,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    allocator: AllocatorIdentity::Global,
-                    boundary_kind: BoundaryKind::Box,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::Box(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: ptr_ty,
                 }),
                 peeled: ptr_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
             },
         })
     }
@@ -1100,38 +999,31 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: v_name,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: if variant_name == "JsBTreeSetEntries" {
-                        BoundaryKind::JsBTreeSetEntries
-                    } else {
-                        BoundaryKind::JsSetEntries
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind:
+                            mires_object::jir::types::StructBoundaryKind::JsBTreeSetEntries,
+                        ..mires_object::jir::types::StructMeta::default()
                     },
-                    ..Default::default()
                 },
             },
             layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: vec_ty,
                 }),
                 peeled: vec_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -1160,29 +1052,27 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem_ty, unit_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_hs,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary_kind: BoundaryKind::StdHashSet,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::StdHashSet,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap())
                 .with_drop(mires_object::jir::types::DropKind::Structural),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -1204,33 +1094,29 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_hs,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: BoundaryKind::HostHashSet,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: mires_object::jir::types::StructBoundaryKind::HostHashSet,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: raw_map,
                 }),
                 peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -1250,31 +1136,26 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def: cell_def,
                 args: vec![opt_ty],
+                abi: NominalAbi::Transparent,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_cell,
-                    fields: vec![cell_field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![cell_field]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: mires_object::jir::types::FieldIdx(0),
                     ty: opt_ty,
                 }),
                 peeled: opt_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![cell_field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         });
 
@@ -1293,28 +1174,23 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def: entry_def,
                 args: vec![val_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_entry,
-                    fields: vec![entry_field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary: PinnedBoundary::Host,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![entry_field]),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: entry_id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![entry_field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -1408,13 +1284,16 @@ fn identity_types_emit_zero_wrapper_overhead() {
 fn option_tagged_and_niche_roundtrip_in_node() {
     let mut tt = TestTypes::new();
     let i32_ty = tt.int(true, 32);
-    let opt_tagged = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_tagged = tt.option(
+        i32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let opt_niche = tt.option(
         i32_ty,
-        EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
+        }),
     );
     let heap = HeapPlan::default();
     let cx = BoundaryCx {
@@ -1491,12 +1370,7 @@ fn result_ok_and_err_throw_in_node() {
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let res_ty = tt.result(str_ty, str_ty);
 
-    let heap = HeapPlan {
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        typed_heap_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -1547,46 +1421,14 @@ fn string_native_and_rawvec_and_bstr_roundtrip_in_node() {
     let str_ty = tt.string(u8_ty, usize_ty, unit);
 
     let configs = [
-        (
-            "echo_native",
-            HeapPlan {
-                typed_heap_enabled: true,
-                native_string_enabled: true,
-                native_vec_enabled: true,
-                ..HeapPlan::default()
-            },
-            true,
-        ),
+        ("echo_native", HeapPlan::test_unregistered(), true),
         (
             "echo_nvec_utf16",
-            HeapPlan {
-                typed_heap_enabled: true,
-                native_string_enabled: false,
-                native_vec_enabled: true,
-                ..HeapPlan::default()
-            },
+            HeapPlan::test_unregistered().with_native_string(false),
             false,
         ),
-        (
-            "echo_rawvec_utf16",
-            HeapPlan {
-                typed_heap_enabled: false,
-                native_string_enabled: false,
-                native_vec_enabled: false,
-                ..HeapPlan::default()
-            },
-            false,
-        ),
-        (
-            "echo_rawvec_bstr",
-            HeapPlan {
-                typed_heap_enabled: false,
-                native_string_enabled: false,
-                native_vec_enabled: false,
-                ..HeapPlan::default()
-            },
-            true,
-        ),
+        ("echo_rawvec_utf16", HeapPlan::default(), false),
+        ("echo_rawvec_bstr", HeapPlan::default(), true),
     ];
 
     let mut decls = String::new();
@@ -1659,12 +1501,7 @@ fn vec_i32_and_vec_string_native_and_rawvec_in_node() {
     let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
     let vec_str = tt.vec(str_ty, usize_ty, unit);
 
-    let native_heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let native_heap = HeapPlan::test_unregistered();
     let raw_heap = HeapPlan::default();
 
     let make_echo = |name: &str, ty: TypeId, heap: &HeapPlan, bstr: bool| -> Stmt {
@@ -1727,7 +1564,10 @@ fn parse_options_struct_with_optional_bools_roundtrip_in_node() {
     let mut tt = TestTypes::new();
     let bool_ty = tt.bool_ty();
     let i32_ty = tt.int(true, 32);
-    let opt_bool = tt.option(bool_ty, EnumRepr::Tag { fieldless: false });
+    let opt_bool = tt.option(
+        bool_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let opts_struct = tt.plain_struct("ParseOptions", &[("gfm", opt_bool), ("breaks", opt_bool)]);
 
     let heap = HeapPlan::default();
@@ -1797,7 +1637,10 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
     let bool_ty = tt.bool_ty();
     let unit = tt.unit();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
-    let opt_bool = tt.option(bool_ty, EnumRepr::Tag { fieldless: false });
+    let opt_bool = tt.option(
+        bool_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
 
     // Structured error `{ message: String, line: i32 }`, plus `Result<(), i32>`.
     let err_struct = tt.plain_struct("ParseError", &[("message", str_ty), ("line", i32_ty)]);
@@ -1818,51 +1661,51 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
         kind: TypeKind::Adt {
             def: action_def,
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_empty,
-                        fields: Vec::new(),
+                        fields: mires_object::index_vec::IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_rename,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: str_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
                     VariantDescriptor {
                         name: s_set_flag,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_flag),
                             ty: opt_bool,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 2,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: action_id,
-            unsized_tail: None,
-            enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Enum(
+                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+            ),
         },
     });
 
@@ -1870,19 +1713,16 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
     tt.interns.types.set_sentinel_none(Some("$sn".to_owned()));
     let opt_sentinel = tt.option(
         i32_ty,
-        EnumRepr::SentinelNiche {
-            none_variant: 0,
-            some_variant: 1,
-            some_field: 0,
-        },
+        EnumRepr::Specialized(
+            mires_object::jir::types::SpecializedEnumRepr::SentinelNiche {
+                none_variant: mires_object::jir::types::VariantIdx(0),
+                some_variant: mires_object::jir::types::VariantIdx(1),
+                some_field: mires_object::jir::types::FieldIdx(0),
+            },
+        ),
     );
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -2006,12 +1846,7 @@ fn export_out_body_handles_unit_plain_and_result_in_node() {
     let promise_str = tt.typed_promise(str_ty, u32_ty);
     let raw_ptr = tt.raw_mut_ptr(i32_ty);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -2082,20 +1917,21 @@ fn map_entries_and_hashmap_marshaling_in_node() {
     let report_struct = tt.plain_struct("Report", &[("counts", hm_str_u32_tag), ("total", u32_ty)]);
     let host_hm_str = tt.mires_js_hash_map(str_ty, str_ty, u32_ty);
     let host_hm_i32 = tt.mires_js_hash_map(i32_ty, i32_ty, u32_ty);
-    let _opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
-    let optional_map = tt.option(hm_str_u32_tag, EnumRepr::Tag { fieldless: false });
+    let _opt_str = tt.option(
+        str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
+    let optional_map = tt.option(
+        hm_str_u32_tag,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let missing = |ty| super::missing_entry_carrier(&tt.interns.types, &tt.interns, ty);
     assert_eq!(missing(hm_str_u32_tag), Some("HashMap"));
     assert_eq!(missing(optional_map), Some("HashMap"));
     assert_eq!(missing(entries_str_i32), None);
     assert_eq!(missing(host_hm_str), None);
 
-    let native_heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let native_heap = HeapPlan::test_unregistered();
     let raw_heap = HeapPlan::default();
 
     let cx_native = BoundaryCx {
@@ -2345,12 +2181,7 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
         },
     });
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let opts = crate::opts::Opts::default();
     let name = JsName::new("__mires_export_out$h0123456789abcdef".to_owned());
     let summary = mires_object::jir::summary::ItemSummary::synthetic_available(
@@ -2358,6 +2189,19 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
         Some(body.item()),
     )
     .with_abi(Some(body.as_fn().unwrap().signature.abi));
+    let _plans_1 = crate::lower::WholeProgramPlans {
+        items: crate::lower::js::host::EMPTY_ITEMS,
+        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        heap: &heap,
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let _phase_1 = crate::lower::LoweringPhase::Final {
+        abi: None,
+        bigints: None,
+    };
     let input = crate::lower::LowerInput {
         name: &name,
         body: crate::item::BodyRef::Decoded(&body),
@@ -2366,21 +2210,13 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
         interns: &tt.interns,
         opts: &opts,
         summary: &summary,
-        items: crate::lower::js::host::EMPTY_ITEMS,
-        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::Final {
-            abi: None,
-            bigints: None,
-        },
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-        heap: Some(&heap),
-        nested_clone: crate::lower::NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_1,
+        ascii: None,
     };
-    let lowered = crate::lower::lower_item(&input).expect("JsExportOut lowers cleanly");
+    let lowered = crate::lower::lower_item(&input, _phase_1).expect("JsExportOut lowers cleanly");
     let printed = jsast::stmt_to_string(&lowered.decl);
     assert!(
         !printed.contains("never_emit_dummy_callee"),
@@ -2413,16 +2249,14 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
     let str_ref = tt.str_ref();
     let string_ty = tt.string(u8_ty, usize_ty, unit);
     let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
-    let opt_string = tt.option(string_ty, EnumRepr::Tag { fieldless: false });
+    let opt_string = tt.option(
+        string_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let res_vec_str = tt.result(vec_i32, string_ty);
 
     let heap_default = HeapPlan::default();
-    let heap_native = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap_native = HeapPlan::test_unregistered();
     let cx_default = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -2559,29 +2393,31 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
         kind: TypeKind::Adt {
             def: expr_def,
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: s_lit,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: i32_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: s_neg,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: box_expr,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
                     VariantDescriptor {
                         name: s_add,
-                        fields: vec![
+                        fields: mires_object::index_vec::IndexVec::from(vec![
                             FieldDescriptor {
                                 key: FieldKey::Name(s_0),
                                 ty: box_expr,
@@ -2592,30 +2428,28 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
                                 ty: box_expr,
                                 offset: 4,
                             },
-                        ],
+                        ]),
                         logical_discr: 2,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
             .with_drop(mires_object::jir::types::DropKind::Structural),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: expr_id,
-            unsized_tail: None,
-            enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Enum(
+                mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+            ),
         },
     });
 
@@ -2638,11 +2472,10 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
 
     let mut script = String::new();
     for (label, typed_heap) in [("typed", true), ("raw", false)] {
-        let heap = HeapPlan {
-            typed_heap_enabled: typed_heap,
-            native_vec_enabled: typed_heap,
-            native_string_enabled: typed_heap,
-            ..HeapPlan::default()
+        let heap = if typed_heap {
+            HeapPlan::test_unregistered()
+        } else {
+            HeapPlan::default()
         };
         let cx = BoundaryCx {
             table: &tt.interns.types,
@@ -2740,12 +2573,7 @@ fn set_entries_std_hashset_and_host_hashset_roundtrip_in_node() {
     let tag_bag = tt.plain_struct("TagBag", &[("owner", str_ty), ("tags", std_hs_str)]);
     let host_hs_str = tt.mires_js_hash_set(str_ty, u32_ty);
 
-    let heap_native = HeapPlan {
-        typed_heap_enabled: true,
-        native_vec_enabled: true,
-        native_string_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap_native = HeapPlan::test_unregistered();
     let cx_bstr = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -2850,12 +2678,7 @@ fn shared_marshal_pool_deduplicates_helpers_across_exports() {
     let vec_str = tt.vec(str_ty, usize_ty, unit);
     let user = tt.plain_struct("UserRecord", &[("name", str_ty), ("tags", vec_str)]);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_vec_enabled: true,
-        native_string_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -2948,7 +2771,10 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
     let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
     let slice_i32 = tt.slice_ref(i32_ty);
     let box_i32 = tt.box_ty(i32_ty);
-    let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_i32 = tt.option(
+        i32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let map_entries = tt.map_entries("JsMapEntries", str_ty, i32_ty, usize_ty, unit);
     let set_entries = tt.set_entries("JsSetEntries", str_ty, usize_ty, unit);
     let std_hm = tt.std_hash_map(str_ty, u32_ty, u8_ty, u32_ty, usize_ty, unit);
@@ -2961,12 +2787,7 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
     let nested_res_id = tt.result(i32_ty, u32_ty);
     let nested_res_conv = tt.result(str_ty, i32_ty);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -3099,7 +2920,10 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
     let unit = tt.unit();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let host_hm = tt.mires_js_hash_map(str_ty, str_ty, u32_ty);
-    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let opt_str = tt.option(
+        str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let _entry = tt.mires_js_map_entry(str_ty, opt_str);
 
     let sig = Signature {
@@ -3111,25 +2935,10 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
         },
     };
     let modes = [
-        (
-            "bstr",
-            HeapPlan {
-                typed_heap_enabled: true,
-                native_string_enabled: true,
-                native_vec_enabled: true,
-                ..HeapPlan::default()
-            },
-            true,
-            false,
-        ),
+        ("bstr", HeapPlan::test_unregistered(), true, false),
         (
             "fat_str",
-            HeapPlan {
-                typed_heap_enabled: true,
-                native_string_enabled: false,
-                native_vec_enabled: true,
-                ..HeapPlan::default()
-            },
+            HeapPlan::test_unregistered().with_native_string(false),
             false,
             true,
         ),
@@ -3198,12 +3007,7 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
 
 #[test]
 fn host_hashmap_i32_struct_null_niche_and_cross_cgu_fallback_in_node() {
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
 
     // Case A: local TypeTable has `MapEntry<Item>` with `NullNiche` `Option<Item>`.
     let mut tt_niche = TestTypes::new();
@@ -3216,10 +3020,10 @@ fn host_hashmap_i32_struct_null_niche_and_cross_cgu_fallback_in_node() {
     let item_a = tt_niche.plain_struct("Item", &[("label", str_a), ("count", i32_a)]);
     let opt_item_niche = tt_niche.option(
         item_a,
-        EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
+        }),
     );
     let _entry_a = tt_niche.mires_js_map_entry(item_a, opt_item_niche);
     let hm_niche = tt_niche.mires_js_hash_map(i32_a, item_a, u32_a);
@@ -3360,12 +3164,7 @@ fn host_hashset_string_and_i32_js_to_rust_in_node() {
             ..AbiSignature::default()
         },
     };
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
 
     let mut script = String::new();
     for (label, bstr, fat_str) in [("bstr", true, false), ("fat_str", false, true)] {
@@ -3452,19 +3251,20 @@ fn host_hashmap_and_hashset_nested_in_struct_option_and_hoisted_pool_in_node() {
     let unit = tt.unit();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let hm_str_i32 = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
-    let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_i32 = tt.option(
+        i32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let _entry_i32 = tt.mires_js_map_entry(i32_ty, opt_i32);
     let hs_str = tt.mires_js_hash_set(str_ty, u32_ty);
 
     let config = tt.plain_struct("Config", &[("map", hm_str_i32), ("set", hs_str)]);
-    let opt_hm = tt.option(hm_str_i32, EnumRepr::Tag { fieldless: false });
+    let opt_hm = tt.option(
+        hm_str_i32,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -3587,12 +3387,15 @@ fn marshal_to_js_handles_thin_and_slot_refs_and_preserves_result_in_node() {
     let user_ty = tt.plain_struct("User", &[("name", str_ty), ("scores", vec_i32)]);
     let opt_niche = tt.option(
         i32_ty,
-        EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
+        }),
     );
-    let opt_tag = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let opt_tag = tt.option(
+        str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let res_str_i32 = tt.result(str_ty, i32_ty);
     let box_i32 = tt.box_ty(i32_ty);
 
@@ -3608,12 +3411,7 @@ fn marshal_to_js_handles_thin_and_slot_refs_and_preserves_result_in_node() {
     let ref_vec = tt.shared_ref(vec_str, PointerForm::Thin);
     let ref_user = tt.shared_ref(user_ty, PointerForm::Thin);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -3689,7 +3487,10 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
     let vec_str = tt.vec(str_ty, usize_ty, unit);
-    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let opt_str = tt.option(
+        str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let res_str_vec = tt.result(str_ty, vec_i32);
     let record_ty = tt.plain_struct(
         "Record",
@@ -3708,10 +3509,10 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
     let box_node = tt.box_ty(node_id);
     let opt_box_node = tt.option(
         box_node,
-        EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
+        }),
     );
     let s_node = tt.interns.intern_str("Node");
     let s_label = tt.interns.intern_str("label");
@@ -3734,36 +3535,29 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
         kind: TypeKind::Adt {
             def: node_def,
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: s_node,
-                fields: node_fields.clone(),
+                fields: mires_object::index_vec::IndexVec::from(node_fields),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap())
             .with_drop(mires_object::jir::types::DropKind::Structural),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: node_id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: node_fields,
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let ref_node = tt.shared_ref(node_id, PointerForm::Thin);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -3940,12 +3734,7 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
         })
     };
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let opts = crate::opts::Opts::default();
 
     let lower_case = |fn_name: &str, body: &Body| {
@@ -3955,6 +3744,19 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
             Some(body.item()),
         )
         .with_abi(Some(body.as_fn().unwrap().signature.abi));
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            items: crate::lower::js::host::EMPTY_ITEMS,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let _phase_2 = crate::lower::LoweringPhase::Final {
+            abi: None,
+            bigints: None,
+        };
         let input = crate::lower::LowerInput {
             name: &name,
             body: crate::item::BodyRef::Decoded(body),
@@ -3963,21 +3765,13 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
             interns: &tt.interns,
             opts: &opts,
             summary: &summary,
-            items: crate::lower::js::host::EMPTY_ITEMS,
-            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::Final {
-                abi: None,
-                bigints: None,
-            },
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-            heap: Some(&heap),
-            nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_2,
+            ascii: None,
         };
-        crate::lower::lower_item(&input).expect("marshal intrinsic lowers cleanly")
+        crate::lower::lower_item(&input, _phase_2).expect("marshal intrinsic lowers cleanly")
     };
 
     let tojs_struct = lower_case(
@@ -4039,17 +3833,13 @@ impl TestTypes {
             kind: TypeKind::Float(width),
             layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -4062,17 +3852,13 @@ impl TestTypes {
             kind: TypeKind::Char,
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -4085,21 +3871,19 @@ impl TestTypes {
             kind: TypeKind::Array { element, length },
             layout: LayoutFacts::sized(length * 4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![FieldDescriptor {
-                    key: FieldKey::Index(0),
-                    ty: element,
-                    offset: 0,
-                }],
+                shape: mires_object::jir::types::JsShape::PositionalFields(
+                    mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: element,
+                        offset: 0,
+                    }]),
+                ),
             },
         })
     }
@@ -4114,25 +3898,23 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: s_name,
-                    fields: Vec::new(),
+                    fields: mires_object::index_vec::IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::zst(),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -4146,26 +3928,23 @@ impl TestTypes {
         let id = self.id();
         let def = self.def();
         let tag_key = tag_key.map(|t| self.interns.intern_str(t));
-        let fieldless = matches!(
-            repr,
-            EnumRepr::Number { .. }
-                | EnumRepr::Tag { fieldless: true }
-                | EnumRepr::IntTag { fieldless: true }
-        );
-        let vds = variants
+        let fieldless = repr.is_primitive();
+        let vds: Vec<_> = variants
             .iter()
             .enumerate()
             .map(|(v_idx, (vname, fields))| VariantDescriptor {
                 name: self.interns.intern_str(vname),
-                fields: fields
-                    .iter()
-                    .enumerate()
-                    .map(|(f_idx, (fname, fty))| FieldDescriptor {
-                        key: FieldKey::Name(self.interns.intern_str(fname)),
-                        ty: *fty,
-                        offset: (f_idx * 4) as u64,
-                    })
-                    .collect(),
+                fields: mires_object::index_vec::IndexVec::from(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(f_idx, (fname, fty))| FieldDescriptor {
+                            key: FieldKey::Name(self.interns.intern_str(fname)),
+                            ty: *fty,
+                            offset: (f_idx * 4) as u64,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
                 logical_discr: v_idx as i128,
             })
             .collect();
@@ -4176,27 +3955,25 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vds,
+                    variants: mires_object::index_vec::IndexVec::from(vds),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: !fieldless,
                 needs_clone: !fieldless,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: Some(wire_repr),
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Enum(wire_repr),
             },
         });
         if let Some(spec) = spec_repr {
@@ -4205,7 +3982,11 @@ impl TestTypes {
         id
     }
 
-    fn host_kind(&mut self, kind: BoundaryKind, u32_ty: TypeId) -> TypeId {
+    fn host_kind(
+        &mut self,
+        kind: mires_object::jir::types::StructBoundaryKind,
+        u32_ty: TypeId,
+    ) -> TypeId {
         let id = self.id();
         let def = self.def();
         let name = self.interns.intern_str("HostHandle");
@@ -4221,33 +4002,29 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name,
-                    fields: vec![field.clone()],
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    abi: NominalAbi::Transparent,
-                    boundary: PinnedBoundary::Host,
-                    boundary_kind: kind,
-                    ..Default::default()
+                    fields: mires_object::index_vec::IndexVec::from(vec![field]),
+                    meta: mires_object::jir::types::StructMeta {
+                        boundary_kind: kind,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: Some(TransparentField {
-                    field: 0,
+                    field: FieldIdx(0),
                     ty: u32_ty,
                 }),
                 peeled: u32_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: vec![field],
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         })
     }
@@ -4272,7 +4049,10 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
 
     let mut tt = TestTypes::new();
     let u32_ty = tt.int(false, 32);
-    let opt_u32 = tt.option(u32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_u32 = tt.option(
+        u32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
 
     let cfg_ty = tt.plain_struct(
         "ExportConfig",
@@ -4289,12 +4069,12 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
     let k_coupon = tt.interns.intern_str("couponCode");
     tt.interns.intern_export_schema(
         cfg_ty,
-        ExportSchema {
-            variant_names: Vec::new(),
-            fields: vec![
+        ExportSchema::try_new(
+            Vec::new(),
+            vec![
                 (
-                    0,
-                    0,
+                    VariantIdx(0),
+                    FieldIdx(0),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_width),
                         default: ExportFieldDefault::Required,
@@ -4302,8 +4082,8 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                     },
                 ),
                 (
-                    0,
-                    1,
+                    VariantIdx(0),
+                    FieldIdx(1),
                     ExportFieldPolicy::Wire {
                         rename: None,
                         default: ExportFieldDefault::Default(Some(def_retries)),
@@ -4311,8 +4091,8 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                     },
                 ),
                 (
-                    0,
-                    2,
+                    VariantIdx(0),
+                    FieldIdx(2),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_coupon),
                         default: ExportFieldDefault::Required,
@@ -4320,18 +4100,21 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                     },
                 ),
                 (
-                    0,
-                    3,
+                    VariantIdx(0),
+                    FieldIdx(3),
                     ExportFieldPolicy::Omit {
                         default_fn: Some(def_cache),
                     },
                 ),
             ],
-        },
+        )
+        .unwrap(),
     );
 
     let theme_ty = tt.tagged_enum(
-        EnumRepr::IntTag { fieldless: true },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+            fieldless: true,
+        }),
         None,
         &[("DarkMode", &[]), ("LightMode", &[])],
     );
@@ -4339,14 +4122,15 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
     let v_light = tt.interns.intern_str("light-mode");
     tt.interns.intern_export_schema(
         theme_ty,
-        ExportSchema {
-            variant_names: vec![(0, v_dark), (1, v_light)],
-            fields: Vec::new(),
-        },
+        ExportSchema::try_new(
+            vec![(VariantIdx(0), v_dark), (VariantIdx(1), v_light)],
+            Vec::new(),
+        )
+        .unwrap(),
     );
 
     let ev_ty = tt.tagged_enum(
-        EnumRepr::Tag { fieldless: false },
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
         Some("type"),
         &[
             ("PingPong", &[]),
@@ -4365,12 +4149,12 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
     let k_ev_width = tt.interns.intern_str("view-width");
     tt.interns.intern_export_schema(
         ev_ty,
-        ExportSchema {
-            variant_names: vec![(0, v_ping), (1, v_resize)],
-            fields: vec![
+        ExportSchema::try_new(
+            vec![(VariantIdx(0), v_ping), (VariantIdx(1), v_resize)],
+            vec![
                 (
-                    1,
-                    0,
+                    VariantIdx(1),
+                    FieldIdx(0),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_ev_width),
                         default: ExportFieldDefault::Required,
@@ -4378,8 +4162,8 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                     },
                 ),
                 (
-                    1,
-                    1,
+                    VariantIdx(1),
+                    FieldIdx(1),
                     ExportFieldPolicy::Wire {
                         rename: None,
                         default: ExportFieldDefault::Required,
@@ -4387,14 +4171,15 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                     },
                 ),
                 (
-                    1,
-                    2,
+                    VariantIdx(1),
+                    FieldIdx(2),
                     ExportFieldPolicy::Omit {
                         default_fn: Some(def_cache),
                     },
                 ),
             ],
-        },
+        )
+        .unwrap(),
     );
 
     let heap = HeapPlan::default();
@@ -4517,12 +4302,18 @@ fn build_order_request_codec_fixture(
     let char_t = tt.char_ty();
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let decode_err = tt.plain_struct("JsDecodeError", &[("message", str_ty)]);
-    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let opt_str = tt.option(
+        str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let vec_u32 = tt.vec(u32_ty, usize_ty, unit);
     let arr_i32 = tt.array_ty(i32_ty, 2);
     let tup_is = tt.tuple(vec![i32_ty, str_ty]);
     let box_u64 = tt.box_ty(u64_ty);
-    let opt_i32_entry = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_i32_entry = tt.option(
+        i32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let _map_entry = tt.mires_js_map_entry(i32_ty, opt_i32_entry);
     let host_map = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
 
@@ -4564,12 +4355,12 @@ fn build_order_request_codec_fixture(
     let k_delta = tt.interns.intern_str("signedDelta");
     tt.interns.intern_export_schema(
         order,
-        ExportSchema {
-            variant_names: Vec::new(),
-            fields: vec![
+        ExportSchema::try_new(
+            Vec::new(),
+            vec![
                 (
-                    0,
-                    0,
+                    VariantIdx(0),
+                    FieldIdx(0),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_item),
                         default: ExportFieldDefault::Required,
@@ -4577,8 +4368,8 @@ fn build_order_request_codec_fixture(
                     },
                 ),
                 (
-                    0,
-                    1,
+                    VariantIdx(0),
+                    FieldIdx(1),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_qty),
                         default: ExportFieldDefault::Required,
@@ -4586,8 +4377,8 @@ fn build_order_request_codec_fixture(
                     },
                 ),
                 (
-                    0,
-                    2,
+                    VariantIdx(0),
+                    FieldIdx(2),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_coupon),
                         default: ExportFieldDefault::Default(Some(def_opt)),
@@ -4595,8 +4386,8 @@ fn build_order_request_codec_fixture(
                     },
                 ),
                 (
-                    0,
-                    3,
+                    VariantIdx(0),
+                    FieldIdx(3),
                     ExportFieldPolicy::Wire {
                         rename: None,
                         default: ExportFieldDefault::Default(Some(def_i32)),
@@ -4604,15 +4395,15 @@ fn build_order_request_codec_fixture(
                     },
                 ),
                 (
-                    0,
-                    4,
+                    VariantIdx(0),
+                    FieldIdx(4),
                     ExportFieldPolicy::Omit {
                         default_fn: Some(def_usize),
                     },
                 ),
                 (
-                    0,
-                    5,
+                    VariantIdx(0),
+                    FieldIdx(5),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_oid),
                         default: ExportFieldDefault::Required,
@@ -4620,8 +4411,8 @@ fn build_order_request_codec_fixture(
                     },
                 ),
                 (
-                    0,
-                    6,
+                    VariantIdx(0),
+                    FieldIdx(6),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_delta),
                         default: ExportFieldDefault::Required,
@@ -4629,7 +4420,8 @@ fn build_order_request_codec_fixture(
                     },
                 ),
             ],
-        },
+        )
+        .unwrap(),
     );
     (order, vec_u32, unit_tag, decode_err, u32_ty)
 }
@@ -4638,9 +4430,18 @@ fn build_order_request_codec_fixture(
 fn json_codec_primitives_containers_structs_and_error_paths_in_node() {
     let mut tt = TestTypes::new();
     let (order, vec_u32, unit_tag, decode_err, u32_ty) = build_order_request_codec_fixture(&mut tt);
-    let js_str = tt.host_kind(BoundaryKind::JsString, u32_ty);
-    let js_obj = tt.host_kind(BoundaryKind::JsObject, u32_ty);
-    let js_arr = tt.host_kind(BoundaryKind::JsArray, u32_ty);
+    let js_str = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsString,
+        u32_ty,
+    );
+    let js_obj = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsObject,
+        u32_ty,
+    );
+    let js_arr = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsArray,
+        u32_ty,
+    );
     let host_bundle = tt.plain_struct("HostBundle", &[("s", js_str), ("o", js_obj), ("a", js_arr)]);
 
     let ref_order = tt.shared_ref(order, PointerForm::Thin);
@@ -4650,12 +4451,7 @@ fn json_codec_primitives_containers_structs_and_error_paths_in_node() {
     let res_unit_tag = tt.result(unit_tag, decode_err);
     let res_host = tt.result(host_bundle, decode_err);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -4808,10 +4604,10 @@ fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
     let box_node = tt.box_ty(node_id);
     let opt_box_node = tt.option(
         box_node,
-        EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: mires_object::jir::types::VariantIdx(0),
+            some_variant: mires_object::jir::types::VariantIdx(1),
+        }),
     );
     let node_def = tt.def();
     let node_name = tt.interns.intern_str("Node");
@@ -4835,25 +4631,23 @@ fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
         kind: TypeKind::Adt {
             def: node_def,
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: node_name,
-                fields: node_fields.clone(),
+                fields: mires_object::index_vec::IndexVec::from(node_fields),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: node_id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: node_fields,
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     })
 }
@@ -4869,12 +4663,15 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
     let u32_ty = tt.int(false, 32);
     let usize_ty = tt.int(false, 32);
     let str_ty = tt.string(u8_ty, usize_ty, unit);
-    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let opt_str = tt.option(
+        str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let decode_err = tt.plain_struct("JsDecodeError", &[("message", str_ty)]);
 
     // Externally tagged enum `Action`
     let action = tt.tagged_enum(
-        EnumRepr::Tag { fieldless: false },
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
         None,
         &[
             ("Reset", &[]),
@@ -4890,23 +4687,31 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
     let k_uname = tt.interns.intern_str("userName");
     tt.interns.intern_export_schema(
         action,
-        ExportSchema {
-            variant_names: vec![(0, v_reset), (1, v_set), (2, v_move), (3, v_submit)],
-            fields: vec![(
-                3,
-                0,
+        ExportSchema::try_new(
+            vec![
+                (VariantIdx(0), v_reset),
+                (VariantIdx(1), v_set),
+                (VariantIdx(2), v_move),
+                (VariantIdx(3), v_submit),
+            ],
+            vec![(
+                VariantIdx(3),
+                FieldIdx(0),
                 ExportFieldPolicy::Wire {
                     rename: Some(k_uname),
                     default: ExportFieldDefault::Required,
                     skip_if_none: false,
                 },
             )],
-        },
+        )
+        .unwrap(),
     );
 
     // Internally tagged enum `UiEvent`
     let ui_ev = tt.tagged_enum(
-        EnumRepr::IntTag { fieldless: false },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+            fieldless: false,
+        }),
         Some("type"),
         &[
             ("PingPong", &[]),
@@ -4918,12 +4723,12 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
     let k_vw = tt.interns.intern_str("viewWidth");
     tt.interns.intern_export_schema(
         ui_ev,
-        ExportSchema {
-            variant_names: vec![(0, v_ping), (1, v_resize)],
-            fields: vec![
+        ExportSchema::try_new(
+            vec![(VariantIdx(0), v_ping), (VariantIdx(1), v_resize)],
+            vec![
                 (
-                    1,
-                    0,
+                    VariantIdx(1),
+                    FieldIdx(0),
                     ExportFieldPolicy::Wire {
                         rename: Some(k_vw),
                         default: ExportFieldDefault::Required,
@@ -4931,8 +4736,8 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
                     },
                 ),
                 (
-                    1,
-                    1,
+                    VariantIdx(1),
+                    FieldIdx(1),
                     ExportFieldPolicy::Wire {
                         rename: None,
                         default: ExportFieldDefault::Required,
@@ -4940,12 +4745,15 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
                     },
                 ),
             ],
-        },
+        )
+        .unwrap(),
     );
 
     // Fieldless enum `Status`
     let status = tt.tagged_enum(
-        EnumRepr::IntTag { fieldless: true },
+        EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+            fieldless: true,
+        }),
         None,
         &[("Active", &[]), ("Archived", &[])],
     );
@@ -4953,10 +4761,11 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
     let v_archived = tt.interns.intern_str("archived");
     tt.interns.intern_export_schema(
         status,
-        ExportSchema {
-            variant_names: vec![(0, v_active), (1, v_archived)],
-            fields: Vec::new(),
-        },
+        ExportSchema::try_new(
+            vec![(VariantIdx(0), v_active), (VariantIdx(1), v_archived)],
+            Vec::new(),
+        )
+        .unwrap(),
     );
 
     // `Result<u32, String>`
@@ -4977,12 +4786,7 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
     let r_res_val = tt.result(res_val, decode_err);
     let r_node = tt.result(node_id, decode_err);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -5140,12 +4944,12 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
     let def_cached = tt.default_ref("core__default__usize__default$h2", 51);
     tt.interns.intern_export_schema(
         item_ty,
-        ExportSchema {
-            variant_names: Vec::new(),
-            fields: vec![
+        ExportSchema::try_new(
+            Vec::new(),
+            vec![
                 (
-                    0,
-                    1,
+                    VariantIdx(0),
+                    FieldIdx(1),
                     ExportFieldPolicy::Wire {
                         rename: None,
                         default: ExportFieldDefault::Default(Some(def_count)),
@@ -5153,14 +4957,15 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                     },
                 ),
                 (
-                    0,
-                    2,
+                    VariantIdx(0),
+                    FieldIdx(2),
                     ExportFieldPolicy::Omit {
                         default_fn: Some(def_cached),
                     },
                 ),
             ],
-        },
+        )
+        .unwrap(),
     );
     let ref_item = tt.shared_ref(item_ty, PointerForm::Thin);
     let js_val = tt.host_value(u32_ty);
@@ -5232,21 +5037,13 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
         })
     };
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
 
     for optimizer in [
         mires_object::opts::OptimizerConfig::default(),
         mires_object::opts::OptimizerConfig::on(),
     ] {
-        let opts = crate::opts::Opts {
-            optimizer,
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default().with_optimizer(optimizer);
         let lower_one = |fn_name: &str, body: &Body| {
             let name = JsName::new(fn_name.to_owned());
             let summary = mires_object::jir::summary::ItemSummary::synthetic_available(
@@ -5254,6 +5051,19 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 Some(body.item()),
             )
             .with_abi(Some(body.as_fn().unwrap().signature.abi));
+            let _plans_3 = crate::lower::WholeProgramPlans {
+                items: crate::lower::js::host::EMPTY_ITEMS,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let _phase_3 = crate::lower::LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            };
             let input = crate::lower::LowerInput {
                 name: &name,
                 body: crate::item::BodyRef::Decoded(body),
@@ -5262,21 +5072,13 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 interns: &tt.interns,
                 opts: &opts,
                 summary: &summary,
-                items: crate::lower::js::host::EMPTY_ITEMS,
-                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
-                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-                phase: crate::lower::LoweringPhase::Final {
-                    abi: None,
-                    bigints: None,
-                },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
-                heap: Some(&heap),
-                nested_clone: crate::lower::NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                track_panic_unwind: false,
+                origin_object: None,
+                plans: &_plans_3,
+                ascii: None,
             };
-            crate::lower::lower_item(&input).expect("codec item lowers cleanly")
+            crate::lower::lower_item(&input, _phase_3).expect("codec item lowers cleanly")
         };
 
         let tojs = lower_one(
@@ -5354,22 +5156,35 @@ fn boundary_checks_guards_primitives_collections_and_host_types_in_node() {
     let slice_u8 = tt.slice_ref(u8_ty);
     let tup_ty = tt.tuple(vec![i32_ty, bool_ty]);
     let arr_ty = tt.array_ty(i32_ty, 3);
-    let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_i32 = tt.option(
+        i32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let js_any = tt.host_value(u32_ty);
-    let js_opaque = tt.host_kind(BoundaryKind::Opaque, u32_ty);
-    let js_hostbox = tt.host_kind(BoundaryKind::HostBox, u32_ty);
-    let js_str = tt.host_kind(BoundaryKind::JsString, u32_ty);
-    let js_obj = tt.host_kind(BoundaryKind::JsObject, u32_ty);
-    let js_arr = tt.host_kind(BoundaryKind::JsArray, u32_ty);
-    let js_u8arr = tt.host_kind(BoundaryKind::JsUint8Array, u32_ty);
-    let js_fn = tt.host_kind(BoundaryKind::JsFn, u32_ty);
+    let js_opaque = tt.host_kind(mires_object::jir::types::StructBoundaryKind::Opaque, u32_ty);
+    let js_hostbox = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::HostBox,
+        u32_ty,
+    );
+    let js_str = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsString,
+        u32_ty,
+    );
+    let js_obj = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsObject,
+        u32_ty,
+    );
+    let js_arr = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsArray,
+        u32_ty,
+    );
+    let js_u8arr = tt.host_kind(
+        mires_object::jir::types::StructBoundaryKind::JsUint8Array,
+        u32_ty,
+    );
+    let js_fn = tt.host_kind(mires_object::jir::types::StructBoundaryKind::JsFn, u32_ty);
 
-    let heap_native = HeapPlan {
-        native_vec_enabled: true,
-        native_string_enabled: true,
-        typed_heap_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap_native = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -5589,39 +5404,37 @@ fn boundary_checks_guards_structs_and_enums_in_node() {
     let i32_ty = tt.int(true, 32);
     let usize_ty = tt.int(false, 32);
     let string_ty = tt.string(u8_ty, usize_ty, unit);
-    let opt_str = tt.option(string_ty, EnumRepr::Tag { fieldless: false });
+    let opt_str = tt.option(
+        string_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let point_ty = tt.plain_struct("Point", &[("x", i32_ty), ("label", opt_str)]);
     let flat_point_ty = tt.plain_struct("FlatPoint", &[("x", i32_ty), ("y", i32_ty)]);
     let tagged_ev = tt.tagged_enum(
-        EnumRepr::Tag { fieldless: false },
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
         None,
         &[("Idle", &[]), ("Set", &[("val", i32_ty)])],
     );
     let custom_ev = tt.tagged_enum(
-        EnumRepr::Tag { fieldless: false },
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
         Some("kind"),
         &[("Off", &[]), ("On", &[("level", u8_ty)])],
     );
     let fieldless_str = tt.tagged_enum(
-        EnumRepr::Tag { fieldless: true },
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: true }),
         None,
         &[("Low", &[]), ("High", &[])],
     );
     let fieldless_num = tt.tagged_enum(
-        EnumRepr::Number {
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Number {
             signed: false,
             width: mires_object::jir::types::IntWidth::W8,
-        },
+        }),
         None,
         &[("Zero", &[]), ("One", &[])],
     );
 
-    let heap_native = HeapPlan {
-        native_vec_enabled: true,
-        native_string_enabled: true,
-        typed_heap_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap_native = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -5746,18 +5559,16 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
     let map_str_i32_ty = tt.map_entries("MapStrI32", string_ty, i32_ty, usize_ty, unit);
     let map_i32_str_ty = tt.map_entries("MapI32Str", i32_ty, string_ty, usize_ty, unit);
     let box_str_ty = tt.box_ty(string_ty);
-    let opt_box_str_ty = tt.option(box_str_ty, EnumRepr::Tag { fieldless: false });
+    let opt_box_str_ty = tt.option(
+        box_str_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
     let node_ty = tt.plain_struct(
         "BoxHolder",
         &[("boxed", box_str_ty), ("optBox", opt_box_str_ty)],
     );
 
-    let heap = HeapPlan {
-        native_vec_enabled: true,
-        native_string_enabled: true,
-        typed_heap_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -5888,7 +5699,7 @@ fn marshal_recorder_typestate_and_transparent_disposable_callback() {
     let cb_ty = tt.id();
     let cb_name = tt.interns.intern_str("DisposableCallback");
     let func_name = tt.interns.intern_str("func");
-    let js_fn_ty = tt.host_kind(BoundaryKind::JsFn, usize_ty);
+    let js_fn_ty = tt.host_kind(mires_object::jir::types::StructBoundaryKind::JsFn, usize_ty);
     tt.interns.intern_type(TypeDescriptor {
         id: cb_ty,
         name: Some(cb_name),
@@ -5898,42 +5709,37 @@ fn marshal_recorder_typestate_and_transparent_disposable_callback() {
                 local_hash: cb_ty.0 as u64,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: cb_name,
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(func_name),
                     ty: js_fn_ty,
                     offset: 0,
-                }],
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                boundary_kind: BoundaryKind::DisposableCallback,
-                ..Default::default()
+                }]),
+                meta: mires_object::jir::types::StructMeta {
+                    boundary_kind: mires_object::jir::types::StructBoundaryKind::DisposableCallback,
+                    ..mires_object::jir::types::StructMeta::default()
+                },
             },
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: Some(TransparentField {
-                field: 0,
+                field: mires_object::jir::types::FieldIdx(0),
                 ty: js_fn_ty,
             }),
             peeled: js_fn_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
-    let heap = HeapPlan {
-        native_string_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::default().with_native_string(true);
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -6004,10 +5810,7 @@ fn marshal_recorder_two_phase_typestate_respects_reserved_names_and_empty_finish
     let usize_ty = tt.int(false, 32);
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let rec_ty = tt.plain_struct("Record", &[("a", str_ty), ("b", str_ty)]);
-    let heap = HeapPlan {
-        native_string_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::default().with_native_string(true);
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -6071,13 +5874,9 @@ fn blk_registered_export_boundary_keeps_blk_register_for_box_and_vec() {
     let box_u32 = tt.box_ty(u32_ty);
     let vec_u32 = tt.vec(u32_ty, usize_ty, unit);
 
-    let blk_heap = HeapPlan {
-        typed_heap_enabled: false,
-        typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
-        raw_alloc_reachable: true,
-        non_rc_raw_alloc_reachable: true,
-        ..HeapPlan::default()
-    };
+    let blk_heap = HeapPlan::default()
+        .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::BlkRegistered)
+        .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General);
     assert!(blk_heap.has_typed_heap());
     assert!(blk_heap.is_blk_registered_typed_heap());
     assert!(!blk_heap.is_unregistered_typed_heap());
@@ -6135,12 +5934,7 @@ fn export_vec_u8_uint8array_json_codec_array_char_tuple_struct_and_field_error_p
     let ref_json_ref_payload = tt.shared_ref(json_ref_payload, PointerForm::Thin);
     let json_owned_payload = tt.plain_struct("__MiresJsonOwned", &[("_0", payload_ty)]);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -6350,28 +6144,28 @@ fn mutable_export_arguments_are_rejected_after_alias_resolution() {
         kind: TypeKind::Adt {
             def: bt_def,
             args: vec![i32_ty, i32_ty],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: bt_name,
-                fields: vec![],
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                boundary_kind: BoundaryKind::BTreeMap,
-                ..Default::default()
+                fields: mires_object::index_vec::IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta {
+                    boundary_kind: mires_object::jir::types::StructBoundaryKind::BTreeMap(
+                        mires_object::jir::types::HeapAllocator::Global,
+                    ),
+                    ..mires_object::jir::types::StructMeta::default()
+                },
             },
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
             needs_clone: true,
             crosses_transparent_union: false,
             transparent: None,
             peeled: bt_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: vec![],
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let nested_in_hm = tt.map_entries("JsMapEntries", i32_ty, hm_ty, u32_ty, unit);
@@ -6479,28 +6273,28 @@ fn unsupported_export_boundary_types_fail_closed() {
         kind: TypeKind::Adt {
             def: rc_def,
             args: vec![i32_ty],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: rc_name,
-                fields: rc_fields.clone(),
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                candidate: RepresentationCandidate::Rc,
-                ..Default::default()
+                fields: mires_object::index_vec::IndexVec::from(rc_fields),
+                meta: mires_object::jir::types::StructMeta {
+                    candidate: mires_object::jir::types::StructCandidate::Rc(
+                        mires_object::jir::types::HeapAllocator::Global,
+                    ),
+                    ..mires_object::jir::types::StructMeta::default()
+                },
             },
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: rc_ty,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: rc_fields,
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let cx2 = BoundaryCx {
@@ -6542,17 +6336,13 @@ fn unsupported_export_boundary_types_fail_closed() {
         },
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: dyn_trait,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let box_dyn_trait = tt.box_ty(dyn_trait);
@@ -6569,17 +6359,13 @@ fn unsupported_export_boundary_types_fail_closed() {
         },
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: dyn_fn,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let box_dyn_fn = tt.box_ty(dyn_fn);
@@ -6602,17 +6388,13 @@ fn unsupported_export_boundary_types_fail_closed() {
         kind: TypeKind::FnPtr { sig: fn_sig_id },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: fn_ptr,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
 
@@ -6624,17 +6406,13 @@ fn unsupported_export_boundary_types_fail_closed() {
         kind: TypeKind::Str,
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: str_unsized,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: false,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let box_str = tt.box_ty(str_unsized);
@@ -6646,17 +6424,13 @@ fn unsupported_export_boundary_types_fail_closed() {
         kind: TypeKind::Slice(u8_ty),
         layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: false,
             needs_clone: false,
             crosses_transparent_union: false,
             transparent: None,
             peeled: slice_u8_unsized,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
             byte_element: true,
-            fields: Vec::new(),
+            shape: mires_object::jir::types::JsShape::Plain,
         },
     });
     let box_slice_u8 = tt.box_ty(slice_u8_unsized);
@@ -6796,7 +6570,7 @@ fn json_wire_roundtrip_u64_and_data_carrying_enum_in_node() {
     let i32_ty = tt.int(true, 32);
     let str_ty = tt.string(u8_ty, usize_ty, unit);
     let event_ty = tt.tagged_enum(
-        EnumRepr::Tag { fieldless: false },
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
         None,
         &[
             ("Idle", &[]),
@@ -6809,12 +6583,7 @@ fn json_wire_roundtrip_u64_and_data_carrying_enum_in_node() {
     let ref_json_ref_envelope = tt.shared_ref(json_ref_envelope, PointerForm::Thin);
     let json_owned_envelope = tt.plain_struct("__MiresJsonOwned", &[("_0", envelope_ty)]);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_string_enabled: true,
-        native_vec_enabled: true,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered();
     let cx = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,

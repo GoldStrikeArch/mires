@@ -1,5 +1,5 @@
 //! Classification of rustc standard library operations and nominal ADT metadata directly into
-//! JIR-S schema enums (`StandardOperation` and `AdtMeta`).
+//! JIR-S schema enums (`StandardOperation`, `StructMeta`, `EnumMeta`).
 
 mod collections;
 mod known;
@@ -23,11 +23,15 @@ pub(crate) use self::known::{
     classify_boundary, classify_boundary_cached, classify_known_path,
     unsupported_export_boundary_reason, KnownType,
 };
-pub(crate) use self::meta::{adt_meta, allocator_matches_global, enum_tag_key};
+pub(crate) use self::meta::{
+    allocator_matches_global, enum_meta, enum_tag_key, nominal_abi, pinned_boundary, struct_meta,
+    union_is_opaque,
+};
 pub(crate) use self::str_fmt::str_op;
 
 use self::collections::{
     btree_map_iter_op, btree_map_op, is_trivial_clone_primitive_ty, slice_op, vec_elem_ty, vec_op,
+    zip_new_op,
 };
 use self::known::standard_owner;
 use self::str_fmt::{fmt_op, format_args_item_operation, format_to_string_operation, string_op};
@@ -162,6 +166,7 @@ fn free_fn_op<'tcx>(
     }
     if let Some(op) = format_to_string_operation(tcx, definition, arguments)
         .or_else(|| format_args_item_operation(tcx, definition, arguments))
+        .or_else(|| core_std_free_fn_op(tcx, definition, arguments))
     {
         return Some(op);
     }
@@ -400,6 +405,115 @@ fn associated_item_op<'tcx>(
         .or_else(|| rc_op(&call, name))
         .or_else(|| refcell_op(&call, name))
         .or_else(|| mutex_rwlock_op(&call, name))
+        .or_else(|| zip_new_op(&call, name))
+        .or_else(|| partial_ord_lt_op(&call, name))
+}
+
+/// Standard-library free/nested functions identified directly from crate, module hierarchy, item
+/// name, and instantiated signature:
+/// - `std::panicking::has_custom_hook`
+/// - `std::{panicking,panic}::{set_hook, update_hook}`
+/// - `core::slice::reverse::revswap` / `core::slice::<impl [T]>::reverse::revswap`
+/// - `core::ptr::swap_nonoverlapping`
+fn core_std_free_fn_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    definition: DefId,
+    arguments: ty::GenericArgs<'tcx>,
+) -> Option<StandardOperation> {
+    if tcx.def_kind(definition) != DefKind::Fn {
+        return None;
+    }
+    let crate_sym = tcx.crate_name(definition.krate);
+    let crate_name = crate_sym.as_str();
+    let item_sym = tcx.opt_item_name(definition)?;
+    let item_name = item_sym.as_str();
+    let direct_mod_parent = tcx
+        .opt_parent(definition)
+        .is_some_and(|parent| matches!(tcx.def_kind(parent), DefKind::Mod));
+    let sig = || {
+        tcx.fn_sig(definition)
+            .instantiate(tcx, arguments)
+            .skip_binder()
+    };
+
+    match (crate_name, item_name) {
+        ("std" | "mires_std", "has_custom_hook")
+            if direct_mod_parent && enclosing_mods_eq(tcx, definition, &["panicking"]) =>
+        {
+            let sig = sig();
+            (sig.inputs().is_empty() && sig.output().is_bool())
+                .then_some(StandardOperation::PanicHasCustomHook)
+        }
+        ("std" | "mires_std", "set_hook" | "update_hook")
+            if direct_mod_parent
+                && (enclosing_mods_eq(tcx, definition, &["panicking"])
+                    || enclosing_mods_eq(tcx, definition, &["panic"])) =>
+        {
+            Some(StandardOperation::PanicHookInstall)
+        }
+        ("core", "revswap")
+            if enclosing_mods_eq(tcx, definition, &["slice"])
+                || enclosing_mods_eq(tcx, definition, &["slice", "reverse"]) =>
+        {
+            let sig = sig();
+            let is_mut_buf = |ty: Ty<'tcx>| match ty.kind() {
+                ty::RawPtr(_, Mutability::Mut) => true,
+                ty::Ref(_, inner, Mutability::Mut) => matches!(inner.kind(), ty::Slice(_)),
+                _ => false,
+            };
+            (matches!(
+                sig.inputs(),
+                [a, b, n]
+                    if is_mut_buf(*a)
+                        && is_mut_buf(*b)
+                        && matches!(n.kind(), ty::Uint(ty::UintTy::Usize))
+            ) && sig.output().is_unit())
+            .then_some(StandardOperation::SliceRevSwap)
+        }
+        ("core", "swap_nonoverlapping")
+            if direct_mod_parent && enclosing_mods_eq(tcx, definition, &["ptr"]) =>
+        {
+            let sig = sig();
+            (matches!(
+                sig.inputs(),
+                [x, y, count]
+                    if matches!(x.kind(), ty::RawPtr(_, Mutability::Mut))
+                        && matches!(y.kind(), ty::RawPtr(_, Mutability::Mut))
+                        && matches!(count.kind(), ty::Uint(ty::UintTy::Usize))
+            ) && sig.output().is_unit())
+            .then_some(StandardOperation::PtrSwapNonOverlapping)
+        }
+        _ => None,
+    }
+}
+
+/// `<T as core::cmp::PartialOrd>::lt` default method and `core::cmp::impls` primitive / reference
+/// `PartialOrd::lt` impls (deliberately excluding `Reverse::lt`, `KeyAndValue::lt`, and custom
+/// user impls).
+fn partial_ord_lt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    if name != "lt" {
+        return None;
+    }
+    let tcx = call.tcx;
+    if call.trait_id() != tcx.lang_items().partial_ord_trait()
+        || tcx.crate_name(call.definition.krate).as_str() != "core"
+        || call.signature.inputs().len() != 2
+        || !call.signature.output().is_bool()
+    {
+        return None;
+    }
+    let is_standard = match call.container {
+        AssocContainerKind::Trait {
+            origin: TraitAssocOrigin::Declaration,
+            ..
+        } => true,
+        AssocContainerKind::Trait {
+            origin: TraitAssocOrigin::Impl,
+            ..
+        } => enclosing_mods_eq(tcx, call.definition, &["cmp", "impls"]),
+        AssocContainerKind::Inherent { .. } | AssocContainerKind::UnresolvedTraitImpl => false,
+    };
+    is_standard.then_some(StandardOperation::PartialOrdLt)
 }
 
 /// Whether `ty` is the compiler's `#[lang = "type_id"]` (`core::any::TypeId`) struct.
@@ -446,6 +560,33 @@ pub(super) fn top_level_mod_name(tcx: TyCtxt<'_>, mut cur: DefId) -> Option<Symb
         cur = parent;
     }
     None
+}
+
+/// Whether the enclosing `DefKind::Mod` chain of `def_id` (ignoring non-module containers such as
+/// `Impl`, `Trait`, or enclosing functions) matches `expected` from outermost top-level module to
+/// innermost module.
+pub(super) fn enclosing_mods_eq(tcx: TyCtxt<'_>, mut cur: DefId, expected: &[&str]) -> bool {
+    let mut idx = expected.len();
+    while !cur.is_crate_root() {
+        let parent = tcx.parent(cur);
+        if parent.is_crate_root() {
+            break;
+        }
+        if matches!(tcx.def_kind(parent), DefKind::Mod) {
+            let Some(next_idx) = idx.checked_sub(1) else {
+                return false;
+            };
+            if !tcx
+                .opt_item_name(parent)
+                .is_some_and(|name| name.as_str() == expected[next_idx])
+            {
+                return false;
+            }
+            idx = next_idx;
+        }
+        cur = parent;
+    }
+    idx == 0
 }
 
 /// Whether `instance` is a `Drop::drop` implementation inside `alloc::vec` or `alloc::raw_vec`

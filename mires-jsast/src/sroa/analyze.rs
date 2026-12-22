@@ -42,7 +42,7 @@ pub(super) fn walk_assign_target_ref<'a, V: VisitRef<'a>>(
 ) {
     match target {
         AssignTarget::Ident(_) => {}
-        AssignTarget::Member(obj, _) => visitor.visit_expr(obj),
+        AssignTarget::Member { object, .. } => visitor.visit_expr(object),
         AssignTarget::Index(obj, idx) => {
             visitor.visit_expr(obj);
             visitor.visit_expr(idx);
@@ -930,7 +930,7 @@ impl<'a> BufWriteSummary<'a> {
             fn note_lhs(&mut self, lhs: &'a AssignTarget) {
                 match lhs {
                     AssignTarget::Ident(n) => self.note_var_write(n.as_str()),
-                    AssignTarget::Member(_, prop) => {
+                    AssignTarget::Member { prop, .. } => {
                         self.summary.mutated_prop_names.insert(prop.as_str());
                     }
                     AssignTarget::Index(_, key) => {
@@ -1380,7 +1380,7 @@ fn collect_target_reads<'a>(target: &'a AssignTarget, include_ident: bool, out: 
                 out.insert(name.as_str());
             }
         }
-        AssignTarget::Member(obj, _) => collect_expr_reads(obj, out),
+        AssignTarget::Member { object, .. } => collect_expr_reads(object, out),
         AssignTarget::Index(obj, idx) => {
             collect_expr_reads(obj, out);
             collect_expr_reads(idx, out);
@@ -1527,7 +1527,7 @@ fn collect_stmts_reads_excluding<'a>(stmts: &'a [Stmt], excluded: &str, out: &mu
 fn target_root_ident(target: &AssignTarget) -> Option<&str> {
     let mut expr = match target {
         AssignTarget::Ident(name) => return Some(name),
-        AssignTarget::Member(obj, _) | AssignTarget::Index(obj, _) => obj.as_ref(),
+        AssignTarget::Member { object: obj, .. } | AssignTarget::Index(obj, _) => obj.as_ref(),
     };
     loop {
         match expr {
@@ -1703,7 +1703,7 @@ fn walk_try_catch_target<'a>(
 ) {
     match target {
         AssignTarget::Ident(_) => {}
-        AssignTarget::Member(obj, _) => walk_try_catch_expr(obj, after, opaque),
+        AssignTarget::Member { object, .. } => walk_try_catch_expr(object, after, opaque),
         AssignTarget::Index(obj, idx) => {
             walk_try_catch_expr(obj, after, opaque);
             walk_try_catch_expr(idx, after, opaque);
@@ -1996,7 +1996,10 @@ impl<'a> VisitRef<'a> for UseCollector<'a, '_> {
                     self.uses[id as usize].mark_opaque();
                 }
             }
-            AssignTarget::Member(obj, key) => {
+            AssignTarget::Member {
+                object: obj,
+                prop: key,
+            } => {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if let Some(id) = self.index.get(name.as_str()) {
                         if let Some(obj_use) = self.uses[id as usize].as_object_mut() {
@@ -2069,7 +2072,7 @@ fn note_field_store<'a>(
     is_compound: bool,
 ) {
     match target {
-        AssignTarget::Member(object, prop) => {
+        AssignTarget::Member { object, prop } => {
             if let Expr::Ident(name) = object.as_ref() {
                 if let Some(id) = index.get(name.as_str()) {
                     if let Some(obj) = uses[id as usize].as_object_mut() {
@@ -2125,7 +2128,7 @@ fn collect_whole_assignment<'a>(
                 if mentions_self
                     && !entries
                         .iter()
-                        .all(|(field, value)| reads_only_own_field(value, name, field))
+                        .all(|(field, value)| reads_only_own_field(value, name, field.as_str()))
                 {
                     use_.mark_opaque();
                 } else if let Some(obj) = use_.as_object_mut() {

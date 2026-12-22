@@ -689,19 +689,7 @@ mod tests {
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: bool_ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(bool_ty),
         });
         (interns, bool_ty)
     }
@@ -799,19 +787,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(elements),
             layout: LayoutFacts::sized(0, NonZeroU64::MIN),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(id),
         });
         id
     }

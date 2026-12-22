@@ -319,9 +319,9 @@ impl PassConfig {
     ) -> Self {
         Self {
             optimized: opts.is_optimized(),
-            release_speed: matches!(opts.profile, Some(Profile::ReleaseSpeed)),
-            optimizer_passes: opts.optimizer.pass_mask(),
-            flat_abi_opt: opts.flat_abi,
+            release_speed: matches!(opts.profile(), Some(Profile::ReleaseSpeed)),
+            optimizer_passes: opts.optimizer().pass_mask(),
+            flat_abi_opt: opts.flat_abi(),
             jir_passes,
             disabled_groups,
         }

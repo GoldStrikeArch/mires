@@ -10,7 +10,9 @@ use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
-use crate::jir::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, VerifiedFunc};
+use crate::jir::repr::{
+    CarrierPolicy, Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, VerifiedFunc,
+};
 use crate::jir::types::TypeId;
 use crate::ptr_key::InternsKey;
 
@@ -122,23 +124,32 @@ pub(super) struct CallSiteAbi {
     pub(super) track_caller: CallerLocation,
 }
 
-/// Backing storage for the caller IR currently being probed, avoiding upfront or post-commit
-/// `Func` clones when the caller can be borrowed directly from the input or the latest accepted
-/// [`VerifiedFunc`].
-pub(super) enum CurrentFunc<'a> {
-    Borrowed(&'a Func),
-    Owned(Func),
-    Accepted,
+/// Backing IR, metadata, and acceptance state for the caller currently being processed.
+///
+/// Couples the working IR directly with whether any site has been accepted yet, making the
+/// impossible state "working IR points to `Accepted`, but `accepted` is `None`" unrepresentable
+/// at compile time.
+pub(super) enum CallerIr<'a, 'm> {
+    /// No site has been accepted yet; working IR borrows the original verified caller directly.
+    Initial {
+        func: &'a VerifiedFunc<PreAbi>,
+        metadata: Box<WorkMeta<'m>>,
+    },
+    /// At least one site has been accepted; `working` retains the uncleaned spliced IR when later
+    /// unprocessed sites still index into it, or `None` to borrow [`AcceptedCaller::func`] directly.
+    Accepted {
+        accepted: Box<AcceptedCaller<'m>>,
+        working: Option<Box<Func>>,
+    },
 }
 
 /// Mutable state for the caller currently being processed.
 pub(super) struct CallerState<'a, 'm> {
     pub(super) caller: &'a JsName,
-    pub(super) current_source: CurrentFunc<'a>,
+    pub(super) ir: CallerIr<'a, 'm>,
     /// Block count of the uncleaned working caller IR (preserved for `probe_budget_exhausted`
     /// even when the uncleaned `Func` is moved into `clean_candidate` on the final site).
     pub(super) current_blocks: usize,
-    pub(super) initial_metadata: WorkMeta<'m>,
     pub(super) entry_bytes: u64,
     pub(super) limit: u64,
     pub(super) looping: IndexVec<RBlockId, bool>,
@@ -148,12 +159,11 @@ pub(super) struct CallerState<'a, 'm> {
     pub(super) peak_budget_checked_delta: Option<i64>,
     pub(super) max_rejected_budget_delta: i64,
     pub(super) has_uncleaned_non_trivial_splice: bool,
-    pub(super) accepted: Option<AcceptedCaller<'m>>,
 }
 
 pub(super) struct AcceptedUpdate<'m> {
     /// Retained uncleaned spliced IR when remaining unprocessed sites still reference original
-    /// `(block, op)` indices; `None` reuses `func` directly via [`CurrentFunc::Accepted`].
+    /// `(block, op)` indices; `None` reuses `func` directly via [`CallerIr::Accepted`].
     pub(super) current: Option<Func>,
     pub(super) current_blocks: usize,
     pub(super) func: VerifiedFunc<PreAbi>,
@@ -169,45 +179,73 @@ pub(super) struct AcceptedUpdate<'m> {
 impl<'a, 'm> CallerState<'a, 'm> {
     #[inline]
     pub(super) fn current(&self) -> &Func {
-        match &self.current_source {
-            CurrentFunc::Borrowed(func) => func,
-            CurrentFunc::Owned(func) => func,
-            CurrentFunc::Accepted => self
-                .accepted
-                .as_ref()
-                .expect("invariant: CurrentFunc::Accepted requires accepted caller")
-                .func
-                .as_func(),
+        match &self.ir {
+            CallerIr::Initial { func, .. } => func.as_func(),
+            CallerIr::Accepted { accepted, working } => working
+                .as_deref()
+                .unwrap_or_else(|| accepted.func.as_func()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_working_owned(&mut self) -> Func {
+        match &mut self.ir {
+            CallerIr::Initial { func, .. } => func.as_func().clone(),
+            CallerIr::Accepted { accepted, working } => working
+                .take()
+                .map(|f| *f)
+                .unwrap_or_else(|| accepted.func.as_func().clone()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn carrier_policy(&self) -> CarrierPolicy {
+        match &self.ir {
+            CallerIr::Initial { func, .. } => func.carrier_policy(),
+            CallerIr::Accepted { accepted, .. } => accepted.func.carrier_policy(),
+        }
+    }
+
+    pub(super) fn into_accepted(self) -> Option<AcceptedCaller<'m>> {
+        match self.ir {
+            CallerIr::Initial { .. } => None,
+            CallerIr::Accepted { accepted, .. } => Some(*accepted),
         }
     }
 
     pub(super) fn switch_to_accepted(&mut self) {
-        if let Some(acc) = self.accepted.as_ref() {
-            self.current_blocks = acc.func.blocks.len();
-            self.current_source = CurrentFunc::Accepted;
+        if let CallerIr::Accepted { accepted, working } = &mut self.ir {
+            *working = None;
+            self.current_blocks = accepted.func.blocks.len();
         }
     }
 
     pub(super) fn metadata(&self) -> &WorkMeta<'m> {
-        self.accepted
-            .as_ref()
-            .map_or(&self.initial_metadata, |acc| &acc.metadata)
+        match &self.ir {
+            CallerIr::Initial { metadata, .. } => metadata,
+            CallerIr::Accepted { accepted, .. } => &accepted.metadata,
+        }
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        self.accepted
-            .as_ref()
-            .map_or(self.entry_bytes, |acc| acc.bytes)
+        match &self.ir {
+            CallerIr::Initial { .. } => self.entry_bytes,
+            CallerIr::Accepted { accepted, .. } => accepted.bytes,
+        }
     }
 
     pub(super) fn applied_here(&self) -> u32 {
-        self.accepted.as_ref().map_or(0, |acc| acc.applied_here)
+        match &self.ir {
+            CallerIr::Initial { .. } => 0,
+            CallerIr::Accepted { accepted, .. } => accepted.applied_here,
+        }
     }
 
     pub(super) fn used_pool_interns(&self) -> bool {
-        self.accepted
-            .as_ref()
-            .is_some_and(|acc| acc.used_pool_interns)
+        match &self.ir {
+            CallerIr::Initial { .. } => false,
+            CallerIr::Accepted { accepted, .. } => accepted.used_pool_interns,
+        }
     }
 
     pub(super) fn is_looping(&self, block: RBlockId) -> bool {
@@ -235,29 +273,28 @@ impl<'a, 'm> CallerState<'a, 'm> {
     }
 
     pub(super) fn record_accepted(&mut self, update: AcceptedUpdate<'m>) {
-        let (prev_applied, prev_pool, prev_non_leaf) =
-            self.accepted.as_ref().map_or((0, false, false), |acc| {
-                (
-                    acc.applied_here,
-                    acc.used_pool_interns,
-                    acc.inlined_non_leaf,
-                )
-            });
-        self.current_blocks = update.current_blocks;
-        self.current_source = match update.current {
-            Some(func) => CurrentFunc::Owned(func),
-            None => CurrentFunc::Accepted,
+        let (prev_applied, prev_pool, prev_non_leaf) = match &self.ir {
+            CallerIr::Initial { .. } => (0, false, false),
+            CallerIr::Accepted { accepted, .. } => (
+                accepted.applied_here,
+                accepted.used_pool_interns,
+                accepted.inlined_non_leaf,
+            ),
         };
+        self.current_blocks = update.current_blocks;
         self.has_uncleaned_non_trivial_splice |= !update.trivial_leaf_only;
-        self.accepted = Some(AcceptedCaller {
-            func: Arc::new(update.func),
-            metadata: update.metadata,
-            bytes: update.bytes,
-            refs: update.refs,
-            used_pool_interns: prev_pool || update.used_pool_interns,
-            applied_here: prev_applied + update.sites_applied,
-            inlined_non_leaf: prev_non_leaf || update.inlined_non_leaf,
-        });
+        self.ir = CallerIr::Accepted {
+            accepted: Box::new(AcceptedCaller {
+                func: Arc::new(update.func),
+                metadata: update.metadata,
+                bytes: update.bytes,
+                refs: update.refs,
+                used_pool_interns: prev_pool || update.used_pool_interns,
+                applied_here: prev_applied + update.sites_applied,
+                inlined_non_leaf: prev_non_leaf || update.inlined_non_leaf,
+            }),
+            working: update.current.map(Box::new),
+        };
     }
 }
 
@@ -951,6 +988,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     callee_interns,
                     callee_meta.origins.is_none(),
                     caller_requires_bytes,
+                    semantic,
                 ) || collector.is_protected_const_encode_utf8_site(
                     func,
                     block_id,
@@ -2327,20 +2365,11 @@ mod tests {
             },
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: true,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(I32)
             },
         });
         interns
@@ -2374,7 +2403,7 @@ mod tests {
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(k),
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             I32,
             O,
@@ -2970,20 +2999,11 @@ mod tests {
             },
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: crate::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(ty)
             },
         });
         ty

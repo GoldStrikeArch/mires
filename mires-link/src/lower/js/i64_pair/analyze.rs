@@ -150,23 +150,34 @@ fn ty_needs_i64_analysis(table: &TypeTable, ty: mires_object::jir::types::TypeId
     )
 }
 
+/// Shared per-function inputs for [`analyze_i64_function`] and [`super::analyze_i64_function_with_flat`].
+pub(in super::super) struct I64AnalysisInputs<'a> {
+    pub(in super::super) func: &'a Func,
+    pub(in super::super) plan: &'a Plan,
+    pub(in super::super) table: &'a TypeTable,
+    pub(in super::super) interns: &'a Interns,
+    pub(in super::super) defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
+    pub(in super::super) carried_pairs: &'a BTreeMap<ValueId, CarriedPair>,
+    pub(in super::super) abi: Option<&'a crate::plan::abi_flat::AbiPlan>,
+    pub(in super::super) target_abi: Option<&'a crate::plan::abi_flat::FlatSig>,
+    pub(in super::super) i128_limb_values: Option<&'a IndexVec<ValueId, bool>>,
+    pub(in super::super) split_i64_fields: &'a BTreeSet<(TypeId, u32)>,
+}
+
 /// Runs the typed `i64`/`u64` SSA analyses (and same-block BE byte-swap fusion) in dependency order.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "top-level per-function i64 analysis receives all lowering inputs explicitly without ambient state"
-)]
-pub(in super::super) fn analyze_i64_function(
-    func: &Func,
-    plan: &Plan,
-    table: &TypeTable,
-    interns: &Interns,
-    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
-    carried_pairs: &BTreeMap<ValueId, CarriedPair>,
-    abi: Option<&crate::plan::abi_flat::AbiPlan>,
-    target_abi: Option<&crate::plan::abi_flat::FlatSig>,
-    i128_limb_values: Option<&IndexVec<ValueId, bool>>,
-    split_i64_fields: &BTreeSet<(TypeId, u32)>,
-) -> I64FuncAnalysis {
+pub(in super::super) fn analyze_i64_function(inputs: &I64AnalysisInputs<'_>) -> I64FuncAnalysis {
+    let I64AnalysisInputs {
+        func,
+        plan,
+        table,
+        interns,
+        defs,
+        carried_pairs,
+        abi,
+        target_abi,
+        i128_limb_values,
+        split_i64_fields,
+    } = *inputs;
     let has_i64 = !carried_pairs.is_empty()
         || func
             .values
@@ -305,7 +316,10 @@ fn is_scalar_i64_const(
             return false;
         };
         match &op.kind {
-            OpKind::Const(ConstTree::Scalar { bytes: 8, .. }) => return true,
+            OpKind::Const(ConstTree::Scalar {
+                width: mires_object::jir::types::IntWidth::W64,
+                ..
+            }) => return true,
             OpKind::Copy(src) | OpKind::Move(src) => v = *src,
             _ => return false,
         }
@@ -602,10 +616,12 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                                         ..
                                     }
                                 );
-                                if is_union && active_field.is_some_and(|a| a != inner.field) {
+                                if is_union
+                                    && active_field.is_some_and(|a| a != inner.field.as_u32())
+                                {
                                     true
                                 } else {
-                                    let idx = if is_union { 0 } else { inner.field as usize };
+                                    let idx = if is_union { 0 } else { inner.field.as_usize() };
                                     fields
                                         .get(idx)
                                         .is_none_or(|&src| set.get(src).copied().unwrap_or(false))

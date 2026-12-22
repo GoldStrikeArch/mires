@@ -16,7 +16,8 @@ use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, TypeId, UnaryOp,
 };
 use crate::jir::types::{
-    AdtKind, EnumRepr, FieldKey, IntRepr, IntWidth, PointerForm, TypeKind, TypeTable,
+    AdtKind, EnumRepr, FieldIdx, FieldKey, IntRepr, IntWidth, PointerForm, SpecializedEnumRepr,
+    TypeKind, TypeTable, VariantIdx, WireEnumRepr,
 };
 use crate::jir::Interns;
 use crate::lower::fuse::{op_purity, Purity};
@@ -1539,12 +1540,15 @@ impl EstimateCx<'_> {
             OpKind::Discriminant(base) => {
                 let base_ty = self.func.values.get(*base).map(|d| d.ty);
                 match base_ty.and_then(|ty| table.enum_repr(ty)) {
-                    Some(EnumRepr::Number { .. } | EnumRepr::IntTag { fieldless: true }) => 0,
                     Some(
-                        EnumRepr::NullNiche { .. }
-                        | EnumRepr::SentinelNiche { .. }
-                        | EnumRepr::ErrBox { .. },
-                    ) => 10,
+                        EnumRepr::Wire(WireEnumRepr::Number { .. })
+                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+                    ) => 0,
+                    Some(EnumRepr::Specialized(
+                        SpecializedEnumRepr::NullNiche { .. }
+                        | SpecializedEnumRepr::SentinelNiche { .. }
+                        | SpecializedEnumRepr::ErrBox { .. },
+                    )) => 10,
                     _ => 5,
                 }
             }
@@ -1684,7 +1688,10 @@ impl EstimateCx<'_> {
         let Some(base_ty) = self.func.values.get(base).map(|d| d.ty) else {
             return 4;
         };
-        match table.field(base_ty, variant, field).map(|desc| desc.key) {
+        match table
+            .field(base_ty, variant.map(VariantIdx), FieldIdx(field))
+            .map(|desc| desc.key)
+        {
             Some(FieldKey::Transparent) => 0,
             Some(FieldKey::Index(_)) => 4,
             Some(FieldKey::Name(name_id)) => {
@@ -1862,7 +1869,7 @@ impl EstimateCx<'_> {
 
     fn const_bytes(&self, root: &ConstTree, root_ty: Option<TypeId>) -> u64 {
         let table = self.table();
-        let es2018 = !self.opts.ecma_target.supports_bigint_literals();
+        let es2018 = !self.opts.ecma_target().supports_bigint_literals();
         let mut total: u64 = 0;
         let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, root_ty)];
 
@@ -1873,9 +1880,9 @@ impl EstimateCx<'_> {
                         total += 6;
                     }
                 }
-                ConstTree::Scalar { bits, bytes } => {
+                ConstTree::Scalar { bits, width } => {
                     let is_bigint =
-                        ty.map_or(*bytes >= 8, |t| table.int_repr(t) == IntRepr::BigInt);
+                        ty.map_or(width.bytes() >= 8, |t| table.int_repr(t) == IntRepr::BigInt);
                     if is_bigint {
                         let digits = decimal_digits_u128(*bits);
                         total += digits + if es2018 { 10 } else { 2 };
@@ -2087,7 +2094,7 @@ fn decimal_digits_u128(mut n: u128) -> u64 {
 mod tests {
     use super::*;
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::{BlockTarget, FuncBuilder, SwitchCase, ThrowingOpKind};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, SwitchCase};
     use crate::jir::semantic::{
         AbiSignature, DefinitionId, DirectItemRef, GlobalReference, InlineHint, ItemId, Signature,
     };
@@ -2121,20 +2128,11 @@ mod tests {
             },
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
                     signed: false,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(id)
             },
         }
     }
@@ -2153,17 +2151,9 @@ mod tests {
             kind: TypeKind::Tuple(vec![U32, U32]),
             layout: LayoutFacts::unknown(true),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: PAIR,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(PAIR)
             },
         });
         interns.types.insert(TypeDescriptor {
@@ -2171,19 +2161,7 @@ mod tests {
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: UNIT,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(UNIT),
         });
         let sig_id = interns.intern_sig(mires_object::jir::types::SigDescriptor {
             inputs: vec![U32],
@@ -2204,46 +2182,21 @@ mod tests {
                 }),
             },
             layout: LayoutFacts::zst(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: FN_DEF,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(FN_DEF),
         });
         interns.types.insert(TypeDescriptor {
             id: FN_PTR,
             name: None,
             kind: TypeKind::FnPtr { sig: sig_id },
             layout: LayoutFacts::unknown(true),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: FN_PTR,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+            js: JsFacts::plain(FN_PTR),
         });
         let mut slot_ref = int_desc(SLOT_REF);
         slot_ref.kind = TypeKind::Reference {
             pointee: U32,
             mutable: true,
         };
-        slot_ref.js.int = None;
-        slot_ref.js.pointer_form = Some(PointerForm::Slot);
+        slot_ref.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(slot_ref);
 
         (interns, long_callee, global_stat, reified_fn, loop_callee)
@@ -2651,7 +2604,7 @@ mod tests {
         );
         let _inv = pre.invoke_op(
             body,
-            ThrowingOpKind::Call {
+            crate::jir::repr::CallLikeThrowingOpKind::Call {
                 callee: RCallee::Direct {
                     item: item(12),
                     link_name: loop_callee,
@@ -2891,7 +2844,7 @@ mod tests {
         let bool_ty = TypeId(7);
         let mut bool_desc = int_desc(bool_ty);
         bool_desc.kind = TypeKind::Bool;
-        bool_desc.js.int = None;
+        bool_desc.js.shape = mires_object::jir::types::JsShape::Plain;
         interns.types.insert(bool_desc);
         let msg_str = interns.intern_str("entity_value");
         let opts = Opts::default();
@@ -2913,13 +2866,19 @@ mod tests {
         let p = b_const.param(SLOT_REF, NO_ORIGIN);
         let c16 = b_const.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
         let c0 = b_const.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -3011,7 +2970,7 @@ mod tests {
                     ConstTree::Aggregate(vec![
                         ConstTree::Slice(vec![ConstTree::Scalar {
                             bits: (i as u128) & 0xff,
-                            bytes: 1,
+                            width: IntWidth::W8,
                         }]),
                         ConstTree::Str(msg_str),
                     ])

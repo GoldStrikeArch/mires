@@ -14,10 +14,8 @@ use super::eligibility::{
     callee_has_host_boundary, callee_has_only_noop_invokes, callee_invoke_safe,
     callee_retargets_collide, count_direct_sites, count_item_refs, directly_calls_self,
     has_non_baseline_carrier, has_origin_sensitive_slice_align_cast, is_const_char_arg,
-    is_core_encode_utf8_const_link_name, is_core_ptr_swap_nonoverlapping_link_name,
-    is_core_slice_align_to_link_name, is_core_slice_cmp_link_name, is_core_slice_reverse_link_name,
-    is_core_slice_revswap_link_name, is_direct_alloc_call, is_host_boundary_op,
-    is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
+    is_core_encode_utf8_const_link_name, is_direct_alloc_call, is_host_boundary_op,
+    is_protected_core_slice_standard_op, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
     location_param_fields, unused_caller_location,
 };
 use super::remap::{InternsView, MetaRef};
@@ -226,6 +224,7 @@ impl SiteCollector<'_> {
             callee_interns,
             callee_metadata.origins.is_none(),
             cx.caller_requires_bytes,
+            semantic,
         ) || self.is_protected_const_encode_utf8_site(
             cx.func,
             block_id,
@@ -282,9 +281,18 @@ impl SiteCollector<'_> {
         let speed = self.is_speed();
         match semantic {
             CallSemantic::Ordinary => true,
-            CallSemantic::Standard(std_op) if std_op.is_type_id_cmp() => true,
+            CallSemantic::Standard(std_op)
+                if std_op.is_type_id_cmp()
+                    || matches!(
+                        std_op,
+                        crate::jir::semantic::StandardOperation::SliceAlignTo
+                            | crate::jir::semantic::StandardOperation::SliceCmp
+                    ) =>
+            {
+                true
+            }
             CallSemantic::RawParts if self.config.allow_std_post_repr => true,
-            // Inlining would erase the identity needed for native string lowering.
+            // Inlining would erase the identity needed for native string or direct slice lowering.
             CallSemantic::Standard(std_op)
                 if (!self.config.fat_str
                     && (std_op.is_str()
@@ -293,6 +301,9 @@ impl SiteCollector<'_> {
                     || matches!(
                         std_op,
                         crate::jir::semantic::StandardOperation::SliceContainsU8
+                            | crate::jir::semantic::StandardOperation::SliceReverse
+                            | crate::jir::semantic::StandardOperation::SliceRevSwap
+                            | crate::jir::semantic::StandardOperation::PtrSwapNonOverlapping
                     )
                     || std_op.is_typed_heap()
                     || std_op.is_native_vec() =>
@@ -408,6 +419,7 @@ impl SiteCollector<'_> {
         callee_interns: InternsView<'_>,
         origins_omitted: bool,
         caller_requires_bytes: bool,
+        call_semantic: &CallSemantic,
     ) -> bool {
         let speed = self.is_speed();
         let is_nonempty_drop_glue = speed
@@ -439,6 +451,11 @@ impl SiteCollector<'_> {
             .items
             .get(&callee_func.item)
             .and_then(|e| e.standard);
+        let call_standard = match call_semantic {
+            CallSemantic::Standard(op) => Some(*op),
+            _ => None,
+        };
+        let effective_standard = call_standard.or(callee_standard);
         let is_pre_repr_map_callee = !self.config.allow_std_post_repr
             && is_pre_repr_protected_map_callee(
                 callee,
@@ -447,12 +464,7 @@ impl SiteCollector<'_> {
                 callee_standard,
             );
         let is_origin_sensitive_align_to = origins_omitted
-            && ((self
-                .config
-                .items
-                .get(&callee_func.item)
-                .is_some_and(|e| e.is_core)
-                && is_core_slice_align_to_link_name(callee.as_str()))
+            && (effective_standard == Some(crate::jir::semantic::StandardOperation::SliceAlignTo)
                 || has_origin_sensitive_slice_align_cast(callee_func, callee_interns));
         is_protected_drop_glue
             || is_pre_repr_map_callee
@@ -462,33 +474,11 @@ impl SiteCollector<'_> {
                 callee_interns,
                 caller_requires_bytes,
             )
-            || self.is_protected_core_slice_op(callee.as_str(), callee_func, callee_interns)
-    }
-
-    /// Protects authenticated `core` slice/pointer operations lowered directly by `lower/js/call/slice_ops.rs`
-    /// (`slice::reverse`, `slice::reverse::revswap`, `ptr::swap_nonoverlapping`, and non-`u8` primitive
-    /// `slice::cmp` / `SliceOrd::compare`) so bottom-up inlining does not splice their slow generic bodies
-    /// before direct lowering runs.
-    pub(super) fn is_protected_core_slice_op(
-        &self,
-        callee_name: &str,
-        callee_func: &Func,
-        callee_interns: InternsView<'_>,
-    ) -> bool {
-        if callee_func.sig.abi.caller_location
-            || !self
-                .config
-                .items
-                .get(&callee_func.item)
-                .is_some_and(|e| e.is_core)
-        {
-            return false;
-        }
-        is_core_slice_reverse_link_name(callee_name)
-            || is_core_slice_revswap_link_name(callee_name)
-            || is_core_ptr_swap_nonoverlapping_link_name(callee_name)
-            || (is_core_slice_cmp_link_name(callee_name)
-                && is_protected_primitive_slice_cmp(callee_func, callee_interns.base_types()))
+            || is_protected_core_slice_standard_op(
+                callee_func,
+                callee_interns.base_types(),
+                effective_standard,
+            )
     }
 
     /// Keeping the constant-char call intact lets lowering remove the scratch buffer.
@@ -840,7 +830,7 @@ impl SiteCollector<'_> {
                 && !desc.layout.needs_drop()
                 && !desc.js.needs_clone
                 && !desc.js.is_indirect
-                && desc.js.pointer_form.is_none()
+                && desc.js.pointer_form().is_none()
                 && !matches!(
                     desc.kind,
                     crate::jir::types::TypeKind::Bool
@@ -1021,7 +1011,9 @@ mod tests {
         AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature, StandardOperation,
         TypeId,
     };
-    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+    };
     use crate::lower::js::host::ItemIndex;
     use crate::opt::inline::{run_with_config, InlineConfig, Metadata};
     use std::borrow::Cow;
@@ -1048,20 +1040,11 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: true,
                     width: IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(I32)
             },
         });
         let eval_sym = interns.intern_str("eval_core");

@@ -366,7 +366,7 @@ impl MarshalPlan<'_> {
             | Self::CodecHostCheck(_) => dir == Dir::JsToRust,
             Self::String { .. } => match dir {
                 Dir::JsToRust => true,
-                Dir::RustToJs => !cx.heap.native_string_enabled,
+                Dir::RustToJs => !cx.heap.native_string_enabled(),
             },
             Self::Box(_) => match dir {
                 Dir::JsToRust => !cx.heap.has_typed_heap(),
@@ -623,7 +623,7 @@ pub(super) fn variant_wire_name<'a>(
 ) -> &'a str {
     cx.interns
         .export_schema(ty)
-        .and_then(|s| s.variant_name(v_idx))
+        .and_then(|s| s.variant_name(mires_object::jir::types::VariantIdx(v_idx)))
         .and_then(|id| cx.interns.str(id))
         .unwrap_or_else(|| value::variant_name(cx.interns, variant))
 }
@@ -637,7 +637,12 @@ pub(super) fn field_schema(
 ) -> ExportFieldPolicy {
     cx.interns
         .export_schema(ty)
-        .and_then(|s| s.field(v_idx, f_idx))
+        .and_then(|s| {
+            s.field(
+                mires_object::jir::types::VariantIdx(v_idx),
+                mires_object::jir::types::FieldIdx(f_idx),
+            )
+        })
         .copied()
         .unwrap_or_default()
 }
@@ -1002,7 +1007,10 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
             ..
         } => {
             if !fields.is_empty() {
-                MarshalPlan::Struct { ty: key_ty, fields }
+                MarshalPlan::Struct {
+                    ty: key_ty,
+                    fields: fields.as_slice(),
+                }
             } else if mode.is_json_codec() {
                 MarshalPlan::CodecUnit
             } else {
@@ -1012,7 +1020,7 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
-        } => classify_enum_node(cx, key_ty, variants, mode),
+        } => classify_enum_node(cx, key_ty, variants.as_slice(), mode),
         _ if mode.is_json_codec() && cx.table.is_zst(key_ty) => MarshalPlan::CodecUnit,
         _ => MarshalPlan::Identity,
     }
@@ -1031,7 +1039,12 @@ fn classify_enum_node<'a>(
         .and_then(|id| cx.interns.str(id))
         .filter(|tag| !tag.is_empty());
     let repr = cx.table.enum_repr(key_ty);
-    if matches!(repr, Some(EnumRepr::State)) {
+    if matches!(
+        repr,
+        Some(EnumRepr::Wire(
+            mires_object::jir::types::WireEnumRepr::State
+        ))
+    ) {
         return MarshalPlan::Identity;
     }
     if mode.is_json_codec() {
@@ -1047,10 +1060,17 @@ fn classify_enum_node<'a>(
     };
     let has_schema = has_export_schema(cx, key_ty);
     match repr {
-        EnumRepr::State | EnumRepr::ErrBox { .. } => MarshalPlan::Identity,
-        EnumRepr::Number { .. }
-        | EnumRepr::Tag { fieldless: true }
-        | EnumRepr::IntTag { fieldless: true } => {
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::State)
+        | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }) => {
+            MarshalPlan::Identity
+        }
+        EnumRepr::Wire(
+            mires_object::jir::types::WireEnumRepr::Number { .. }
+            | mires_object::jir::types::WireEnumRepr::Tag { fieldless: true },
+        )
+        | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+            fieldless: true,
+        }) => {
             if has_schema || custom_tag.is_some() || mode.is_export_checked_in() {
                 MarshalPlan::EnumFieldless {
                     ty: key_ty,
@@ -1062,7 +1082,10 @@ fn classify_enum_node<'a>(
                 MarshalPlan::Identity
             }
         }
-        EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. } => {
+        EnumRepr::Specialized(
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
+            | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. },
+        ) => {
             if has_schema || custom_tag.is_some() {
                 return MarshalPlan::EnumTagged {
                     ty: key_ty,
@@ -1075,22 +1098,23 @@ fn classify_enum_node<'a>(
                 return MarshalPlan::Identity;
             };
             let Some(payload_ty) = variants
-                .get(some_variant as usize)
-                .and_then(|v| v.fields.get(some_field as usize))
+                .get(some_variant.as_usize())
+                .and_then(|v| v.fields.get(some_field))
                 .map(|f| f.ty)
             else {
                 return MarshalPlan::Identity;
             };
             MarshalPlan::EnumNiche { repr, payload_ty }
         }
-        EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false } => {
-            MarshalPlan::EnumTagged {
-                ty: key_ty,
-                repr,
-                variants,
-                js_tag: custom_tag.unwrap_or(value::TAG),
-            }
-        }
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false })
+        | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+            fieldless: false,
+        }) => MarshalPlan::EnumTagged {
+            ty: key_ty,
+            repr,
+            variants,
+            js_tag: custom_tag.unwrap_or(value::TAG),
+        },
     }
 }
 
@@ -1392,7 +1416,7 @@ impl MapEntryOptionIndex {
             if desc.boundary() == PinnedBoundary::Host {
                 if let TypeKind::Adt {
                     args,
-                    kind: AdtKind::Struct { name, fields },
+                    kind: AdtKind::Struct { name, fields, .. },
                     ..
                 } = &desc.kind
                 {
@@ -1400,8 +1424,9 @@ impl MapEntryOptionIndex {
                         if interns.str(*name) == Some("MapEntry")
                             && !map_entry.contains_key(&val_ty)
                         {
-                            if let Some(opt) = find_field_by_name(interns, fields, "value")
-                                .and_then(|f| option_info(table, interns, f.ty))
+                            if let Some(opt) =
+                                find_field_by_name(interns, fields.as_slice(), "value")
+                                    .and_then(|f| option_info(table, interns, f.ty))
                             {
                                 map_entry.insert(val_ty, opt);
                             }
@@ -1471,8 +1496,8 @@ pub(super) fn result_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> O
         return None;
     }
     let (ok_idx, err_idx) = match desc.result_ok_variant() {
-        Some(0) => (0u32, 1u32),
-        Some(1) => (1u32, 0u32),
+        Some(mires_object::jir::types::VariantIdx(0)) => (0u32, 1u32),
+        Some(mires_object::jir::types::VariantIdx(1)) => (1u32, 0u32),
         _ => match (interns.str(variants[0].name), interns.str(variants[1].name)) {
             (Some("Ok"), Some("Err")) => (0u32, 1u32),
             (Some("Err"), Some("Ok")) => (1u32, 0u32),
@@ -1818,7 +1843,7 @@ fn unsupported_boundary_type_reason(
     }
 
     if let TypeKind::Adt {
-        kind: AdtKind::Struct { name, fields },
+        kind: AdtKind::Struct { name, fields, .. },
         ..
     } = &desc.kind
     {

@@ -16,8 +16,8 @@ use crate::analysis::heap::is_global_vec_ty;
 use crate::lower::js::value;
 
 use super::{
-    is_empty_vec_val, is_unsigned_vec_ty, mask_bits, peel_copy_move_local, propagate_cell_borrows,
-    width_max, LiveProgram, ProgramBoundsFacts, ReturnVecElemBound, ReturnVecLen,
+    is_empty_vec_val, is_unsigned_vec_ty, peel_copy_move_local, propagate_cell_borrows, width_max,
+    LiveProgram, ProgramBoundsFacts, ReturnVecElemBound, ReturnVecLen,
 };
 
 pub(super) fn analyze_return_vec_lens(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
@@ -231,12 +231,12 @@ impl<'a> ReturnVecLenCx<'a> {
         }
         let (db, di) = self.defs[p]?;
         match &self.func.blocks[db].op(di)?.kind {
-            OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+            OpKind::Const(ConstTree::Scalar { bits, width }) => {
                 let max = self
                     .types
                     .int_info(self.types.peeled(self.func.values[p].ty))
                     .map_or(u128::MAX, |(_, w)| width_max(w));
-                Some(ReturnVecLen::Const(mask_bits(*bits, *bytes).min(max)))
+                Some(ReturnVecLen::Const(width.truncate(*bits).min(max)))
             }
             OpKind::Unary {
                 op: UnaryOp::PtrMetadata,

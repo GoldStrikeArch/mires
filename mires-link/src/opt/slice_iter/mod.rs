@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId, RCallee, RTerm,
-    Root, SwitchCase, ValueId,
+    BlockTarget, Carrier, Func, FuncMut, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId,
+    RCallee, RTerm, Root, SwitchCase, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, IntRepr, IteratorIdentity, TypeKind};
+use crate::jir::types::{AdtKind, IntRepr, IntWidth, IteratorIdentity, TypeKind};
 use crate::jir::{OriginId, TypeTable};
 use mires_object::index_vec::IndexVec;
 
@@ -193,7 +193,7 @@ struct LoopMatch {
     item_ref_ty: TypeId,
     byte_ty: TypeId,
     cursor_ty: TypeId,
-    cursor_bytes: u8,
+    cursor_width: IntWidth,
     usize_ty: TypeId,
     bool_ty: TypeId,
     origin: OriginId,
@@ -276,6 +276,17 @@ pub fn run_with_interns(
     table: &TypeTable,
     interns: Option<&Interns>,
 ) -> Vec<SliceIteratorLoop> {
+    let (lowered, _) = FuncMut::track(func, |fm| run_tracked_with_interns(fm, table, interns));
+    lowered
+}
+
+/// Dirty-tracking [`FuncMut`] entry point recognizing `OpKind::Intrinsic("aggregate_raw_ptr")`
+/// slice views. Leaves `func` clean (zero re-verification) whenever no slice loop matches.
+pub(crate) fn run_tracked_with_interns(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> Vec<SliceIteratorLoop> {
     let def_use = DefUse::of(func);
     let defs = definitions(&def_use);
     let cfg = Cfg::of(func);
@@ -306,10 +317,11 @@ pub fn run_with_interns(
         matches.push(found);
     }
 
-    matches
-        .into_iter()
-        .map(|found| apply(func, found))
-        .collect()
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let raw = func.raw_mut();
+    matches.into_iter().map(|found| apply(raw, found)).collect()
 }
 
 fn reserve_region(
@@ -343,10 +355,14 @@ fn signed_i32_type(table: &TypeTable) -> Option<TypeId> {
         .map(|d| d.id)
 }
 
-fn cursor_type_for_slice(table: &TypeTable, usize_ty: TypeId, usize_bytes: u8) -> (TypeId, u8) {
+fn cursor_type_for_slice(
+    table: &TypeTable,
+    usize_ty: TypeId,
+    usize_width: IntWidth,
+) -> (TypeId, IntWidth) {
     match signed_i32_type(table) {
-        Some(i32_ty) => (i32_ty, 4),
-        None => (usize_ty, usize_bytes),
+        Some(i32_ty) => (i32_ty, IntWidth::W32),
+        None => (usize_ty, usize_width),
     }
 }
 
@@ -795,7 +811,7 @@ impl<'a> MatchCx<'a> {
         let driver_reach = distances(self.func, driver);
         let mut invariant_param_candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
         for &be in &region.backedges {
-            driver_reach[be.0 as usize]?;
+            driver_reach[be]?;
             let args = unique_edge_args(&self.block(be)?.term, region.header)?;
             let arg = args[bounds.p_idx];
             if self.strip_ptr_wrapper(arg) != Some(next_ptr) {
@@ -1157,9 +1173,9 @@ impl<'a> MatchCx<'a> {
         };
 
         let (_, usize_bits) = self.table.int_info(bounds.usize_ty)?;
-        let usize_bytes = u8::try_from(usize_bits / 8).ok()?;
-        let (cursor_ty, cursor_bytes) =
-            cursor_type_for_slice(self.table, bounds.usize_ty, usize_bytes);
+        let usize_width = IntWidth::from_bits(usize_bits)?;
+        let (cursor_ty, cursor_width) =
+            cursor_type_for_slice(self.table, bounds.usize_ty, usize_width);
 
         Some(LoopMatch {
             adapter: enumerated.adapter,
@@ -1179,7 +1195,7 @@ impl<'a> MatchCx<'a> {
             item_ref_ty: driver.item_ref_ty,
             byte_ty: bounds.elem_ty,
             cursor_ty,
-            cursor_bytes,
+            cursor_width,
             usize_ty: bounds.usize_ty,
             bool_ty: _shape.bool_ty,
             origin: driver.origin,
@@ -2054,14 +2070,15 @@ impl<'a> MatchCx<'a> {
         if exits.is_empty() {
             return None;
         }
-        let distances: Vec<Vec<Option<usize>>> = exits
+        let distances: Vec<IndexVec<RBlockId, Option<usize>>> = exits
             .iter()
             .map(|&start| distances(self.func, start))
             .collect();
-        (0..self.func.blocks.len())
+        self.func
+            .blocks
+            .indices()
             .filter(|&block| {
-                !scc.contains(&RBlockId(block as u32))
-                    && distances.iter().all(|row| row[block].is_some())
+                !scc.contains(&block) && distances.iter().all(|row| row[block].is_some())
             })
             .min_by_key(|&block| {
                 let ds: Vec<usize> = distances.iter().filter_map(|row| row[block]).collect();
@@ -2071,7 +2088,6 @@ impl<'a> MatchCx<'a> {
                     block,
                 )
             })
-            .map(|block| RBlockId(block as u32))
     }
 
     fn discardable_exit_chain(
@@ -2330,17 +2346,18 @@ fn is_lossless_ptr_cast(table: &TypeTable, kind: CastKind, from: TypeId, to: Typ
             ))
 }
 
-fn distances(func: &Func, start: RBlockId) -> Vec<Option<usize>> {
-    let mut distance = vec![None; func.blocks.len()];
-    let Some(slot) = distance.get_mut(start.0 as usize) else {
+fn distances(func: &Func, start: RBlockId) -> IndexVec<RBlockId, Option<usize>> {
+    let mut distance: IndexVec<RBlockId, Option<usize>> =
+        IndexVec::from_elem(None, func.blocks.len());
+    let Some(slot) = distance.get_mut(start) else {
         return distance;
     };
     *slot = Some(0);
     let mut queue = VecDeque::from([start]);
     while let Some(block) = queue.pop_front() {
-        let next_distance = distance[block.0 as usize].unwrap_or(0) + 1;
+        let next_distance = distance[block].unwrap_or(0) + 1;
         for successor in func.blocks[block].term.successors() {
-            let slot = &mut distance[successor.0 as usize];
+            let slot = &mut distance[successor];
             if slot.is_none() {
                 *slot = Some(next_distance);
                 queue.push_back(successor);
@@ -2375,7 +2392,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         origin: found.origin,
         kind: OpKind::Const(ConstTree::Scalar {
             bits: 0,
-            bytes: found.cursor_bytes,
+            width: found.cursor_width,
         }),
     });
     let condition = fresh_bool(func, found.bool_ty, found.origin);
@@ -2479,7 +2496,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         origin: found.origin,
         kind: OpKind::Const(ConstTree::Scalar {
             bits: 1,
-            bytes: found.cursor_bytes,
+            width: found.cursor_width,
         }),
     });
     direct_ops.push(Op {
@@ -2700,13 +2717,12 @@ fn single_edge_param_sources(
     def_use: &DefUse,
 ) -> IndexVec<ValueId, Option<ValueId>> {
     let mut sources = IndexVec::from_elem(None, func.values.len());
-    let incoming = cfg.reachable_incoming_args(func);
+    let incoming: IndexVec<RBlockId, _> = cfg.reachable_incoming_args(func).into();
     for (block_id, block) in func.blocks.iter_enumerated() {
-        let b_idx = block_id.0 as usize;
-        if b_idx == 0 || !cfg.doms.is_reachable(block_id) {
+        if block_id == RBlockId(0) || !cfg.doms.is_reachable(block_id) {
             continue;
         }
-        let edges = &incoming[b_idx];
+        let edges = &incoming[block_id];
         if edges.is_empty() || edges.iter().any(|args| args.len() != block.params.len()) {
             continue;
         }
@@ -2789,7 +2805,7 @@ mod mut_tests {
     use super::*;
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
-    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
+    use crate::jir::types::{IntFacts, JsFacts, JsShape, LayoutFacts, TypeDescriptor};
 
     const BOOL: TypeId = TypeId(1);
     const U8: TypeId = TypeId(2);
@@ -2813,28 +2829,21 @@ mod mut_tests {
 
     fn mut_table() -> TypeTable {
         let mut tbl = TypeTable::new();
-        let mk = |id, kind, int, size: Option<u64>, byte_element| TypeDescriptor {
-            id,
-            name: None,
-            kind,
-            layout: match size {
-                Some(sz) => LayoutFacts::sized(sz, std::num::NonZeroU64::MIN),
-                None => LayoutFacts::unknown(false),
-            },
-            js: JsFacts {
-                int,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element,
-                fields: Vec::new(),
-            },
-        };
+        let mk =
+            |id, kind, int: Option<IntFacts>, size: Option<u64>, byte_element| TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: match size {
+                    Some(sz) => LayoutFacts::sized(sz, std::num::NonZeroU64::MIN),
+                    None => LayoutFacts::unknown(false),
+                },
+                js: JsFacts {
+                    shape: int.map_or(JsShape::Plain, JsShape::Int),
+                    byte_element,
+                    ..JsFacts::plain(id)
+                },
+            };
         let int_f = |signed, bits: u32| {
             Some(IntFacts {
                 signed,
@@ -2916,6 +2925,10 @@ mod mut_tests {
         tbl
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test fixture builder parameterized across all mutable slice iterator loop shapes"
+    )]
     fn build_mut_loop(case: MutCase) -> (Func, TypeTable, Vec<SliceIteratorLoop>) {
         let tbl = mut_table();
         let src_ty = if matches!(case, MutCase::RawMutSliceSource) {
@@ -2994,7 +3007,10 @@ mod mut_tests {
         );
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -3029,7 +3045,10 @@ mod mut_tests {
 
         let one = b.op(
             driver,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             USIZE,
             O,
         );
@@ -3046,7 +3065,10 @@ mod mut_tests {
         );
         let one_u8 = b.op(
             driver,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
             U8,
             O,
         );

@@ -194,7 +194,10 @@ impl JsCx<'_> {
                     path,
                     ..
                 } if path.is_empty() => v = *src,
-                OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }) => {
+                OpKind::Const(ConstTree::Scalar {
+                    bits,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }) => {
                     return char::from_u32(u32::try_from(*bits).ok()?);
                 }
                 _ => return None,

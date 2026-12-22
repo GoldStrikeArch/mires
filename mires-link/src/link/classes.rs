@@ -7,12 +7,11 @@ use mires_jsast::dts::{parse_class_export, parse_default_export};
 
 pub(super) use mires_jsast::dts::ClassExportOp as ClassOp;
 
-use crate::item::LinkItem;
 use crate::jsast::{self, BinOp, Expr, Stmt, Style, UnOp};
 use crate::jslex::{self, TokenKind};
 use crate::opts::Opts;
 
-use super::emit::{export_name_of, Unit};
+use super::emit::{export_name_of, EmittedItem, Unit};
 
 /// Canonical parsed form of an exported symbol's wire name (`__mires_cls$...`,
 /// `__mires_default$...`, or a plain exported identifier).
@@ -108,12 +107,12 @@ struct ClassSynth<'a> {
     static_methods: Vec<MethodSynth<'a>>,
 }
 
-/// Returns the parameter arity of `item`, reading JIR `summary.abi` directly when present and
-/// falling back to top-level `jslex` scanning only for items without JIR metadata (e.g.
-/// synthesized export facades or synthetic test fixtures).
-fn extract_fn_arity(item: &LinkItem) -> MethodArity {
-    if let Some(abi) = item.jir.summary().and_then(|s| s.abi()) {
-        return MethodArity::Fixed(usize::from(abi.parameters));
+/// Returns the parameter arity of `item`, reading pre-extracted JIR `fn_abi_params` directly when
+/// present and falling back to top-level `jslex` scanning only for items without JIR metadata
+/// (e.g. synthesized export facades or synthetic test fixtures).
+fn extract_fn_arity(item: &EmittedItem) -> MethodArity {
+    if let Some(params) = item.fn_abi_params {
+        return MethodArity::Fixed(usize::from(params));
     }
     MethodArity::from_param_count(extract_fn_param_count_from_js(&item.js, item.name.as_str()))
 }
@@ -305,7 +304,7 @@ struct ClassEmitter<'a> {
 impl<'a> ClassEmitter<'a> {
     fn new(style: Style, ct_token: &'a str) -> Self {
         let mut out = String::new();
-        if !matches!(style, Style::Compact) {
+        if !style.is_compact() {
             out.push('\n');
         }
         let token_decl = jsast::const_(ct_token, jsast::call(jsast::id("Symbol"), Vec::new()));
@@ -322,7 +321,7 @@ impl<'a> ClassEmitter<'a> {
     }
 
     const fn is_compact(&self) -> bool {
-        matches!(self.style, Style::Compact)
+        self.style.is_compact()
     }
 
     /// Optional single space omitted in compact mode.
@@ -710,8 +709,8 @@ pub(super) fn synthesize_classes(
     }
 
     let ct_token = pick_ctor_token(unit, renames, &classes);
-    let style = if opts.minify.is_enabled() {
-        Style::Compact
+    let style = if opts.minify().is_enabled() {
+        Style::compact()
     } else {
         Style::Readable
     };
@@ -733,28 +732,27 @@ mod tests {
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
     use crate::diag::Sink;
-    use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-    use crate::link::emit::{print_units_with_opts, Unit, UnitDest};
-    use crate::opts::{EsmConfig, MinifyMode, RuntimeDelivery};
+    use crate::item::{ItemKind, ItemMap, JsName, Linkage};
+    use crate::link::emit::{print_units_with_opts, EmittedItem, Unit, UnitDest};
+    use crate::opts::{MinifyMode, RuntimeDelivery};
 
     use super::*;
 
-    fn make_exported_fn(name: String, js: String) -> LinkItem {
-        LinkItem {
+    fn make_exported_fn(name: String, js: String) -> EmittedItem {
+        EmittedItem {
             name: JsName::new(name.clone()),
             kind: ItemKind::Fn,
             js,
             refs: BTreeSet::new(),
-            zombies: Vec::new(),
             linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
-            synthesized: None,
             map: ItemMap::default(),
             dts: None,
-            optimization: Default::default(),
-            allocator_provider: Default::default(),
-            jir: Default::default(),
+            root_item_id: None,
+            fn_abi_params: None,
+            has_jir_summary: false,
+            cgu_bucket: None,
         }
     }
 
@@ -770,7 +768,7 @@ mod tests {
         dir
     }
 
-    fn guard_test_items() -> Vec<LinkItem> {
+    fn guard_test_items() -> Vec<EmittedItem> {
         let drop_sym = try_encode_class_export("Counter", ClassExportOp::Drop).unwrap();
         let ctor_sym = try_encode_class_export("Counter", ClassExportOp::Ctor).unwrap();
         let get_sym = try_encode_class_export("Counter", ClassExportOp::Getter("count")).unwrap();
@@ -789,21 +787,20 @@ mod tests {
         let app_ctor_sym = try_encode_class_export(&wire_app, ClassExportOp::Ctor).unwrap();
         let app_id_sym = try_encode_class_export(&wire_app, ClassExportOp::Method("id")).unwrap();
 
-        let state = LinkItem {
+        let state = EmittedItem {
             name: JsName::new("__state".to_owned()),
             kind: ItemKind::Static,
             js: "let __state = { next: 1, map: new Map(), drops: [] };\n".to_owned(),
             refs: BTreeSet::new(),
-            zombies: Vec::new(),
             linkage: Linkage::internal(),
             debug_path: "__state".to_owned(),
             crate_name: "demo".to_owned(),
-            synthesized: None,
             map: ItemMap::default(),
             dts: None,
-            optimization: Default::default(),
-            allocator_provider: Default::default(),
-            jir: Default::default(),
+            root_item_id: None,
+            fn_abi_params: None,
+            has_jir_summary: false,
+            cgu_bucket: None,
         };
         vec![
             state,
@@ -872,16 +869,12 @@ mod tests {
     fn synthesizes_getters_setters_and_instanceof_guards_without_cls_reg() {
         let dir = temp_dir("hostbox-guards");
         let owned = guard_test_items();
-        let items: Vec<&LinkItem> = owned.iter().collect();
+        let items: Vec<&EmittedItem> = owned.iter().collect();
 
         // 1. Inline runtime mode (readable): zero cls_reg/cls_unreg, instanceof guard on every
         //    instance member (`get`, `set`, method, consuming method, `free`).
         let inline_path = dir.join("inline.mjs");
-        let inline_opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::Inline,
-            ..Opts::default()
-        };
+        let inline_opts = Opts::default().with_runtime(RuntimeDelivery::Inline);
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -936,12 +929,9 @@ mod tests {
 
         // 2. Inline runtime mode (minified): compact instanceof guards and zero cls_reg/cls_unreg.
         let min_path = dir.join("inline.min.mjs");
-        let min_opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::Inline,
-            minify: MinifyMode::All,
-            ..Opts::default()
-        };
+        let min_opts = Opts::default()
+            .with_runtime(RuntimeDelivery::Inline)
+            .with_minify(MinifyMode::All);
         let dcx_m = Sink::new();
         let printed_m = print_units_with_opts(
             &dcx_m,
@@ -986,11 +976,7 @@ mod tests {
 
         // 3. External runtime mode: synthesized classes do not force cls_reg/cls_unreg runtime deps.
         let ext_path = dir.join("ext.mjs");
-        let ext_opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::default(),
-            ..Opts::default()
-        };
+        let ext_opts = Opts::default().with_runtime(RuntimeDelivery::default());
         let dcx_e = Sink::new();
         let printed_e = print_units_with_opts(
             &dcx_e,
@@ -1113,17 +1099,10 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
             MethodArity::Variadic
         );
 
-        // When JIR summary carries an `AbiSignature`, `extract_fn_arity` uses it directly
+        // When pre-extracted JIR `fn_abi_params` is present, `extract_fn_arity` uses it directly
         // without re-lexing `item.js`.
         let mut with_jir = mk("f", "/* non-function placeholder */");
-        with_jir.jir = crate::item::LinkJir::from_summary(
-            crate::jir::summary::ItemSummary::synthetic_available("f".into(), None)
-                .with_linkage(Linkage::exported("f".into()))
-                .with_abi(Some(crate::jir::semantic::AbiSignature {
-                    parameters: 3,
-                    ..Default::default()
-                })),
-        );
+        with_jir.fn_abi_params = Some(3);
         assert_eq!(extract_fn_arity(&with_jir), MethodArity::Fixed(3));
     }
 
@@ -1176,14 +1155,10 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
                 format!("function {var_call}(p, ...xs) {{ return p + xs.reduce((a, b) => a + b, 0); }}\n"),
             ),
         ];
-        let items: Vec<&LinkItem> = owned.iter().collect();
+        let items: Vec<&EmittedItem> = owned.iter().collect();
 
         let mod_path = dir.join("classes.mjs");
-        let opts = Opts {
-            module: EsmConfig::default(),
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
+        let opts = Opts::default().with_runtime(RuntimeDelivery::None);
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,

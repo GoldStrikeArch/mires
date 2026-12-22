@@ -273,7 +273,7 @@ fn stmts_have_arrow(stmts: &[Stmt]) -> bool {
                 Expr::Assign(t, v) | Expr::CompoundAssign(_, t, v) => {
                     match t {
                         AssignTarget::Ident(_) => {}
-                        AssignTarget::Member(obj, _) => expr_stack.push(obj),
+                        AssignTarget::Member { object, .. } => expr_stack.push(object),
                         AssignTarget::Index(obj, idx) => {
                             expr_stack.push(obj);
                             expr_stack.push(idx);
@@ -720,7 +720,7 @@ impl<'a, 'b> NoinlineScan<'a, 'b> {
                             self.stats.entry(s).or_default().non_call_refs += 1;
                         }
                     }
-                    AssignTarget::Member(obj, _) => self.work.push(ScanWork::Expr(obj)),
+                    AssignTarget::Member { object, .. } => self.work.push(ScanWork::Expr(object)),
                     AssignTarget::Index(obj, idx) => {
                         self.work.push(ScanWork::Expr(idx));
                         self.work.push(ScanWork::Expr(obj));

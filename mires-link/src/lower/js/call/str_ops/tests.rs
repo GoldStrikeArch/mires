@@ -27,7 +27,7 @@ use mires_object::jir::types::{
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::lower::js::{host, unsize};
-use crate::lower::{LowerInput, NestedClone};
+use crate::lower::LowerInput;
 use crate::opts::{OptimizerConfig, Opts, Profile};
 
 fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
@@ -49,17 +49,16 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescri
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
         js: JsFacts {
-            int,
             is_indirect,
             needs_clone: is_indirect,
             peeled: tid,
             transparent: None,
             crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
             byte_element,
-            pointer_form: None,
-            fields: Vec::new(),
+            shape: match int {
+                Some(i) => mires_object::jir::types::JsShape::Int(i),
+                None => mires_object::jir::types::JsShape::Plain,
+            },
         },
     }
 }
@@ -106,12 +105,18 @@ fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> S
     });
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let js_name = JsName::new("test_fn".to_owned());
-    let opts = Opts {
-        optimizer: OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+    let opts = Opts::default()
+        .with_optimizer(OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
     let vtables = unsize::VtableIndex::new();
+    let _plans_1 = crate::lower::WholeProgramPlans {
+        items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
@@ -120,26 +125,18 @@ fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> S
         interns,
         table: &interns.types,
         opts: &opts,
-        items,
-        drop_glue: host::EMPTY_DROP_GLUE,
-        vtables: &vtables,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: ByteViewPlan::ProxyFreeElideScalar,
-        heap: None,
-        nested_clone: NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_1,
+        ascii: None,
     };
     let verified = func
         .clone()
-        .into_verified_carriers::<crate::jir::repr::AnyStage>(
-            input.table,
-            crate::opt::observed_carriers(func),
-        )
+        .into_verified::<crate::jir::repr::AnyStage>(input.table)
         .expect("valid test func");
     jsast::stmt_to_string(
-        &crate::lower::lower_func(&input, &verified)
+        &crate::lower::lower_func_probe(&input, &verified)
             .expect("lower")
             .decl,
     )
@@ -218,7 +215,7 @@ fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
         8,
         false,
     );
-    ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_str_desc);
     interns.types.insert(mk_desc(
         6,
@@ -238,7 +235,7 @@ fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
         4,
         false,
     );
-    mut_arr4_desc.js.pointer_form = Some(PointerForm::Thin);
+    mut_arr4_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(mut_arr4_desc);
     let mut slice_u8_desc = mk_desc(8, TypeKind::Slice(u8_ty), 0, false);
     slice_u8_desc.layout = mires_object::jir::types::LayoutFacts::unknown(false);
@@ -252,7 +249,7 @@ fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
         8,
         false,
     );
-    mut_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    mut_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(mut_slice_desc);
 
     let v = |ty| ValueDef {
@@ -297,7 +294,7 @@ fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
                     OpKind::Const(ConstTree::Slice(vec![
                         ConstTree::Scalar {
                             bits: 0,
-                            bytes: 1
+                            width: mires_object::jir::types::IntWidth::W8
                         };
                         4
                     ])),
@@ -311,7 +308,10 @@ fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
                 ),
                 mk_op(
                     Some(ValueId(2)),
-                    OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 10,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(ValueId(3)),
@@ -425,7 +425,7 @@ fn from_utf8_emits_ascii_fast_path_for_core_and_rejects_spoof() {
         8,
         false,
     );
-    ref_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_slice_desc);
     let mut str_desc = mk_desc(4, TypeKind::Str, 0, false);
     str_desc.layout = mires_object::jir::types::LayoutFacts::unknown(false);
@@ -439,7 +439,7 @@ fn from_utf8_emits_ascii_fast_path_for_core_and_rejects_spoof() {
         8,
         false,
     );
-    ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_str_desc);
     interns.types.insert(mk_desc(6, TypeKind::Bool, 1, false));
     let mut res_desc = mk_desc(
@@ -450,37 +450,42 @@ fn from_utf8_emits_ascii_fast_path_for_core_and_rejects_spoof() {
                 local_hash: 77,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: ok_name,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: ref_str_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: err_name,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: err_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
-                result_ok_variant: Some(0),
+                result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
                 tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         16,
         false,
     );
-    res_desc.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    res_desc.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(res_desc);
 
     let from_utf8_item = mk_item(3);
@@ -619,7 +624,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         8,
         false,
     );
-    ref_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_slice_desc);
     interns.types.insert(mk_desc(
         5,
@@ -639,7 +644,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         8,
         false,
     );
-    raw_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    raw_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(raw_slice_desc);
     interns.types.insert(mk_desc(7, TypeKind::Char, 4, false));
     let mut str_desc = mk_desc(8, TypeKind::Str, 0, false);
@@ -654,7 +659,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         8,
         false,
     );
-    ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_str_desc);
     let mut mut_ref_str_desc = mk_desc(
         12,
@@ -665,7 +670,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         8,
         false,
     );
-    mut_ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    mut_ref_str_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(mut_ref_str_desc);
     interns.types.insert(mk_desc(10, TypeKind::Bool, 1, false));
     interns.types.insert(mk_desc(
@@ -733,7 +738,10 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
             plain_ops: vec![
                 mk_op(
                     Some(v1),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    }),
                 ),
                 mk_op(Some(v2), OpKind::Repeat { v: v1, count: 4 }),
                 mk_op(
@@ -756,7 +764,10 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
                 mk_op(Some(v5), OpKind::Copy(v4)),
                 mk_op(
                     Some(v6),
-                    OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 10,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     Some(v7),
@@ -822,12 +833,18 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
         let js_name = JsName::new("test_fn".to_owned());
-        let opts = Opts {
-            optimizer: OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let vtables = unsize::VtableIndex::new();
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -836,26 +853,18 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_2,
+            ascii: None,
         };
         let verified = f
             .clone()
-            .into_verified_carriers::<crate::jir::repr::AnyStage>(
-                input.table,
-                crate::opt::observed_carriers(f),
-            )
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
             .expect("valid test func");
         jsast::stmt_to_string(
-            &crate::lower::lower_func(&input, &verified)
+            &crate::lower::lower_func_probe(&input, &verified)
                 .expect("lower")
                 .decl,
         )
@@ -981,7 +990,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         8,
         false,
     );
-    msd.js.pointer_form = Some(PointerForm::FatSlice);
+    msd.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(msd);
     let mut mad = mk_desc(
         5,
@@ -992,7 +1001,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         4,
         false,
     );
-    mad.js.pointer_form = Some(PointerForm::Thin);
+    mad.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(mad);
     let mut rmsd = mk_desc(
         6,
@@ -1003,7 +1012,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         8,
         false,
     );
-    rmsd.js.pointer_form = Some(PointerForm::FatSlice);
+    rmsd.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(rmsd);
     let mut rmud = mk_desc(
         7,
@@ -1014,7 +1023,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         4,
         false,
     );
-    rmud.js.pointer_form = Some(PointerForm::Slot);
+    rmud.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(rmud);
     let mut strd = mk_desc(8, TypeKind::Str, 0, false);
     strd.layout = mires_object::jir::types::LayoutFacts::unknown(false);
@@ -1028,7 +1037,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         8,
         false,
     );
-    rsd.js.pointer_form = Some(PointerForm::FatSlice);
+    rsd.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(rsd);
     let mut mutsd = mk_desc(
         10,
@@ -1039,7 +1048,7 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
         8,
         false,
     );
-    mutsd.js.pointer_form = Some(PointerForm::FatSlice);
+    mutsd.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(mutsd);
     interns.types.insert(mk_desc(11, TypeKind::Bool, 1, false));
     interns.types.insert(mk_desc(
@@ -1101,7 +1110,10 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
                     mk_op(None, OpKind::CellAlloc(CellId(0))),
                     mk_op(
                         Some(ValueId(1)),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: mires_object::jir::types::IntWidth::W8,
+                        }),
                     ),
                     mk_op(
                         Some(ValueId(2)),
@@ -1146,7 +1158,10 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
                     ),
                     mk_op(
                         Some(ValueId(7)),
-                        OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 10,
+                            width: mires_object::jir::types::IntWidth::W8,
+                        }),
                     ),
                     mk_op(
                         None,
@@ -1163,7 +1178,10 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
                 plain_ops: vec![
                     mk_op(
                         Some(ValueId(8)),
-                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: mires_object::jir::types::IntWidth::W8,
+                        }),
                     ),
                     mk_op(
                         None,
@@ -1202,7 +1220,10 @@ fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
                     ),
                     mk_op(
                         Some(ValueId(11)),
-                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 1,
+                            width: mires_object::jir::types::IntWidth::W32,
+                        }),
                     ),
                     mk_op(
                         Some(ValueId(12)),
@@ -1302,7 +1323,7 @@ fn folds_const_encode_utf8_immutable_str_reborrow_to_literal_for_opaque_call() {
                 mutable: true,
             } if pointee == str_ty || pointee == slice_u8_ty
         ) {
-            d.js.pointer_form = Some(PointerForm::FatSlice);
+            d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         } else if matches!(
             d.kind,
             TypeKind::Reference {
@@ -1316,7 +1337,7 @@ fn folds_const_encode_utf8_immutable_str_reborrow_to_literal_for_opaque_call() {
                 mutable: true,
             } if pointee == arr4_ty
         ) {
-            d.js.pointer_form = Some(PointerForm::Thin);
+            d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         }
         interns.types.insert(d);
     };
@@ -1447,7 +1468,10 @@ fn folds_const_encode_utf8_immutable_str_reborrow_to_literal_for_opaque_call() {
                 mk_op(None, OpKind::CellAlloc(CellId(0))),
                 mk_op(
                     Some(ValueId(0)),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    }),
                 ),
                 mk_op(
                     Some(ValueId(1)),
@@ -1467,7 +1491,7 @@ fn folds_const_encode_utf8_immutable_str_reborrow_to_literal_for_opaque_call() {
                     Some(ValueId(2)),
                     OpKind::Const(ConstTree::Scalar {
                         bits: u128::from(b'/'),
-                        bytes: 4,
+                        width: mires_object::jir::types::IntWidth::W32,
                     }),
                 ),
                 mk_op(
@@ -1623,7 +1647,7 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
                 mutable: true,
             } if pointee == str_ty || pointee == slice_u8_ty
         ) {
-            d.js.pointer_form = Some(PointerForm::FatSlice);
+            d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
         } else if matches!(
             d.kind,
             TypeKind::Reference {
@@ -1637,7 +1661,7 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
                 mutable: true,
             } if pointee == arr4_ty || pointee == arr2_ty
         ) {
-            d.js.pointer_form = Some(PointerForm::Thin);
+            d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
         }
         interns.types.insert(d);
     };
@@ -1742,9 +1766,11 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
         TypeKind::Adt {
             def: loc_def,
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: loc_name,
-                fields: vec![
+                fields: mires_object::index_vec::IndexVec::from(vec![
                     mires_object::jir::types::FieldDescriptor {
                         key: FieldKey::Name(file_name),
                         ty: ref_str_ty,
@@ -1760,9 +1786,9 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
                         ty: u32_ty,
                         offset: 12,
                     },
-                ],
+                ]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         16,
         true,
@@ -1847,7 +1873,10 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
                     mk_op(None, OpKind::CellAlloc(CellId(0))),
                     mk_op(
                         Some(ValueId(0)),
-                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0,
+                            width: mires_object::jir::types::IntWidth::W8,
+                        }),
                     ),
                     mk_op(
                         Some(ValueId(1)),
@@ -1867,7 +1896,7 @@ fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
                         Some(ValueId(2)),
                         OpKind::Const(ConstTree::Scalar {
                             bits: u128::from(u32::from(ch)),
-                            bytes: 4,
+                            width: mires_object::jir::types::IntWidth::W32,
                         }),
                     ),
                     mk_op(

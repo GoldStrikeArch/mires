@@ -12,121 +12,42 @@ use mires_object::jir::interns::Interns;
 use mires_object::jir::types::{TypeId, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
-/// Canonical JavaScript TypedArray element kind for ES2018 numeric typed arrays.
-///
-/// Single source of truth for TypedArray constructor names (`Uint8Array`..`Float64Array`),
-/// numeric runtime kind tags (`0..=7`), and the corresponding `NativeVec` [`ShimHelper`]s
-/// (`nv_grow_*`, `nv_with_cap_*`, `nv_zeroed_*`, `nv_reserve_*`).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) enum TypedArrayKind {
-    U8 = 0,
-    I8 = 1,
-    U16 = 2,
-    I16 = 3,
-    U32 = 4,
-    I32 = 5,
-    F32 = 6,
-    F64 = 7,
-}
+pub(crate) use mires_jir_ssa::repr::TypedArrayKind;
 
-impl TypedArrayKind {
-    /// All 8 canonical ES2018 numeric TypedArray kinds in wire/tag order (`0..=7`).
-    #[cfg(test)]
-    pub(crate) const ALL: [Self; 8] = [
-        Self::U8,
-        Self::I8,
-        Self::U16,
-        Self::I16,
-        Self::U32,
-        Self::I32,
-        Self::F32,
-        Self::F64,
-    ];
-
-    /// Converts the raw `0..=7` kind discriminant (e.g. from `analysis::heap::native_vec_ta_kind`).
-    #[must_use]
-    pub(crate) const fn from_raw_kind(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::U8),
-            1 => Some(Self::I8),
-            2 => Some(Self::U16),
-            3 => Some(Self::I16),
-            4 => Some(Self::U32),
-            5 => Some(Self::I32),
-            6 => Some(Self::F32),
-            7 => Some(Self::F64),
-            _ => None,
-        }
-    }
-
+/// Linker-local JS AST and runtime-helper extensions on [`TypedArrayKind`].
+pub(crate) trait TypedArrayKindExt: Sized {
     /// Resolves the canonical TypedArray backing kind for a `Vec<T, Global>` element type.
     #[must_use]
-    pub(crate) fn from_native_vec_elem(
-        table: &TypeTable,
-        interns: &Interns,
-        elem: TypeId,
-    ) -> Option<Self> {
+    fn from_native_vec_elem(table: &TypeTable, interns: &Interns, elem: TypeId) -> Option<Self>;
+
+    /// `NativeVec` single-element grow helper (`__rt.nv_grow_*`).
+    #[must_use]
+    fn grow_helper(self) -> ShimHelper;
+
+    /// `NativeVec` capacity preallocation helper (`__rt.nv_with_cap_*`).
+    #[must_use]
+    fn with_cap_helper(self) -> ShimHelper;
+
+    /// `NativeVec` zeroed allocation helper (`__rt.nv_zeroed_*`).
+    #[must_use]
+    fn zeroed_helper(self) -> ShimHelper;
+
+    /// `NativeVec` reserve helper (`__rt.nv_reserve_*`).
+    #[must_use]
+    fn reserve_helper(self) -> ShimHelper;
+
+    /// Builds `new <TypedArray>(arg)`.
+    #[must_use]
+    fn new_expr(self, arg: Expr) -> Expr;
+}
+
+impl TypedArrayKindExt for TypedArrayKind {
+    fn from_native_vec_elem(table: &TypeTable, interns: &Interns, elem: TypeId) -> Option<Self> {
         crate::analysis::heap::native_vec_ta_kind(table, interns, elem)
             .and_then(Self::from_raw_kind)
     }
 
-    /// Decodes an ES2018 numeric TypedArray constructor name (e.g. `"Uint8Array"`).
-    #[must_use]
-    pub(crate) fn from_ctor_name(name: &str) -> Option<Self> {
-        match name {
-            "Uint8Array" => Some(Self::U8),
-            "Int8Array" => Some(Self::I8),
-            "Uint16Array" => Some(Self::U16),
-            "Int16Array" => Some(Self::I16),
-            "Uint32Array" => Some(Self::U32),
-            "Int32Array" => Some(Self::I32),
-            "Float32Array" => Some(Self::F32),
-            "Float64Array" => Some(Self::F64),
-            _ => None,
-        }
-    }
-
-    /// Numeric discriminant (`0..=7`) passed to polymorphic `runtime/shim.js` helpers
-    /// (`nv_from_raw_ta`, `nv_try_reserve_ta`, `nv_shrink_ta`, `_nv_et`).
-    #[must_use]
-    pub(crate) const fn raw_tag(self) -> u8 {
-        self as u8
-    }
-
-    /// JavaScript TypedArray constructor name (e.g. `"Uint8Array"`).
-    #[must_use]
-    pub(crate) const fn ctor_name(self) -> &'static str {
-        match self {
-            Self::U8 => "Uint8Array",
-            Self::I8 => "Int8Array",
-            Self::U16 => "Uint16Array",
-            Self::I16 => "Int16Array",
-            Self::U32 => "Uint32Array",
-            Self::I32 => "Int32Array",
-            Self::F32 => "Float32Array",
-            Self::F64 => "Float64Array",
-        }
-    }
-
-    /// Short element-type suffix (`"u8"`..`"f64"`).
-    #[must_use]
-    pub(crate) const fn suffix(self) -> &'static str {
-        match self {
-            Self::U8 => "u8",
-            Self::I8 => "i8",
-            Self::U16 => "u16",
-            Self::I16 => "i16",
-            Self::U32 => "u32",
-            Self::I32 => "i32",
-            Self::F32 => "f32",
-            Self::F64 => "f64",
-        }
-    }
-
-    /// `NativeVec` single-element grow helper (`__rt.nv_grow_*`).
-    #[must_use]
-    pub(crate) const fn grow_helper(self) -> ShimHelper {
+    fn grow_helper(self) -> ShimHelper {
         match self {
             Self::U8 => ShimHelper::NvGrowU8,
             Self::I8 => ShimHelper::NvGrowI8,
@@ -139,9 +60,7 @@ impl TypedArrayKind {
         }
     }
 
-    /// `NativeVec` capacity preallocation helper (`__rt.nv_with_cap_*`).
-    #[must_use]
-    pub(crate) const fn with_cap_helper(self) -> ShimHelper {
+    fn with_cap_helper(self) -> ShimHelper {
         match self {
             Self::U8 => ShimHelper::NvWithCapU8,
             Self::I8 => ShimHelper::NvWithCapI8,
@@ -154,9 +73,7 @@ impl TypedArrayKind {
         }
     }
 
-    /// `NativeVec` zeroed allocation helper (`__rt.nv_zeroed_*`).
-    #[must_use]
-    pub(crate) const fn zeroed_helper(self) -> ShimHelper {
+    fn zeroed_helper(self) -> ShimHelper {
         match self {
             Self::U8 => ShimHelper::NvZeroedU8,
             Self::I8 => ShimHelper::NvZeroedI8,
@@ -169,9 +86,7 @@ impl TypedArrayKind {
         }
     }
 
-    /// `NativeVec` reserve helper (`__rt.nv_reserve_*`).
-    #[must_use]
-    pub(crate) const fn reserve_helper(self) -> ShimHelper {
+    fn reserve_helper(self) -> ShimHelper {
         match self {
             Self::U8 => ShimHelper::NvReserveU8,
             Self::I8 => ShimHelper::NvReserveI8,
@@ -184,9 +99,7 @@ impl TypedArrayKind {
         }
     }
 
-    /// Builds `new <TypedArray>(arg)`.
-    #[must_use]
-    pub(crate) fn new_expr(self, arg: Expr) -> Expr {
+    fn new_expr(self, arg: Expr) -> Expr {
         jsast::new(jsast::id(self.ctor_name()), vec![arg])
     }
 }
@@ -208,6 +121,59 @@ pub fn is_simple_atom(expr: &Expr) -> bool {
             | Expr::Null
             | Expr::BigInt(_)
     )
+}
+
+/// A JavaScript expression proven to be a cheap, pure, side-effect-free reusable atom
+/// (identifier, primitive literal, or already-bound temporary).
+///
+/// The private inner field enforces that an [`Atom`] can only be constructed by validating
+/// [`is_simple_atom`], naming an identifier, or binding a non-atomic expression into a hoisted
+/// temporary via [`super::JsCx::bind_atom`] or [`super::JsCx::bind_atom_seq`].
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub struct Atom(Expr);
+
+impl Atom {
+    /// Wraps `expr` as an [`Atom`] if it is already a simple atomic expression.
+    #[inline]
+    pub fn try_new(expr: Expr) -> Result<Self, Expr> {
+        if is_simple_atom(&expr) {
+            Ok(Self(expr))
+        } else {
+            Err(expr)
+        }
+    }
+
+    /// Wraps a known local or hoisted-temporary identifier name as an [`Atom`].
+    #[inline]
+    pub fn ident(name: impl Into<String>) -> Self {
+        Self(jsast::id(name))
+    }
+
+    /// Borrows the underlying [`Expr`].
+    #[inline]
+    pub const fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    /// Clones the underlying [`Expr`] for reuse across multiple AST positions.
+    #[inline]
+    pub fn to_expr(&self) -> Expr {
+        self.0.clone()
+    }
+
+    /// Consumes this atom and returns the underlying [`Expr`].
+    #[inline]
+    pub fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+impl From<Atom> for Expr {
+    #[inline]
+    fn from(atom: Atom) -> Expr {
+        atom.0
+    }
 }
 
 /// Whether `expr` is a pure atomic value or negated numeric literal (e.g. `-1`, represented as
@@ -2199,7 +2165,7 @@ mod tests {
                 lhs: &'a AssignTarget,
                 locals: &HashSet<String>,
             ) -> LocalUseMatch<'a> {
-                if let AssignTarget::Member(obj, prop) = lhs {
+                if let AssignTarget::Member { object: obj, prop } = lhs {
                     if prop == "v" {
                         if let Expr::Ident(id) = obj.as_ref() {
                             if locals.contains(id) {
@@ -2427,5 +2393,20 @@ mod tests {
 
         let direct = LocalWriteCtx::new(WriteScope::Direct);
         assert_eq!(direct.scope, WriteScope::Direct);
+    }
+
+    #[test]
+    fn atom_try_new_accepts_simple_atoms_and_rejects_compound_exprs() {
+        assert_eq!(Atom::try_new(jsast::id("x")), Ok(Atom::ident("x")));
+        assert!(Atom::try_new(jsast::num(42)).is_ok());
+        assert!(Atom::try_new(jsast::string("hi")).is_ok());
+        assert!(Atom::try_new(Expr::Bool(true)).is_ok());
+        assert!(Atom::try_new(Expr::Null).is_ok());
+        assert!(Atom::try_new(Expr::Undefined).is_ok());
+
+        let member = jsast::member(jsast::id("obj"), "f");
+        assert_eq!(Atom::try_new(member.clone()), Err(member));
+        let call = jsast::call(jsast::id("f"), Vec::new());
+        assert_eq!(Atom::try_new(call.clone()), Err(call));
     }
 }

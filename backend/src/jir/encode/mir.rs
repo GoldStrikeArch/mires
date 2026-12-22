@@ -20,7 +20,7 @@ use mires_object::jir::semantic::{
     Signature, SpreadArgument, Statement, StatementKind, TerminateReason, Terminator, UnaryOp,
     Unwind,
 };
-use mires_object::jir::types::BoundaryKind;
+use mires_object::jir::types::{BoundaryKind, FieldIdx, VariantIdx};
 
 use super::call::MarkerSection;
 use super::origins::{local_names, resolve_caller_location_span};
@@ -329,7 +329,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 variant_index,
             } => StatementKind::SetDiscriminant {
                 place: self.place(**place)?,
-                variant: variant_index.as_usize() as u32,
+                variant: VariantIdx(variant_index.as_u32()),
             },
             mir::StatementKind::StorageLive(local) => {
                 StatementKind::StorageLive(LocalId(local.as_usize() as u32))
@@ -451,8 +451,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             mir::AggregateKind::Adt(definition, variant, _, _, active_field) => {
                 AggregateKind::Adt {
                     definition: definition_id(tcx, *definition),
-                    variant: variant.as_usize() as u32,
-                    active_field: active_field.map(|field| field.as_usize() as u32),
+                    variant: VariantIdx(variant.as_u32()),
+                    active_field: active_field.map(|field| FieldIdx(field.as_u32())),
                 }
             }
             mir::AggregateKind::Closure(definition, _) => {
@@ -666,7 +666,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             projection.push(match element {
                 mir::PlaceElem::Deref => Projection::Deref,
                 mir::PlaceElem::Field(field, ty) => Projection::Field {
-                    field: field.as_usize() as u32,
+                    field: FieldIdx(field.as_u32()),
                     ty: self.type_id(ty)?,
                 },
                 mir::PlaceElem::Index(local) => Projection::Index(LocalId(local.as_usize() as u32)),
@@ -683,7 +683,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     Projection::Subslice { from, to, from_end }
                 }
                 mir::PlaceElem::Downcast(_, variant) => Projection::Downcast {
-                    variant: variant.as_usize() as u32,
+                    variant: VariantIdx(variant.as_u32()),
                 },
                 mir::PlaceElem::OpaqueCast(ty) => Projection::OpaqueCast(self.type_id(ty)?),
                 mir::PlaceElem::UnwrapUnsafeBinder(ty) => {

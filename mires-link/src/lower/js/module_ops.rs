@@ -136,7 +136,7 @@ fn resolve_zero_capture_init(
                 definition: *def,
                 instantiation: peeled.0,
             };
-            let Some(entry) = cx.items.get(&item) else {
+            let Some(entry) = cx.plans.items.get(&item) else {
                 return Err(decline(
                     OpClass::Host,
                     format!("`{mode}` initializer closure has no item in this program"),
@@ -163,7 +163,7 @@ fn resolve_zero_capture_init(
                 definition: *def,
                 instantiation: peeled.0,
             });
-            let entry = cx.items.get(&item);
+            let entry = cx.plans.items.get(&item);
             if let Some(entry) = entry {
                 if entry.caller_location {
                     return Err(decline(
@@ -365,8 +365,9 @@ mod tests {
 
     use super::*;
     use crate::lower::js::host::{intercepts, lower_call, ItemEntry, ItemIndex};
-    use crate::lower::js::ProgramPlans;
+    use crate::lower::js::TestLowerConfig;
     use crate::lower::plan::{Plan, NO_ORIGIN};
+    use crate::lower::WholeProgramPlans;
 
     const UNIT: TypeId = TypeId(1);
     const JS_VAL: TypeId = TypeId(2);
@@ -405,17 +406,13 @@ mod tests {
                 LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
             },
             js: JsFacts {
-                int: None,
                 is_indirect,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Plain,
             },
         }
     }
@@ -598,17 +595,21 @@ mod tests {
         let mut plan = Plan::default();
         plan.names.insert(p0, "arg0".to_owned());
         let summary = empty_summary();
-        let mut cx = JsCx::with_plans(
+        let plans = WholeProgramPlans {
+            items,
+            ..WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             interns,
             opts,
             &summary,
-            ProgramPlans {
-                items,
+            TestLowerConfig {
+                plans: &plans,
                 str_repr: crate::lower::StrWireRepr::from_fat(fat_str),
-                ..ProgramPlans::default()
+                ..TestLowerConfig::default()
             },
         );
         assert!(intercepts(&cx, op), "marker `{marker}` must intercept");
@@ -680,16 +681,20 @@ mod tests {
         let plan = Plan::default();
         let summary = empty_summary();
         let items = ItemIndex::new();
-        let mut cx = JsCx::with_plans(
+        let plans = WholeProgramPlans {
+            items: &items,
+            ..WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
             &func,
             &plan,
             &interns.types,
             interns,
             opts,
             &summary,
-            ProgramPlans {
-                items: &items,
-                ..ProgramPlans::for_opts(opts)
+            TestLowerConfig {
+                plans: &plans,
+                ..TestLowerConfig::default()
             },
         );
         assert!(intercepts(&cx, op));
@@ -847,20 +852,10 @@ mod tests {
     #[test]
     fn import_chunk_lowers_static_and_dynamic_specifiers_across_chunk_exts_and_str_modes() {
         let (mut interns, items) = build_interns();
-        let opts_mjs = Opts {
-            module: EsmConfig {
-                chunk_ext: ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            ..Opts::default()
-        };
-        let opts_js = Opts {
-            module: EsmConfig {
-                chunk_ext: ChunkExt::Js,
-                ..EsmConfig::default()
-            },
-            ..Opts::default()
-        };
+        let opts_mjs =
+            Opts::default().with_module(EsmConfig::default().with_chunk_ext(ChunkExt::Mjs));
+        let opts_js =
+            Opts::default().with_module(EsmConfig::default().with_chunk_ext(ChunkExt::Js));
 
         assert_eq!(
             lower_const_import_chunk(&mut interns, "counter", false, false, &opts_mjs).unwrap(),
@@ -1063,13 +1058,8 @@ console.log("MODULE_OPS_NODE_OK");
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let (mut interns, _) = build_interns();
-        let opts_mjs = Opts {
-            module: EsmConfig {
-                chunk_ext: ChunkExt::Mjs,
-                ..EsmConfig::default()
-            },
-            ..Opts::default()
-        };
+        let opts_mjs =
+            Opts::default().with_module(EsmConfig::default().with_chunk_ext(ChunkExt::Mjs));
         let import_expr =
             lower_const_import_chunk(&mut interns, "counter", false, false, &opts_mjs).unwrap();
         assert_eq!(import_expr, "import(\"./counter.mjs\")");

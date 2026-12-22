@@ -12,6 +12,7 @@ use rustc_middle::ty::{self, Ty, TyCtxt};
 
 use mires_object::jir::decline::EncodeDecline;
 use mires_object::jir::semantic::{ConstTree, Constant, GlobalReference, NonEmpty, StaticRef};
+use mires_object::jir::types::{IntWidth, VariantIdx};
 
 use super::{EncodeCore, FnEncoder};
 use crate::const_raw::{PointerMeta, PtrWord, ReadPointer};
@@ -55,7 +56,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             {
                 Ok(Constant::Scalar {
                     bits: value.to_uint(value.size()),
-                    bytes: value.size().bytes() as u8,
+                    width: scalar_width(value.size(), ty)?,
                 })
             }
             // A non-primitive scalar constant (`Option<NonZero<T>>`, `Option<bool>`,
@@ -566,7 +567,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     .ok_or_else(|| EncodeDecline::ConstantUnreadable { ty: type_name(ty) })?;
                 Ok(ConstTree::Scalar {
                     bits: int.to_uint(int.size()),
-                    bytes: int.size().bytes() as u8,
+                    width: scalar_width(int.size(), ty)?,
                 })
             }
             ty::Pat(base, _) => self.const_tree(allocation, offset, base, depth),
@@ -702,12 +703,12 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 {
                     // At `-C opt-level=3`, MIR constant propagation can fold unreachable
                     // `transmute::<usize, Alignment>(non_pow2)` branches into a constant of
-                    // an `EnumRepr::Number` fieldless enum (`AlignmentEnum`) whose bit
+                    // a `WireEnumRepr::Number` fieldless enum (`AlignmentEnum`) whose bit
                     // pattern does not match any declared discriminant. Preserve its raw
-                    // bits as `ConstTree::Scalar` for link-time `EnumRepr::Number` decoding.
+                    // bits as `ConstTree::Scalar` for link-time `WireEnumRepr::Number` decoding.
                     return Ok(ConstTree::Scalar {
                         bits,
-                        bytes: layout.size.bytes() as u8,
+                        width: scalar_width(layout.size, ty)?,
                     });
                 }
                 Err(_) => {
@@ -733,7 +734,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             })
             .collect::<Result<_, _>>()?;
         Ok(ConstTree::Variant {
-            variant: variant_index.as_u32(),
+            variant: VariantIdx(variant_index.as_u32()),
             fields,
         })
     }
@@ -1140,6 +1141,13 @@ fn global_memory<'tcx>(
         GlobalAlloc::Static(def_id) => nested_static_memory(tcx, def_id),
         _ => None,
     }
+}
+
+fn scalar_width(size: Size, ty: Ty<'_>) -> Result<IntWidth, EncodeDecline> {
+    u8::try_from(size.bytes())
+        .ok()
+        .and_then(IntWidth::from_bytes)
+        .ok_or_else(|| EncodeDecline::ConstantUnencodable { ty: type_name(ty) })
 }
 
 fn check_const_memory(allocation: &Allocation) -> Result<(), EncodeDecline> {

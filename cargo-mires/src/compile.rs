@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use mires_config::{CompileJsonOutput, IPC_JSON_SCHEMA};
 
-use crate::build;
+use crate::build_cmd;
 use crate::cli::{
     CfgSpec, CompileCliOptions, EcmaTarget, Edition, ExternArg, MessageFormat, OutputFormat,
     PanicFmt, PanicMode, Profile, ProfileSelection, RuntimeDelivery, RuntimeMode,
@@ -24,6 +24,10 @@ use crate::util::{
 };
 
 /// Fully resolved settings for a single-file compilation.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "resolved CLI config with orthogonal emit sidecar, boundary-check, and verbosity flags"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedCompileConfig {
     pub input: PathBuf,
@@ -175,7 +179,7 @@ impl CompiledSingleFile {
 
         let mut runtime_file: Option<PathBuf> = None;
         if let Some(shim_module) = cfg.runtime.shim_module() {
-            if let Some(shim_rel) = build::external_shim_relative_path_str(shim_module) {
+            if let Some(shim_rel) = build_cmd::external_shim_relative_path_str(shim_module) {
                 let manifest = manifest_path.as_ref().ok_or_else(|| {
                     MiresError::Build(format!(
                         "external runtime requested, but no artifact manifest was found beside `{}`",
@@ -188,7 +192,7 @@ impl CompiledSingleFile {
                         io_err(format!("failed to create `{}`", parent.display()), err)
                     })?;
                 }
-                build::emit_external_runtime(
+                build_cmd::emit_external_runtime(
                     &self.toolchain.mires_link_path,
                     cfg.format,
                     cfg.mode.is_release(),
@@ -370,7 +374,7 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
     args.push("mires".to_owned());
     args.push("--check-cfg=cfg(mires)".to_owned());
 
-    let effective_cfgs = build::effective_cfgs(&cfg.cfgs, None, None);
+    let effective_cfgs = build_cmd::effective_cfgs(&cfg.cfgs, None, None);
     for spec in &effective_cfgs {
         args.push("--cfg".to_owned());
         args.push(spec.to_string());

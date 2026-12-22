@@ -35,19 +35,22 @@ pub(crate) use cast::compute_erased_cast_targets;
 pub(crate) use cast::{compute_erased_cast_facts, ErasedCastFacts};
 
 pub(super) use carriers::{
-    FatSliceExpr, RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, SlotParts, WindowSlotExpr,
+    FatSliceExpr, PtrForm, PtrOperand, RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, SlotParts,
+    WindowSlotExpr,
 };
+pub use carriers::{IndirectDest, SlotKey};
 pub(super) use offset::is_deeply_freeze_and_uninit_free;
 pub(super) use ptr_to_int::{
     analyze_ptr_to_int, ptr_addr_stride, AddrDiffLowering, AddrZeroEqLowering, PtrToIntAnalysis,
-    PtrToIntRootPlan, PtrToIntSource,
+    PtrToIntInputs, PtrToIntRootPlan, PtrToIntSource,
 };
 pub(super) use read_write::{
     flat_byte_buf_guard, le_byte_load_32, le_byte_load_64_pair, le_byte_store_stmts, offset_plus,
     scalar_int_le_spec,
 };
 pub(super) use scalar_cmp::{
-    analyze_scalar_compare_eq, ScalarCompareEqAnalysis, ScalarCompareEqPlan, ScalarCompareLen,
+    analyze_scalar_compare_eq, ScalarCompareEqAnalysis, ScalarCompareEqInputs, ScalarCompareEqPlan,
+    ScalarCompareLen,
 };
 pub(super) use use_index::PtrUseIndex;
 pub(super) use window::{parse_slice_literal, parse_slot_literal, SlotLiteralKind};
@@ -57,7 +60,7 @@ pub(super) use window::{parse_slice_literal, parse_slot_literal, SlotLiteralKind
 )]
 pub(super) use window::{SliceLiteral, SlotLiteral};
 
-use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr::{self, BUF, META, OFF};
 use mires_object::jir::types::{TypeId, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
@@ -86,7 +89,7 @@ impl<'a> JsCx<'a> {
     /// `scale` field map) into a shared module-level `const` when linking a full program, avoiding
     /// per-call array allocations and enabling reference-equality fast paths in `note_prefix`.
     fn hoist_ptr_const(&mut self, prefix: &str, expr: Expr) -> Expr {
-        if self.items.is_empty() || !self.opts.is_optimized() {
+        if self.plans.items.is_empty() || !self.opts.is_optimized() {
             return expr;
         }
         let key = jsast::expr_to_string(&expr);
@@ -98,28 +101,36 @@ impl<'a> JsCx<'a> {
         jsast::id(name)
     }
 
-    /// Resolves an `Expr::Ident` to its unique SSA JIR `ValueId` when it is not shared across
-    /// multiple SSA values, cell locals, or copy temps.
+    /// Resolves an `Expr::Ident` to its unique SSA JIR `ValueId` in O(1) (via a lazily-built
+    /// reverse index on `LowerEnv`) when it is not shared across multiple SSA values, cell locals,
+    /// or copy temps.
     pub(super) fn unique_ssa_ident_value(
         &self,
         ident: &str,
     ) -> Option<mires_jir_ssa::repr::ValueId> {
-        let mut found: Option<mires_jir_ssa::repr::ValueId> = None;
-        for (&val, name) in &self.plan.names {
-            if name == ident {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(val);
+        let map = self.env.unique_ssa_idents.get_or_init(|| {
+            let mut by_name: std::collections::HashMap<
+                &'a str,
+                Option<mires_jir_ssa::repr::ValueId>,
+            > = std::collections::HashMap::with_capacity(self.env.plan.names.len());
+            for (&val, name) in &self.env.plan.names {
+                by_name
+                    .entry(name.as_str())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(val));
             }
-        }
-        let val = found?;
-        if self.plan.cell_names.values().any(|n| n == ident)
-            || self.plan.copy_temps.iter().any(|n| n == ident)
-        {
-            return None;
-        }
-        Some(val)
+            for name in self.env.plan.cell_names.values() {
+                by_name.remove(name.as_str());
+            }
+            for name in &self.env.plan.copy_temps {
+                by_name.remove(name.as_str());
+            }
+            by_name
+                .into_iter()
+                .filter_map(|(name, val)| val.map(|v| (name, v)))
+                .collect()
+        });
+        map.get(ident).copied()
     }
 
     /// An expression the caller reads `reads` off once each, and the assignment that makes that
@@ -243,27 +254,6 @@ pub(super) fn peel_seq_ref(expr: &Expr) -> (&[Expr], &Expr) {
         },
         other => (&[], other),
     }
-}
-
-fn peel_seq_stmts(mut expr: Expr) -> (Vec<Stmt>, Expr) {
-    let mut stmts = Vec::new();
-    loop {
-        match expr {
-            Expr::Seq(mut items) => {
-                if let Some(tail) = items.pop() {
-                    for setup in items {
-                        stmts.push(jsast::expr_stmt(setup));
-                    }
-                    expr = tail;
-                } else {
-                    expr = Expr::Seq(items);
-                    break;
-                }
-            }
-            other => return (stmts, other),
-        }
-    }
-    (stmts, expr)
 }
 
 /// Prepends `pre` expressions before `tail` as a comma sequence when `pre` is non-empty.

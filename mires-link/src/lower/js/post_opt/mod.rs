@@ -51,23 +51,31 @@ pub(super) fn run_speed_post_opts(decl: &mut Stmt) {
     run_speed_post_opts_with_mode(decl, PostOptMode::SpeedFirst, &empty, None);
 }
 
-#[derive(Default)]
-struct PostOptFeatures {
-    has_loop: bool,
-    has_if: bool,
-    has_unwindow: bool,
-    has_array_ref: bool,
-    has_ascii_lut_cand: bool,
-}
+/// Compact bitset of AST features gating individual post-lowering passes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PostOptFeatures(u8);
 
 impl PostOptFeatures {
+    const LOOP: u8 = 1 << 0;
+    const IF: u8 = 1 << 1;
+    const UNWINDOW: u8 = 1 << 2;
+    const ARRAY_REF: u8 = 1 << 3;
+    const ASCII_LUT_CAND: u8 = 1 << 4;
+    const ALL: u8 = Self::LOOP | Self::IF | Self::UNWINDOW | Self::ARRAY_REF | Self::ASCII_LUT_CAND;
+
     #[inline]
-    const fn all_set(&self) -> bool {
-        self.has_loop
-            && self.has_if
-            && self.has_unwindow
-            && self.has_array_ref
-            && self.has_ascii_lut_cand
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    const fn all_set(self) -> bool {
+        self.0 == Self::ALL
     }
 }
 
@@ -83,7 +91,9 @@ fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
             }
             match stmt {
                 Stmt::FunctionDecl { body, .. } => {
-                    if !self.out.has_if || !self.out.has_ascii_lut_cand {
+                    if !self.out.has(PostOptFeatures::IF)
+                        || !self.out.has(PostOptFeatures::ASCII_LUT_CAND)
+                    {
                         let prev = self.in_fn;
                         self.in_fn = true;
                         self.visit_stmts(body);
@@ -91,32 +101,32 @@ fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
                     }
                 }
                 Stmt::If(..) => {
-                    self.out.has_if = true;
+                    self.out.set(PostOptFeatures::IF);
                     if !self.out.all_set() {
                         jsast::walk_stmt(self, stmt);
                     }
                 }
                 Stmt::While(..) | Stmt::LoopForever(..) => {
                     if !self.in_fn {
-                        self.out.has_loop = true;
+                        self.out.set(PostOptFeatures::LOOP);
                     }
                     if !self.out.all_set() {
                         jsast::walk_stmt(self, stmt);
                     }
                 }
                 Stmt::Labeled(..) => {
-                    self.out.has_ascii_lut_cand = true;
+                    self.out.set(PostOptFeatures::ASCII_LUT_CAND);
                     if !self.out.all_set() {
                         jsast::walk_stmt(self, stmt);
                     }
                 }
                 Stmt::Switch(_, cases) => {
-                    if !self.out.has_ascii_lut_cand {
+                    if !self.out.has(PostOptFeatures::ASCII_LUT_CAND) {
                         let mut tests = 0usize;
                         for case in cases {
                             tests += case.tests().count();
                             if tests >= 6 {
-                                self.out.has_ascii_lut_cand = true;
+                                self.out.set(PostOptFeatures::ASCII_LUT_CAND);
                                 break;
                             }
                         }
@@ -130,8 +140,10 @@ fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
         }
 
         fn visit_expr(&mut self, expr: &Expr) {
-            let need_shim = !self.in_fn && !(self.out.has_unwindow && self.out.has_array_ref);
-            let need_lut = !self.out.has_ascii_lut_cand;
+            let need_shim = !self.in_fn
+                && !(self.out.has(PostOptFeatures::UNWINDOW)
+                    && self.out.has(PostOptFeatures::ARRAY_REF));
+            let need_lut = !self.out.has(PostOptFeatures::ASCII_LUT_CAND);
             if !need_shim && !need_lut {
                 return;
             }
@@ -160,15 +172,17 @@ fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
                         if let Expr::Member(recv, prop) = callee.as_ref() {
                             if matches!(recv.as_ref(), Expr::Ident(id) if id == "__rt") {
                                 if prop == ShimHelper::Unwindow.name() {
-                                    self.out.has_unwindow = true;
+                                    self.out.set(PostOptFeatures::UNWINDOW);
                                 } else if prop == ShimHelper::ArrayRef.name() {
-                                    self.out.has_array_ref = true;
+                                    self.out.set(PostOptFeatures::ARRAY_REF);
                                 }
                             }
                         }
                     }
-                    if (!self.in_fn && !(self.out.has_unwindow && self.out.has_array_ref))
-                        || !self.out.has_ascii_lut_cand
+                    if (!self.in_fn
+                        && !(self.out.has(PostOptFeatures::UNWINDOW)
+                            && self.out.has(PostOptFeatures::ARRAY_REF)))
+                        || !self.out.has(PostOptFeatures::ASCII_LUT_CAND)
                     {
                         jsast::walk_expr(self, expr);
                     }
@@ -178,10 +192,12 @@ fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
                         && (matches!(l.as_ref(), Expr::Binary(lop, _, _) if lop == op)
                             || matches!(r.as_ref(), Expr::Binary(rop, _, _) if rop == op))
                     {
-                        self.out.has_ascii_lut_cand = true;
+                        self.out.set(PostOptFeatures::ASCII_LUT_CAND);
                     }
-                    if (!self.in_fn && !(self.out.has_unwindow && self.out.has_array_ref))
-                        || !self.out.has_ascii_lut_cand
+                    if (!self.in_fn
+                        && !(self.out.has(PostOptFeatures::UNWINDOW)
+                            && self.out.has(PostOptFeatures::ARRAY_REF)))
+                        || !self.out.has(PostOptFeatures::ASCII_LUT_CAND)
                     {
                         jsast::walk_expr(self, expr);
                     }
@@ -239,7 +255,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
 
     // 1b. Elide `.subarray(0, N)` view allocations on full-buffer `raw_array_to_ref` window slots.
     //     Runs in both `SizeFirst` and `SpeedFirst` so downstream LICM also hoists the zero-alloc form.
-    if features.has_array_ref {
+    if features.has(PostOptFeatures::ARRAY_REF) {
         changed |= crate::profile::time("post_opt.raw_array_subarray", || {
             dce_copy::elide_full_length_raw_array_subarray(body)
         });
@@ -247,7 +263,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
 
     // 2. Hoist loop-invariant property loads across cold diverging calls (LICM).
     if speed_first
-        && features.has_loop
+        && features.has(PostOptFeatures::LOOP)
         && !crate::opt::pass_config::PassGroupMask::disabled_from_env()
             .contains(crate::opt::pass_config::PassGroup::LoopOpt)
     {
@@ -268,14 +284,14 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     }
 
     // 2b. Inline zero-alloc `$w` fast path for remaining non-hoisted `__rt.unwindow` accesses.
-    if speed_first && features.has_unwindow {
+    if speed_first && features.has(PostOptFeatures::UNWINDOW) {
         changed |= crate::profile::time("post_opt.unwindow_fast", || {
             dce_copy::inline_unwindow_fast_path(body, &local_names)
         });
     }
 
     // 3. Clean up dead pure local assignments and single-write copies inside loops.
-    if features.has_loop {
+    if features.has(PostOptFeatures::LOOP) {
         let loop_copies_changed = crate::profile::time("post_opt.cleanup_loop_copies", || {
             dce_copy::cleanup_dead_local_assigns(body, &local_names)
         });
@@ -292,7 +308,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
 
     // 3b. Sink single-use 1-byte pointer-offset `{ $b, $o [, $s] }` allocations into cold `else`
     //     fallbacks of guarded byte `copy_nonoverlapping` / `read_unaligned` fast paths.
-    if speed_first && features.has_if {
+    if speed_first && features.has(PostOptFeatures::IF) {
         changed |= crate::profile::time("post_opt.sink_byte_offset", || {
             dce_copy::sink_guarded_byte_offset_allocs(body, &local_names)
         });
@@ -301,7 +317,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     // 4. Lower dense ASCII byte membership (`>= 6` byte constants in `0..=255` tested against a
     //    proven-numeric value) into a 128- or 256-byte `Uint8Array` LUT.
     if speed_first
-        && (features.has_loop || features.has_ascii_lut_cand)
+        && (features.has(PostOptFeatures::LOOP) || features.has(PostOptFeatures::ASCII_LUT_CAND))
         && !local_names.contains("Uint8Array")
     {
         crate::profile::time("post_opt.ascii_luts", || {
@@ -311,7 +327,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
 
     // 5. Lower chained string/integer equality `if / else if` and guard chains (`>= 4` arms on
     //    the same pure identifier) into `switch (x)`.
-    if features.has_if {
+    if features.has(PostOptFeatures::IF) {
         crate::profile::time("post_opt.chained_eq", || {
             switch_lut::lower_chained_eq_to_switch(body);
         });

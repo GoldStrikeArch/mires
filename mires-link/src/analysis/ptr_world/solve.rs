@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::{Idx, IndexVec};
-use mires_object::jir::semantic::DefinitionId;
+use mires_object::jir::semantic::{DefinitionId, ItemId};
+
+use crate::analysis::graph::WorklistSolver;
 
 use super::{
-    ComponentByteView, ComponentFlags, ComponentSummary, PtrComponentId, PtrNode, PtrNodeId,
-    PtrWorldKind, PtrWorldPartitionSummary, PtrWorldPlan, PtrWorldSolveConfig,
+    ComponentByteView, ComponentFlags, ComponentSummary, IndirectSlot, PtrComponentId, PtrNode,
+    PtrNodeId, PtrWorldKind, PtrWorldPartitionSummary, PtrWorldPlan, PtrWorldSolveConfig,
 };
 
 /// Whether whole-program pointer-world solving proved at least one `World2Linear` component,
@@ -24,9 +26,12 @@ pub(super) fn classify_flags(
     config: PtrWorldSolveConfig,
     has_opaque_fallback: bool,
 ) -> ComponentSummary {
+    let may_be_raw_alloc = flags.has(ComponentFlags::MAY_BE_RAW_ALLOC);
+    let has_int_to_ptr = flags.has(ComponentFlags::HAS_INT_TO_PTR);
+    let touches_raw_bytes = flags.has(ComponentFlags::TOUCHES_RAW_BYTES);
     if is_opaque_component {
-        let raw_alloc = flags.may_be_raw_alloc || config.global_raw_alloc_reachable;
-        let int_to_ptr = flags.has_int_to_ptr || config.global_has_int_to_ptr;
+        let raw_alloc = may_be_raw_alloc || config.global_raw_alloc_reachable();
+        let int_to_ptr = has_int_to_ptr || config.global_has_int_to_ptr();
         let bv = flags
             .byte_view
             .join(config.global_byte_view)
@@ -44,7 +49,7 @@ pub(super) fn classify_flags(
             byte_view: bv,
             may_be_raw_alloc: raw_alloc,
             has_int_to_ptr: int_to_ptr,
-            touches_raw_bytes: flags.touches_raw_bytes
+            touches_raw_bytes: touches_raw_bytes
                 || raw_alloc
                 || int_to_ptr
                 || !bv.elide_scale_scalar(),
@@ -52,21 +57,23 @@ pub(super) fn classify_flags(
         };
     }
 
-    let can_w2_linear = config.default_allocator
-        && config.optimized
-        && flags.may_be_raw_alloc
-        && (flags.has_w2_demand || config.world2_mode.is_all_raw())
-        && !flags.has_w1_source
-        && !flags.has_non_linear_pointee
-        && !flags.has_unsupported_w2_op
-        && (!flags.has_byte_deref || config.global_byte_view.raw_byte_derefs());
+    let has_byte_deref = flags.has(ComponentFlags::HAS_BYTE_DEREF);
+    let has_w1_source = flags.has(ComponentFlags::HAS_W1_SOURCE);
+    let can_w2_linear = config.default_allocator()
+        && config.optimized()
+        && may_be_raw_alloc
+        && (flags.has(ComponentFlags::HAS_W2_DEMAND) || config.world2_mode.is_all_raw())
+        && !has_w1_source
+        && !flags.has(ComponentFlags::HAS_NON_LINEAR_POINTEE)
+        && !flags.has(ComponentFlags::HAS_UNSUPPORTED_W2_OP)
+        && (!has_byte_deref || config.global_byte_view.raw_byte_derefs());
 
     let world = if can_w2_linear {
         PtrWorldKind::World2Linear
-    } else if flags.may_be_raw_alloc || (config.world2_mode.is_all_raw() && flags.has_int_to_ptr) {
+    } else if may_be_raw_alloc || (config.world2_mode.is_all_raw() && has_int_to_ptr) {
         PtrWorldKind::MixedStraddling {
             needs_w2_guard: config.world2_mode.is_all_raw(),
-            needs_blk_check: flags.has_blk_raw_alloc || flags.may_be_raw_alloc,
+            needs_blk_check: flags.has(ComponentFlags::HAS_BLK_RAW_ALLOC) || may_be_raw_alloc,
         }
     } else {
         PtrWorldKind::World1Managed
@@ -78,7 +85,7 @@ pub(super) fn classify_flags(
         ComponentByteView::ProxyFreeElideScalar
     } else {
         let promoted =
-            if matches!(flags.byte_view, ComponentByteView::DirectInline) && flags.has_byte_deref {
+            if matches!(flags.byte_view, ComponentByteView::DirectInline) && has_byte_deref {
                 ComponentByteView::RawByteDerefs
             } else {
                 flags.byte_view
@@ -86,39 +93,72 @@ pub(super) fn classify_flags(
         promoted.clamp_max(config.global_byte_view)
     };
 
-    let scalar_only_raw_alloc = config.default_allocator
+    let scalar_only_raw_alloc = config.default_allocator()
         && !has_opaque_fallback
         && !can_w2_linear
-        && flags.may_be_raw_alloc
-        && !flags.has_non_numeric_raw_u8_pointee
-        && (flags.has_byte_deref || flags.has_w1_source);
+        && may_be_raw_alloc
+        && !flags.has(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE)
+        && (has_byte_deref || has_w1_source);
 
     ComponentSummary {
         world,
         byte_view,
-        may_be_raw_alloc: flags.may_be_raw_alloc,
-        has_int_to_ptr: flags.has_int_to_ptr,
-        touches_raw_bytes: flags.touches_raw_bytes
-            || flags.may_be_raw_alloc
-            || flags.has_int_to_ptr
+        may_be_raw_alloc,
+        has_int_to_ptr,
+        touches_raw_bytes: touches_raw_bytes
+            || may_be_raw_alloc
+            || has_int_to_ptr
             || byte_view.raw_byte_derefs(),
         scalar_only_raw_alloc,
     }
 }
 
-/// Solves a merged [`PtrWorldPartitionSummary`] into a deterministic [`PtrWorldPlan`].
-///
-/// Uses an iterative path-halving union-find indexed in canonical `BTreeSet<PtrNode>` order so
-/// monolithic linking and ThinLTO produce bit-for-bit identical component IDs and summaries.
-pub fn solve_ptr_world(
-    summary: &PtrWorldPartitionSummary,
-    config: PtrWorldSolveConfig,
-) -> PtrWorldPlan {
-    // 1. Expand vtable method bindings against all pointer-carrying `FnParam`/`FnRet` nodes
-    //    present in the merged summary (zero sibling decoding, bit-for-bit monolithic/ThinLTO parity).
-    let mut fn_param_slots: BTreeMap<mires_object::jir::semantic::ItemId, BTreeSet<u16>> =
-        BTreeMap::new();
-    let mut fn_ret_items: BTreeSet<mires_object::jir::semantic::ItemId> = BTreeSet::new();
+/// Propagates non-`World2Linear` status backward along directed `(outer, inner)` stored-pointer
+/// dependencies using [`WorklistSolver`]: if `inner` is not `World2Linear`, `outer` cannot stay
+/// `World2Linear` either (never store a World-1 JS object into a World-2 32-bit linear slot).
+pub(super) fn propagate_non_world2<I: Idx>(
+    initial_not_w2: IndexVec<I, bool>,
+    deps: impl IntoIterator<Item = (I, I)>,
+) -> IndexVec<I, bool> {
+    let n = initial_not_w2.len();
+    let mut inners: IndexVec<I, Vec<I>> = IndexVec::from_fn(n, |_| Vec::new());
+    let mut outers_of: IndexVec<I, Vec<I>> = IndexVec::from_fn(n, |_| Vec::new());
+    let mut has_edge = false;
+    for (outer, inner) in deps {
+        inners[outer].push(inner);
+        outers_of[inner].push(outer);
+        has_edge = true;
+    }
+    if !has_edge {
+        return initial_not_w2;
+    }
+
+    let seeds: Vec<I> = inners
+        .iter_enumerated()
+        .filter_map(|(outer, inner_list)| {
+            (!inner_list.is_empty() && !initial_not_w2[outer]).then_some(outer)
+        })
+        .collect();
+    let mut solver: WorklistSolver<I, bool> = WorklistSolver::with_states(initial_not_w2);
+    for seed in seeds {
+        solver.enqueue(seed);
+    }
+    solver.solve(
+        |outer, states| inners[outer].iter().any(|&inner| states[inner]),
+        |node, enqueue| {
+            for &outer in &outers_of[node] {
+                enqueue(outer);
+            }
+        },
+    );
+    solver.into_states()
+}
+
+/// Expands vtable method bindings against all pointer-carrying `FnParam`/`FnRet` nodes present in
+/// `summary` (zero sibling decoding, bit-for-bit monolithic/ThinLTO parity).
+fn expand_vtable_edges(summary: &PtrWorldPartitionSummary) -> Vec<(PtrNode, PtrNode)> {
+    let mut fn_param_slots: BTreeMap<ItemId, BTreeSet<u16>> = BTreeMap::new();
+    let mut fn_ret_items: BTreeSet<ItemId> = BTreeSet::new();
     let mut register_fn_node = |node: PtrNode| match node {
         PtrNode::FnParam { item, param_idx } => {
             fn_param_slots.entry(item).or_default().insert(param_idx);
@@ -140,6 +180,7 @@ pub fn solve_ptr_world(
             register_fn_node(node);
         }
     }
+
     let mut vtable_edges: Vec<(PtrNode, PtrNode)> = Vec::new();
     for &(trait_def, vslot, method_item) in &summary.vtable_methods {
         if let Some(params) = fn_param_slots.get(&method_item) {
@@ -152,7 +193,7 @@ pub fn solve_ptr_world(
                     PtrNode::DynVtableSlot {
                         trait_def,
                         vtable_slot: vslot,
-                        slot: super::IndirectSlot::Param(pidx),
+                        slot: IndirectSlot::Param(pidx),
                     },
                 ));
             }
@@ -163,13 +204,19 @@ pub fn solve_ptr_world(
                 PtrNode::DynVtableSlot {
                     trait_def,
                     vtable_slot: vslot,
-                    slot: super::IndirectSlot::Ret,
+                    slot: IndirectSlot::Ret,
                 },
             ));
         }
     }
+    vtable_edges
+}
 
-    // 2. Collect all canonical nodes in deterministic `Ord` order (always including `OpaqueExternal`).
+/// Collects all canonical nodes in deterministic `Ord` order (always including `OpaqueExternal`).
+fn collect_canonical_nodes(
+    summary: &PtrWorldPartitionSummary,
+    vtable_edges: &[(PtrNode, PtrNode)],
+) -> (IndexVec<PtrNodeId, PtrNode>, BTreeMap<PtrNode, PtrNodeId>) {
     let mut all_nodes: BTreeSet<PtrNode> = BTreeSet::new();
     all_nodes.insert(PtrNode::OpaqueExternal);
     for &(a, b) in &summary.edges {
@@ -180,7 +227,7 @@ pub fn solve_ptr_world(
         all_nodes.insert(o);
         all_nodes.insert(i);
     }
-    for &(a, b) in &vtable_edges {
+    for &(a, b) in vtable_edges {
         all_nodes.insert(a);
         all_nodes.insert(b);
     }
@@ -200,8 +247,22 @@ pub fn solve_ptr_world(
         let id = id_to_node.push(node);
         node_to_id.insert(node, id);
     }
+    (id_to_node, node_to_id)
+}
 
-    // 3. Iterative union-find with path halving (zero recursion).
+/// Solves a merged [`PtrWorldPartitionSummary`] into a deterministic [`PtrWorldPlan`].
+///
+/// Uses an iterative path-halving union-find indexed in canonical `BTreeSet<PtrNode>` order so
+/// monolithic linking and ThinLTO produce bit-for-bit identical component IDs and summaries.
+pub fn solve_ptr_world(
+    summary: &PtrWorldPartitionSummary,
+    config: PtrWorldSolveConfig,
+) -> PtrWorldPlan {
+    // 1. Expand vtable method bindings and collect canonical nodes in `Ord` order.
+    let vtable_edges = expand_vtable_edges(summary);
+    let (id_to_node, node_to_id) = collect_canonical_nodes(summary, &vtable_edges);
+
+    // 2. Iterative union-find with path halving (zero recursion).
     let n = id_to_node.len();
     let mut parent: IndexVec<PtrNodeId, PtrNodeId> = IndexVec::from_fn(n, |id| id);
 
@@ -233,7 +294,7 @@ pub fn solve_ptr_world(
     let mut comp_flags: IndexVec<PtrComponentId, ComponentFlags> = IndexVec::new();
     let mut node_to_component: BTreeMap<PtrNode, PtrComponentId> = BTreeMap::new();
 
-    for nid in (0..n).map(PtrNodeId::new) {
+    for nid in id_to_node.indices() {
         let root = find(&mut parent, nid);
         let cid = *root_to_comp
             .entry(root)
@@ -248,50 +309,41 @@ pub fn solve_ptr_world(
     let opaque_component = root_to_comp[&opaque_root];
 
     // 4. Classify every component into `ComponentSummary`.
-    let mut components: IndexVec<PtrComponentId, ComponentSummary> =
-        IndexVec::with_capacity(comp_flags.len());
+    let mut components: IndexVec<PtrComponentId, ComponentSummary> = comp_flags
+        .iter_enumerated()
+        .map(|(cid, &flags)| {
+            classify_flags(
+                flags,
+                cid == opaque_component,
+                config,
+                summary.has_opaque_fallback,
+            )
+        })
+        .collect();
 
-    for (cid, &flags) in comp_flags.iter_enumerated() {
-        let is_opaque = cid == opaque_component;
-        components.push(classify_flags(
-            flags,
-            is_opaque,
-            config,
-            summary.has_opaque_fallback,
-        ));
-    }
-
-    // 4b. Fail-closed fixed-point downgrade for thin pointers stored/loaded through World-2:
-    //     a `World2Linear` component may only store/load thin pointers whose own component is also
-    //     `World2Linear` (never a World-1 JS object into a 32-bit linear slot).
+    // 4b. Fail-closed worklist downgrade for thin pointers stored/loaded through World-2.
     if !summary.stored_ptr_deps.is_empty() {
-        let comp_deps: Vec<(PtrComponentId, PtrComponentId)> = summary
-            .stored_ptr_deps
+        let initial_not_w2: IndexVec<PtrComponentId, bool> = components
             .iter()
-            .filter_map(|(outer, inner)| {
-                Some((
-                    *node_to_component.get(outer)?,
-                    *node_to_component.get(inner)?,
-                ))
-            })
+            .map(|c| !c.world.is_world2_linear())
             .collect();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &(outer_cid, inner_cid) in &comp_deps {
-                if components[outer_cid].world.is_world2_linear()
-                    && !components[inner_cid].world.is_world2_linear()
-                {
-                    let mut downgraded = comp_flags[outer_cid];
-                    downgraded.has_unsupported_w2_op = true;
-                    components[outer_cid] = classify_flags(
-                        downgraded,
-                        outer_cid == opaque_component,
-                        config,
-                        summary.has_opaque_fallback,
-                    );
-                    changed = true;
-                }
+        let comp_deps = summary.stored_ptr_deps.iter().filter_map(|(outer, inner)| {
+            Some((
+                *node_to_component.get(outer)?,
+                *node_to_component.get(inner)?,
+            ))
+        });
+        let final_not_w2 = propagate_non_world2(initial_not_w2, comp_deps);
+        for (cid, &is_not_w2) in final_not_w2.iter_enumerated() {
+            if is_not_w2 && components[cid].world.is_world2_linear() {
+                let mut downgraded = comp_flags[cid];
+                downgraded.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                components[cid] = classify_flags(
+                    downgraded,
+                    cid == opaque_component,
+                    config,
+                    summary.has_opaque_fallback,
+                );
             }
         }
     }
@@ -302,7 +354,7 @@ pub fn solve_ptr_world(
         if cs.world.is_world2_linear() {
             any_world2_linear = true;
         }
-        if comp_flags[cid].touches_u16_ptr
+        if comp_flags[cid].has(ComponentFlags::TOUCHES_U16_PTR)
             && (!cs.world.is_world1_managed()
                 || !cs.byte_view.elide_scale_scalar()
                 || cs.may_be_raw_alloc)

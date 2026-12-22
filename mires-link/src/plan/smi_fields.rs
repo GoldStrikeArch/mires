@@ -214,7 +214,7 @@ impl SmiScanState {
                     ..
                 } = &desc.kind
                 {
-                    if let Some(v) = variants.get(*variant as usize) {
+                    if let Some(v) = variants.get(*variant) {
                         for (field_tree, field_desc) in fields.iter().zip(&v.fields) {
                             self.walk_const_tree_high_bit(
                                 field_tree,
@@ -284,7 +284,7 @@ impl SmiScanState {
                 || desc.candidate().is_special_repr()
                 || desc.js.transparent.is_some()
                 || desc.js.crosses_transparent_union
-                || desc.js.unsized_tail.is_some()
+                || desc.js.unsized_tail().is_some()
             {
                 continue;
             }
@@ -337,7 +337,7 @@ impl SmiScanState {
                 || desc.candidate().is_special_repr()
                 || desc.js.transparent.is_some()
                 || desc.js.crosses_transparent_union
-                || desc.js.unsized_tail.is_some()
+                || desc.js.unsized_tail().is_some()
                 || !desc.layout.is_sized()
                 || desc.layout.is_zst()
             {
@@ -714,7 +714,7 @@ fn check_ptr_addr_transmute(
     };
     let is_addr_scalar = |d: &TypeDescriptor| {
         matches!(d.kind, TypeKind::Integer { .. })
-            || matches!(d.js.enum_repr, Some(WireEnumRepr::Number { .. }))
+            || matches!(d.js.enum_repr(), Some(WireEnumRepr::Number { .. }))
     };
     if (is_ptr(from_desc) && is_addr_scalar(to_desc))
         || (is_addr_scalar(from_desc) && is_ptr(to_desc))
@@ -881,7 +881,7 @@ fn walk_place_struct_fields(
             Projection::Field { field, ty } => {
                 if !downcast {
                     let (peeled, _) = peel_local_or_global(cur_ty, local_table, global);
-                    on_field(peeled, *field);
+                    on_field(peeled, field.as_u32());
                 }
                 downcast = false;
                 cur_ty = *ty;
@@ -916,9 +916,13 @@ fn walk_place_struct_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mires_object::index_vec::IndexVec;
     use mires_object::jir::interns::StrId;
     use mires_object::jir::semantic::{DefinitionId, LocalRole};
-    use mires_object::jir::types::{FieldDescriptor, IntFacts, JsFacts, LayoutFacts};
+    use mires_object::jir::types::{
+        FieldDescriptor, FieldIdx, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta,
+    };
 
     const U32: TypeId = TypeId(1);
     const NODE: TypeId = TypeId(2);
@@ -933,20 +937,11 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
+                shape: JsShape::Int(IntFacts {
                     signed: false,
                     width: mires_object::jir::types::IntWidth::W32,
                 }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(U32)
             },
         };
         let node_desc = TypeDescriptor {
@@ -958,9 +953,11 @@ mod tests {
                     local_hash: 42,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(StrId(1)),
                             ty: U32,
@@ -971,23 +968,14 @@ mod tests {
                             ty: U32,
                             offset: 4,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: NODE,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(NODE)
             },
         };
         let mut local = TypeTable::new();
@@ -1034,7 +1022,7 @@ mod tests {
                     ty: U32,
                     kind: OperandKind::Constant(Constant::Scalar {
                         bits: u128::from(u32::MAX),
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                 },
                 &global,
@@ -1073,7 +1061,7 @@ mod tests {
                     ty: U32,
                     kind: OperandKind::Constant(Constant::Scalar {
                         bits: u128::from(u32::MAX),
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                 },
                 &global,
@@ -1082,14 +1070,20 @@ mod tests {
                 &local_place(1, U32),
                 &Operand {
                     ty: U32,
-                    kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 4 }),
+                    kind: OperandKind::Constant(Constant::Scalar {
+                        bits: 0,
+                        width: IntWidth::W32,
+                    }),
                 },
                 &global,
             );
             scanner.record_use_assign(
                 &Place {
                     local: LocalId(0),
-                    projection: vec![Projection::Field { field: 0, ty: U32 }],
+                    projection: vec![Projection::Field {
+                        field: FieldIdx(0),
+                        ty: U32,
+                    }],
                     ty: U32,
                 },
                 &Operand {
@@ -1121,9 +1115,12 @@ mod tests {
                     kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(vec![
                         ConstTree::Scalar {
                             bits: u128::from(u32::MAX),
-                            bytes: 4,
+                            width: IntWidth::W32,
                         },
-                        ConstTree::Scalar { bits: 0, bytes: 4 },
+                        ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        },
                     ]))),
                 },
                 &global,
@@ -1158,7 +1155,7 @@ mod tests {
                     ty: U32,
                     kind: OperandKind::Constant(Constant::Scalar {
                         bits: u128::from(u32::MAX),
-                        bytes: 4,
+                        width: IntWidth::W32,
                     }),
                 },
                 &global,
@@ -1181,7 +1178,10 @@ mod tests {
             fn2.record_use_assign(
                 &Place {
                     local: LocalId(0),
-                    projection: vec![Projection::Field { field: 0, ty: U32 }],
+                    projection: vec![Projection::Field {
+                        field: FieldIdx(0),
+                        ty: U32,
+                    }],
                     ty: U32,
                 },
                 &Operand {

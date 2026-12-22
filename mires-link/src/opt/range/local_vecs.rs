@@ -201,11 +201,11 @@ impl LocalVecProveCx<'_> {
         let (active_facts, active_ne) = self.analysis.active_facts_at(block, op_idx, &no_deleted);
 
         // Constant check:
-        if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+        if let Some(OpKind::Const(ConstTree::Scalar { bits, width })) =
             self.analysis.def_kind(self.func, ic)
         {
             let max = self.analysis.widths[ic].map_or(u128::MAX, width_max);
-            let c = mask(*bits, *bytes).min(max);
+            let c = mask(*bits, width.bytes()).min(max);
             let len_lo = self
                 .analysis
                 .interval_under(len_c, &active_facts, &active_ne)
@@ -245,10 +245,10 @@ impl LocalVecProveCx<'_> {
             }) = self.analysis.def_kind(self.func, xc)
             {
                 if matches!(self.table.int_info(*ty), Some((false, _))) {
-                    if let Some(OpKind::Const(ConstTree::Scalar { bits: kb, bytes })) =
+                    if let Some(OpKind::Const(ConstTree::Scalar { bits: kb, width })) =
                         self.analysis.def_kind(self.func, self.analysis.canon(*r))
                     {
-                        let k = mask(*kb, *bytes);
+                        let k = mask(*kb, width.bytes());
                         let lc = self.analysis.canon(*l);
                         if let Some(or) = self.tracker.loaded_root(lc) {
                             if let Some(&(ol, ob)) = self.proven.get(&or) {

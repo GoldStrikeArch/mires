@@ -453,7 +453,7 @@ impl<'a> Collect<'a> {
     fn visit_assign_target(&mut self, target: &'a AssignTarget) {
         match target {
             AssignTarget::Ident(name) => self.used(name.as_str()),
-            AssignTarget::Member(obj, _) => self.visit_expr(obj),
+            AssignTarget::Member { object, .. } => self.visit_expr(object),
             AssignTarget::Index(obj, idx) => {
                 self.visit_expr(obj);
                 self.visit_expr(idx);

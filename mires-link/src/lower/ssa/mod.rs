@@ -53,15 +53,19 @@ use crate::jir::decline::{Decline, LowerDecline, OpClass};
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
 use crate::jir::repr::{
-    BlockTarget, CellId, Func, FuncBuilder, InvokeOp, OpKind, PreAbi, Proj, RAssertMessage,
-    RBlockId, RCallee, RTerm, Root, SwitchCase, ThrowingOpKind, ValueId, VerifiedFunc,
+    BlockTarget, CallLikeThrowingOpKind, CellId, Func, FuncBuilder, InvokeOp, OpKind, PreAbi, Proj,
+    RAssertMessage, RBlockId, RCallee, RTerm, Root, SwitchCase, ThrowingOpKind, ValueId,
+    VerifiedFunc,
 };
 use crate::jir::semantic::{
     AggregateKind, AssertMessage, BlockId, BlockTable, Body, BorrowKind, Call, Callee, CastKind,
     ConstTree, Constant, FnBody, LocalId, LocalRole, LocalTable, Operand, OperandKind, Place,
     Projection, Rvalue, StatementKind, TerminateReason, Terminator, TypeId, Unwind,
 };
-use crate::jir::types::{AdtKind, EnumRepr, IntWidth, TypeKind, TypeTable};
+use crate::jir::types::{
+    AdtKind, EnumRepr, FieldIdx, IntWidth, SpecializedEnumRepr, TypeKind, TypeTable, VariantIdx,
+    WireEnumRepr,
+};
 use crate::jir::VerifyErrorKind;
 
 use super::plan::{deferred_stmt_origin, deferred_term_origin, placeholder_view_ok, NO_ORIGIN};
@@ -313,13 +317,13 @@ fn ensure_addressable_cells(
 
     let stays_direct_root = |start_ty: TypeId, path: &[Proj]| -> bool {
         let mut ty = start_ty;
-        let mut variant: Option<u32> = None;
+        let mut variant: Option<VariantIdx> = None;
         for proj in path {
             match proj {
-                Proj::Downcast { variant: v } => variant = Some(*v),
+                Proj::Downcast { variant: v } => variant = Some(VariantIdx(*v)),
                 Proj::Field { field, ty: fty } => {
                     let transparent = table
-                        .field(ty, variant, *field)
+                        .field(ty, variant, FieldIdx(*field))
                         .is_some_and(|f| f.key == crate::jir::types::FieldKey::Transparent);
                     if !transparent {
                         return false;
@@ -512,9 +516,9 @@ fn leading_field(place: &Place) -> Option<(Option<u32>, u32, TypeId)> {
     let mut downcast = None;
     for projection in &place.projection {
         match projection {
-            Projection::Downcast { variant } => downcast = Some(*variant),
+            Projection::Downcast { variant } => downcast = Some(variant.as_u32()),
             Projection::OpaqueCast(_) | Projection::UnwrapUnsafeBinder(_) => {}
-            Projection::Field { field, ty } => return Some((downcast, *field, *ty)),
+            Projection::Field { field, ty } => return Some((downcast, field.as_u32(), *ty)),
             _ => return None,
         }
     }
@@ -715,7 +719,7 @@ fn names_the_local(place: &Place, locals: &LocalTable, table: &TypeTable) -> boo
         return false;
     };
     let mut ty = local.ty;
-    let mut variant: Option<u32> = None;
+    let mut variant: Option<VariantIdx> = None;
     for projection in &place.projection {
         match projection {
             Projection::Downcast { variant: v, .. } => variant = Some(*v),
@@ -759,7 +763,7 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
     let is_location = |ty: TypeId| {
         let descriptor = table.get(ty)?;
         let TypeKind::Adt {
-            kind: AdtKind::Struct { name, fields },
+            kind: AdtKind::Struct { name, fields, .. },
             ..
         } = &descriptor.kind
         else {
@@ -768,14 +772,14 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
         if fields.len() != 3 || *name != loc_str {
             return None;
         }
-        let file = table.get(fields[0].ty)?;
+        let file = table.get(fields[FieldIdx(0)].ty)?;
         let TypeKind::Reference { pointee, .. } = file.kind else {
             return None;
         };
         if !matches!(table.get(pointee)?.kind, TypeKind::Str) {
             return None;
         }
-        for field in &fields[1..] {
+        for field in &fields.as_slice()[1..] {
             if !matches!(
                 table.get(field.ty)?.kind,
                 TypeKind::Integer {
@@ -1769,7 +1773,7 @@ impl<'a> Builder<'a> {
         Some(match projection {
             Projection::Deref => Proj::Deref,
             Projection::Field { field, ty } => Proj::Field {
-                field: *field,
+                field: field.as_u32(),
                 ty: *ty,
             },
             Projection::Index(local) => Proj::Index(self.read_local(*local)),
@@ -1787,7 +1791,9 @@ impl<'a> Builder<'a> {
                 to: *to,
                 from_end: *from_end,
             },
-            Projection::Downcast { variant } => Proj::Downcast { variant: *variant },
+            Projection::Downcast { variant } => Proj::Downcast {
+                variant: variant.as_u32(),
+            },
             Projection::OpaqueCast(_) | Projection::UnwrapUnsafeBinder(_) => return None,
         })
     }
@@ -1849,14 +1855,14 @@ impl<'a> Builder<'a> {
                         OpKind::Field {
                             base,
                             variant,
-                            field: *field,
+                            field: field.as_u32(),
                         },
                         *ty,
                     ));
                     cur_ty = *ty;
                     variant = None;
                 }
-                Projection::Downcast { variant: v } if simple => variant = Some(*v),
+                Projection::Downcast { variant: v } if simple => variant = Some(v.as_u32()),
                 Projection::OpaqueCast(ty) | Projection::UnwrapUnsafeBinder(ty) => {
                     cur_ty = *ty;
                 }
@@ -1921,7 +1927,7 @@ impl<'a> Builder<'a> {
     /// (`Index`, `ConstantIndex`, or `Subslice`). Keeping `Proj::Deref` inside the `BorrowView`
     /// avoids emitting a whole-array `OpKind::Deref` before indexing.
     fn deref_reaches_element(&self, mut ty: TypeId, rest: &[Projection]) -> bool {
-        let mut variant: Option<u32> = None;
+        let mut variant: Option<VariantIdx> = None;
         for proj in rest {
             match proj {
                 Projection::Index(_)
@@ -1994,12 +2000,12 @@ impl<'a> Builder<'a> {
                 let prefix = &place.projection[..n - 2];
                 if let Some(parent_ty) = self.projection_prefix_ty(place.local, prefix) {
                     let parent_peeled = self.table.peeled(parent_ty);
-                    if let Some(EnumRepr::ErrBox {
+                    if let Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
                         ok_variant,
                         ok_field,
                         err_variant,
                         err_field,
-                    }) = self.table.enum_repr(parent_peeled)
+                    })) = self.table.enum_repr(parent_peeled)
                     {
                         let target_field = if *dv == ok_variant && *df == ok_field {
                             Some(ok_field)
@@ -2011,16 +2017,15 @@ impl<'a> Builder<'a> {
                         if let Some(target_field) = target_field {
                             let variant_fields: Vec<TypeId> = self
                                 .table
-                                .variants(parent_peeled)
-                                .get(*dv as usize)
+                                .variant(parent_peeled, *dv)
                                 .map(|v| v.fields.iter().map(|f| f.ty).collect())
                                 .unwrap_or_default();
-                            if (target_field as usize) < variant_fields.len() {
+                            if target_field.as_usize() < variant_fields.len() {
                                 let fields: Vec<ValueId> = variant_fields
                                     .into_iter()
                                     .enumerate()
                                     .map(|(i, fty)| {
-                                        if i == target_field as usize {
+                                        if i == target_field.as_usize() {
                                             value
                                         } else {
                                             self.op(OpKind::Const(ConstTree::Unit), fty)
@@ -2030,7 +2035,7 @@ impl<'a> Builder<'a> {
                                 let whole = self.op(
                                     OpKind::Aggregate {
                                         ty: parent_ty,
-                                        variant: *dv,
+                                        variant: dv.as_u32(),
                                         active_field: None,
                                         fields,
                                     },
@@ -2164,9 +2169,9 @@ impl<'a> Builder<'a> {
         let mut steps: Vec<(Option<u32>, u32, TypeId)> = Vec::new();
         for projection in &place.projection {
             match projection {
-                Projection::Downcast { variant: v } => variant = Some(*v),
+                Projection::Downcast { variant: v } => variant = Some(v.as_u32()),
                 Projection::Field { field, ty } => {
-                    steps.push((variant.take(), *field, *ty));
+                    steps.push((variant.take(), field.as_u32(), *ty));
                 }
                 _ => return Err(decline(OpClass::Place, "field chain with a non-field step")),
             }
@@ -2214,9 +2219,9 @@ impl<'a> Builder<'a> {
     fn constant(&mut self, constant: &Constant, ty: TypeId) -> ValueId {
         let tree = match constant {
             Constant::ZeroSized => ConstTree::Unit,
-            Constant::Scalar { bits, bytes } => ConstTree::Scalar {
+            Constant::Scalar { bits, width } => ConstTree::Scalar {
                 bits: *bits,
-                bytes: *bytes,
+                width: *width,
             },
             Constant::String(id) => ConstTree::Str(*id),
             Constant::Pointer { target, offset } => ConstTree::Global {
@@ -2234,7 +2239,7 @@ impl<'a> Builder<'a> {
             OperandKind::RuntimeCheck(value) => Ok(self.op(
                 OpKind::Const(ConstTree::Scalar {
                     bits: u128::from(*value),
-                    bytes: 1,
+                    width: IntWidth::W8,
                 }),
                 operand.ty,
             )),
@@ -2399,8 +2404,8 @@ impl<'a> Builder<'a> {
                     } => self.op(
                         OpKind::Aggregate {
                             ty: *result,
-                            variant: *variant,
-                            active_field: *active_field,
+                            variant: variant.as_u32(),
+                            active_field: active_field.map(FieldIdx::as_u32),
                             fields,
                         },
                         result_ty,
@@ -2521,7 +2526,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn set_discriminant(&mut self, place: &Place, variant: u32) -> Result<(), Decline> {
+    fn set_discriminant(&mut self, place: &Place, variant: VariantIdx) -> Result<(), Decline> {
         let Some(repr) = self.table.enum_repr(place.ty) else {
             return Err(decline(
                 OpClass::Statement,
@@ -2536,8 +2541,7 @@ impl<'a> Builder<'a> {
             if variant == none_variant {
                 let none_fields = self
                     .table
-                    .variants(self.table.peeled(place.ty))
-                    .get(none_variant as usize)
+                    .variant(self.table.peeled(place.ty), none_variant)
                     .map_or(0, |v| v.fields.len());
                 let tag = self.op(
                     OpKind::Const(ConstTree::Variant {
@@ -2558,9 +2562,8 @@ impl<'a> Builder<'a> {
         }
         let object_form = matches!(
             repr,
-            EnumRepr::Tag { fieldless: false }
-                | EnumRepr::IntTag { fieldless: false }
-                | EnumRepr::State
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false } | WireEnumRepr::State)
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
         ) && self.table.is_indirect(place.ty);
         if !object_form {
             // A primitive enum is its tag: the whole place is written.
@@ -2577,7 +2580,10 @@ impl<'a> Builder<'a> {
             match self.kinds[place.local.0 as usize] {
                 LocalKind::Value => {
                     let base = self.read_local(place.local);
-                    self.effect(OpKind::SetDiscriminant { base, variant });
+                    self.effect(OpKind::SetDiscriminant {
+                        base,
+                        variant: variant.as_u32(),
+                    });
                 }
                 LocalKind::Cell(cell) => {
                     let ty = self.local_ty(place.local);
@@ -2586,17 +2592,17 @@ impl<'a> Builder<'a> {
                     // not hold a value yet: MIR can give a local its value by `SetDiscriminant`
                     // alone (`assembly.rs`), and a load of an uninitialized cell is undefined.
                     let peeled = self.table.peeled(ty);
-                    let fieldless = self.table.enum_repr(peeled) != Some(EnumRepr::State)
+                    let fieldless = self.table.enum_repr(peeled)
+                        != Some(EnumRepr::Wire(WireEnumRepr::State))
                         && self
                             .table
-                            .variants(peeled)
-                            .get(variant as usize)
+                            .variant(peeled, variant)
                             .is_some_and(|descriptor| descriptor.fields.is_empty());
                     if fieldless && self.table.peeled(ty) == self.table.peeled(place.ty) {
                         let whole = self.op(
                             OpKind::Aggregate {
                                 ty: place.ty,
-                                variant,
+                                variant: variant.as_u32(),
                                 active_field: None,
                                 fields: Vec::new(),
                             },
@@ -2607,7 +2613,10 @@ impl<'a> Builder<'a> {
                     }
                     // Load, set, store back: exact under value semantics; the store is `x = x`.
                     let base = self.op(OpKind::CellLoad(cell), ty);
-                    self.effect(OpKind::SetDiscriminant { base, variant });
+                    self.effect(OpKind::SetDiscriminant {
+                        base,
+                        variant: variant.as_u32(),
+                    });
                     self.effect(OpKind::CellStore { cell, v: base });
                 }
             }
@@ -2630,7 +2639,10 @@ impl<'a> Builder<'a> {
         // object over itself. (The JIR-R interpreter copies on `Deref` and misses the write; the
         // dual-interpreter harness skips this shape.)
         let base = self.op(OpKind::Deref(view), place.ty);
-        self.effect(OpKind::SetDiscriminant { base, variant });
+        self.effect(OpKind::SetDiscriminant {
+            base,
+            variant: variant.as_u32(),
+        });
         Ok(())
     }
 
@@ -2841,7 +2853,10 @@ impl<'a> Builder<'a> {
             // `false` (`js/intrinsics.rs`), but only a `Const` lets `opt::dce` fold the
             // `if (false)` arm away. Folded under the same flag as the `RuntimeCheck` switches
             // ([`build_with`]), so the `off` lane's text is untouched.
-            let kind = OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 });
+            let kind = OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            });
             if produces {
                 let value = self.op(kind, dest_ty);
                 self.write_place(&call.destination, value)?;
@@ -2867,7 +2882,7 @@ impl<'a> Builder<'a> {
                 name,
                 types,
                 fallback,
-            } => ThrowingOpKind::Intrinsic {
+            } => CallLikeThrowingOpKind::Intrinsic {
                 name: *name,
                 types: types.clone(),
                 fallback: *fallback,
@@ -2899,7 +2914,7 @@ impl<'a> Builder<'a> {
                     Callee::Nop => RCallee::Nop,
                     Callee::Intrinsic { .. } => unreachable!("handled above"),
                 };
-                ThrowingOpKind::Call {
+                CallLikeThrowingOpKind::Call {
                     callee: rcallee,
                     args,
                     track_caller: call.track_caller,
@@ -2919,7 +2934,7 @@ impl<'a> Builder<'a> {
                 unreachable!()
             };
             return Ok(TermShape::Invoke {
-                op: Box::new(InvokeOp::new(result, self.origin, kind)),
+                op: Box::new(InvokeOp::call_like(result, self.origin, kind)),
                 normal,
                 unwind: SsaBlockId::from_source(unwind),
             });
@@ -3178,9 +3193,9 @@ fn compact_values_dense(func: &mut Func, dead: &[bool]) -> Vec<Option<ValueId>> 
 /// The single field write `[Downcast?, Field]` of a projection, if that is its whole shape.
 fn single_field(projection: &[Projection]) -> (Option<u32>, Option<u32>) {
     match projection {
-        [Projection::Field { field, .. }] => (None, Some(*field)),
+        [Projection::Field { field, .. }] => (None, Some(field.as_u32())),
         [Projection::Downcast { variant }, Projection::Field { field, .. }] => {
-            (Some(*variant), Some(*field))
+            (Some(variant.as_u32()), Some(field.as_u32()))
         }
         _ => (None, None),
     }
@@ -3331,7 +3346,8 @@ mod ssa_demotion_tests {
         AbiSignature, BasicBlock, BodySemantic, DefinitionId, ItemId, Local, Signature, Statement,
     };
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, StructMeta, TypeDescriptor,
     };
 
     #[test]
@@ -3341,43 +3357,36 @@ mod ssa_demotion_tests {
         const PAIR: TypeId = TypeId(3);
 
         let mut interns = Interns::new();
-        let mk_js = |peeled, int, is_indirect, needs_clone, fields| JsFacts {
-            int,
-            is_indirect,
-            needs_clone,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields,
+        let mk_js = |peeled, shape, is_indirect, needs_clone| {
+            let mut js = JsFacts::plain(peeled);
+            js.is_indirect = is_indirect;
+            js.needs_clone = needs_clone;
+            js.shape = shape;
+            js
         };
         interns.intern_type(TypeDescriptor {
             id: BOOL,
             name: None,
             kind: TypeKind::Bool,
             layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-            js: mk_js(BOOL, None, false, false, Vec::new()),
+            js: mk_js(BOOL, JsShape::Plain, false, false),
         });
         interns.intern_type(TypeDescriptor {
             id: I32,
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: mk_js(
                 I32,
-                Some(IntFacts {
+                JsShape::Int(IntFacts {
                     signed: true,
-                    width: mires_object::jir::types::IntWidth::W32,
+                    width: IntWidth::W32,
                 }),
                 false,
                 false,
-                Vec::new(),
             ),
         });
         let pair_field = FieldDescriptor {
@@ -3394,14 +3403,16 @@ mod ssa_demotion_tests {
                     local_hash: 3,
                 },
                 args: Vec::new(),
-                kind: mires_object::jir::types::AdtKind::Struct {
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
                     name: StrId(0),
-                    fields: vec![pair_field.clone()],
+                    fields: IndexVec::from(vec![pair_field]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: mk_js(PAIR, None, true, true, vec![pair_field]),
+            js: mk_js(PAIR, JsShape::Plain, true, true),
         });
 
         let locals = IndexVec::from(vec![
@@ -3428,11 +3439,17 @@ mod ssa_demotion_tests {
         ]);
         let c1 = Operand {
             ty: I32,
-            kind: OperandKind::Constant(Constant::Scalar { bits: 1, bytes: 4 }),
+            kind: OperandKind::Constant(Constant::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
         };
         let c2 = Operand {
             ty: I32,
-            kind: OperandKind::Constant(Constant::Scalar { bits: 2, bytes: 4 }),
+            kind: OperandKind::Constant(Constant::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
         };
         let mk_pair = |c: Operand| Rvalue::Aggregate {
             kind: AggregateKind::Adt {
@@ -3440,7 +3457,7 @@ mod ssa_demotion_tests {
                     crate_id: 1,
                     local_hash: 3,
                 },
-                variant: 0,
+                variant: VariantIdx(0),
                 active_field: None,
             },
             result: PAIR,
@@ -3574,8 +3591,9 @@ mod ssa_demotion_tests {
     ) {
         use mires_object::jir::semantic::DefinitionId;
         use mires_object::jir::types::{
-            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
-            PointerForm, TransparentField, TypeDescriptor, TypeKind,
+            AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructMeta, TransparentField, TypeDescriptor,
+            TypeKind,
         };
         use std::num::NonZeroU64;
 
@@ -3593,22 +3611,10 @@ mod ssa_demotion_tests {
         let seeds_name = interns.intern_str("seeds");
         let pair_name = interns.intern_str("TwoFields");
         let tag_name = interns.intern_str("tag");
-        let mk_js = |id: TypeId| JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            unsized_tail: None,
-            peeled: id,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        };
+        let mk_js = JsFacts::plain;
 
         let mut u64_js = mk_js(u64_ty);
-        u64_js.int = Some(IntFacts {
+        u64_js.shape = JsShape::Int(IntFacts {
             signed: false,
             width: IntWidth::W64,
         });
@@ -3641,7 +3647,7 @@ mod ssa_demotion_tests {
         wrap_js.is_indirect = true;
         wrap_js.needs_clone = true;
         wrap_js.transparent = Some(TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: arr_ty,
         });
         interns.types.insert(TypeDescriptor {
@@ -3653,15 +3659,17 @@ mod ssa_demotion_tests {
                     local_hash: 201,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: wrap_name,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: arr_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
             js: wrap_js,
@@ -3679,9 +3687,11 @@ mod ssa_demotion_tests {
                     local_hash: 202,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: pair_name,
-                    fields: vec![
+                    fields: IndexVec::from(vec![
                         FieldDescriptor {
                             key: FieldKey::Name(seeds_name),
                             ty: arr_ty,
@@ -3692,9 +3702,9 @@ mod ssa_demotion_tests {
                             ty: u64_ty,
                             offset: 32,
                         },
-                    ],
+                    ]),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             layout: LayoutFacts::sized(40, NonZeroU64::new(8).unwrap()),
             js: pair_js,
@@ -3702,7 +3712,7 @@ mod ssa_demotion_tests {
 
         let mut insert_ptr = |id: TypeId, kind: TypeKind| {
             let mut js = mk_js(id);
-            js.pointer_form = Some(PointerForm::Slot);
+            js.shape = JsShape::Pointer(PointerForm::Slot);
             interns.types.insert(TypeDescriptor {
                 id,
                 name: None,
@@ -3775,7 +3785,7 @@ mod ssa_demotion_tests {
                                 projection: vec![
                                     Projection::Deref,
                                     Projection::Field {
-                                        field: 0,
+                                        field: FieldIdx(0),
                                         ty: arr_ty,
                                     },
                                     Projection::ConstantIndex {

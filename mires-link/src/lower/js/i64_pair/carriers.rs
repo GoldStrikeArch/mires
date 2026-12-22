@@ -717,7 +717,7 @@ pub fn is_trivial(expr: &Expr) -> bool {
 
 /// Captures `expr` into a `$tN` temporary in `stmts` unless it is already trivial.
 pub fn materialize(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
-    cx.bind_atom(expr, stmts)
+    cx.bind_atom(stmts, expr).into_expr()
 }
 
 /// Assigns `pair` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
@@ -894,7 +894,7 @@ fn is_known_u8_byte(cx: Option<&JsCx<'_>>, temp_aliases: &[(&str, &Expr)], e: &E
                     let Expr::Ident(id) = obj.as_ref() else {
                         return false;
                     };
-                    if cx.byte_views.raw_byte_derefs() {
+                    if cx.plans.byte_views.raw_byte_derefs() {
                         return false;
                     }
                     cx.unique_ssa_ident_value(id)

@@ -126,7 +126,7 @@ impl LicmState {
         };
         match lhs {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(obj, _) => check_sub(obj, self),
+            AssignTarget::Member { object: obj, .. } => check_sub(obj, self),
             AssignTarget::Index(obj, key) => {
                 check_sub(obj, self);
                 check_sub(key, self);
@@ -282,7 +282,7 @@ pub(super) fn static_prop_access(expr: &Expr) -> Option<(&Expr, &str)> {
 
 pub(super) fn static_target_prop_access(target: &AssignTarget) -> Option<(&Expr, &str)> {
     match target {
-        AssignTarget::Member(obj, prop) => Some((obj.as_ref(), prop.as_str())),
+        AssignTarget::Member { object: obj, prop } => Some((obj.as_ref(), prop.as_str())),
         AssignTarget::Index(obj, key) => match key.as_ref() {
             Expr::Str(prop) => Some((obj.as_ref(), prop.as_str())),
             _ => None,
@@ -354,8 +354,8 @@ fn step_expr_licm_state(
                 let mut written = HashSet::new();
                 match lhs {
                     AssignTarget::Ident(_) => unreachable!(),
-                    AssignTarget::Member(obj, prop) => {
-                        state.invalidate_prop_name(prop);
+                    AssignTarget::Member { object: obj, prop } => {
+                        state.invalidate_prop_name(prop.as_str());
                         collect_written_idents_expr(obj, &mut written);
                     }
                     AssignTarget::Index(obj, key) => {

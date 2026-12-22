@@ -942,27 +942,39 @@ impl ScalarCmpCx<'_> {
     }
 }
 
+/// Shared per-function SSA inputs and whole-program gates for [`analyze_scalar_compare_eq`].
+pub(in super::super) struct ScalarCompareEqInputs<'a> {
+    pub(in super::super) func: &'a Func,
+    pub(in super::super) plan: &'a super::super::Plan,
+    pub(in super::super) table: &'a TypeTable,
+    pub(in super::super) interns: &'a Interns,
+    pub(in super::super) opts: &'a Opts,
+    pub(in super::super) heap: &'a crate::analysis::heap::HeapPlan,
+    pub(in super::super) byte_views_plan: crate::analysis::byte_views::ByteViewPlan,
+    pub(in super::super) defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
+    pub(in super::super) byte_string_views: &'a IndexVec<ValueId, Option<super::super::ByteView>>,
+}
+
 /// Analyzes typed SSA `compare_bytes` intrinsics whose results are only tested against `0`
 /// (`== 0` / `!= 0` / `Switch(0)`) to lower same-type scalar (`i8`/`u8`/`i16`/`u16`/`i32`/`u32`/
 /// `bool`/`char`) equality directly inline without `__rt.scale` or `__rt.compare_bytes`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares precomputed per-function SSA defs and whole-program heap/byte-view gates from LowerEnv"
-)]
 pub(in super::super) fn analyze_scalar_compare_eq(
-    func: &Func,
-    plan: &super::super::Plan,
-    table: &TypeTable,
-    interns: &Interns,
-    opts: &Opts,
-    heap: &crate::analysis::heap::HeapPlan,
-    byte_views_plan: crate::analysis::byte_views::ByteViewPlan,
-    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
-    byte_string_views: &IndexVec<ValueId, Option<super::super::ByteView>>,
+    inputs: &ScalarCompareEqInputs<'_>,
 ) -> ScalarCompareEqAnalysis {
+    let ScalarCompareEqInputs {
+        func,
+        plan,
+        table,
+        interns,
+        opts,
+        heap,
+        byte_views_plan,
+        defs,
+        byte_string_views,
+    } = *inputs;
     if !(opts.is_optimized()
         && heap.is_unregistered_typed_heap()
-        && !heap.non_rc_raw_alloc_reachable
+        && !heap.non_rc_raw_alloc_reachable()
         && !byte_views_plan.raw_byte_derefs())
     {
         return ScalarCompareEqAnalysis::default();

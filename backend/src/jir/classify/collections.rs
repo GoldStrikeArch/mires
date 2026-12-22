@@ -13,7 +13,7 @@ use crate::value::typing_env;
 
 use super::meta::allocator_matches_global;
 use super::str_fmt::{is_encode_utf16_ty, is_shared_str_ref};
-use super::{top_level_mod_name, AssocCall, AssocContainerKind};
+use super::{enclosing_mods_eq, top_level_mod_name, AssocCall, AssocContainerKind};
 
 /// Inherent and core comparison `[T]` slice operations.
 pub(super) fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
@@ -23,6 +23,12 @@ pub(super) fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Stand
     {
         return None;
     }
+    let any_slice_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, inner, Mutability::Not) if matches!(inner.kind(), ty::Slice(_))
+        )
+    };
     let u16_slice_ref = |ty: Ty<'tcx>| {
         matches!(
             ty.kind(),
@@ -43,6 +49,25 @@ pub(super) fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Stand
                 ) =>
             {
                 Some(StandardOperation::SliceReverse)
+            }
+            "align_to"
+                if call.tcx.crate_name(call.definition.krate).as_str() == "core"
+                    && matches!(call.signature.inputs(), [receiver] if any_slice_ref(*receiver)) =>
+            {
+                Some(StandardOperation::SliceAlignTo)
+            }
+            "align_to_mut"
+                if call.tcx.crate_name(call.definition.krate).as_str() == "core"
+                    && matches!(
+                        call.signature.inputs(),
+                        [receiver]
+                            if matches!(
+                                receiver.kind(),
+                                ty::Ref(_, inner, Mutability::Mut) if matches!(inner.kind(), ty::Slice(_))
+                            )
+                    ) =>
+            {
+                Some(StandardOperation::SliceAlignTo)
             }
             "to_vec"
                 if call.signature.inputs().len() == 1
@@ -91,8 +116,59 @@ pub(super) fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Stand
         {
             return Some(StandardOperation::SliceCmpU16);
         }
+        if call.tcx.crate_name(call.definition.krate).as_str() == "core"
+            && enclosing_mods_eq(call.tcx, call.definition, &["slice", "cmp"])
+            && matches!(
+                call.signature.inputs(),
+                [lhs, rhs] if any_slice_ref(*lhs) && any_slice_ref(*rhs)
+            )
+        {
+            if call.tcx.get_diagnostic_name(trait_id) == Some(sym::Ord) && name == "cmp" {
+                return Some(StandardOperation::SliceCmp);
+            }
+            if call.tcx.crate_name(trait_id.krate).as_str() == "core"
+                && call.tcx.item_name(trait_id).as_str() == "SliceOrd"
+                && enclosing_mods_eq(call.tcx, trait_id, &["slice", "cmp"])
+                && name == "compare"
+            {
+                return Some(StandardOperation::SliceCmp);
+            }
+        }
     }
     None
+}
+
+/// `core::iter::adapters::zip::{Zip::new, ZipImpl::new}` constructor methods returning `Zip<A, B>`.
+pub(super) fn zip_new_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    if name != "new" || call.signature.inputs().len() != 2 {
+        return None;
+    }
+    let tcx = call.tcx;
+    if tcx.crate_name(call.definition.krate).as_str() != "core" {
+        return None;
+    }
+    if !is_core_iter_zip_ty(tcx, call.signature.output()) {
+        return None;
+    }
+    let is_zip_ctor = call
+        .inherent_owner()
+        .is_some_and(|owner| is_core_iter_zip_ty(tcx, owner))
+        || call.trait_id().is_some_and(|tid| {
+            tcx.crate_name(tid.krate).as_str() == "core"
+                && tcx.item_name(tid).as_str() == "ZipImpl"
+                && enclosing_mods_eq(tcx, tid, &["iter", "adapters", "zip"])
+        });
+    is_zip_ctor.then_some(StandardOperation::ZipNew)
+}
+
+fn is_core_iter_zip_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, _) = ty.kind() else {
+        return false;
+    };
+    let did = def.did();
+    tcx.crate_name(did.krate).as_str() == "core"
+        && tcx.item_name(did).as_str() == "Zip"
+        && enclosing_mods_eq(tcx, did, &["iter", "adapters", "zip"])
 }
 
 /// `Vec<T>` inherent methods, trait impls, and `Default::default`.

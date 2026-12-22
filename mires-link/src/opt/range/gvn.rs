@@ -1123,8 +1123,8 @@ impl Analysis {
                             *operand_ty,
                         )
                     }
-                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        SimpleGvnKey::Scalar(*bits, *bytes, ty)
+                    OpKind::Const(ConstTree::Scalar { bits, width }) => {
+                        SimpleGvnKey::Scalar(*bits, width.bytes(), ty)
                     }
                     OpKind::Binary {
                         op: binary,

@@ -116,7 +116,7 @@ impl JsCx<'_> {
         let RCallee::Direct { item, link_name } = callee else {
             return false;
         };
-        if !self.items.get(item).is_some_and(|e| e.is_core) {
+        if !self.plans.items.get(item).is_some_and(|e| e.is_core) {
             return false;
         }
         self.interns
@@ -1335,15 +1335,17 @@ impl JsCx<'_> {
                     }
                 }
                 (
-                    self.bind_atom(b, &mut prelude),
-                    self.bind_atom(o, &mut prelude),
+                    self.bind_atom(&mut prelude, b).into_expr(),
+                    self.bind_atom(&mut prelude, o).into_expr(),
                 )
             }
             other => {
-                let d = self.bind_atom(other, &mut prelude);
+                let d = self.bind_atom(&mut prelude, other);
                 (
-                    self.bind_atom(ptr::slot_buf(d.clone()), &mut prelude),
-                    self.bind_atom(ptr::slot_off(d), &mut prelude),
+                    self.bind_atom(&mut prelude, ptr::slot_buf(d.to_expr()))
+                        .into_expr(),
+                    self.bind_atom(&mut prelude, ptr::slot_off(d.into_expr()))
+                        .into_expr(),
                 )
             }
         };
@@ -1373,7 +1375,7 @@ impl JsCx<'_> {
         // Dynamic `char` / `u32` scalar on a stack `[u8; N]` (`N >= 4`) buffer: inline the 1..=4
         // byte UTF-8 write directly without calling `encode_utf8_raw` or `byte_slice_from_raw_parts`.
         let ch_expr = self.expr_of(ch_v)?;
-        let c = self.bind_atom(ch_expr, &mut prelude);
+        let c = self.bind_atom(&mut prelude, ch_expr).into_expr();
         let len_var = self.alloc_temp();
         let len_id = jsast::id(len_var.clone());
         let store = |i: usize, val: Expr| -> Stmt {

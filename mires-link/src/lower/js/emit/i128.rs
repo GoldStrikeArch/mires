@@ -19,7 +19,7 @@ impl<'a> JsCx<'a> {
     /// Must run BEFORE `try_i64_op_stmts` so `u64_pair <-> u128_limbs` casts transfer directly
     /// without packing/unpacking through `BigInt`.
     pub(super) fn try_i128_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
-        if !self.has_i128_limbs {
+        if !self.has_i128_limbs() {
             return Ok(None);
         }
         let Some(result) = op.result else {
@@ -381,10 +381,10 @@ impl<'a> JsCx<'a> {
                         ..
                     }
                 );
-                if is_union && active_field.is_some_and(|active| active != inner.field) {
+                if is_union && active_field.is_some_and(|active| active != inner.field.as_u32()) {
                     I128LimbsExpr::zero()
                 } else {
-                    let idx = if is_union { 0 } else { inner.field as usize };
+                    let idx = if is_union { 0 } else { inner.field.as_usize() };
                     match fields.get(idx) {
                         Some(&field) => self.limbs_of_stmts(&mut stmts, field)?,
                         None => I128LimbsExpr::zero(),
@@ -400,7 +400,13 @@ impl<'a> JsCx<'a> {
                 && self
                     .ty_of(*base)
                     .ok()
-                    .and_then(|base_ty| self.table.field(base_ty, *variant, *field))
+                    .and_then(|base_ty| {
+                        self.table.field(
+                            base_ty,
+                            variant.map(mires_object::jir::types::VariantIdx),
+                            mires_object::jir::types::FieldIdx(*field),
+                        )
+                    })
                     .is_some_and(|d| matches!(d.key, FieldKey::Transparent)) =>
             {
                 self.limbs_of_stmts(&mut stmts, *base)?

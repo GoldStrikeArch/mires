@@ -48,6 +48,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
+use mires_object::index_vec::{Idx, IndexVec};
+
 use crate::fast_hash::{LookupMap, LookupSet};
 
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir};
@@ -184,24 +186,117 @@ struct Group {
     victims: Vec<JsName>,
 }
 
+/// Dense index into the sorted live-item table (ascending index order equals ascending
+/// lexicographical [`JsName`] order).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct LiveId(u32);
+
+impl Idx for LiveId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("LiveId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Compact per-live-item state flags packed into one byte inside [`LiveItemState`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LiveItemFlags(u8);
+
+impl LiveItemFlags {
+    const IS_FN: Self = Self(1 << 0);
+    const MERGEABLE: Self = Self(1 << 1);
+    const ALIVE: Self = Self(1 << 2);
+    const IS_FAST_BODY: Self = Self(1 << 3);
+
+    #[inline]
+    const fn new(is_fn: bool, mergeable: bool) -> Self {
+        let mut bits = Self::ALIVE.0;
+        if is_fn {
+            bits |= Self::IS_FN.0;
+        }
+        if mergeable {
+            bits |= Self::MERGEABLE.0;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    fn set(&mut self, flag: Self, enabled: bool) {
+        if enabled {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+}
+
+/// Per-live-item metadata and incremental dedup working state kept together in one
+/// `IndexVec<LiveId, LiveItemState<'a>>` so parallel arrays cannot drift out of sync.
+struct LiveItemState<'a> {
+    name: &'a JsName,
+    fn_hash: u64,
+    visited_gen: u32,
+    flags: LiveItemFlags,
+}
+
+impl LiveItemState<'_> {
+    #[inline]
+    const fn is_fn(&self) -> bool {
+        self.flags.contains(LiveItemFlags::IS_FN)
+    }
+
+    #[inline]
+    const fn mergeable(&self) -> bool {
+        self.flags.contains(LiveItemFlags::MERGEABLE)
+    }
+
+    #[inline]
+    const fn alive(&self) -> bool {
+        self.flags.contains(LiveItemFlags::ALIVE)
+    }
+
+    #[inline]
+    const fn is_fast_body(&self) -> bool {
+        self.flags.contains(LiveItemFlags::IS_FAST_BODY)
+    }
+
+    #[inline]
+    fn mark_dead(&mut self) {
+        self.flags.set(LiveItemFlags::ALIVE, false);
+    }
+
+    #[inline]
+    fn set_fast_body(&mut self, is_fast: bool) {
+        self.flags.set(LiveItemFlags::IS_FAST_BODY, is_fast);
+    }
+}
+
 /// Dense-index merge group where `winner` and every `victims` entry index the sorted live-item
 /// table (so ascending index order equals ascending lexicographical `JsName` order).
 struct IdGroup {
-    winner: u32,
-    victims: Vec<u32>,
+    winner: LiveId,
+    victims: Vec<LiveId>,
 }
 
 enum BucketEntry {
-    Single(u32),
-    Many(Vec<u32>),
+    Single(LiveId),
+    Many(Vec<LiveId>),
 }
 
 /// Per-caller rewrite result produced in parallel and applied back to `table`.
 struct RewrittenCaller {
-    cid: u32,
+    cid: LiveId,
     js: String,
     map: ItemMap,
-    replaced_refs: Vec<(u32, u32)>,
+    replaced_refs: Vec<(LiveId, LiveId)>,
     js_changed: bool,
 }
 
@@ -217,27 +312,31 @@ enum BodyView<'a> {
 /// extended sparsely as later rounds redirect references onto surviving mergeable winners.
 struct CallerGraph {
     offsets: Vec<u32>,
-    edges: Vec<u32>,
-    extra: LookupMap<u32, Vec<u32>>,
+    edges: Vec<LiveId>,
+    extra: LookupMap<LiveId, Vec<LiveId>>,
 }
 
 impl CallerGraph {
-    fn build(live_items: &[&LinkItem], names: &[&JsName], mergeable: &[bool]) -> Self {
+    fn build(
+        live_items: &IndexVec<LiveId, &LinkItem>,
+        items: &IndexVec<LiveId, LiveItemState<'_>>,
+    ) -> Self {
         let _prof = crate::profile::scope("link.dedup.rev_graph");
         let n_live = live_items.len();
-        let mergeable_count = mergeable.iter().filter(|&&m| m).count();
-        let mut name_to_id: LookupMap<&str, u32> = LookupMap::with_capacity(mergeable_count);
-        for (idx, (&name, &is_m)) in names.iter().zip(mergeable).enumerate() {
-            if is_m {
-                name_to_id.insert(name.as_str(), idx as u32);
+        let mergeable_count = items.iter().filter(|st| st.mergeable()).count();
+        let mut name_to_id: LookupMap<&str, LiveId> = LookupMap::with_capacity(mergeable_count);
+        for (id, st) in items.iter_enumerated() {
+            if st.mergeable() {
+                name_to_id.insert(st.name.as_str(), id);
             }
         }
 
         let workers = crate::par::num_threads();
-        let edge_chunks: Vec<Vec<(u32, u32)>> = if n_live > 256 && workers > 1 {
+        let edge_chunks: Vec<Vec<(LiveId, LiveId)>> = if n_live > 256 && workers > 1 {
             let n_chunks = (workers * 4).clamp(1, n_live);
             let chunk_size = n_live.div_ceil(n_chunks).max(1);
             let slices: Vec<(usize, &[&LinkItem])> = live_items
+                .as_slice()
                 .chunks(chunk_size)
                 .enumerate()
                 .map(|(chunk_idx, slice)| (chunk_idx * chunk_size, slice))
@@ -245,7 +344,7 @@ impl CallerGraph {
             crate::par::map(&slices, |&(base, slice)| {
                 let mut local = Vec::new();
                 for (offset, &item) in slice.iter().enumerate() {
-                    let caller_id = (base + offset) as u32;
+                    let caller_id = LiveId::new(base + offset);
                     for referenced in &item.refs {
                         if let Some(&callee_id) = name_to_id.get(referenced.as_str()) {
                             local.push((callee_id, caller_id));
@@ -256,8 +355,7 @@ impl CallerGraph {
             })
         } else {
             let mut local = Vec::new();
-            for (caller_idx, &item) in live_items.iter().enumerate() {
-                let caller_id = caller_idx as u32;
+            for (caller_id, &item) in live_items.iter_enumerated() {
                 for referenced in &item.refs {
                     if let Some(&callee_id) = name_to_id.get(referenced.as_str()) {
                         local.push((callee_id, caller_id));
@@ -267,12 +365,12 @@ impl CallerGraph {
             vec![local]
         };
 
-        let mut counts = vec![0u32; n_live];
+        let mut counts: IndexVec<LiveId, u32> = IndexVec::from_elem(0u32, n_live);
         let mut total_edges = 0usize;
         for chunk in &edge_chunks {
             total_edges += chunk.len();
             for &(callee_id, _) in chunk {
-                counts[callee_id as usize] += 1;
+                counts[callee_id] += 1;
             }
         }
         let mut offsets = Vec::with_capacity(n_live + 1);
@@ -283,11 +381,11 @@ impl CallerGraph {
         }
         offsets.push(sum);
 
-        let mut cursor = offsets[..n_live].to_vec();
-        let mut edges = vec![0u32; total_edges];
+        let mut cursor: IndexVec<LiveId, u32> = IndexVec::from(offsets[..n_live].to_vec());
+        let mut edges = vec![LiveId(0); total_edges];
         for chunk in edge_chunks {
             for (callee_id, caller_id) in chunk {
-                let slot = &mut cursor[callee_id as usize];
+                let slot = &mut cursor[callee_id];
                 edges[*slot as usize] = caller_id;
                 *slot += 1;
             }
@@ -301,20 +399,495 @@ impl CallerGraph {
     }
 
     #[inline]
-    fn add_edge(&mut self, callee_id: u32, caller_id: u32) {
+    fn add_edge(&mut self, callee_id: LiveId, caller_id: LiveId) {
         self.extra.entry(callee_id).or_default().push(caller_id);
     }
 
     #[inline]
-    fn for_each_caller(&self, callee_id: u32, mut f: impl FnMut(u32)) {
-        let start = self.offsets[callee_id as usize] as usize;
-        let end = self.offsets[callee_id as usize + 1] as usize;
+    fn for_each_caller(&self, callee_id: LiveId, mut f: impl FnMut(LiveId)) {
+        let idx = callee_id.index();
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
         for &caller_id in &self.edges[start..end] {
             f(caller_id);
         }
         if let Some(extra) = self.extra.get(&callee_id) {
             for &caller_id in extra {
                 f(caller_id);
+            }
+        }
+    }
+}
+
+/// Stateful incremental deduplication session owning live-item state, body-hash buckets, and the
+/// reverse caller graph across merge rounds.
+struct DedupState<'a> {
+    items: IndexVec<LiveId, LiveItemState<'a>>,
+    hash_buckets: IdentityMap<BucketEntry>,
+    caller_graph: CallerGraph,
+    cur_gen: u32,
+    dirty_hashes: Vec<u64>,
+}
+
+impl<'a> DedupState<'a> {
+    fn build(
+        table: &BTreeMap<JsName, LinkItem>,
+        reachable: &'a [JsName],
+        pinned: &BTreeSet<JsName>,
+        extra_roots: &[String],
+    ) -> Option<(Self, Vec<IdGroup>)> {
+        let _prof = crate::profile::scope("link.dedup.index");
+        let mut reach_map: LookupMap<&str, &'a JsName> = LookupMap::with_capacity(reachable.len());
+        for name in reachable {
+            reach_map.entry(name.as_str()).or_insert(name);
+        }
+        let mut extra_roots_set: LookupSet<&str> = LookupSet::with_capacity(extra_roots.len());
+        for root in extra_roots {
+            extra_roots_set.insert(root.as_str());
+        }
+
+        let cap = reach_map.len();
+        let mut items: IndexVec<LiveId, LiveItemState<'a>> = IndexVec::with_capacity(cap);
+        let mut live_items: IndexVec<LiveId, &LinkItem> = IndexVec::with_capacity(cap);
+        let mut fn_ids: Vec<LiveId> = Vec::with_capacity(cap);
+
+        // Single linear walk over the already-sorted `table`, giving every live item a dense ID
+        // whose numeric order equals lexicographical `JsName` order with zero `JsName` clones.
+        for (name, item) in table {
+            let Some(&reach_name) = reach_map.get(name.as_str()) else {
+                continue;
+            };
+            let item_is_fn = item.kind == ItemKind::Fn;
+            let mergeable = item_is_fn && is_mergeable(item, name, pinned, &extra_roots_set);
+            let id = items.push(LiveItemState {
+                name: reach_name,
+                fn_hash: 0,
+                visited_gen: 0,
+                flags: LiveItemFlags::new(item_is_fn, mergeable),
+            });
+            let live_id = live_items.push(item);
+            debug_assert_eq!(id, live_id);
+            if item_is_fn {
+                fn_ids.push(id);
+            }
+        }
+        if fn_ids.len() < 2 {
+            return None;
+        }
+
+        let fn_digests = hash_fn_ids(&fn_ids, &live_items);
+        let mut hash_buckets: IdentityMap<BucketEntry> =
+            IdentityMap::with_capacity_and_hasher(fn_ids.len(), IdentityBuildHasher::default());
+        let mut dirty_hashes: Vec<u64> = Vec::new();
+        for (id, digest, is_fast) in fn_digests {
+            let st = &mut items[id];
+            st.fn_hash = digest;
+            st.set_fast_body(is_fast);
+            insert_into_bucket(&mut hash_buckets, digest, id, &mut dirty_hashes, false);
+        }
+        if dirty_hashes.is_empty() {
+            return None;
+        }
+
+        let groups = groups_from_buckets(&dirty_hashes, &mut hash_buckets, &items, |id, _| {
+            Some(live_items[id])
+        });
+        if groups.is_empty() {
+            return None;
+        }
+
+        let caller_graph = CallerGraph::build(&live_items, &items);
+        dirty_hashes.clear();
+        Some((
+            Self {
+                items,
+                hash_buckets,
+                caller_graph,
+                cur_gen: 0,
+                dirty_hashes,
+            },
+            groups,
+        ))
+    }
+
+    /// Folds each group's victims into its winner, redirects only affected live callers using the
+    /// reverse caller graph, and returns the dense IDs of live functions whose JS text changed.
+    fn commit_round(
+        &mut self,
+        table: &mut BTreeMap<JsName, LinkItem>,
+        groups: &[IdGroup],
+        summary: &mut DedupSummary,
+        conflicts: Option<&mut Vec<ConflictRecord>>,
+    ) -> Vec<LiveId> {
+        let _prof = crate::profile::scope("link.dedup.commit");
+        let victim_count: usize = groups.iter().map(|group| group.victims.len()).sum();
+        let mut survivor: LookupMap<&'a str, (LiveId, LiveId)> =
+            LookupMap::with_capacity(victim_count);
+        let mut min_victim_len = usize::MAX;
+        let mut max_victim_len = 0usize;
+        for group in groups {
+            for &victim_id in &group.victims {
+                let st = &mut self.items[victim_id];
+                st.mark_dead();
+                let vname = st.name.as_str();
+                min_victim_len = min_victim_len.min(vname.len());
+                max_victim_len = max_victim_len.max(vname.len());
+                survivor.insert(vname, (victim_id, group.winner));
+            }
+        }
+
+        self.prune_dead_from_buckets(groups);
+        self.fold_groups_into_winners(table, groups, summary, conflicts);
+
+        let to_rewrite_ids = self.collect_affected_callers(groups);
+        if to_rewrite_ids.is_empty() {
+            return Vec::new();
+        }
+        let rewritten = self.rewrite_callers(
+            table,
+            &to_rewrite_ids,
+            &survivor,
+            min_victim_len,
+            max_victim_len,
+        );
+
+        let mut rewritten_fn_ids: Vec<LiveId> = Vec::new();
+        for entry in rewritten {
+            if let Some(item) = table.get_mut(self.items[entry.cid].name) {
+                item.js = entry.js;
+                item.map = entry.map;
+                for (victim_id, winner_id) in entry.replaced_refs {
+                    item.refs.remove(self.items[victim_id].name);
+                    item.refs.insert(self.items[winner_id].name.clone());
+                    if self.items[winner_id].mergeable() {
+                        self.caller_graph.add_edge(winner_id, entry.cid);
+                    }
+                }
+                if entry.js_changed && self.items[entry.cid].is_fn() {
+                    rewritten_fn_ids.push(entry.cid);
+                }
+            }
+        }
+        rewritten_fn_ids
+    }
+
+    fn prune_dead_from_buckets(&mut self, groups: &[IdGroup]) {
+        for group in groups {
+            let digest = self.items[group.winner].fn_hash;
+            prune_bucket(&mut self.hash_buckets, digest, |id| self.items[id].alive());
+        }
+    }
+
+    fn fold_groups_into_winners(
+        &self,
+        table: &mut BTreeMap<JsName, LinkItem>,
+        groups: &[IdGroup],
+        summary: &mut DedupSummary,
+        mut conflicts: Option<&mut Vec<ConflictRecord>>,
+    ) {
+        for group in groups {
+            let winner_name = self.items[group.winner].name;
+            let mut bytes_saved = 0usize;
+            // Temporarily move the survivor out of `table` so we can read every victim in place
+            // and move the winning victim's JIR body without cloning `LinkItem` or `LinkJir`.
+            let (winner_key, mut winner) = table
+                .remove_entry(winner_name)
+                .expect("a merge group's surviving item is in the table");
+            // Track the winning alias JIR by victim ID so a group with N victims performs zero
+            // `LinkJir::clone()`s and moves only the winning victim's JIR body into `winner`.
+            let mut best_jir_victim: Option<LiveId> = None;
+            for &victim_id in &group.victims {
+                let Some(duplicate) = table.get(self.items[victim_id].name) else {
+                    continue;
+                };
+                bytes_saved += duplicate.js.len();
+                let cur_jir = match best_jir_victim {
+                    Some(best_id) => &table[self.items[best_id].name].jir,
+                    None => &winner.jir,
+                };
+                if decide_alias_body(&winner, cur_jir, duplicate, conflicts.as_deref_mut()) {
+                    best_jir_victim = Some(victim_id);
+                }
+                winner.optimization.merge(&duplicate.optimization);
+                winner.allocator_provider = winner
+                    .allocator_provider
+                    .merge(duplicate.allocator_provider);
+                absorb_zombies(&mut winner, duplicate);
+            }
+            if let Some(best_id) = best_jir_victim {
+                if let Some(duplicate) = table.get_mut(self.items[best_id].name) {
+                    winner.jir = std::mem::take(&mut duplicate.jir);
+                }
+            }
+            winner.optimization.apply("link-dedup");
+            table.insert(winner_key, winner);
+
+            let record = summary
+                .records
+                .entry(winner_name.clone())
+                .or_insert_with(|| DedupRecord {
+                    winner: winner_name.clone(),
+                    merged: BTreeSet::new(),
+                    bytes_saved: 0,
+                });
+            record
+                .merged
+                .extend(group.victims.iter().map(|&id| self.items[id].name.clone()));
+            record.bytes_saved += bytes_saved;
+        }
+    }
+
+    fn collect_affected_callers(&mut self, groups: &[IdGroup]) -> Vec<LiveId> {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            for st in &mut self.items {
+                st.visited_gen = 0;
+            }
+            self.cur_gen = 1;
+        }
+        let gen = self.cur_gen;
+        let mut to_rewrite_ids: Vec<LiveId> = Vec::new();
+        for group in groups {
+            for &victim_id in &group.victims {
+                self.caller_graph.for_each_caller(victim_id, |caller_id| {
+                    let st = &mut self.items[caller_id];
+                    if st.alive() && st.visited_gen != gen {
+                        st.visited_gen = gen;
+                        to_rewrite_ids.push(caller_id);
+                    }
+                });
+            }
+        }
+        to_rewrite_ids.sort_unstable();
+        to_rewrite_ids
+    }
+
+    fn rewrite_callers(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        to_rewrite_ids: &[LiveId],
+        survivor: &LookupMap<&str, (LiveId, LiveId)>,
+        min_victim_len: usize,
+        max_victim_len: usize,
+    ) -> Vec<RewrittenCaller> {
+        let to_rewrite: Vec<(LiveId, &LinkItem)> = to_rewrite_ids
+            .iter()
+            .filter_map(|&cid| table.get(self.items[cid].name).map(|item| (cid, item)))
+            .collect();
+
+        let rewrite_one = |cid: LiveId, item: &LinkItem| -> Option<RewrittenCaller> {
+            let mut replaced_refs: Vec<(LiveId, LiveId)> = Vec::new();
+            for referenced in &item.refs {
+                if let Some(&(victim_id, winner_id)) = survivor.get(referenced.as_str()) {
+                    replaced_refs.push((victim_id, winner_id));
+                }
+            }
+            if replaced_refs.is_empty() {
+                return None;
+            }
+            let (js, map) = crate::minify::apply_renames_mapped_with(&item.js, &item.map, |id| {
+                let len = id.len();
+                if len < min_victim_len || len > max_victim_len {
+                    return None;
+                }
+                survivor
+                    .get(id)
+                    .map(|&(_, winner_id)| self.items[winner_id].name.as_str())
+            });
+            let js_changed = js != item.js;
+            Some(RewrittenCaller {
+                cid,
+                js,
+                map,
+                replaced_refs,
+                js_changed,
+            })
+        };
+
+        let workers = crate::par::num_threads();
+        if to_rewrite.len() > 64 && workers > 1 {
+            let n_chunks = (workers * 4).clamp(1, to_rewrite.len());
+            let chunk_size = to_rewrite.len().div_ceil(n_chunks).max(1);
+            let chunks: Vec<&[(LiveId, &LinkItem)]> = to_rewrite.chunks(chunk_size).collect();
+            crate::par::map(&chunks, |chunk| {
+                chunk
+                    .iter()
+                    .filter_map(|&(cid, item)| rewrite_one(cid, item))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            to_rewrite
+                .iter()
+                .filter_map(|&(cid, item)| rewrite_one(cid, item))
+                .collect()
+        }
+    }
+
+    /// Re-hashes only the functions whose JS text changed in the previous round, updates their
+    /// bucket membership, and discovers newly exposed duplicate groups in O(changed functions).
+    fn rehash_and_find_groups(
+        &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        rewritten_fn_ids: &[LiveId],
+    ) -> Vec<IdGroup> {
+        let _prof = crate::profile::scope("link.dedup.rehash");
+        let dirty_items: Vec<(LiveId, &LinkItem)> = rewritten_fn_ids
+            .iter()
+            .filter_map(|&cid| table.get(self.items[cid].name).map(|item| (cid, item)))
+            .collect();
+        let rehashed = hash_item_pairs(&dirty_items);
+
+        self.dirty_hashes.clear();
+        for (cid, new_hash, is_fast) in rehashed {
+            self.items[cid].set_fast_body(is_fast);
+            let old_hash = self.items[cid].fn_hash;
+            if new_hash == old_hash {
+                if matches!(self.hash_buckets.get(&old_hash), Some(BucketEntry::Many(_))) {
+                    self.dirty_hashes.push(old_hash);
+                }
+                continue;
+            }
+            prune_bucket(&mut self.hash_buckets, old_hash, |id| id != cid);
+            self.items[cid].fn_hash = new_hash;
+            insert_into_bucket(
+                &mut self.hash_buckets,
+                new_hash,
+                cid,
+                &mut self.dirty_hashes,
+                true,
+            );
+        }
+        if self.dirty_hashes.is_empty() {
+            return Vec::new();
+        }
+        self.dirty_hashes.sort_unstable();
+        self.dirty_hashes.dedup();
+        groups_from_buckets(
+            &self.dirty_hashes,
+            &mut self.hash_buckets,
+            &self.items,
+            |_, name| table.get(name),
+        )
+    }
+}
+
+fn hash_fn_ids(
+    fn_ids: &[LiveId],
+    live_items: &IndexVec<LiveId, &LinkItem>,
+) -> Vec<(LiveId, u64, bool)> {
+    let workers = crate::par::num_threads();
+    if fn_ids.len() > 256 && workers > 1 {
+        let n_chunks = (workers * 8).clamp(1, fn_ids.len());
+        let chunk_size = fn_ids.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[LiveId]> = fn_ids.chunks(chunk_size).collect();
+        crate::par::map(&chunks, |chunk| {
+            chunk
+                .iter()
+                .map(|&id| {
+                    let (digest, is_fast) = hash_item_body(live_items[id]);
+                    (id, digest, is_fast)
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        fn_ids
+            .iter()
+            .map(|&id| {
+                let (digest, is_fast) = hash_item_body(live_items[id]);
+                (id, digest, is_fast)
+            })
+            .collect()
+    }
+}
+
+fn hash_item_pairs(dirty_items: &[(LiveId, &LinkItem)]) -> Vec<(LiveId, u64, bool)> {
+    let workers = crate::par::num_threads();
+    if dirty_items.len() > 256 && workers > 1 {
+        let n_chunks = (workers * 4).clamp(1, dirty_items.len());
+        let chunk_size = dirty_items.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[(LiveId, &LinkItem)]> = dirty_items.chunks(chunk_size).collect();
+        crate::par::map(&chunks, |chunk| {
+            chunk
+                .iter()
+                .map(|&(cid, item)| {
+                    let (digest, is_fast) = hash_item_body(item);
+                    (cid, digest, is_fast)
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        dirty_items
+            .iter()
+            .map(|&(cid, item)| {
+                let (digest, is_fast) = hash_item_body(item);
+                (cid, digest, is_fast)
+            })
+            .collect()
+    }
+}
+
+fn insert_into_bucket(
+    hash_buckets: &mut IdentityMap<BucketEntry>,
+    digest: u64,
+    id: LiveId,
+    dirty_hashes: &mut Vec<u64>,
+    push_on_many: bool,
+) {
+    match hash_buckets.entry(digest) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(BucketEntry::Single(id));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+            BucketEntry::Single(first) => {
+                let first_id = *first;
+                *entry.get_mut() = BucketEntry::Many(vec![first_id, id]);
+                dirty_hashes.push(digest);
+            }
+            BucketEntry::Many(vec) => {
+                vec.push(id);
+                if push_on_many {
+                    dirty_hashes.push(digest);
+                }
+            }
+        },
+    }
+}
+
+fn prune_bucket(
+    hash_buckets: &mut IdentityMap<BucketEntry>,
+    digest: u64,
+    mut keep: impl FnMut(LiveId) -> bool,
+) {
+    let action = match hash_buckets.get_mut(&digest) {
+        Some(BucketEntry::Many(vec)) => {
+            vec.retain(|&id| keep(id));
+            if vec.is_empty() {
+                Some(None)
+            } else if vec.len() == 1 {
+                Some(Some(vec[0]))
+            } else {
+                None
+            }
+        }
+        Some(BucketEntry::Single(id)) if !keep(*id) => Some(None),
+        _ => None,
+    };
+    if let Some(replacement) = action {
+        match replacement {
+            Some(single) => {
+                hash_buckets.insert(digest, BucketEntry::Single(single));
+            }
+            None => {
+                hash_buckets.remove(&digest);
             }
         }
     }
@@ -337,137 +910,13 @@ pub(crate) fn merge_duplicates(
         return summary;
     }
 
-    let (
-        names,
-        is_fn,
-        mergeable,
-        mut alive,
-        mut fn_hash,
-        mut is_fast_body,
-        mut hash_buckets,
-        mut groups,
-        mut caller_graph,
-    ) = {
-        let _prof = crate::profile::scope("link.dedup.index");
-        let mut reach_map: LookupMap<&str, &JsName> = LookupMap::with_capacity(reachable.len());
-        for name in reachable {
-            reach_map.entry(name.as_str()).or_insert(name);
-        }
-        let mut extra_roots_set: LookupSet<&str> = LookupSet::with_capacity(opts.roots.len());
-        for root in &opts.roots {
-            extra_roots_set.insert(root.as_str());
-        }
-
-        let cap = reach_map.len();
-        let mut names: Vec<&JsName> = Vec::with_capacity(cap);
-        let mut live_items: Vec<&LinkItem> = Vec::with_capacity(cap);
-        let mut is_fn: Vec<bool> = Vec::with_capacity(cap);
-        let mut mergeable: Vec<bool> = Vec::with_capacity(cap);
-        let mut fn_ids: Vec<u32> = Vec::with_capacity(cap);
-
-        // Single linear walk over the already-sorted `table`, giving every live item a dense ID
-        // whose numeric order equals lexicographical `JsName` order with zero `JsName` clones.
-        for (name, item) in table.iter() {
-            let Some(&reach_name) = reach_map.get(name.as_str()) else {
-                continue;
-            };
-            let id = names.len() as u32;
-            names.push(reach_name);
-            live_items.push(item);
-            let item_is_fn = item.kind == ItemKind::Fn;
-            is_fn.push(item_is_fn);
-            mergeable.push(item_is_fn && is_mergeable(item, name, pinned, &extra_roots_set));
-            if item_is_fn {
-                fn_ids.push(id);
-            }
-        }
-        if fn_ids.len() < 2 {
-            return summary;
-        }
-
-        let workers = crate::par::num_threads();
-        let fn_digests: Vec<(u32, u64, bool)> = if fn_ids.len() > 256 && workers > 1 {
-            let n_chunks = (workers * 8).clamp(1, fn_ids.len());
-            let chunk_size = fn_ids.len().div_ceil(n_chunks).max(1);
-            let chunks: Vec<&[u32]> = fn_ids.chunks(chunk_size).collect();
-            crate::par::map(&chunks, |chunk| {
-                chunk
-                    .iter()
-                    .map(|&id| {
-                        let (digest, is_fast) = hash_item_body(live_items[id as usize]);
-                        (id, digest, is_fast)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .into_iter()
-            .flatten()
-            .collect()
-        } else {
-            fn_ids
-                .iter()
-                .map(|&id| {
-                    let (digest, is_fast) = hash_item_body(live_items[id as usize]);
-                    (id, digest, is_fast)
-                })
-                .collect()
-        };
-
-        let n_live = names.len();
-        let mut fn_hash = vec![0u64; n_live];
-        let mut is_fast_body = vec![false; n_live];
-        let mut hash_buckets: IdentityMap<BucketEntry> =
-            IdentityMap::with_capacity_and_hasher(fn_ids.len(), IdentityBuildHasher::default());
-        let mut dirty_hashes: Vec<u64> = Vec::new();
-        for (id, digest, is_fast) in fn_digests {
-            fn_hash[id as usize] = digest;
-            is_fast_body[id as usize] = is_fast;
-            match hash_buckets.entry(digest) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(BucketEntry::Single(id));
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
-                    BucketEntry::Single(first) => {
-                        let first_id = *first;
-                        *entry.get_mut() = BucketEntry::Many(vec![first_id, id]);
-                        dirty_hashes.push(digest);
-                    }
-                    BucketEntry::Many(vec) => {
-                        vec.push(id);
-                    }
-                },
-            }
-        }
-        if dirty_hashes.is_empty() {
-            return summary;
-        }
-
-        let groups = groups_from_buckets(
-            &dirty_hashes,
-            &mut hash_buckets,
-            &mergeable,
-            &is_fast_body,
-            |id| Some(live_items[id as usize]),
-        );
-        if groups.is_empty() {
-            return summary;
-        }
-
-        let caller_graph = CallerGraph::build(&live_items, &names, &mergeable);
-        (
-            names,
-            is_fn,
-            mergeable,
-            vec![true; n_live],
-            fn_hash,
-            is_fast_body,
-            hash_buckets,
-            groups,
-            caller_graph,
-        )
+    let Some((mut state, mut groups)) = DedupState::build(table, reachable, pinned, opts.roots())
+    else {
+        return summary;
     };
 
     for group in &groups {
-        if let Some(item) = table.get_mut(names[group.winner as usize]) {
+        if let Some(item) = table.get_mut(state.items[group.winner].name) {
             item.optimization.select(
                 "link-dedup",
                 "merged-duplicate-bodies",
@@ -479,38 +928,13 @@ pub(crate) fn merge_duplicates(
         }
     }
 
-    let mut visited_gen = vec![0u32; names.len()];
-    let mut cur_gen = 0u32;
-    let mut dirty_hashes: Vec<u64> = Vec::new();
     for round in 0..MAX_ROUNDS {
-        let rewritten_fn_ids = commit_round(
-            table,
-            &groups,
-            &names,
-            &is_fn,
-            &mergeable,
-            &mut alive,
-            &fn_hash,
-            &mut hash_buckets,
-            &mut caller_graph,
-            &mut visited_gen,
-            &mut cur_gen,
-            &mut summary,
-            conflicts.as_deref_mut(),
-        );
+        let rewritten_fn_ids =
+            state.commit_round(table, &groups, &mut summary, conflicts.as_deref_mut());
         if round + 1 == MAX_ROUNDS || rewritten_fn_ids.is_empty() {
             break;
         }
-        groups = rehash_and_find_groups(
-            table,
-            &rewritten_fn_ids,
-            &names,
-            &mergeable,
-            &mut fn_hash,
-            &mut is_fast_body,
-            &mut hash_buckets,
-            &mut dirty_hashes,
-        );
+        groups = state.rehash_and_find_groups(table, &rewritten_fn_ids);
         if groups.is_empty() {
             break;
         }
@@ -523,9 +947,8 @@ pub(crate) fn merge_duplicates(
 fn groups_from_buckets<'a>(
     dirty_hashes: &[u64],
     hash_buckets: &mut IdentityMap<BucketEntry>,
-    mergeable: &[bool],
-    is_fast_body: &[bool],
-    mut get_item: impl FnMut(u32) -> Option<&'a LinkItem>,
+    items: &IndexVec<LiveId, LiveItemState<'_>>,
+    mut get_item: impl FnMut(LiveId, &JsName) -> Option<&'a LinkItem>,
 ) -> Vec<IdGroup> {
     let mut groups = Vec::new();
     for &digest in dirty_hashes {
@@ -539,10 +962,11 @@ fn groups_from_buckets<'a>(
         if !ids.windows(2).all(|w| w[0] < w[1]) {
             ids.sort_unstable();
         }
-        let mut views: Vec<(u32, BodyView<'a>)> = Vec::with_capacity(ids.len());
+        let mut views: Vec<(LiveId, BodyView<'a>)> = Vec::with_capacity(ids.len());
         for &id in ids.iter() {
-            if let Some(item) = get_item(id) {
-                views.push((id, body_view(item, is_fast_body[id as usize])));
+            let st = &items[id];
+            if let Some(item) = get_item(id, st.name) {
+                views.push((id, body_view(item, st.is_fast_body())));
             }
         }
         if views.len() < 2 {
@@ -551,10 +975,10 @@ fn groups_from_buckets<'a>(
         let all_equal = views[1..].iter().all(|(_, view)| view == &views[0].1);
         if all_equal {
             let winner = views[0].0;
-            let victims: Vec<u32> = views[1..]
+            let victims: Vec<LiveId> = views[1..]
                 .iter()
                 .map(|&(id, _)| id)
-                .filter(|&id| mergeable[id as usize])
+                .filter(|&id| items[id].mergeable())
                 .collect();
             if !victims.is_empty() {
                 groups.push(IdGroup { winner, victims });
@@ -562,7 +986,7 @@ fn groups_from_buckets<'a>(
             continue;
         }
         // Exact tie-break for true 64-bit hash collisions: partition by full `BodyView`.
-        let mut exact: BTreeMap<BodyView<'a>, Vec<u32>> = BTreeMap::new();
+        let mut exact: BTreeMap<BodyView<'a>, Vec<LiveId>> = BTreeMap::new();
         for (id, view) in views {
             exact.entry(view).or_default().push(id);
         }
@@ -571,10 +995,10 @@ fn groups_from_buckets<'a>(
                 continue;
             }
             let winner = members[0];
-            let victims: Vec<u32> = members[1..]
+            let victims: Vec<LiveId> = members[1..]
                 .iter()
                 .copied()
-                .filter(|&id| mergeable[id as usize])
+                .filter(|&id| items[id].mergeable())
                 .collect();
             if !victims.is_empty() {
                 groups.push(IdGroup { winner, victims });
@@ -583,337 +1007,6 @@ fn groups_from_buckets<'a>(
     }
     groups.sort_unstable_by_key(|group| group.winner);
     groups
-}
-
-/// Folds each group's victims into its winner, redirects only affected live callers using the
-/// reverse caller graph, and returns the dense IDs of live functions whose JS text changed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "borrows disjoint per-round state arrays directly without introducing wrapper churn"
-)]
-fn commit_round(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    groups: &[IdGroup],
-    names: &[&JsName],
-    is_fn: &[bool],
-    mergeable: &[bool],
-    alive: &mut [bool],
-    fn_hash: &[u64],
-    hash_buckets: &mut IdentityMap<BucketEntry>,
-    caller_graph: &mut CallerGraph,
-    visited_gen: &mut [u32],
-    cur_gen: &mut u32,
-    summary: &mut DedupSummary,
-    mut conflicts: Option<&mut Vec<ConflictRecord>>,
-) -> Vec<u32> {
-    let _prof = crate::profile::scope("link.dedup.commit");
-    let victim_count: usize = groups.iter().map(|group| group.victims.len()).sum();
-    let mut survivor: LookupMap<&str, (u32, u32)> = LookupMap::with_capacity(victim_count);
-    let mut min_victim_len = usize::MAX;
-    let mut max_victim_len = 0usize;
-    for group in groups {
-        for &victim_id in &group.victims {
-            alive[victim_id as usize] = false;
-            let vname = names[victim_id as usize].as_str();
-            let vlen = vname.len();
-            if vlen < min_victim_len {
-                min_victim_len = vlen;
-            }
-            if vlen > max_victim_len {
-                max_victim_len = vlen;
-            }
-            survivor.insert(vname, (victim_id, group.winner));
-        }
-    }
-
-    // Prune merged victims from their hash buckets once per winner bucket.
-    for group in groups {
-        let digest = fn_hash[group.winner as usize];
-        let action = match hash_buckets.get_mut(&digest) {
-            Some(BucketEntry::Many(vec)) => {
-                vec.retain(|&id| alive[id as usize]);
-                if vec.is_empty() {
-                    Some(None)
-                } else if vec.len() == 1 {
-                    Some(Some(vec[0]))
-                } else {
-                    None
-                }
-            }
-            Some(BucketEntry::Single(id)) if !alive[*id as usize] => Some(None),
-            _ => None,
-        };
-        if let Some(replacement) = action {
-            match replacement {
-                Some(single) => {
-                    hash_buckets.insert(digest, BucketEntry::Single(single));
-                }
-                None => {
-                    hash_buckets.remove(&digest);
-                }
-            }
-        }
-    }
-
-    for group in groups {
-        let winner_name = names[group.winner as usize];
-        let mut bytes_saved = 0usize;
-        // Temporarily move the survivor out of `table` so we can read every victim in place
-        // and move the winning victim's JIR body without cloning `LinkItem` or `LinkJir`.
-        let (winner_key, mut winner) = table
-            .remove_entry(winner_name)
-            .expect("a merge group's surviving item is in the table");
-        // Track the winning alias JIR by victim ID so a group with N victims performs zero
-        // `LinkJir::clone()`s and moves only the winning victim's JIR body into `winner`.
-        let mut best_jir_victim: Option<u32> = None;
-        for &victim_id in &group.victims {
-            let Some(duplicate) = table.get(names[victim_id as usize]) else {
-                continue;
-            };
-            bytes_saved += duplicate.js.len();
-            let cur_jir = match best_jir_victim {
-                Some(best_id) => &table[names[best_id as usize]].jir,
-                None => &winner.jir,
-            };
-            if decide_alias_body(&winner, cur_jir, duplicate, conflicts.as_deref_mut()) {
-                best_jir_victim = Some(victim_id);
-            }
-            winner.optimization.merge(&duplicate.optimization);
-            winner.allocator_provider = winner
-                .allocator_provider
-                .merge(duplicate.allocator_provider);
-            absorb_zombies(&mut winner, duplicate);
-        }
-        if let Some(best_id) = best_jir_victim {
-            if let Some(duplicate) = table.get_mut(names[best_id as usize]) {
-                winner.jir = std::mem::take(&mut duplicate.jir);
-            }
-        }
-        winner.optimization.apply("link-dedup");
-        table.insert(winner_key, winner);
-
-        let record = summary
-            .records
-            .entry(winner_name.clone())
-            .or_insert_with(|| DedupRecord {
-                winner: winner_name.clone(),
-                merged: BTreeSet::new(),
-                bytes_saved: 0,
-            });
-        record
-            .merged
-            .extend(group.victims.iter().map(|&id| names[id as usize].clone()));
-        record.bytes_saved += bytes_saved;
-    }
-
-    // Collect only live callers referencing at least one victim via the reverse caller graph.
-    *cur_gen = cur_gen.wrapping_add(1);
-    if *cur_gen == 0 {
-        visited_gen.fill(0);
-        *cur_gen = 1;
-    }
-    let gen = *cur_gen;
-    let mut to_rewrite_ids: Vec<u32> = Vec::new();
-    for group in groups {
-        for &victim_id in &group.victims {
-            caller_graph.for_each_caller(victim_id, |caller_id| {
-                let c = caller_id as usize;
-                if alive[c] && visited_gen[c] != gen {
-                    visited_gen[c] = gen;
-                    to_rewrite_ids.push(caller_id);
-                }
-            });
-        }
-    }
-    if to_rewrite_ids.is_empty() {
-        return Vec::new();
-    }
-    to_rewrite_ids.sort_unstable();
-
-    let to_rewrite: Vec<(u32, &LinkItem)> = to_rewrite_ids
-        .iter()
-        .filter_map(|&cid| table.get(names[cid as usize]).map(|item| (cid, item)))
-        .collect();
-
-    let rewrite_one = |cid: u32, item: &LinkItem| -> Option<RewrittenCaller> {
-        let mut replaced_refs: Vec<(u32, u32)> = Vec::new();
-        for referenced in &item.refs {
-            if let Some(&(victim_id, winner_id)) = survivor.get(referenced.as_str()) {
-                replaced_refs.push((victim_id, winner_id));
-            }
-        }
-        if replaced_refs.is_empty() {
-            return None;
-        }
-        let (js, map) = crate::minify::apply_renames_mapped_with(&item.js, &item.map, |id| {
-            let len = id.len();
-            if len < min_victim_len || len > max_victim_len {
-                return None;
-            }
-            survivor
-                .get(id)
-                .map(|&(_, winner_id)| names[winner_id as usize].as_str())
-        });
-        let js_changed = js != item.js;
-        Some(RewrittenCaller {
-            cid,
-            js,
-            map,
-            replaced_refs,
-            js_changed,
-        })
-    };
-
-    let workers = crate::par::num_threads();
-    let rewritten: Vec<RewrittenCaller> = if to_rewrite.len() > 64 && workers > 1 {
-        let n_chunks = (workers * 4).clamp(1, to_rewrite.len());
-        let chunk_size = to_rewrite.len().div_ceil(n_chunks).max(1);
-        let chunks: Vec<&[(u32, &LinkItem)]> = to_rewrite.chunks(chunk_size).collect();
-        crate::par::map(&chunks, |chunk| {
-            chunk
-                .iter()
-                .filter_map(|&(cid, item)| rewrite_one(cid, item))
-                .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .flatten()
-        .collect()
-    } else {
-        to_rewrite
-            .iter()
-            .filter_map(|&(cid, item)| rewrite_one(cid, item))
-            .collect()
-    };
-    drop(to_rewrite);
-
-    let mut rewritten_fn_ids: Vec<u32> = Vec::new();
-    for entry in rewritten {
-        if let Some(item) = table.get_mut(names[entry.cid as usize]) {
-            item.js = entry.js;
-            item.map = entry.map;
-            for (victim_id, winner_id) in entry.replaced_refs {
-                item.refs.remove(names[victim_id as usize]);
-                item.refs.insert(names[winner_id as usize].clone());
-                if mergeable[winner_id as usize] {
-                    caller_graph.add_edge(winner_id, entry.cid);
-                }
-            }
-            if entry.js_changed && is_fn[entry.cid as usize] {
-                rewritten_fn_ids.push(entry.cid);
-            }
-        }
-    }
-    rewritten_fn_ids
-}
-
-/// Re-hashes only the functions whose JS text changed in the previous round, updates their bucket
-/// membership, and discovers newly exposed duplicate groups in O(changed functions).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "borrows disjoint incremental dedup state arrays directly"
-)]
-fn rehash_and_find_groups(
-    table: &BTreeMap<JsName, LinkItem>,
-    rewritten_fn_ids: &[u32],
-    names: &[&JsName],
-    mergeable: &[bool],
-    fn_hash: &mut [u64],
-    is_fast_body: &mut [bool],
-    hash_buckets: &mut IdentityMap<BucketEntry>,
-    dirty_hashes: &mut Vec<u64>,
-) -> Vec<IdGroup> {
-    let _prof = crate::profile::scope("link.dedup.rehash");
-    let dirty_items: Vec<(u32, &LinkItem)> = rewritten_fn_ids
-        .iter()
-        .filter_map(|&cid| table.get(names[cid as usize]).map(|item| (cid, item)))
-        .collect();
-    let workers = crate::par::num_threads();
-    let rehashed: Vec<(u32, u64, bool)> = if dirty_items.len() > 256 && workers > 1 {
-        let n_chunks = (workers * 4).clamp(1, dirty_items.len());
-        let chunk_size = dirty_items.len().div_ceil(n_chunks).max(1);
-        let chunks: Vec<&[(u32, &LinkItem)]> = dirty_items.chunks(chunk_size).collect();
-        crate::par::map(&chunks, |chunk| {
-            chunk
-                .iter()
-                .map(|&(cid, item)| {
-                    let (digest, is_fast) = hash_item_body(item);
-                    (cid, digest, is_fast)
-                })
-                .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .flatten()
-        .collect()
-    } else {
-        dirty_items
-            .iter()
-            .map(|&(cid, item)| {
-                let (digest, is_fast) = hash_item_body(item);
-                (cid, digest, is_fast)
-            })
-            .collect()
-    };
-
-    dirty_hashes.clear();
-    for (cid, new_hash, is_fast) in rehashed {
-        is_fast_body[cid as usize] = is_fast;
-        let old_hash = fn_hash[cid as usize];
-        if new_hash == old_hash {
-            if matches!(hash_buckets.get(&old_hash), Some(BucketEntry::Many(_))) {
-                dirty_hashes.push(old_hash);
-            }
-            continue;
-        }
-        let old_action = match hash_buckets.get_mut(&old_hash) {
-            Some(BucketEntry::Single(id)) if *id == cid => Some(None),
-            Some(BucketEntry::Many(vec)) => {
-                vec.retain(|&id| id != cid);
-                if vec.is_empty() {
-                    Some(None)
-                } else if vec.len() == 1 {
-                    Some(Some(vec[0]))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(replacement) = old_action {
-            match replacement {
-                Some(single) => {
-                    hash_buckets.insert(old_hash, BucketEntry::Single(single));
-                }
-                None => {
-                    hash_buckets.remove(&old_hash);
-                }
-            }
-        }
-        fn_hash[cid as usize] = new_hash;
-        match hash_buckets.entry(new_hash) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(BucketEntry::Single(cid));
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
-                BucketEntry::Single(first) => {
-                    let first_id = *first;
-                    *entry.get_mut() = BucketEntry::Many(vec![first_id, cid]);
-                    dirty_hashes.push(new_hash);
-                }
-                BucketEntry::Many(vec) => {
-                    vec.push(cid);
-                    dirty_hashes.push(new_hash);
-                }
-            },
-        }
-    }
-    if dirty_hashes.is_empty() {
-        return Vec::new();
-    }
-    dirty_hashes.sort_unstable();
-    dirty_hashes.dedup();
-    groups_from_buckets(dirty_hashes, hash_buckets, mergeable, is_fast_body, |id| {
-        table.get(names[id as usize])
-    })
 }
 
 /// Decides whether `duplicate.jir` replaces the winner's current `cur_jir` under [`merge_aliases`]
@@ -1586,11 +1679,9 @@ mod tests {
             caller,
         ]);
         let reachable: Vec<JsName> = table.keys().cloned().collect();
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            source_map: true,
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_source_map(true);
 
         let summary = merge_duplicates(&mut table, &reachable, &BTreeSet::new(), &opts, None);
         assert!(summary.references_changed());
@@ -1780,11 +1871,9 @@ mod tests {
 
         let mut tbl = table(items);
         let reachable: Vec<JsName> = tbl.keys().cloned().collect();
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            source_map: true,
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_source_map(true);
 
         let summary = merge_duplicates(&mut tbl, &reachable, &BTreeSet::new(), &opts, None);
         assert_eq!(summary.records().count(), 120);
@@ -1901,18 +1990,16 @@ mod tests {
         // Include a duplicate entry in `reachable` to verify deduplication parity.
         reachable.push(reachable[0].clone());
 
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            roots: vec!["l0_c_002$h00000000000000ca".to_owned()],
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_roots(vec!["l0_c_002$h00000000000000ca".to_owned()]);
 
         let fast_summary = merge_duplicates(&mut fast_table, &reachable, &pinned, &opts, None);
 
         // Run the reference round-by-round oracle on `ref_table`.
         let mut ref_summary = DedupSummary::default();
         let mut ref_live: BTreeSet<JsName> = reachable.iter().cloned().collect();
-        let mut ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, &opts.roots);
+        let mut ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, opts.roots());
         for group in &ref_groups {
             if let Some(item) = ref_table.get_mut(&group.winner) {
                 item.optimization.select(
@@ -1936,7 +2023,7 @@ mod tests {
                 &mut ref_summary,
                 None,
             );
-            ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, &opts.roots);
+            ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, opts.roots());
         }
 
         assert_eq!(fast_summary.records, ref_summary.records);

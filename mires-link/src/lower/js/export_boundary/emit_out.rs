@@ -128,7 +128,7 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn string_rust_to_js(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
-        if self.cx.heap.native_string_enabled {
+        if self.cx.heap.native_string_enabled() {
             if self.cx.str_repr.is_host_utf16() {
                 return jsast::member(expr, "s");
             }
@@ -139,7 +139,7 @@ impl MarshalEmitter<'_, '_> {
 
         let (vec_key, vec_ty_opt, _) = string_vec_field(self.cx.table, self.cx.interns, str_ty);
         let vec_expr = jsast::member(expr, vec_key);
-        let use_native_vec = self.cx.heap.native_vec_enabled
+        let use_native_vec = self.cx.heap.native_vec_enabled()
             && vec_ty_opt.is_none_or(|vt| {
                 self.cx
                     .table
@@ -252,7 +252,7 @@ impl MarshalEmitter<'_, '_> {
     ) -> Expr {
         let is_zst = self.cx.table.is_zst(elem_ty);
         let elem_needs = !is_zst && self.needs_rust_to_js_value(elem_ty);
-        let native = self.cx.heap.native_vec_enabled && is_global;
+        let native = self.cx.heap.native_vec_enabled() && is_global;
         let ta_kind = (!is_zst)
             .then(|| {
                 crate::analysis::heap::native_vec_ta_kind(self.cx.table, self.cx.interns, elem_ty)
@@ -508,7 +508,7 @@ impl MarshalEmitter<'_, '_> {
             .get(info.pair_ty)
             .and_then(|d| d.js.transparent)
             .is_some();
-        let native = self.cx.heap.native_vec_enabled && info.is_global;
+        let native = self.cx.heap.native_vec_enabled() && info.is_global;
 
         self.iife_block("me", expr, |this, v_id| {
             let out_name = this.fresh("out");
@@ -580,7 +580,7 @@ impl MarshalEmitter<'_, '_> {
     fn set_entries_rust_to_js(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
         let elem_is_bstr_str = is_str_ref_ty(self.cx.table, info.elem_ty);
         let elem_is_zst = self.cx.table.is_zst(info.elem_ty);
-        let native = self.cx.heap.native_vec_enabled && info.is_global;
+        let native = self.cx.heap.native_vec_enabled() && info.is_global;
 
         self.iife_block("se", expr, |this, v_id| {
             let out_name = this.fresh("out");
@@ -635,8 +635,8 @@ impl MarshalEmitter<'_, '_> {
         let key_is_zst = self.cx.table.is_zst(map.key_ty);
         let key_is_bstr_str = is_str_ref_ty(self.cx.table, map.key_ty);
         let val_is_zst = is_set || self.cx.table.is_zst(map.val_ty);
-        let keys_native = self.cx.heap.native_vec_enabled && map.keys_is_global;
-        let vals_native = self.cx.heap.native_vec_enabled && map.vals_is_global;
+        let keys_native = self.cx.heap.native_vec_enabled() && map.keys_is_global;
+        let vals_native = self.cx.heap.native_vec_enabled() && map.vals_is_global;
 
         self.iife_block(prefix, expr, |this, root_id| {
             let out_name = this.fresh("out");
@@ -868,9 +868,12 @@ impl MarshalEmitter<'_, '_> {
         let val_is_tagged = matches!(
             self.cx.table.enum_repr(peeled_val),
             Some(
-                EnumRepr::Tag { fieldless: false }
-                    | EnumRepr::IntTag { fieldless: false }
-                    | EnumRepr::State
+                EnumRepr::Wire(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }
+                        | mires_object::jir::types::WireEnumRepr::State
+                ) | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::IntTag {
+                    fieldless: false
+                })
             )
         );
         let is_obj = jsast::binary(
@@ -1031,7 +1034,7 @@ impl MarshalEmitter<'_, '_> {
                 let (mut stmts, out_expr) = this.emit_named_fields_rust_to_js_stmts(
                     peeled,
                     idx,
-                    &variant.fields,
+                    variant.fields.as_slice(),
                     vec![(js_tag.to_owned(), jsast::string(wire_vname))],
                     |inner, _, field| {
                         inner.extract_variant_field(repr, idx, field.key, field.ty, v_id.clone())
@@ -1214,8 +1217,8 @@ mod tests {
     use mires_object::jir::interns::Interns;
     use mires_object::jir::semantic::DefinitionId;
     use mires_object::jir::types::{
-        BoundaryKind, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
-        TypeId, TypeKind, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeId,
+        TypeKind, VariantDescriptor,
     };
 
     use super::super::{lower_export_out_body, BoundaryCx};
@@ -1232,20 +1235,16 @@ mod tests {
             },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: mires_object::jir::types::IntWidth::W32,
-                }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: ty,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: mires_object::jir::types::IntWidth::W32,
+                }),
             },
         });
         ty
@@ -1265,45 +1264,47 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: vec![inner],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: mires_object::index_vec::IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: Vec::new(),
+                            fields: mires_object::index_vec::IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
-                                key: FieldKey::Name(s_0),
-                                ty: inner,
-                                offset: 0,
-                            }],
+                            fields: mires_object::index_vec::IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_0),
+                                    ty: inner,
+                                    offset: 0,
+                                },
+                            ]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
-                },
-                meta: mires_object::jir::types::AdtMeta {
-                    boundary_kind: BoundaryKind::Option,
-                    ..Default::default()
+                    meta: mires_object::jir::types::EnumMeta {
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                        ..mires_object::jir::types::EnumMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: ty,
-                unsized_tail: None,
-                enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Enum(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                ),
             },
         });
         ty
@@ -1322,15 +1323,17 @@ mod tests {
             .enumerate()
             .map(|(idx, (vname, fields))| VariantDescriptor {
                 name: interns.intern_str(vname),
-                fields: fields
-                    .iter()
-                    .enumerate()
-                    .map(|(fi, (fname, fty))| FieldDescriptor {
-                        key: FieldKey::Name(interns.intern_str(fname)),
-                        ty: *fty,
-                        offset: (fi * 4) as u64,
-                    })
-                    .collect(),
+                fields: mires_object::index_vec::IndexVec::from(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(fi, (fname, fty))| FieldDescriptor {
+                            key: FieldKey::Name(interns.intern_str(fname)),
+                            ty: *fty,
+                            offset: (fi * 4) as u64,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
                 logical_discr: idx as i128,
             })
             .collect();
@@ -1343,27 +1346,27 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vds,
+                    variants: mires_object::index_vec::IndexVec::from(vds),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key,
+                    meta: mires_object::jir::types::EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
-                int: None,
                 is_indirect: true,
                 needs_clone: true,
                 crosses_transparent_union: false,
                 transparent: None,
                 peeled: ty,
-                unsized_tail: None,
-                enum_repr: Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
-                pointer_form: None,
                 byte_element: false,
-                fields: Vec::new(),
+                shape: mires_object::jir::types::JsShape::Enum(
+                    mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                ),
             },
         });
         ty

@@ -769,7 +769,7 @@ impl WindowAliasCfg<'_> {
         }
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(obj, _) => self.visit_expr_mut(obj, aliases, handler),
+            AssignTarget::Member { object: obj, .. } => self.visit_expr_mut(obj, aliases, handler),
             AssignTarget::Index(obj, idx) => {
                 self.visit_expr_mut(obj, aliases, handler);
                 self.visit_expr_mut(idx, aliases, handler);
@@ -833,7 +833,7 @@ impl WindowAliasCfg<'_> {
                     let mut w = HashSet::new();
                     match lhs {
                         AssignTarget::Ident(_) => unreachable!(),
-                        AssignTarget::Member(obj, _) => {
+                        AssignTarget::Member { object: obj, .. } => {
                             collect_written_idents_expr(obj, &mut w);
                         }
                         AssignTarget::Index(obj, idx) => {

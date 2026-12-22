@@ -7,7 +7,8 @@ use mires_runtime::rt_helper::ShimHelper;
 use crate::jir::semantic::{BodySemantic, StandardOperation};
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, EnumRepr, FieldKey, NominalAbi, PinnedBoundary,
-    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    RepresentationCandidate, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    WireEnumRepr,
 };
 use crate::jsast::{self, BinOp, Expr, Stmt};
 use crate::lower::semantic_ops::{
@@ -165,7 +166,7 @@ pub(super) fn check_ordered_config(
     match k_kind {
         KeyKind::Primitive => {}
         KeyKind::StrRef | KeyKind::OwnedString => {
-            if !cfg.bstr || cx.fat_str {
+            if !cfg.str_repr.is_bytes() || !cx.str_repr.is_bytes() {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
         }
@@ -193,7 +194,7 @@ pub(super) fn classify_clone_val(
     }
     if !v_desc.js.is_indirect
         && (is_trivial_clone_primitive(v_desc)
-            || (!cx.fat_str && is_shared_str(cx.table, v_desc.id)))
+            || (!cx.str_repr.is_fat() && is_shared_str(cx.table, v_desc.id)))
     {
         return Some(CloneValKind::DirectCopy);
     }
@@ -201,8 +202,8 @@ pub(super) fn classify_clone_val(
         && v_desc.candidate() == RepresentationCandidate::String
         && v_desc.allocator() == AllocatorIdentity::Global
         && cx.native_string_enabled
-        && cfg.bstr
-        && !cx.fat_str
+        && cfg.str_repr.is_bytes()
+        && !cx.str_repr.is_fat()
     {
         return Some(CloneValKind::NativeString);
     }
@@ -232,7 +233,7 @@ pub(super) fn owned_key_lowering_for(
         KeyKind::Primitive => Ok(KeyLowering::Direct),
         KeyKind::PackedIntTuple(spec) => Ok(KeyLowering::PackedTuple(spec)),
         KeyKind::StrRef => {
-            if cx.fat_str {
+            if cx.str_repr.is_fat() {
                 Ok(KeyLowering::FatStrRef)
             } else {
                 Ok(KeyLowering::Direct)
@@ -324,7 +325,7 @@ pub(super) fn lookup_key_lowering_for(
         }
         KeyKind::StrRef => {
             if q_desc.kind == TypeKind::Str {
-                if cx.fat_str {
+                if cx.str_repr.is_fat() {
                     Ok(KeyLowering::FatStrRef)
                 } else {
                     Ok(KeyLowering::Direct)
@@ -334,7 +335,7 @@ pub(super) fn lookup_key_lowering_for(
                 TypeKind::Reference { pointee: p, mutable: false }
                     if cx.table.get(cx.table.peeled(p)).is_some_and(|d| d.kind == TypeKind::Str)
             ) {
-                if cx.fat_str {
+                if cx.str_repr.is_fat() {
                     Ok(KeyLowering::FatStrSlotDeref)
                 } else {
                     Ok(KeyLowering::SlotDeref)
@@ -345,7 +346,7 @@ pub(super) fn lookup_key_lowering_for(
         }
         KeyKind::OwnedString => {
             if q_desc.kind == TypeKind::Str {
-                if cx.fat_str {
+                if cx.str_repr.is_fat() {
                     Ok(KeyLowering::FatStrRef)
                 } else {
                     Ok(KeyLowering::Direct)
@@ -670,23 +671,23 @@ fn decode_part(expr: Expr, bits: u8, signed: bool, is_bool: bool) -> Expr {
 pub(crate) fn emit_pack_tuple(tuple_expr: Expr, spec: PackedTupleSpec) -> Expr {
     let a = unsigned_part(
         jsast::index(tuple_expr.clone(), jsast::num(0)),
-        spec.a_bits,
-        spec.a_bool,
+        spec.a.bits,
+        spec.a.is_bool(),
     );
     let b = unsigned_part(
         jsast::index(tuple_expr, jsast::num(1)),
-        spec.b_bits,
-        spec.b_bool,
+        spec.b.bits,
+        spec.b.is_bool(),
     );
     if spec.fits_u32() {
-        let shifted = jsast::binary(BinOp::Shl, a, jsast::num(f64::from(spec.b_bits)));
+        let shifted = jsast::binary(BinOp::Shl, a, jsast::num(f64::from(spec.b.bits)));
         jsast::binary(
             BinOp::UShr,
             jsast::binary(BinOp::BitOr, shifted, b),
             jsast::num(0),
         )
     } else {
-        let mult = (1u64 << spec.b_bits) as f64;
+        let mult = (1u64 << spec.b.bits) as f64;
         jsast::binary(
             BinOp::Add,
             jsast::binary(BinOp::Mul, a, jsast::num(mult)),
@@ -700,16 +701,16 @@ pub(crate) fn emit_unpack_tuple(key_expr: Expr, spec: PackedTupleSpec) -> Expr {
         let a_raw = jsast::binary(
             BinOp::UShr,
             key_expr.clone(),
-            jsast::num(f64::from(spec.b_bits)),
+            jsast::num(f64::from(spec.b.bits)),
         );
-        let b_mask = (1u32 << spec.b_bits) - 1;
+        let b_mask = (1u32 << spec.b.bits) - 1;
         let b_raw = jsast::binary(BinOp::BitAnd, key_expr, jsast::num(f64::from(b_mask)));
         jsast::array(vec![
-            decode_part(a_raw, spec.a_bits, spec.a_signed, spec.a_bool),
-            decode_part(b_raw, spec.b_bits, spec.b_signed, spec.b_bool),
+            decode_part(a_raw, spec.a.bits, spec.a.is_signed(), spec.a.is_bool()),
+            decode_part(b_raw, spec.b.bits, spec.b.is_signed(), spec.b.is_bool()),
         ])
     } else {
-        let mult = (1u64 << spec.b_bits) as f64;
+        let mult = (1u64 << spec.b.bits) as f64;
         let a_raw = jsast::method_call(
             jsast::id("Math"),
             "floor",
@@ -721,8 +722,8 @@ pub(crate) fn emit_unpack_tuple(key_expr: Expr, spec: PackedTupleSpec) -> Expr {
         );
         let b_raw = jsast::binary(BinOp::Rem, key_expr, jsast::num(mult));
         jsast::array(vec![
-            decode_part(a_raw, spec.a_bits, spec.a_signed, spec.a_bool),
-            decode_part(b_raw, spec.b_bits, spec.b_signed, spec.b_bool),
+            decode_part(a_raw, spec.a.bits, spec.a.is_signed(), spec.a.is_bool()),
+            decode_part(b_raw, spec.b.bits, spec.b.is_signed(), spec.b.is_bool()),
         ])
     }
 }
@@ -744,7 +745,7 @@ pub(super) fn emit_decode_owned_key(
             }
         }
         KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
-        KeyKind::StrRef if !cx.fat_str => Some(key_expr),
+        KeyKind::StrRef if !cx.str_repr.is_fat() => Some(key_expr),
         _ => None,
     }
 }
@@ -804,11 +805,12 @@ pub(super) fn option_layout_for(
     if !matches!(
         cx.table.enum_repr(result.id),
         Some(
-            EnumRepr::Number { .. }
-                | EnumRepr::Tag { .. }
-                | EnumRepr::IntTag { .. }
-                | EnumRepr::NullNiche { .. }
-                | EnumRepr::SentinelNiche { .. }
+            EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { .. })
+                | EnumRepr::Specialized(
+                    SpecializedEnumRepr::IntTag { .. }
+                        | SpecializedEnumRepr::NullNiche { .. }
+                        | SpecializedEnumRepr::SentinelNiche { .. }
+                )
         )
     ) {
         return Err(SemanticDecline::WrongReturnType);

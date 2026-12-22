@@ -433,7 +433,7 @@ impl MarshalEmitter<'_, '_> {
         src: Expr,
     ) -> Expr {
         if let Some(tf) = self.cx.table.get(ty).and_then(|d| d.js.transparent) {
-            return if f_idx == tf.field {
+            return if f_idx == tf.field.as_u32() {
                 src
             } else {
                 jsast::undefined()
@@ -456,7 +456,7 @@ impl MarshalEmitter<'_, '_> {
         if let Some(tf) = self.cx.table.get(ty).and_then(|d| d.js.transparent) {
             return decoded
                 .into_iter()
-                .find(|(idx, _, _)| *idx == tf.field)
+                .find(|(idx, _, _)| *idx == tf.field.as_u32())
                 .map_or_else(jsast::undefined, |(_, _, expr)| expr);
         }
         jsast::object(decoded.into_iter().map(|(_, k, v)| (k, v)).collect())
@@ -664,7 +664,7 @@ impl MarshalEmitter<'_, '_> {
             let (mut stmts, out_expr) = self.emit_named_fields_rust_to_js_stmts(
                 ty,
                 v_idx,
-                &variant.fields,
+                variant.fields.as_slice(),
                 vec![(tag_key.to_owned(), jsast::string(wire_vname))],
                 |this, _, f| read_vfield(this, f, v_id.clone()),
             );
@@ -675,12 +675,12 @@ impl MarshalEmitter<'_, '_> {
         if variant.fields.is_empty() {
             return vec![jsast::ret(jsast::string(wire_vname))];
         }
-        if is_tuple_fields(self.cx, ty, v_idx, &variant.fields) {
+        if is_tuple_fields(self.cx, ty, v_idx, variant.fields.as_slice()) {
             let payload = self.tuple_fields_codec_rust_to_js(
                 v_id.clone(),
                 ty,
                 v_idx,
-                &variant.fields,
+                variant.fields.as_slice(),
                 |this, _, f, src| read_vfield(this, f, src),
             );
             return vec![jsast::ret(jsast::object(vec![(wire_vname, payload)]))];
@@ -688,7 +688,7 @@ impl MarshalEmitter<'_, '_> {
         let (mut stmts, payload) = self.emit_named_fields_rust_to_js_stmts(
             ty,
             v_idx,
-            &variant.fields,
+            variant.fields.as_slice(),
             Vec::new(),
             |this, _, f| read_vfield(this, f, v_id.clone()),
         );
@@ -759,7 +759,12 @@ impl MarshalEmitter<'_, '_> {
             let (mut body, decoded) = if variant.fields.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
-                self.emit_named_fields_js_to_rust_stmts(peeled, v_idx, &variant.fields, &v_id)
+                self.emit_named_fields_js_to_rust_stmts(
+                    peeled,
+                    v_idx,
+                    variant.fields.as_slice(),
+                    &v_id,
+                )
             };
             let constructed = if policy.strict_codec {
                 self.construct_enum_variant(peeled, v_idx, decoded)
@@ -789,7 +794,13 @@ impl MarshalEmitter<'_, '_> {
                 jsast::member(v_id.clone(), tag_key)
             };
             let require_str = if use_raw_rust_tags {
-                matches!(repr, Some(EnumRepr::Tag { .. })).then_some(value::TAG)
+                matches!(
+                    repr,
+                    Some(EnumRepr::Wire(
+                        mires_object::jir::types::WireEnumRepr::Tag { .. }
+                    ))
+                )
+                .then_some(value::TAG)
             } else {
                 Some(tag_key)
             };
@@ -831,11 +842,11 @@ impl MarshalEmitter<'_, '_> {
                     continue;
                 }
                 let (mut inner_stmts, decoded) =
-                    if is_tuple_fields(this.cx, peeled, v_idx, &variant.fields) {
+                    if is_tuple_fields(this.cx, peeled, v_idx, variant.fields.as_slice()) {
                         this.emit_tuple_fields_codec_js_to_rust(
                             peeled,
                             v_idx,
-                            &variant.fields,
+                            variant.fields.as_slice(),
                             &val_id,
                         )
                     } else {
@@ -843,7 +854,7 @@ impl MarshalEmitter<'_, '_> {
                         let (field_stmts, decoded) = this.emit_named_fields_js_to_rust_stmts(
                             peeled,
                             v_idx,
-                            &variant.fields,
+                            variant.fields.as_slice(),
                             &val_id,
                         );
                         stmts.extend(field_stmts);

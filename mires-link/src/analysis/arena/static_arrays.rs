@@ -9,7 +9,7 @@ use mires_object::object::ItemKind;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 
-use super::{mask_bits, width_max, ProgramBoundsFacts};
+use super::{width_max, ProgramBoundsFacts};
 
 pub(super) fn collect_static_array_bounds(
     table: &BTreeMap<JsName, LinkItem>,
@@ -108,10 +108,10 @@ fn scalar_items_bounds(
     let mut hi = 0u128;
     let mut small = (items.len() <= 512).then(|| Vec::with_capacity(items.len()));
     for elem in items {
-        let ConstTree::Scalar { bits: raw, bytes } = elem else {
+        let ConstTree::Scalar { bits: raw, width } = elem else {
             return (None, None);
         };
-        let v = mask_bits(*raw, *bytes).min(max_val);
+        let v = width.truncate(*raw).min(max_val);
         lo = lo.min(v);
         hi = hi.max(v);
         if let Some(ref mut vec) = small {

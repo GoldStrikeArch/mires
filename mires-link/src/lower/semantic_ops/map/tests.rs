@@ -4,35 +4,29 @@ use crate::jir::repr::Carrier;
 use crate::jir::semantic::{AbiSignature, DefinitionId, Signature};
 use crate::jir::semantic::{BodySemantic, StandardOperation};
 use crate::jir::types::{
-    AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, PinnedBoundary, RepresentationCandidate,
-    TypeDescriptor, TypeId, TypeKind,
+    EnumBoundaryKind, EnumMeta, EnumRepr, FieldDescriptor, FieldKey, HeapAllocator, IntFacts,
+    JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate,
+    SpecializedEnumRepr, StructBoundaryKind, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+    TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
 };
-use crate::jir::types::{FieldDescriptor, IntFacts, JsFacts, LayoutFacts, VariantDescriptor};
+use mires_object::index_vec::IndexVec;
 
 fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let tid = TypeId(id);
-    let int = match kind {
-        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-        _ => None,
+    let shape = match kind {
+        TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+        _ => JsShape::Plain,
     };
+    let mut js = JsFacts::plain(tid);
+    js.is_indirect = is_indirect;
+    js.needs_clone = is_indirect;
+    js.shape = shape;
     TypeDescriptor {
         id: tid,
         name: None,
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
-        js: JsFacts {
-            int,
-            is_indirect,
-            needs_clone: is_indirect,
-            peeled: tid,
-            transparent: None,
-            crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
-            byte_element: false,
-            pointer_form: None,
-            fields: Vec::new(),
-        },
+        js,
     }
 }
 
@@ -72,15 +66,17 @@ fn build_map_fixture(indirect_val: bool) -> (Interns, TypeId, TypeId, TypeId, Ty
                     local_hash: 11,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: fx,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Name(fx),
                         ty: u32_ty,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -104,17 +100,19 @@ fn build_map_fixture(indirect_val: bool) -> (Interns, TypeId, TypeId, TypeId, Ty
                 local_hash: 99,
             },
             args: vec![u32_ty, val_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         24,
         true,
     );
-    map_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::BTreeMap;
-    map_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+    map_desc.struct_meta_mut().unwrap().candidate =
+        StructCandidate::BTreeMap(HeapAllocator::Global);
     interns.types.insert(map_desc);
 
     let mut mut_ref = mk_desc(
@@ -126,7 +124,7 @@ fn build_map_fixture(indirect_val: bool) -> (Interns, TypeId, TypeId, TypeId, Ty
         4,
         false,
     );
-    mut_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    mut_ref.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(mut_ref);
 
     let mut opt_desc = mk_desc(
@@ -137,33 +135,35 @@ fn build_map_fixture(indirect_val: bool) -> (Interns, TypeId, TypeId, TypeId, Ty
                 local_hash: 77,
             },
             args: vec![val_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: none_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: some_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0),
                             ty: val_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
     );
-    opt_desc.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    opt_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(opt_desc);
 
     let mut kref = mk_desc(
@@ -175,7 +175,7 @@ fn build_map_fixture(indirect_val: bool) -> (Interns, TypeId, TypeId, TypeId, Ty
         4,
         false,
     );
-    kref.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    kref.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(kref);
 
     (interns, unit, u32_ty, val_ty, mut_map_ref, opt_val)
@@ -218,7 +218,7 @@ fn btree_map_clear_elides_map_clear_on_drop_only() {
             element_glue: None,
             native_string_enabled: false,
             native_vec_enabled: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
             utf16_str_enabled: false,
         };
         let mut helpers = BTreeSet::new();
@@ -252,7 +252,7 @@ fn btree_map_insert_and_remove_emit_unused_result_fast_paths() {
             element_glue: None,
             native_string_enabled: false,
             native_vec_enabled: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
             utf16_str_enabled: false,
         };
         let mut helpers = BTreeSet::new();
@@ -290,7 +290,7 @@ fn btree_map_insert_and_remove_emit_unused_result_fast_paths() {
             element_glue: None,
             native_string_enabled: false,
             native_vec_enabled: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
             utf16_str_enabled: false,
         };
         let remove_js = render_stmts(
@@ -344,7 +344,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    imm_map_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    imm_map_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(imm_map_ref_desc);
     let imm_val_ref = TypeId(10);
     let mut imm_val_ref_desc = mk_desc(
@@ -356,7 +356,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    imm_val_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    imm_val_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(imm_val_ref_desc);
     let none_name = interns.intern_str("None");
     let some_name = interns.intern_str("Some");
@@ -369,41 +369,42 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
                 local_hash: 78,
             },
             args: vec![imm_val_ref],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: none_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: some_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0),
                             ty: imm_val_ref,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         false,
     );
-    opt_ref_desc.js.enum_repr =
-        Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    opt_ref_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     let opt_ref_id = opt_ref_desc.id;
     interns.types.insert(opt_ref_desc);
     interns.types.set_specialized_enum_repr(
         opt_ref_id,
-        mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
         },
     );
 
@@ -417,11 +418,13 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
                 local_hash: 1,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: rs_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         16,
         true,
@@ -434,17 +437,18 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
                 local_hash: 2,
             },
             args: vec![u32_ty, val_ty, TypeId(19)],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         24,
         true,
     );
-    hm_desc.adt_meta_mut().unwrap().boundary = PinnedBoundary::None;
-    hm_desc.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    hm_desc.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::StdHashMap;
     interns.types.insert(hm_desc);
     let hm_mut_ref = TypeId(21);
     let mut hm_mut_ref_desc = mk_desc(
@@ -456,7 +460,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    hm_mut_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    hm_mut_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(hm_mut_ref_desc);
     let hm_imm_ref = TypeId(26);
     let mut hm_imm_ref_desc = mk_desc(
@@ -468,7 +472,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    hm_imm_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    hm_imm_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(hm_imm_ref_desc);
 
     let mut hs_desc = mk_desc(
@@ -479,16 +483,18 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
                 local_hash: 3,
             },
             args: vec![u32_ty, TypeId(19)],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         24,
         true,
     );
-    hs_desc.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashSet;
+    hs_desc.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::StdHashSet;
     interns.types.insert(hs_desc);
     let hs_mut_ref = TypeId(23);
     let mut hs_mut_ref_desc = mk_desc(
@@ -500,7 +506,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    hs_mut_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    hs_mut_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(hs_mut_ref_desc);
     let hs_imm_ref = TypeId(27);
     let mut hs_imm_ref_desc = mk_desc(
@@ -512,7 +518,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    hs_imm_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    hs_imm_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(hs_imm_ref_desc);
 
     // HostHashMap<u32, u32> (direct transparent handle -> &mut uses PointerForm::Slot).
@@ -524,16 +530,18 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
                 local_hash: 4,
             },
             args: vec![u32_ty, val_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         4,
         false,
     );
-    host_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostHashMap;
+    host_hm.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::HostHashMap;
     interns.types.insert(host_hm);
     let host_hm_mut_ref = TypeId(25);
     let mut host_hm_mut_ref_desc = mk_desc(
@@ -545,17 +553,17 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
         4,
         false,
     );
-    host_hm_mut_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    host_hm_mut_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(host_hm_mut_ref_desc);
 
     // Emit unboxed StdHashMap ops.
-    let unboxed = MapRewriteOpts {
-        unboxed_values: true,
-        ..MapRewriteOpts::default()
+    let unboxed = MapStorage::JsMap {
+        values: JsMapValueMode::UnboxedDirect,
+        iter: JsMapIterMode::Live,
     };
-    let boxed = MapRewriteOpts {
-        unboxed_values: false,
-        ..MapRewriteOpts::default()
+    let boxed = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
     };
     let drop_glue_name = JsName::new("drop_val".to_owned());
     let lower_op = |kind, op, args: Vec<TypeId>, result: TypeId, opts, glue: Option<&JsName>| {
@@ -575,7 +583,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
             element_glue: glue,
             native_string_enabled: false,
             native_vec_enabled: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
             utf16_str_enabled: false,
         };
         rewrite_collection(&cx, kind, op, opts).expect("rewrite_collection")
@@ -874,86 +882,42 @@ fn mk_option(interns: &mut Interns, id: u128, payload: TypeId, repr: EnumRepr) -
                 local_hash: id as u64,
             },
             args: vec![payload],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: none_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: some_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0),
                             ty: payload,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
     );
     let (wire_repr, spec_repr) = match repr {
-        EnumRepr::Number { width, signed } => (
-            mires_object::jir::types::WireEnumRepr::Number { width, signed },
-            None,
-        ),
-        EnumRepr::Tag { fieldless } => (
-            mires_object::jir::types::WireEnumRepr::Tag { fieldless },
-            None,
-        ),
-        EnumRepr::State => (mires_object::jir::types::WireEnumRepr::State, None),
-        EnumRepr::IntTag { fieldless } => (
-            mires_object::jir::types::WireEnumRepr::Tag { fieldless },
-            Some(mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless }),
-        ),
-        EnumRepr::NullNiche {
-            none_variant,
-            some_variant,
-        } => (
-            mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
-            Some(mires_object::jir::types::SpecializedEnumRepr::NullNiche {
-                none_variant,
-                some_variant,
-            }),
-        ),
-        EnumRepr::SentinelNiche {
-            none_variant,
-            some_variant,
-            some_field,
-        } => (
-            mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
-            Some(
-                mires_object::jir::types::SpecializedEnumRepr::SentinelNiche {
-                    none_variant,
-                    some_variant,
-                    some_field,
-                },
-            ),
-        ),
-        EnumRepr::ErrBox {
-            ok_variant,
-            ok_field,
-            err_variant,
-            err_field,
-        } => (
-            mires_object::jir::types::WireEnumRepr::Tag { fieldless: false },
-            Some(mires_object::jir::types::SpecializedEnumRepr::ErrBox {
-                ok_variant,
-                ok_field,
-                err_variant,
-                err_field,
-            }),
-        ),
+        EnumRepr::Wire(wire) => (wire, None),
+        EnumRepr::Specialized(spec) => {
+            let fieldless = matches!(spec, SpecializedEnumRepr::IntTag { fieldless: true });
+            (WireEnumRepr::Tag { fieldless }, Some(spec))
+        }
     };
-    opt.js.enum_repr = Some(wire_repr);
+    opt.js.shape = JsShape::Enum(wire_repr);
     interns.types.insert(opt);
     if let Some(spec) = spec_repr {
         interns.types.set_specialized_enum_repr(TypeId(id), spec);
@@ -963,7 +927,7 @@ fn mk_option(interns: &mut Interns, id: u128, payload: TypeId, repr: EnumRepr) -
 
 fn mk_ref_desc(interns: &mut Interns, id: u128, pointee: TypeId, mutable: bool) -> TypeId {
     let mut r = mk_desc(id, TypeKind::Reference { pointee, mutable }, 4, false);
-    r.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    r.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(r);
     TypeId(id)
 }
@@ -983,11 +947,13 @@ fn mk_iter_struct(
                 local_hash: hash,
             },
             args: vec![k_ty, v_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         16,
         true,
@@ -1049,17 +1015,19 @@ fn build_ordered_fixture(key_desc: TypeDescriptor, val_desc: TypeDescriptor) -> 
                 local_hash: 150,
             },
             args: vec![key_ty, val_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         24,
         true,
     );
-    map_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::BTreeMap;
-    map_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+    map_desc.struct_meta_mut().unwrap().candidate =
+        StructCandidate::BTreeMap(HeapAllocator::Global);
     interns.types.insert(map_desc);
     let map_ref = mk_ref_desc(&mut interns, 16, map_ty, false);
     let map_mut_ref = mk_ref_desc(&mut interns, 17, map_ty, true);
@@ -1090,10 +1058,10 @@ fn build_ordered_fixture(key_desc: TypeDescriptor, val_desc: TypeDescriptor) -> 
         .types
         .insert(mk_desc(33, TypeKind::Tuple(vec![key_ty, val_ty]), 16, true));
 
-    let null_niche = EnumRepr::NullNiche {
-        none_variant: 0,
-        some_variant: 1,
-    };
+    let null_niche = EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+        none_variant: VariantIdx(0),
+        some_variant: VariantIdx(1),
+    });
     let opt_val = mk_option(&mut interns, 40, val_ty, null_niche);
     let opt_val_ref = mk_option(&mut interns, 41, val_ref, null_niche);
     let opt_val_mut_ref = mk_option(&mut interns, 42, val_mut_ref, null_niche);
@@ -1169,7 +1137,7 @@ fn emit_map_fn(
         element_glue: None,
         native_string_enabled,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: cfg.str_repr,
         utf16_str_enabled: false,
     };
     let rw = crate::lower::semantic_ops::rewrite_map(&cx, cfg)
@@ -1358,17 +1326,18 @@ fn ordered_btree_map_string_u64_end_to_end_in_node() {
                 local_hash: 100,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
-    str_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+    str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     str_desc.layout.drop = mires_object::jir::types::DropKind::Structural;
 
     let u64_desc = mk_desc(
@@ -1382,7 +1351,7 @@ fn ordered_btree_map_string_u64_end_to_end_in_node() {
     );
     let f = build_ordered_fixture(str_desc, u64_desc);
     let cfg = MapLowerConfig {
-        bstr: true,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         preserve_key: true,
     };
     let fns = emit_string_u64_ops(&f, cfg);
@@ -1516,9 +1485,9 @@ fn ordered_btree_map_i32_and_i64_end_to_end_in_node() {
             false,
         );
         let f = build_ordered_fixture(k_desc, v_desc);
-        // Primitive keys work even with bstr=false, preserve_key=false!
+        // Primitive keys work even with HostUtf16, preserve_key=false!
         let cfg = MapLowerConfig {
-            bstr: false,
+            str_repr: crate::lower::StrWireRepr::HostUtf16,
             preserve_key: false,
         };
         let emit = |name: &str, op: StandardOperation, args: Vec<TypeId>, ret: TypeId| {
@@ -1655,17 +1624,18 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
                 local_hash: 100,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
-    str_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+    str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
     let u64_desc = mk_desc(
         11,
         TypeKind::Integer {
@@ -1678,7 +1648,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
     let f = build_ordered_fixture(str_desc, u64_desc);
     let iter_sig = mk_sig(vec![f.map_ref], f.iter_ty);
 
-    // UTF-16 mode (bstr = false): MUST decline ordered String BTreeMap!
+    // UTF-16 mode (HostUtf16): MUST decline ordered String BTreeMap!
     let cx_utf16 = LowerCx {
         semantic: BodySemantic::Standard(StandardOperation::BTreeMapIter),
         sig: &iter_sig,
@@ -1687,14 +1657,14 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         element_glue: None,
         native_string_enabled: false,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::HostUtf16,
         utf16_str_enabled: false,
     };
     assert!(
         crate::lower::semantic_ops::rewrite_map(
             &cx_utf16,
             MapLowerConfig {
-                bstr: false,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
                 preserve_key: true,
             },
         )
@@ -1702,7 +1672,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         "UTF-16 mode must decline ordered String BTreeMap"
     );
 
-    // fat_str = true: MUST decline ordered String BTreeMap even when bstr = true!
+    // FatSlice mode: MUST decline ordered String BTreeMap even when cfg requests Bytes!
     let cx_fat = LowerCx {
         semantic: BodySemantic::Standard(StandardOperation::BTreeMapIter),
         sig: &iter_sig,
@@ -1711,14 +1681,14 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         element_glue: None,
         native_string_enabled: false,
         native_vec_enabled: false,
-        fat_str: true,
+        str_repr: crate::lower::StrWireRepr::FatSlice,
         utf16_str_enabled: false,
     };
     assert!(
         crate::lower::semantic_ops::rewrite_map(
             &cx_fat,
             MapLowerConfig {
-                bstr: true,
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 preserve_key: true,
             },
         )
@@ -1726,7 +1696,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         "fat_str mode must decline ordered String BTreeMap"
     );
 
-    // bstr = true && fat_str = false: ADMITTED!
+    // Bytes mode: ADMITTED!
     let cx_ok = LowerCx {
         semantic: BodySemantic::Standard(StandardOperation::BTreeMapIter),
         sig: &iter_sig,
@@ -1735,14 +1705,14 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         element_glue: None,
         native_string_enabled: true,
         native_vec_enabled: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     assert!(
         crate::lower::semantic_ops::rewrite_map(
             &cx_ok,
             MapLowerConfig {
-                bstr: true,
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 preserve_key: true,
             },
         )
@@ -1758,8 +1728,8 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
 )]
 fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
     use crate::jir::types::{
-        AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
-        VariantDescriptor, WireEnumRepr,
+        AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, VariantDescriptor,
+        WireEnumRepr,
     };
     let mut interns = Interns::new();
     let rs_name = interns.intern_str("RandomState");
@@ -1812,11 +1782,13 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 4,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: rs_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -1829,16 +1801,18 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 5,
             },
             args: vec![pair_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         24,
         true,
     );
-    hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    hm.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::StdHashMap;
     interns.types.insert(hm);
 
     let mut hm_mut = mk_desc(
@@ -1850,7 +1824,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
         4,
         false,
     );
-    hm_mut.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    hm_mut.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(hm_mut);
 
     let mut v_mut = mk_desc(
@@ -1862,7 +1836,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
         4,
         false,
     );
-    v_mut.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    v_mut.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(v_mut);
 
     let mut opt = mk_desc(
@@ -1873,33 +1847,35 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 8,
             },
             args: vec![u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: none_name,
-                        fields: Vec::new(),
+                        fields: IndexVec::new(),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: some_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: u32_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         true,
     );
-    opt.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    opt.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(opt);
 
     interns.types.insert(mk_desc(
@@ -1910,11 +1886,13 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 9,
             },
             args: vec![pair_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: occ_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
         true,
@@ -1927,11 +1905,13 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 10,
             },
             args: vec![pair_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: vac_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         12,
         true,
@@ -1944,37 +1924,39 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 11,
             },
             args: vec![pair_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: occ_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: occ_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: vac_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: vac_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
     );
-    entry.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    entry.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(entry);
 
     // `HostHashMap<u32, u32>` with `NominalAbi::Transparent` (must NOT be rejected).
@@ -1986,17 +1968,18 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
                 local_hash: 12,
             },
             args: vec![u32_ty, u32_ty],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         false,
     );
-    host_hm.adt_meta_mut().unwrap().abi = mires_object::jir::types::NominalAbi::Transparent;
-    host_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostHashMap;
+    host_hm.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::HostHashMap;
     interns.types.insert(host_hm);
     let mut host_hm_ref_desc = mk_desc(
         13,
@@ -2007,7 +1990,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
         4,
         false,
     );
-    host_hm_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    host_hm_ref_desc.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(host_hm_ref_desc);
 
     let layout = classify_tier1_layout(
@@ -2021,10 +2004,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
     assert_eq!(layout.key, Tier1KeyKind::F64);
     assert_eq!(layout.val, Tier1ValKind::Typed(TypedArrayKind::U32));
 
-    let opts = MapRewriteOpts {
-        tier1: Some(layout),
-        ..MapRewriteOpts::default()
-    };
+    let storage = MapStorage::Tier1(layout);
     let ins_sig = Signature {
         abi: AbiSignature {
             parameters: 3,
@@ -2041,7 +2021,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
         element_glue: None,
         native_string_enabled: true,
         native_vec_enabled: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     let ins_js = render_rewrite(
@@ -2050,7 +2030,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
             &ins_cx,
             NativeCollectionKind::StdHashMap,
             MapOp::Insert,
-            opts,
+            storage,
             MapLowerConfig::default(),
         )
         .expect("Tier-1 insert"),
@@ -2082,7 +2062,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
             &entry_cx,
             NativeCollectionKind::StdHashMap,
             MapOp::Entry,
-            opts,
+            storage,
             MapLowerConfig::default(),
         )
         .expect("Tier-1 entry"),
@@ -2096,7 +2076,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
             &entry_cx,
             NativeCollectionKind::StdHashMap,
             map_ty,
-            opts,
+            storage,
             MapLowerConfig::default(),
         )
         .is_some(),
@@ -2122,7 +2102,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
             NativeCollectionKind::StdHashMap,
             map_ty,
             HashAuxOp::VacantInsert,
-            opts,
+            storage,
             MapLowerConfig::default(),
         )
         .expect("Tier-1 VacantInsert"),
@@ -2153,7 +2133,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
             &host_len_cx,
             NativeCollectionKind::HostHashMap,
             MapOp::Len,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .is_ok(),
@@ -2167,7 +2147,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
     reason = "builds synthetic Droppable and &str HashMap type tables to verify key-peeling decline and &&str slot boxing"
 )]
 fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
-    use crate::jir::types::{AdtKind, AdtMeta, DropKind, EnumTagLayout, IntWidth, WireEnumRepr};
+    use crate::jir::types::{AdtKind, DropKind, EnumTagLayout, IntWidth, WireEnumRepr};
 
     let mut interns = Interns::new();
     let rs_name = interns.intern_str("RandomState");
@@ -2211,15 +2191,17 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 2,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: drop_name,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(k_field),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         false,
@@ -2236,11 +2218,13 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 3,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: rs_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -2254,16 +2238,18 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 4,
             },
             args: vec![droppable_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         24,
         true,
     );
-    drop_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    drop_hm.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::StdHashMap;
     interns.types.insert(drop_hm);
 
     let mut drop_hm_ref = mk_desc(
@@ -2275,7 +2261,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         4,
         false,
     );
-    drop_hm_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    drop_hm_ref.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(drop_hm_ref);
 
     let drop_len_sig = Signature {
@@ -2294,7 +2280,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         element_glue: None,
         native_string_enabled: true,
         native_vec_enabled: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     assert!(
@@ -2302,7 +2288,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
             &drop_len_cx,
             NativeCollectionKind::StdHashMap,
             MapOp::Len,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .is_err(),
@@ -2327,19 +2313,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         name: None,
         kind: TypeKind::Str,
         layout: LayoutFacts::unknown(false),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            peeled: str_ty,
-            transparent: None,
-            crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
-            byte_element: false,
-            pointer_form: None,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(str_ty),
     });
     let mut str_ref = mk_desc(
         7,
@@ -2350,7 +2324,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         8,
         false,
     );
-    str_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    str_ref.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(str_ref);
 
     let mut str_ref_ref = mk_desc(
@@ -2362,7 +2336,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         4,
         false,
     );
-    str_ref_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    str_ref_ref.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Slot);
     interns.types.insert(str_ref_ref);
 
     let mut str_hm = mk_desc(
@@ -2373,16 +2347,18 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 9,
             },
             args: vec![str_ref_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         24,
         true,
     );
-    str_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    str_hm.struct_meta_mut().unwrap().boundary_kind = StructBoundaryKind::StdHashMap;
     interns.types.insert(str_hm);
 
     let mut str_hm_mut = mk_desc(
@@ -2394,7 +2370,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         4,
         false,
     );
-    str_hm_mut.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    str_hm_mut.js.shape = JsShape::Pointer(crate::jir::types::PointerForm::Thin);
     interns.types.insert(str_hm_mut);
 
     interns.types.insert(mk_desc(
@@ -2405,11 +2381,13 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 11,
             },
             args: vec![str_ref_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: occ_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -2422,11 +2400,13 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 12,
             },
             args: vec![str_ref_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: vac_name,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
@@ -2439,37 +2419,39 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
                 local_hash: 13,
             },
             args: vec![str_ref_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     VariantDescriptor {
                         name: occ_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: occ_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 0,
                     },
                     VariantDescriptor {
                         name: vac_name,
-                        fields: vec![FieldDescriptor {
+                        fields: IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: vac_ty,
                             offset: 0,
-                        }],
+                        }]),
                         logical_discr: 1,
                     },
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         true,
     );
-    entry.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    entry.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.types.insert(entry);
 
     let entry_sig = Signature {
@@ -2488,14 +2470,14 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         element_glue: None,
         native_string_enabled: true,
         native_vec_enabled: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         utf16_str_enabled: false,
     };
     let meta = classify_entry_meta(
         &entry_cx,
         NativeCollectionKind::StdHashMap,
         str_map_ty,
-        MapRewriteOpts::default(),
+        MapStorage::default(),
         MapLowerConfig::default(),
     )
     .expect("HashMap<&str, u32> entry should qualify for scalarization");
@@ -2523,7 +2505,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
             NativeCollectionKind::StdHashMap,
             str_map_ty,
             HashAuxOp::OccupiedKey,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("OccupiedKey for &str"),
@@ -2552,7 +2534,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
             NativeCollectionKind::StdHashMap,
             str_map_ty,
             HashAuxOp::VacantKey,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("VacantKey for &str"),
@@ -2570,7 +2552,7 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
 )]
 fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
     use crate::jir::types::{
-        AdtKind, AdtMeta, DropKind, EnumTagLayout, IntWidth, PointerForm, WireEnumRepr,
+        AdtKind, DropKind, EnumTagLayout, IntWidth, PointerForm, WireEnumRepr,
     };
 
     let mut interns = Interns::new();
@@ -2635,41 +2617,43 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                     local_hash: id as u64,
                 },
                 args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_none,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: s_some,
-                            fields: vec![FieldDescriptor {
+                            fields: IndexVec::from(vec![FieldDescriptor {
                                 key: FieldKey::Name(s_f0),
                                 ty: inner,
                                 offset: 0,
-                            }],
+                            }]),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
-                },
-                meta: AdtMeta {
-                    boundary_kind: BoundaryKind::Option,
-                    ..AdtMeta::default()
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
                 },
             },
             8,
             true,
         );
-        d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
         d
     };
     let mk_ref = |id: u128, pointee: TypeId, mutable: bool| {
         let mut d = mk_desc(id, TypeKind::Reference { pointee, mutable }, 4, false);
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = JsShape::Pointer(PointerForm::Slot);
         d
     };
 
@@ -2690,14 +2674,15 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                 local_hash: 2,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_string,
-                fields: Vec::new(),
-            },
-            meta: AdtMeta {
-                candidate: RepresentationCandidate::String,
-                allocator: AllocatorIdentity::Global,
-                ..AdtMeta::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
             },
         },
         12,
@@ -2713,15 +2698,17 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                 local_hash: 3,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_val,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_f0),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -2735,13 +2722,15 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                     local_hash: 4,
                 },
                 args: vec![k, v],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name: s_host_map,
-                    fields: Vec::new(),
-                },
-                meta: AdtMeta {
-                    boundary_kind: BoundaryKind::HostHashMap,
-                    ..AdtMeta::default()
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::HostHashMap,
+                        ..StructMeta::default()
+                    },
                 },
             },
             4,
@@ -2789,11 +2778,13 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                     local_hash: id as u64,
                 },
                 args,
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: AdtKind::Struct {
                     name,
-                    fields: Vec::new(),
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
                 },
-                meta: AdtMeta::default(),
             },
             16,
             true,
@@ -2845,15 +2836,17 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                 local_hash: 35,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_val,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(s_f0),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -2870,11 +2863,13 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                 local_hash: 39,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_rs,
-                fields: Vec::new(),
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         16,
         false,
@@ -2887,14 +2882,15 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
                 local_hash: 36,
             },
             args: vec![str_owned_ty, drop_val_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: s_host_map,
-                fields: Vec::new(),
-            },
-            meta: AdtMeta {
-                allocator: AllocatorIdentity::Global,
-                boundary_kind: BoundaryKind::StdHashMap,
-                ..AdtMeta::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
             },
         },
         24,
@@ -2913,7 +2909,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             element_glue: None,
             native_string_enabled: true,
             native_vec_enabled: true,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Bytes,
             utf16_str_enabled: false,
         }
     }
@@ -2934,7 +2930,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &keys_ctor_sig),
             NativeCollectionKind::HostHashMap,
             MapOp::Keys,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostHashMap::keys must lower"),
@@ -2958,7 +2954,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             NativeCollectionKind::HostHashMap,
             host_str_map_ty,
             HashAuxOp::IterNext(HashIterFamily::HostKeys),
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostKeys::next must lower"),
@@ -2985,9 +2981,9 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             NativeCollectionKind::HostHashMap,
             host_str_map_ty,
             HashAuxOp::IterNext(HashIterFamily::HostIter),
-            MapRewriteOpts {
-                iter_snapshot: false,
-                ..MapRewriteOpts::default()
+            MapStorage::JsMap {
+                values: JsMapValueMode::BoxedSlot,
+                iter: JsMapIterMode::Live,
             },
             MapLowerConfig::default(),
         )
@@ -3004,9 +3000,9 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             NativeCollectionKind::HostHashMap,
             host_str_map_ty,
             HashAuxOp::IterNext(HashIterFamily::HostIter),
-            MapRewriteOpts {
-                iter_snapshot: true,
-                ..MapRewriteOpts::default()
+            MapStorage::JsMap {
+                values: JsMapValueMode::BoxedSlot,
+                iter: JsMapIterMode::Snapshot,
             },
             MapLowerConfig::default(),
         )
@@ -3034,10 +3030,9 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             NativeCollectionKind::HostHashMap,
             host_u32_map_ty,
             HashAuxOp::IterNext(HashIterFamily::HostIter),
-            MapRewriteOpts {
-                unboxed_values: true,
-                iter_snapshot: false,
-                ..MapRewriteOpts::default()
+            MapStorage::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                iter: JsMapIterMode::Live,
             },
             MapLowerConfig::default(),
         )
@@ -3063,7 +3058,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &values_sig),
             NativeCollectionKind::HostHashMap,
             MapOp::Values,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostHashMap::values must lower"),
@@ -3084,7 +3079,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &values_mut_sig),
             NativeCollectionKind::HostHashMap,
             MapOp::ValuesMut,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostHashMap::values_mut must lower"),
@@ -3105,7 +3100,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &iter_mut_sig),
             NativeCollectionKind::HostHashMap,
             MapOp::IterMut,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostHashMap::iter_mut must lower"),
@@ -3127,7 +3122,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             NativeCollectionKind::HostHashMap,
             host_str_map_ty,
             HashAuxOp::IterNext(HashIterFamily::HostIterMut),
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostIterMut::next must lower"),
@@ -3153,9 +3148,9 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &drop_ins_sig),
             NativeCollectionKind::StdHashMap,
             MapOp::Insert,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig {
-                bstr: true,
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 preserve_key: true,
             },
         )
@@ -3181,7 +3176,7 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &iter_ctor_sig),
             NativeCollectionKind::HostHashMap,
             MapOp::Iter,
-            MapRewriteOpts::default(),
+            MapStorage::default(),
             MapLowerConfig::default(),
         )
         .expect("HostHashMap::iter must lower"),
@@ -3200,9 +3195,9 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             &mk_cx(&interns, &keys_u32_ctor_sig),
             NativeCollectionKind::HostHashMap,
             MapOp::Keys,
-            MapRewriteOpts {
-                iter_snapshot: true,
-                ..MapRewriteOpts::default()
+            MapStorage::JsMap {
+                values: JsMapValueMode::BoxedSlot,
+                iter: JsMapIterMode::Snapshot,
             },
             MapLowerConfig::default(),
         )
@@ -3223,9 +3218,9 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
             NativeCollectionKind::HostHashMap,
             host_u32_map_ty,
             HashAuxOp::IterNext(HashIterFamily::HostKeys),
-            MapRewriteOpts {
-                iter_snapshot: true,
-                ..MapRewriteOpts::default()
+            MapStorage::JsMap {
+                values: JsMapValueMode::BoxedSlot,
+                iter: JsMapIterMode::Snapshot,
             },
             MapLowerConfig::default(),
         )

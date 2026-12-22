@@ -4,10 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::build;
-use crate::cli::{
-    BuildCliOptions, BuildOverrides, CargoSelection, SharedCompileOptions, TypesCliOptions,
-};
+use crate::build_cmd;
+use crate::cli::{BuildCliOptions, BuildOverrides, SharedCompileOptions, TypesCliOptions};
 use crate::error::{io_err, MiresError, Result};
 
 /// Leading comment banner written to auto-generated `mires-env.d.ts` shims.
@@ -30,7 +28,7 @@ pub struct ChunkDts<'a> {
 pub fn run(opts: &TypesCliOptions) -> Result<()> {
     let build_opts = build_options_from_types(opts);
 
-    let artifacts = build::build_artifacts_for_types(&build_opts)?;
+    let artifacts = build_cmd::build_artifacts_for_types(&build_opts)?;
 
     let mut chunk_entries: Vec<(String, PathBuf)> = artifacts
         .chunks
@@ -107,15 +105,7 @@ pub fn run(opts: &TypesCliOptions) -> Result<()> {
 
 fn build_options_from_types(opts: &TypesCliOptions) -> BuildCliOptions {
     BuildCliOptions {
-        cargo: CargoSelection {
-            package: opts.package.clone(),
-            manifest_path: opts.manifest_path.clone(),
-            target_selection: opts.target_selection.clone(),
-            features: opts.features.clone(),
-            all_features: opts.all_features,
-            no_default_features: opts.no_default_features,
-            target_dir: opts.target_dir.clone(),
-        },
+        cargo: opts.cargo.clone(),
         compile: SharedCompileOptions {
             profile: opts.profile,
             cfgs: opts.cfgs.clone(),
@@ -488,9 +478,12 @@ mod tests {
 
     #[test]
     fn types_build_options_forwards_target_selection() {
-        use crate::cli::TargetSelection;
+        use crate::cli::{CargoSelection, TargetSelection};
         let opts = TypesCliOptions {
-            target_selection: TargetSelection::Bin("app".to_owned()),
+            cargo: CargoSelection {
+                target_selection: TargetSelection::Bin("app".to_owned()),
+                ..CargoSelection::default()
+            },
             ..TypesCliOptions::default()
         };
         let build_opts = build_options_from_types(&opts);

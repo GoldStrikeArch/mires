@@ -456,6 +456,10 @@ impl MutationRecord {
 }
 
 /// Configuration builder for [`MutationObserver::observe`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the standard DOM MutationObserverInit dictionary's orthogonal boolean flags"
+)]
 #[derive(Clone, Default)]
 pub struct MutationObserverInit {
     child_list: bool,

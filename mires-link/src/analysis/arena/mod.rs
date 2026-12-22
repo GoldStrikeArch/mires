@@ -49,11 +49,12 @@ use mires_object::object::ItemKind;
 
 use crate::analysis::heap::{self, global_vec_elem_ty, HeapPlan};
 use crate::analysis::reach::{self, InterceptedOpPolicy, ReachPolicy};
-use crate::analysis::type_escape::{TrackedSet, TypeTableKey};
+use crate::analysis::type_escape::{TrackedSet, TypeTableKey as LegacyTypeTableKey};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
+use crate::ptr_key::TypeTableKey;
 
 pub(crate) use param_bounds::find_counted_push_loop_len;
 
@@ -237,7 +238,7 @@ fn filter_live_items<F: std::borrow::Borrow<Func>>(
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
     let mut filtered_live = heap::filter_live_for_repr(table, funcs, live, opts, heap);
-    if heap.native_vec_enabled {
+    if heap.native_vec_enabled() {
         filtered_live = prune_dead_native_vec_drop_helpers(table, funcs, &filtered_live, opts);
     }
     filtered_live
@@ -263,9 +264,9 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
     let mut drop_glue_items: BTreeSet<ItemId> = BTreeSet::new();
     let mut root_or_exported: BTreeSet<ItemId> = BTreeSet::new();
     let mut address_taken: BTreeSet<ItemId> = BTreeSet::new();
-    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str());
     let mut poisoned_defs: TrackedSet<DefinitionId> = TrackedSet::default();
-    let mut seen_poison_tys: HashMap<TypeTableKey, HashSet<TypeId>> = HashMap::new();
+    let mut seen_poison_tys: HashMap<TypeTableKey<'a>, HashSet<TypeId>> = HashMap::new();
 
     for name in filtered_live {
         let Some((key, item)) = table.get_key_value(name) else {
@@ -273,7 +274,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         };
         let is_root = item.linkage.is_root()
             || item.linkage.is_exported()
-            || opts.roots.iter().any(|r| r == name.as_str());
+            || opts.roots().iter().any(|r| r == name.as_str());
 
         if item.kind == ItemKind::Static {
             if let (Some(static_body), Some(interns)) = (
@@ -291,7 +292,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
                 );
                 collect_const_fn_refs(&static_body.init, &mut address_taken);
             } else if !is_synthesized_item(item) || item.js.contains(".buf") {
-                poisoned_defs.saturate();
+                poisoned_defs.mark_all();
             }
             continue;
         }
@@ -302,7 +303,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         let body_sem = item.jir.semantic();
         let Some(interns) = item.jir.interns() else {
             if !is_synthesized_item(item) {
-                poisoned_defs.saturate();
+                poisoned_defs.mark_all();
             }
             continue;
         };
@@ -338,7 +339,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
                     }
                 }
             } else {
-                poisoned_defs.saturate();
+                poisoned_defs.mark_all();
             }
             continue;
         };
@@ -604,7 +605,7 @@ fn prune_dead_native_vec_drop_helpers<F: std::borrow::Borrow<Func>>(
             table.get(*name).is_some_and(|item| {
                 item.linkage.is_root()
                     || item.linkage.is_exported()
-                    || opts.roots.iter().any(|r| r == name.as_str())
+                    || opts.roots().iter().any(|r| r == name.as_str())
             })
         })
         .cloned()
@@ -625,7 +626,7 @@ fn is_skipped_stdlib_hook(
     if native_bodies.contains_key(&item.name) {
         return true;
     }
-    if heap.native_vec_enabled
+    if heap.native_vec_enabled()
         && !item.linkage.is_root()
         && !item.linkage.is_exported()
         && (item.debug_path.starts_with("alloc::raw_vec::")
@@ -640,11 +641,11 @@ fn is_skipped_stdlib_hook(
             }
         }
         if matches!(sem, BodySemantic::DropGlue { .. })
-            && heap.native_vec_enabled
+            && heap.native_vec_enabled()
             && heap::is_noop_global_vec_drop_glue(
                 Some(item),
-                heap.native_string_enabled,
-                heap.native_vec_enabled,
+                heap.native_string_enabled(),
+                heap.native_vec_enabled(),
             )
         {
             return true;
@@ -980,7 +981,7 @@ impl TableReachIndex {
 /// Lazily builds at most one [`TableReachIndex`] per distinct `TypeTable` address.
 pub(super) struct ReachIndexCache<'a> {
     candidate_defs: &'a [DefinitionId],
-    by_table: HashMap<TypeTableKey, TableReachIndex>,
+    by_table: HashMap<LegacyTypeTableKey, TableReachIndex>,
 }
 
 impl<'a> ReachIndexCache<'a> {
@@ -992,7 +993,7 @@ impl<'a> ReachIndexCache<'a> {
     }
 
     pub(super) fn get(&mut self, types: &TypeTable) -> &TableReachIndex {
-        let key = TypeTableKey::of(types);
+        let key = LegacyTypeTableKey::of(types);
         self.by_table
             .entry(key)
             .or_insert_with(|| TableReachIndex::build(types, self.candidate_defs))
@@ -1066,14 +1067,6 @@ pub(super) fn width_max(bits: u32) -> u128 {
         u128::MAX
     } else {
         (1u128 << bits) - 1
-    }
-}
-
-pub(super) fn mask_bits(bits: u128, bytes: u8) -> u128 {
-    match bytes {
-        0 => 0,
-        1..=15 => bits & ((1u128 << (bytes as u32 * 8)) - 1),
-        _ => bits,
     }
 }
 

@@ -1,0 +1,1211 @@
+//! Inline/shared runtime preparation, `BoxSymMode` selection, lexical `__rt.*` member call
+//! rewriting, window/signed-byte lexical scans, `wasm-bindgen` diagnostics, and `shim_import`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mires_jsast::artifact::{Artifact, ArtifactKind};
+
+use crate::diag::Sink;
+use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
+use crate::jir::semantic::{BodySemantic, CallSemantic, HostPayload, Terminator};
+use crate::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use crate::jsast;
+use crate::jslex::TokenKind;
+use crate::opts::Opts;
+use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions, RuntimeFormat};
+
+use super::super::classes::ExportWireName;
+use super::super::partition::CguPartitionMap;
+use super::super::SHIM_NAMESPACE;
+use super::emitted::{byte_balanced_item_chunks, EmittedItem, PreparedItem, PreparedItems};
+use super::print::export_name_of_link;
+
+pub(super) struct InlineRuntimeTails<'a> {
+    pub(super) wide_bv_js: &'a mut String,
+    pub(super) classes_js: &'a mut String,
+    pub(super) exports_js: &'a str,
+    pub(super) test_main_js: Option<&'a str>,
+}
+
+/// A local prelude can specialize box symbols. Modules exchanging pointers or allocations
+/// need the same symbols and heap tables, even with the runtime bundled into the output.
+pub(in super::super) enum InlineRuntime<'a> {
+    Local(BoxSymMode),
+    Shared(&'a mut SharedRuntime),
+}
+
+pub(in super::super) struct SharedRuntime {
+    import: EmittedItem,
+    direct: BTreeSet<String>,
+    options: RuntimeBundleOptions,
+}
+
+impl SharedRuntime {
+    pub(in super::super) fn new(opts: &Opts, program: &str) -> Self {
+        Self {
+            import: EmittedItem::from_link_item(
+                shim_import(opts, &format!("./{program}")),
+                &CguPartitionMap::default(),
+            ),
+            direct: BTreeSet::new(),
+            options: RuntimeBundleOptions {
+                minify: opts.minify().is_enabled(),
+                elide_window_slots: true,
+                elide_signed_byte_views: true,
+                include_devtools_formatters: should_include_devtools_formatters(opts),
+                ..RuntimeBundleOptions::default()
+            },
+        }
+    }
+
+    pub(super) fn import_debug_path(&self) -> &str {
+        &self.import.debug_path
+    }
+
+    pub(super) fn collect(
+        &mut self,
+        dcx: &Sink,
+        members: BTreeSet<String>,
+        items: &[&EmittedItem],
+        tails: &[&str],
+    ) -> Option<String> {
+        // Even a unit without helper calls may construct a value used in another unit.
+        self.options.elide_window_slots &= !unit_may_construct_window_slots(items, tails, &members);
+        self.options.elide_signed_byte_views &=
+            !unit_may_use_signed_byte_views(items, tails, &members);
+        self.direct.extend(inline_members(dcx, members, false)?);
+        Some(self.import.js.clone())
+    }
+
+    pub(in super::super) fn finish(self, dcx: &Sink) -> Option<(String, Artifact)> {
+        if self.direct.is_empty() {
+            return None;
+        }
+        match crate::runtime_emit::emit_minimal_shim_with_options(
+            &self.direct,
+            RuntimeFormat::SharedModule,
+            self.options,
+        ) {
+            Ok(js) => {
+                let mut program = Artifact::new(ArtifactKind::Program, js.as_bytes());
+                program.exports = self.direct;
+                Some((js, program))
+            }
+            Err(err) => {
+                dcx.err(format!("mires: {err}"));
+                None
+            }
+        }
+    }
+}
+
+/// Returns `true` when `sym` looks like a `wasm-bindgen` / `js-sys` FFI symbol (`__wbg_*`,
+/// `__wbindgen_*`, `wbg_*`, or containing `wasm_bindgen`, including v0-mangled forms such as
+/// `_RNv..._6js_sys...___wbg_new_0_...`).
+pub(crate) fn is_wasm_bindgen_symbol(sym: &str) -> bool {
+    sym.contains("__wbg_")
+        || sym.contains("__wbindgen_")
+        || sym.starts_with("wbg_")
+        || sym.contains("wasm_bindgen")
+}
+
+pub(super) fn format_wasm_bindgen_error(symbols: &BTreeSet<String>) -> String {
+    let list: Vec<&str> = symbols.iter().map(String::as_str).collect();
+    format!(
+        "mires: detected wasm-bindgen symbol(s) ({}). Mires compiles Rust directly to JS without \
+         wasm-bindgen/js-sys/web-sys (even though Cargo targets wasm32). Disable wasm-bindgen \
+         crate features (e.g. `default-features = false`, such as \
+         `chrono = {{ version = \"0.4\", default-features = false, features = [\"clock\", \"std\"] }}` \
+         or `getrandom = {{ version = \"0.2\", features = [\"custom\"] }}` without `\"js\"`) or \
+         use `mires-web` (`mires_web`) / `mires::js_bindings!` instead.",
+        list.join(", ")
+    )
+}
+
+pub(crate) fn emit_wasm_bindgen_error(dcx: &Sink, symbols: &BTreeSet<String>) {
+    if !symbols.is_empty() {
+        dcx.err(format_wasm_bindgen_error(symbols));
+    }
+}
+
+pub(super) fn check_non_inline_wasm_bindgen_members(dcx: &Sink, members: &BTreeSet<String>) {
+    if members.is_empty() {
+        return;
+    }
+    let helpers = crate::plan::cost::helper_bytes();
+    let wbg: BTreeSet<String> = members
+        .iter()
+        .filter(|member| !helpers.contains_key(*member) && is_wasm_bindgen_symbol(member))
+        .cloned()
+        .collect();
+    emit_wasm_bindgen_error(dcx, &wbg);
+}
+
+fn is_primitive_or_zst(table: &TypeTable, ty: TypeId) -> bool {
+    if table.is_zst(ty) {
+        return true;
+    }
+    let peeled = table.peeled(ty);
+    matches!(
+        table.get(peeled).map(|d| &d.kind),
+        Some(
+            TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never
+        )
+    )
+}
+
+/// Whether a JIR call is a `Host(Block | Extern)` call whose arguments or return value could pass
+/// or receive a non-primitive JS object (allowing external JS to observe an enumerable
+/// `Symbol("mires.box")` property via `{ ...obj }` or `assert.deepStrictEqual`). Pure
+/// scalar/ZST host calls (such as `RandomState` entropy or `performance.now()`) cannot expose any
+/// boxed Rust aggregate.
+pub(crate) fn host_call_may_expose_box_sym(
+    types: Option<&TypeTable>,
+    call: &mires_object::jir::semantic::Call,
+) -> bool {
+    if !matches!(
+        call.semantic,
+        CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
+    ) {
+        return false;
+    }
+    let Some(types) = types else {
+        return true;
+    };
+    !is_primitive_or_zst(types, call.destination.ty)
+        || call
+            .arguments
+            .iter()
+            .any(|arg| !is_primitive_or_zst(types, arg.ty))
+}
+
+/// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive,
+/// `undefined`, or a freshly-marshaled JS string/array/null containing only safe values (never a
+/// Rust aggregate/object passed by identity that could enter `_boxes` / `_offset0_of` and have an
+/// enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
+fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
+    is_box_sym_safe_boundary_ty_at(table, ty, is_wrapped_js_export, 0)
+}
+
+fn is_box_sym_safe_boundary_ty_at(
+    table: &TypeTable,
+    ty: TypeId,
+    is_wrapped_js_export: bool,
+    depth: u8,
+) -> bool {
+    if is_primitive_or_zst(table, ty) {
+        return true;
+    }
+    if !is_wrapped_js_export || depth >= 4 {
+        return false;
+    }
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } => matches!(
+            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        ),
+        TypeKind::Adt { kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String
+                || desc.boundary_kind() == mires_object::jir::types::BoundaryKind::String
+            {
+                return true;
+            }
+            if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
+                return is_box_sym_safe_boundary_ty_at(table, elem_ty, true, depth + 1);
+            }
+            if desc.boundary_kind() == mires_object::jir::types::BoundaryKind::Option {
+                if let mires_object::jir::types::AdtKind::Enum { variants, .. } = kind {
+                    if variants.len() == 2 {
+                        let non_zst_fields: Vec<TypeId> = variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                            .filter(|&fty| !table.is_zst(fty))
+                            .collect();
+                        if non_zst_fields.len() <= 1 {
+                            return non_zst_fields.into_iter().all(|fty| {
+                                is_box_sym_safe_boundary_ty_at(table, fty, true, depth + 1)
+                            });
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Selects [`BoxSymMode::FastDirect`] iff the unit is an optimized single-unit bundle whose
+/// externally visible entry points cannot pass or return any Rust aggregate/reference/opaque
+/// object by identity (e.g. scalar/void/`#[js_export]` string-only entry points with no user JS
+/// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
+/// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
+#[cfg(test)]
+pub(in super::super) fn select_box_sym_mode(
+    opts: &Opts,
+    total_units: usize,
+    items: &[&LinkItem],
+    has_extra_exports: bool,
+    test_main: Option<&str>,
+) -> BoxSymMode {
+    select_box_sym_mode_with_prescan(
+        opts,
+        total_units,
+        items,
+        has_extra_exports,
+        test_main,
+        super::super::BoxSymPrescan::NotScanned,
+    )
+}
+
+/// ThinLTO-aware counterpart to `select_box_sym_mode`, evaluated during `LoweredProgram::finalize`
+/// before `LinkItem -> EmittedItem` drops JIR bodies and type tables.
+///
+/// When `prescan` is [`super::super::BoxSymPrescan::NeedsNonEnumerable`], fails closed to
+/// [`BoxSymMode::NonEnumerable`]. When [`super::super::BoxSymPrescan::BodiesSafe`], skips per-item
+/// JIR body scanning (already aggregated across cache-hit and cache-miss partitions) while still
+/// checking non-shim `Import` items and verifying every exported, root, or `test_main` entry
+/// point's boundary signature via [`is_box_sym_safe_boundary_ty`] (failing closed if any entry
+/// lacks `fn_signature` or `interns`).
+pub(in super::super) fn select_box_sym_mode_with_prescan(
+    opts: &Opts,
+    total_units: usize,
+    items: &[&LinkItem],
+    has_extra_exports: bool,
+    test_main: Option<&str>,
+    prescan: super::super::BoxSymPrescan,
+) -> BoxSymMode {
+    if !opts.is_optimized()
+        || total_units != 1
+        || has_extra_exports
+        || prescan == super::super::BoxSymPrescan::NeedsNonEnumerable
+    {
+        return BoxSymMode::NonEnumerable;
+    }
+    let skip_body_scan = prescan == super::super::BoxSymPrescan::BodiesSafe;
+    let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
+    let mut saw_verified_entry = false;
+    for &item in items {
+        if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
+            return BoxSymMode::NonEnumerable;
+        }
+        if !skip_body_scan {
+            if let Some(body_ref) = item.jir.body_ref() {
+                if matches!(
+                    body_ref.semantic(),
+                    Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
+                ) {
+                    return BoxSymMode::NonEnumerable;
+                }
+                let types = item.jir.interns().map(|i| &i.types);
+                let has_host_block_or_extern = match body_ref {
+                    crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
+                    crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
+                        fn_body.blocks.iter().any(|block| {
+                            matches!(
+                                &block.terminator,
+                                Terminator::Call(call) if host_call_may_expose_box_sym(types, call)
+                            )
+                        })
+                    }),
+                };
+                if has_host_block_or_extern {
+                    return BoxSymMode::NonEnumerable;
+                }
+            }
+        }
+        let is_entry = item.linkage.is_exported()
+            || item.linkage.is_root()
+            || opts.roots().iter().any(|r| r == item.name.as_str())
+            || test_main == Some(item.name.as_str());
+        if !is_entry {
+            continue;
+        }
+        if item.kind != ItemKind::Fn {
+            return BoxSymMode::NonEnumerable;
+        }
+        if item.linkage.is_exported()
+            && matches!(
+                ExportWireName::parse(export_name_of_link(item)),
+                ExportWireName::Class { .. }
+            )
+        {
+            return BoxSymMode::NonEnumerable;
+        }
+        let (fn_sig, interns, is_wrapped_js_export) =
+            if let (Some(fn_sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+                (fn_sig, interns, false)
+            } else if item.debug_path.ends_with("(js_export wrapper)") {
+                let lookup = by_name.get_or_insert_with(|| {
+                    items
+                        .iter()
+                        .map(|item| (item.name.as_str(), *item))
+                        .collect()
+                });
+                let prefix = format!("{}$rs", item.name.as_str());
+                let mut inner_matches = item
+                    .refs
+                    .iter()
+                    .filter(|r| r.as_str().starts_with(&prefix))
+                    .filter_map(|r| lookup.get(r.as_str()).copied());
+                let Some(inner) = inner_matches.next() else {
+                    return BoxSymMode::NonEnumerable;
+                };
+                if inner_matches.next().is_some() {
+                    return BoxSymMode::NonEnumerable;
+                }
+                let (Some(inner_semantic), Some(inner_sig), Some(interns)) = (
+                    inner.jir.semantic(),
+                    inner.jir.fn_signature(),
+                    inner.jir.interns(),
+                ) else {
+                    return BoxSymMode::NonEnumerable;
+                };
+                if !inner_semantic.is_js_export() {
+                    return BoxSymMode::NonEnumerable;
+                }
+                (inner_sig, interns, true)
+            } else {
+                return BoxSymMode::NonEnumerable;
+            };
+        if fn_sig.abi.spread.is_some() {
+            return BoxSymMode::NonEnumerable;
+        }
+        let types = &interns.types;
+        let all_safe = fn_sig
+            .arguments
+            .iter()
+            .copied()
+            .chain(std::iter::once(fn_sig.result))
+            .all(|ty| is_box_sym_safe_boundary_ty(types, ty, is_wrapped_js_export));
+        if !all_safe {
+            return BoxSymMode::NonEnumerable;
+        }
+        saw_verified_entry = true;
+    }
+    if saw_verified_entry {
+        BoxSymMode::FastDirect
+    } else {
+        BoxSymMode::NonEnumerable
+    }
+}
+
+pub(super) const fn should_include_devtools_formatters(opts: &Opts) -> bool {
+    matches!(opts.profile(), Some(crate::opts::Profile::Dev)) && !opts.is_optimized()
+}
+
+fn inline_members(
+    dcx: &Sink,
+    members: BTreeSet<String>,
+    include_devtools_formatters: bool,
+) -> Option<BTreeSet<String>> {
+    if members.is_empty() && !include_devtools_formatters {
+        return None;
+    }
+
+    let helpers = crate::plan::cost::helper_bytes();
+    let (direct, external): (BTreeSet<_>, BTreeSet<_>) = members
+        .into_iter()
+        .partition(|member| helpers.contains_key(member));
+    let has_external = !external.is_empty();
+    if has_external {
+        let (wbg, other): (BTreeSet<_>, BTreeSet<_>) = external
+            .into_iter()
+            .partition(|member| is_wasm_bindgen_symbol(member));
+        emit_wasm_bindgen_error(dcx, &wbg);
+        if !other.is_empty() {
+            let missing: Vec<&str> = other.iter().map(String::as_str).collect();
+            dcx.err(format!(
+                "mires: `js-runtime=inline` cannot supply external runtime members ({}); \
+                 use `js-runtime=external` or `js-runtime=none`",
+                missing.join(", ")
+            ));
+        }
+    }
+    if direct.is_empty() && (!include_devtools_formatters || has_external) {
+        return None;
+    }
+
+    Some(direct)
+}
+
+pub(super) fn prepare_inline_runtime(
+    dcx: &Sink,
+    opts: &Opts,
+    box_sym_mode: BoxSymMode,
+    whole_program: bool,
+    members: BTreeSet<String>,
+    prepared: &mut PreparedItems<'_>,
+    tails: &mut InlineRuntimeTails<'_>,
+) -> Option<String> {
+    let include_devtools_formatters = should_include_devtools_formatters(opts);
+    let direct = inline_members(dcx, members, include_devtools_formatters)?;
+    let extra_tails = [
+        tails.wide_bv_js.as_str(),
+        tails.classes_js.as_str(),
+        tails.exports_js,
+        tails.test_main_js.unwrap_or(""),
+    ];
+    let elide_window_slots = whole_program && {
+        let refs = prepared.as_refs();
+        !unit_may_construct_window_slots(&refs, &extra_tails, &direct)
+    };
+    let elide_signed_byte_views = whole_program && {
+        let refs = prepared.as_refs();
+        !unit_may_use_signed_byte_views(&refs, &extra_tails, &direct)
+    };
+    let minify_runtime = opts.minify() != crate::opts::MinifyMode::Off;
+    let bundle_options = RuntimeBundleOptions {
+        minify: minify_runtime,
+        box_sym_mode,
+        elide_window_slots,
+        elide_signed_byte_views,
+        include_devtools_formatters,
+    };
+    if minify_runtime {
+        let direct_lookup: HashSet<&str> = direct.iter().map(String::as_str).collect();
+        let program_idents = {
+            let refs = prepared.as_refs();
+            let has_bare = items_have_bare_rt_ref(&refs, &direct_lookup)
+                || extra_tails
+                    .iter()
+                    .any(|tail| has_bare_rt_ref(tail, &direct_lookup));
+            (!has_bare).then(|| collect_program_idents(&refs, &extra_tails))
+        };
+        if let Some(program_idents) = program_idents {
+            return match crate::runtime_emit::emit_inline_direct_prelude_with_options(
+                &direct,
+                &program_idents,
+                bundle_options,
+            ) {
+                Ok(prelude) if !prelude.source.is_empty() => {
+                    let member_idents: HashMap<&str, &str> = prelude
+                        .member_idents
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    rewrite_rt_member_calls_prepared(prepared, &member_idents);
+                    *tails.wide_bv_js =
+                        rewrite_rt_member_calls_str(tails.wide_bv_js, &member_idents);
+                    *tails.classes_js =
+                        rewrite_rt_member_calls_str(tails.classes_js, &member_idents);
+                    Some(prelude.source)
+                }
+                Ok(_) => None,
+                Err(err) => {
+                    dcx.err(format!("mires: {err}"));
+                    None
+                }
+            };
+        }
+    }
+
+    match crate::runtime_emit::emit_minimal_shim_with_options(
+        &direct,
+        RuntimeFormat::InlinePrelude,
+        bundle_options,
+    ) {
+        Ok(prelude) if !prelude.is_empty() => Some(prelude),
+        Ok(_) => None,
+        Err(err) => {
+            dcx.err(format!("mires: {err}"));
+            None
+        }
+    }
+}
+
+fn source_may_construct_window_slot(source: &str) -> bool {
+    if !source.contains("$w") {
+        return false;
+    }
+    let mut delims: Vec<u8> = Vec::new();
+    let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+    let mut prev1: Option<crate::jslex::Token> = None;
+    let mut curr = iter.next();
+    let mut next1 = iter.next();
+    while let Some(tok) = curr {
+        let text = tok.text(source);
+        match tok.kind {
+            TokenKind::String
+            | TokenKind::TemplateNoSub
+            | TokenKind::TemplateHead
+            | TokenKind::TemplateMiddle
+            | TokenKind::TemplateTail => {
+                if text.contains("$w") {
+                    return true;
+                }
+            }
+            TokenKind::Punct => match text {
+                "{" => delims.push(b'{'),
+                "(" => delims.push(b'('),
+                "[" => delims.push(b'['),
+                "}" | ")" | "]" => {
+                    delims.pop();
+                }
+                _ => {}
+            },
+            TokenKind::Ident if text == "$w" => {
+                let prev_text = prev1.map(|p| p.text(source));
+                let next_text = next1.map(|n| n.text(source));
+                let is_member_write = matches!(prev_text, Some("." | "?."))
+                    && next_text.is_some_and(is_mutation_punct);
+                let is_obj_key = matches!(prev_text, Some("{" | ","))
+                    && (next_text == Some(":")
+                        || (delims.last() == Some(&b'{') && matches!(next_text, Some("," | "}"))));
+                if is_member_write || is_obj_key {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = iter.next();
+    }
+    false
+}
+
+fn unit_may_construct_window_slots(
+    items: &[&EmittedItem],
+    extra_slices: &[&str],
+    direct: &BTreeSet<String>,
+) -> bool {
+    if direct.contains("pod_window_slot") {
+        return true;
+    }
+    if extra_slices
+        .iter()
+        .any(|slice| source_may_construct_window_slot(slice))
+    {
+        return true;
+    }
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items
+            .iter()
+            .any(|item| source_may_construct_window_slot(&item.js));
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if source_may_construct_window_slot(&item.js) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+/// Fail-closed lexical scan proving whether a closed whole-program unit can ever request a
+/// signed byte view (`byte_sign`, `pod_byte_*`, `byte_slice_ref(p, truthy)`,
+/// `slice_from_parts(p, len, -1 | non-1)`, `thin(p, size, truthy)`, or
+/// `scale_scalar(p, size, kind, truthy)`).
+pub(super) fn source_may_use_signed_byte_views(source: &str) -> bool {
+    if !source.contains(SHIM_NAMESPACE) {
+        return false;
+    }
+    let tokens: Vec<crate::jslex::Token> = crate::jslex::Lexer::new(source)
+        .filter(|tok| !tok.is_trivia())
+        .collect();
+    let len = tokens.len();
+    for i in 0..len {
+        let tok = tokens[i];
+        if tok.kind != TokenKind::Ident || tok.text(source) != SHIM_NAMESPACE {
+            continue;
+        }
+        // Ignore property access like `globalThis.__rt` (the `.__rt` is a property name, not the
+        // receiver of a standalone bare reference unless followed by `.` below).
+        let next_dot = tokens.get(i + 1).map(|t| (t.kind, t.text(source)));
+        if !matches!(next_dot, Some((TokenKind::Punct, "."))) {
+            // Bare `__rt` reference or computed lookup `__rt[...]` — fail closed.
+            return true;
+        }
+        let Some(member_tok) = tokens.get(i + 2) else {
+            return true;
+        };
+        if member_tok.kind != TokenKind::Ident {
+            return true;
+        }
+        let member = member_tok.text(source);
+        if !matches!(
+            member,
+            "byte_slice_ref" | "slice_from_parts" | "thin" | "scale_scalar"
+        ) {
+            continue;
+        }
+        let Some(open_tok) = tokens.get(i + 3) else {
+            return true;
+        };
+        if open_tok.kind != TokenKind::Punct || open_tok.text(source) != "(" {
+            // Helper function value escapes without an immediate call — fail closed.
+            return true;
+        }
+        // Parse top-level arguments inside `(...)` without skipping nested `__rt.*` checks in the
+        // outer loop.
+        let mut depth = 1usize;
+        let mut arg_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut arg_start = i + 4;
+        let mut j = i + 4;
+        let mut closed = false;
+        while j < len {
+            let t = tokens[j];
+            let txt = t.text(source);
+            if t.kind == TokenKind::Punct {
+                match txt {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if j > arg_start || !arg_ranges.is_empty() {
+                                arg_ranges.push((arg_start, j));
+                            }
+                            closed = true;
+                            break;
+                        }
+                    }
+                    "," if depth == 1 => {
+                        arg_ranges.push((arg_start, j));
+                        arg_start = j + 1;
+                    }
+                    "..." if depth == 1 => return true,
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        if !closed {
+            return true;
+        }
+        let arg_is_literal = |idx: usize, kind: TokenKind, expected: &str| -> bool {
+            let Some(&(s, e)) = arg_ranges.get(idx) else {
+                return false;
+            };
+            e == s + 1 && tokens[s].kind == kind && tokens[s].text(source) == expected
+        };
+        let safe = match member {
+            "byte_slice_ref" => {
+                arg_ranges.len() <= 1
+                    || (arg_ranges.len() == 2 && arg_is_literal(1, TokenKind::Ident, "false"))
+            }
+            "slice_from_parts" => {
+                arg_ranges.len() <= 2
+                    || (arg_ranges.len() == 3 && arg_is_literal(2, TokenKind::Number, "1"))
+            }
+            "thin" => {
+                arg_ranges.len() <= 2
+                    || (arg_ranges.len() == 3 && arg_is_literal(2, TokenKind::Ident, "false"))
+            }
+            "scale_scalar" => {
+                arg_ranges.len() <= 3
+                    || (arg_ranges.len() == 4 && arg_is_literal(3, TokenKind::Ident, "false"))
+            }
+            _ => false,
+        };
+        if !safe {
+            return true;
+        }
+    }
+    false
+}
+
+fn unit_may_use_signed_byte_views(
+    items: &[&EmittedItem],
+    extra_slices: &[&str],
+    direct: &BTreeSet<String>,
+) -> bool {
+    if direct.contains("byte_sign")
+        || direct.contains("pod_byte_view")
+        || direct.contains("pod_unbyte_view")
+        || direct.contains("pod_byte_array_view")
+    {
+        return true;
+    }
+    if extra_slices
+        .iter()
+        .any(|slice| source_may_use_signed_byte_views(slice))
+    {
+        return true;
+    }
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items
+            .iter()
+            .any(|item| source_may_use_signed_byte_views(&item.js));
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if source_may_use_signed_byte_views(&item.js) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+pub(super) fn items_have_bare_rt_ref(items: &[&EmittedItem], direct: &HashSet<&str>) -> bool {
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items.iter().any(|item| has_bare_rt_ref(&item.js, direct));
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if has_bare_rt_ref(&item.js, direct) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+pub(super) fn collect_idents_borrowed<'a>(source: &'a str, out: &mut HashSet<&'a str>) {
+    crate::jslex::for_each_non_trivia_token(source, |tok, text| {
+        if tok.kind == TokenKind::Ident {
+            out.insert(text);
+        }
+    });
+}
+
+pub(super) fn collect_program_idents(
+    items: &[&EmittedItem],
+    extra_slices: &[&str],
+) -> BTreeSet<String> {
+    let workers = crate::par::num_threads();
+    let merged: HashSet<&str> = if workers <= 1 || items.len() <= 32 {
+        let mut borrowed = HashSet::new();
+        for item in items {
+            collect_idents_borrowed(&item.js, &mut borrowed);
+        }
+        for &slice in extra_slices {
+            collect_idents_borrowed(slice, &mut borrowed);
+        }
+        borrowed
+    } else {
+        let chunks = byte_balanced_item_chunks(items, workers);
+        let mut partials: Vec<HashSet<&str>> = crate::par::map(&chunks, |chunk| {
+            let mut local = HashSet::new();
+            for &item in *chunk {
+                collect_idents_borrowed(&item.js, &mut local);
+            }
+            local
+        });
+        let largest_idx = partials
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, set)| set.len())
+            .map(|(idx, _)| idx);
+        let mut merged = match largest_idx {
+            Some(idx) => partials.swap_remove(idx),
+            None => HashSet::new(),
+        };
+        for partial in partials {
+            merged.extend(partial);
+        }
+        for &slice in extra_slices {
+            collect_idents_borrowed(slice, &mut merged);
+        }
+        merged
+    };
+    let mut sorted: Vec<&str> = merged.into_iter().collect();
+    sorted.sort_unstable();
+    sorted.into_iter().map(str::to_owned).collect()
+}
+
+fn is_mutation_punct(punct: &str) -> bool {
+    matches!(
+        punct,
+        "=" | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "**="
+            | "|="
+            | "&="
+            | "^="
+            | "<<="
+            | ">>="
+            | ">>>="
+            | "&&="
+            | "||="
+            | "??="
+            | "++"
+            | "--"
+    )
+}
+
+fn is_prop_or_key_window(
+    source: &str,
+    prev: Option<crate::jslex::Token>,
+    next: Option<crate::jslex::Token>,
+) -> bool {
+    if prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "." | "?.")) {
+        return true;
+    }
+    prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "{" | ","))
+        && next.is_some_and(|n| n.kind == TokenKind::Punct && n.text(source) == ":")
+}
+
+/// Returns `true` if `source` contains any lexical `__rt` identifier that cannot be safely
+/// rewritten as a direct `__rt.<known_direct_member>` read (for example, bare `__rt`, `__rt[k]`,
+/// `__rt?.foo`, `__rt.unknown`, `__rt.foo = ...`, `delete __rt.foo`, or multi-line `__rt\n.foo`).
+pub(super) fn has_bare_rt_ref(source: &str, direct: &HashSet<&str>) -> bool {
+    if !source.contains("__rt") {
+        return false;
+    }
+    let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+    let mut prev3: Option<crate::jslex::Token> = None;
+    let mut prev2: Option<crate::jslex::Token> = None;
+    let mut prev1: Option<crate::jslex::Token> = None;
+    let mut curr = iter.next();
+    let mut next1 = iter.next();
+    let mut next2 = iter.next();
+    let mut next3 = iter.next();
+
+    while let Some(tok) = curr {
+        if tok.kind == TokenKind::Ident && tok.text(source) == "__rt" {
+            if is_prop_or_key_window(source, prev1, next1) {
+                // `globalThis.__rt` / `globalThis?.__rt` is scanned by `runtime_shim` as a runtime
+                // reference; fall back rather than omitting `const __rt` / leaving it unrewritten.
+                let is_global_this_rt = prev1.is_some_and(|p1| {
+                    p1.kind == TokenKind::Punct && matches!(p1.text(source), "." | "?.")
+                }) && prev2.is_some_and(|p2| {
+                    p2.kind == TokenKind::Ident && p2.text(source) == "globalThis"
+                }) && !is_prop_or_key_window(source, prev3, prev1);
+                if is_global_this_rt {
+                    return true;
+                }
+            } else {
+                let prev_mutates = prev1.is_some_and(|p| {
+                    (p.kind == TokenKind::Ident && p.text(source) == "delete")
+                        || (p.kind == TokenKind::Punct && matches!(p.text(source), "++" | "--"))
+                });
+                if prev_mutates {
+                    return true;
+                }
+                let (Some(dot), Some(member)) = (next1, next2) else {
+                    return true;
+                };
+                if dot.kind != TokenKind::Punct
+                    || dot.text(source) != "."
+                    || member.kind != TokenKind::Ident
+                    || !direct.contains(member.text(source))
+                {
+                    return true;
+                }
+                if crate::jslex::contains_line_terminator(&source[tok.start..member.end]) {
+                    return true;
+                }
+                let next_mutates = next3.is_some_and(|n| {
+                    n.kind == TokenKind::Punct && is_mutation_punct(n.text(source))
+                });
+                if next_mutates {
+                    return true;
+                }
+            }
+        }
+        prev3 = prev2;
+        prev2 = prev1;
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = next2;
+        next2 = next3;
+        next3 = iter.next();
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct ColReplacement {
+    line: u32,
+    start: u32,
+    end: u32,
+    replacement_len: u32,
+}
+
+fn collect_rt_member_spans<'a>(
+    source: &str,
+    member_idents: &HashMap<&str, &'a str>,
+) -> Vec<(usize, usize, &'a str)> {
+    if !source.contains("__rt") || member_idents.is_empty() {
+        return Vec::new();
+    }
+    let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+    let mut prev1: Option<crate::jslex::Token> = None;
+    let mut curr = iter.next();
+    let mut next1 = iter.next();
+    let mut next2 = iter.next();
+    let mut spans = Vec::new();
+    while let Some(tok) = curr {
+        if tok.kind == TokenKind::Ident
+            && tok.text(source) == "__rt"
+            && !is_prop_or_key_window(source, prev1, next1)
+        {
+            if let (Some(dot), Some(member)) = (next1, next2) {
+                if dot.kind == TokenKind::Punct
+                    && dot.text(source) == "."
+                    && member.kind == TokenKind::Ident
+                    && !crate::jslex::contains_line_terminator(&source[tok.start..member.end])
+                {
+                    if let Some(&mangled) = member_idents.get(member.text(source)) {
+                        spans.push((tok.start, member.end, mangled));
+                        prev1 = Some(member);
+                        curr = iter.next();
+                        next1 = iter.next();
+                        next2 = iter.next();
+                        continue;
+                    }
+                }
+            }
+        }
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = next2;
+        next2 = iter.next();
+    }
+    spans
+}
+
+fn rewrite_rt_member_calls_prepared<'a>(
+    prepared: &mut PreparedItems<'a>,
+    member_idents: &HashMap<&str, &str>,
+) {
+    match prepared {
+        PreparedItems::Borrowed(items) => {
+            let slice = *items;
+            let rewrite_one = |orig: &'a EmittedItem| -> PreparedItem<'a> {
+                match rewrite_rt_member_calls_from_ref(orig, member_idents) {
+                    Some((js, map)) => {
+                        PreparedItem::Owned(Box::new(orig.with_rewritten_js(js, map)))
+                    }
+                    None => PreparedItem::Borrowed(orig),
+                }
+            };
+            let workers = crate::par::num_threads();
+            let mixed: Vec<PreparedItem<'a>> = if slice.len() > 64 && workers > 1 {
+                let n_chunks = (workers * 8).clamp(1, slice.len());
+                let chunk_size = slice.len().div_ceil(n_chunks).max(1);
+                let chunks: Vec<&'a [&'a EmittedItem]> = slice.chunks(chunk_size).collect();
+                crate::par::map(&chunks, |chunk| {
+                    chunk
+                        .iter()
+                        .map(|&orig| rewrite_one(orig))
+                        .collect::<Vec<_>>()
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            } else {
+                slice.iter().map(|&orig| rewrite_one(orig)).collect()
+            };
+            *prepared = PreparedItems::Mixed(mixed);
+        }
+        PreparedItems::Owned(owned_items) => {
+            if owned_items.len() > 1 && crate::par::num_threads() > 1 {
+                crate::par::for_each_mut(owned_items, |item| {
+                    rewrite_rt_member_calls_in_item(item, member_idents);
+                });
+            } else {
+                for item in owned_items.iter_mut() {
+                    rewrite_rt_member_calls_in_item(item, member_idents);
+                }
+            }
+        }
+        PreparedItems::Mixed(mixed_items) => {
+            let rewrite_slot = |slot: &mut PreparedItem<'a>| match slot {
+                PreparedItem::Borrowed(orig) => {
+                    let orig = *orig;
+                    if let Some((js, map)) = rewrite_rt_member_calls_from_ref(orig, member_idents) {
+                        *slot = PreparedItem::Owned(Box::new(orig.with_rewritten_js(js, map)));
+                    }
+                }
+                PreparedItem::Owned(item) => {
+                    rewrite_rt_member_calls_in_item(item, member_idents);
+                }
+            };
+            if mixed_items.len() > 1 && crate::par::num_threads() > 1 {
+                crate::par::for_each_mut(mixed_items, rewrite_slot);
+            } else {
+                for slot in mixed_items.iter_mut() {
+                    rewrite_slot(slot);
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_rt_member_calls_from_ref(
+    orig: &EmittedItem,
+    member_idents: &HashMap<&str, &str>,
+) -> Option<(String, ItemMap)> {
+    let spans = collect_rt_member_spans(&orig.js, member_idents);
+    if spans.is_empty() {
+        return None;
+    }
+    let source = &orig.js;
+    let mut out = String::with_capacity(source.len());
+    let mut output_cursor = 0usize;
+    let mut scan_cursor = 0usize;
+    let mut line = 0u32;
+    let mut col = 0u32;
+    let track_map = !orig.map.segments.is_empty();
+    let mut replacements = if track_map {
+        Vec::with_capacity(spans.len())
+    } else {
+        Vec::new()
+    };
+
+    for (start_byte, end_byte, mangled) in spans {
+        if track_map {
+            advance_utf16_pos(&source[scan_cursor..start_byte], &mut line, &mut col);
+            let start_col = col;
+            advance_utf16_pos(&source[start_byte..end_byte], &mut line, &mut col);
+            scan_cursor = end_byte;
+            replacements.push(ColReplacement {
+                line,
+                start: start_col,
+                end: col,
+                replacement_len: mangled.encode_utf16().count() as u32,
+            });
+        }
+        out.push_str(&source[output_cursor..start_byte]);
+        out.push_str(mangled);
+        output_cursor = end_byte;
+    }
+    out.push_str(&source[output_cursor..]);
+
+    let mut map = orig.map.clone();
+    if track_map {
+        for segment in &mut map.segments {
+            segment.col = adjust_column(segment.line, segment.col, &replacements);
+        }
+    }
+    Some((out, map))
+}
+
+fn rewrite_rt_member_calls_str(source: &str, member_idents: &HashMap<&str, &str>) -> String {
+    let spans = collect_rt_member_spans(source, member_idents);
+    if spans.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end, mangled) in spans {
+        out.push_str(&source[cursor..start]);
+        out.push_str(mangled);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+fn rewrite_rt_member_calls_in_item(item: &mut EmittedItem, member_idents: &HashMap<&str, &str>) {
+    if let Some((js, map)) = rewrite_rt_member_calls_from_ref(item, member_idents) {
+        item.js = js;
+        item.map = map;
+    }
+}
+
+fn advance_utf16_pos(text: &str, line: &mut u32, col: &mut u32) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            *line += 1;
+            *col = 0;
+        } else {
+            *col += ch.len_utf16() as u32;
+        }
+    }
+}
+
+fn adjust_column(line: u32, original: u32, replacements: &[ColReplacement]) -> u32 {
+    let first = replacements.partition_point(|r| r.line < line);
+    let mut delta = 0i64;
+    for replacement in &replacements[first..] {
+        if replacement.line != line {
+            break;
+        }
+        let start = i64::from(replacement.start);
+        let end = i64::from(replacement.end);
+        let replacement_len = i64::from(replacement.replacement_len);
+        let orig = i64::from(original);
+        if orig < start {
+            break;
+        }
+        if orig >= end {
+            delta += replacement_len - (end - start);
+            continue;
+        }
+        let within = (orig - start).min(replacement_len);
+        return u32::try_from(start + delta + within)
+            .expect("a generated column stays nonnegative");
+    }
+    u32::try_from(i64::from(original) + delta).expect("a generated column stays nonnegative")
+}
+
+/// The `import * as __rt from "..."` an ES module program calls the runtime shim through.
+///
+/// Synthesized here rather than by codegen, because it belongs to the program and not to any one
+/// item: an item's own JavaScript is byte for byte the same in both module modes, which is what
+/// keeps `js-modules` out of the options every object in a program must agree on.
+///
+/// It is deliberately not a root. `refs` already reports `__rt` for every `__rt.foo(...)` call in
+/// the program — [`crate::jsast::visit_idents`] walks the object of a member expression — so the
+/// reachability pass keeps this item exactly when something uses the shim, and drops it when
+/// nothing does.
+pub(in super::super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
+    let source = shim_module.to_owned();
+    let decl = jsast::import_namespace(SHIM_NAMESPACE, source.clone());
+    let style = match opts.minify().is_enabled() {
+        true => jsast::Style::compact(),
+        false => jsast::Style::Readable,
+    };
+    let name = JsName::new(SHIM_NAMESPACE.to_owned());
+    LinkItem {
+        name: name.clone(),
+        kind: ItemKind::Import,
+        js: jsast::program_to_string_styled_for_target(
+            std::slice::from_ref(&decl),
+            style,
+            opts.ecma_target(),
+        ),
+        refs: Default::default(),
+        zombies: Vec::new(),
+        linkage: Linkage::fixed(name),
+        debug_path: source,
+        crate_name: "generated".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: Default::default(),
+    }
+}

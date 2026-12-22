@@ -4,42 +4,47 @@
 use mires_jir_ssa::repr::{Op, RCallee, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
-use mires_object::jir::semantic::ItemId;
+use mires_object::jir::semantic::{CallSemantic, ItemId, StandardOperation};
 use mires_object::jir::types::{IntRepr, TypeId, TypeKind};
 
 use super::super::{value, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
-    /// Lowers authenticated `core::slice::<impl [T]>::reverse` and `core::slice::reverse::revswap`
-    /// to a tight inline two-pointer swap loop when element moves cannot observe `_boxes` tracking
-    /// or raw byte views.
+    /// Lowers authenticated `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
+    /// `core::ptr::swap_nonoverlapping`, and primitive `core::slice::cmp` using backend
+    /// [`StandardOperation`] / [`crate::analysis::ascii::FuncAsciiFacts`] identities when element
+    /// moves cannot observe `_boxes` tracking or raw byte views.
     pub(super) fn lower_slice_reverse(
         &mut self,
         op: &Op,
         callee: &RCallee,
         args: &[ValueId],
+        semantic: &CallSemantic,
     ) -> Res<Option<Lowered>> {
-        let RCallee::Direct { item, link_name } = callee else {
+        let RCallee::Direct { item, .. } = callee else {
             return Ok(None);
         };
-        let core_ok = self.items.get(item).is_some_and(|e| e.is_core);
-        let name = self.interns.str(*link_name).unwrap_or("");
-        if core_ok && is_core_slice_cmp_link_name(name) {
+        let entry = self.plans.items.get(item);
+        if entry.is_some_and(|e| !e.is_core) {
+            return Ok(None);
+        }
+        let std_op = match semantic {
+            CallSemantic::Standard(std_op) => Some(*std_op),
+            _ => entry.and_then(|e| e.standard),
+        };
+        if std_op == Some(StandardOperation::SliceCmp) {
             return self.lower_slice_cmp_inline(op, *item, args);
         }
-        let (is_reverse, is_revswap) = if let Some(ascii) = self.ascii() {
-            (
-                ascii.is_slice_reverse(*item) || (core_ok && is_core_slice_reverse_link_name(name)),
-                ascii.is_slice_revswap(*item) || (core_ok && is_core_slice_revswap_link_name(name)),
-            )
-        } else {
-            (
-                core_ok && is_core_slice_reverse_link_name(name),
-                core_ok && is_core_slice_revswap_link_name(name),
-            )
-        };
-        let is_swap_nonoverlapping = core_ok && is_core_ptr_swap_nonoverlapping_link_name(name);
+        let is_reverse = std_op == Some(StandardOperation::SliceReverse)
+            || self
+                .ascii()
+                .is_some_and(|ascii| ascii.is_slice_reverse(*item));
+        let is_revswap = std_op == Some(StandardOperation::SliceRevSwap)
+            || self
+                .ascii()
+                .is_some_and(|ascii| ascii.is_slice_revswap(*item));
+        let is_swap_nonoverlapping = std_op == Some(StandardOperation::PtrSwapNonOverlapping);
         if !is_reverse && !is_revswap && !is_swap_nonoverlapping {
             return Ok(None);
         }
@@ -73,7 +78,7 @@ impl JsCx<'_> {
             return Some(true);
         }
         let peeled = table.peeled(elem_ty);
-        if !self.byte_views.proxy_free()
+        if !self.plans.byte_views.proxy_free()
             || !value::is_slot_pointee(table, peeled)
             || matches!(value::kind(table, peeled), Some(TypeKind::Array { .. }))
         {
@@ -443,9 +448,9 @@ impl JsCx<'_> {
                     }
             )
             && (!matches!(desc.kind, TypeKind::Integer { .. })
-                || desc.js.int.is_some_and(|i| i.repr() == IntRepr::Number));
+                || desc.js.int().is_some_and(|i| i.repr() == IntRepr::Number));
         if !is_plain_num_scalar
-            || !self.byte_views.proxy_free()
+            || !self.plans.byte_views.proxy_free()
             || !value::is_slot_pointee(table, elem_a)
         {
             return Ok(None);
@@ -473,13 +478,13 @@ impl JsCx<'_> {
         let b_expr = self.expr_of(*b_v)?;
         let mut setup = Vec::new();
         let (ab_raw, ao_raw, al_raw) = self.unpack_slice_triple(a_expr, &mut setup);
-        let ab = self.bind_atom(ab_raw, &mut setup);
-        let ao = self.bind_atom(ao_raw, &mut setup);
-        let al = self.bind_atom(al_raw, &mut setup);
+        let ab = self.bind_atom(&mut setup, ab_raw).into_expr();
+        let ao = self.bind_atom(&mut setup, ao_raw).into_expr();
+        let al = self.bind_atom(&mut setup, al_raw).into_expr();
         let (bb_raw, bo_raw, bl_raw) = self.unpack_slice_triple(b_expr, &mut setup);
-        let bb = self.bind_atom(bb_raw, &mut setup);
-        let bo = self.bind_atom(bo_raw, &mut setup);
-        let bl = self.bind_atom(bl_raw, &mut setup);
+        let bb = self.bind_atom(&mut setup, bb_raw).into_expr();
+        let bo = self.bind_atom(&mut setup, bo_raw).into_expr();
+        let bl = self.bind_atom(&mut setup, bl_raw).into_expr();
 
         let (bn, n) = self.temp(jsast::cond(
             jsast::binary(jsast::BinOp::Lt, al.clone(), bl.clone()),
@@ -640,7 +645,7 @@ impl JsCx<'_> {
             id
         };
         let off = if let Some(l) = extra_len {
-            let o = self.bind_atom(off_raw, setup);
+            let o = self.bind_atom(setup, off_raw).into_expr();
             if !jsast::is_droppable(&l) {
                 setup.push(jsast::expr_stmt(l));
             }
@@ -652,83 +657,12 @@ impl JsCx<'_> {
     }
 }
 
-fn has_16_hex_hash_or_clone(s: &str) -> bool {
-    if s.len() < 16 || !s.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit) {
-        return false;
-    }
-    let tail = &s[16..];
-    tail.is_empty()
-        || tail == "$fstr"
-        || tail
-            .strip_prefix("$n")
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_impl_method_tail(rest: &str, suffix: &str) -> bool {
-    if let Some(hash) = rest.strip_prefix(suffix) {
-        return has_16_hex_hash_or_clone(hash);
-    }
-    let Some((digits, hash)) = rest.split_once(suffix) else {
-        return false;
-    };
-    let Some(digits) = digits.strip_suffix('_') else {
-        return false;
-    };
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && has_16_hex_hash_or_clone(hash)
-}
-
-fn is_core_slice_reverse_link_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
-        return false;
-    };
-    if let Some(hash) = rest.strip_prefix("reverse$h") {
-        return has_16_hex_hash_or_clone(hash);
-    }
-    for sep in ["_reverse$h", "$reverse$h"] {
-        if let Some((digits, hash)) = rest.split_once(sep) {
-            if !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && has_16_hex_hash_or_clone(hash)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_core_slice_revswap_link_name(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix("core$slice$reverse$revswap$h") {
-        return has_16_hex_hash_or_clone(rest);
-    }
-    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
-        return false;
-    };
-    is_impl_method_tail(rest, "reverse$revswap$h")
-}
-
-fn is_core_ptr_swap_nonoverlapping_link_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("core$ptr$swap_nonoverlapping$h") else {
-        return false;
-    };
-    has_16_hex_hash_or_clone(rest)
-}
-
-fn is_core_slice_cmp_link_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("core$slice$cmp$impl_") else {
-        return false;
-    };
-    is_impl_method_tail(rest, "cmp$h") || is_impl_method_tail(rest, "compare$h")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
-    use crate::lower::{LowerInput, NestedClone};
+    use crate::lower::LowerInput;
     use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef};
     use mires_object::index_vec::IndexVec;
@@ -739,14 +673,16 @@ mod tests {
         AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId, Signature,
     };
     use mires_object::jir::types::{
-        IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId,
+        EnumMeta, FieldIdx, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+        PointerForm, StructMeta, TypeDescriptor, TypeId,
     };
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
-        let int = match kind {
-            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
-            _ => None,
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            TypeKind::RawPointer { .. } => JsShape::Pointer(PointerForm::Slot),
+            _ => JsShape::Plain,
         };
         let is_indirect = matches!(kind, TypeKind::Array { .. });
         let byte_element = matches!(
@@ -756,84 +692,18 @@ mod tests {
                 ..
             }
         );
-        let pointer_form = matches!(kind, TypeKind::RawPointer { .. }).then_some(PointerForm::Slot);
         TypeDescriptor {
             id: tid,
             name: None,
             kind,
             layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
-                int,
                 is_indirect,
-                needs_clone: false,
-                peeled: tid,
-                transparent: None,
-                crosses_transparent_union: false,
-                enum_repr: None,
-                unsized_tail: None,
                 byte_element,
-                pointer_form,
-                fields: Vec::new(),
+                shape,
+                ..JsFacts::plain(tid)
             },
         }
-    }
-
-    #[test]
-    fn link_name_matchers_accept_authenticated_shapes_and_reject_malformed() {
-        assert!(is_core_ptr_swap_nonoverlapping_link_name(
-            "core$ptr$swap_nonoverlapping$h0123456789abcdef"
-        ));
-        assert!(!is_core_ptr_swap_nonoverlapping_link_name(
-            "core$ptr$swap_nonoverlapping$h1234"
-        ));
-        assert!(!is_core_ptr_swap_nonoverlapping_link_name(
-            "user$ptr$swap_nonoverlapping$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_reverse_link_name(
-            "core$slice$impl_reverse$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_reverse_link_name(
-            "core$slice$impl_0_reverse$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_reverse_link_name(
-            "core$slice$impl_0$reverse$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_reverse_link_name(
-            "core$slice$impl_0_reverse$h0123456789abcdef$n1"
-        ));
-        assert!(!is_core_slice_reverse_link_name(
-            "user$slice$impl_0_reverse$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_revswap_link_name(
-            "core$slice$reverse$revswap$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_revswap_link_name(
-            "core$slice$impl_reverse$revswap$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_revswap_link_name(
-            "core$slice$impl_0_reverse$revswap$h0123456789abcdef"
-        ));
-        assert!(!is_core_slice_revswap_link_name(
-            "core$slice$impl_abc_reverse$revswap$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_cmp_link_name(
-            "core$slice$cmp$impl_cmp$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_cmp_link_name(
-            "core$slice$cmp$impl_0_cmp$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_cmp_link_name(
-            "core$slice$cmp$impl_compare$h0123456789abcdef"
-        ));
-        assert!(is_core_slice_cmp_link_name(
-            "core$slice$cmp$impl_12_compare$h0123456789abcdef$n2"
-        ));
-        assert!(!is_core_slice_cmp_link_name(
-            "core$slice$cmp$impl_0cmp$h0123456789abcdef"
-        ));
-        assert!(!is_core_slice_cmp_link_name(
-            "user$slice$cmp$impl_0_cmp$h0123456789abcdef"
-        ));
     }
 
     #[test]
@@ -904,7 +774,12 @@ mod tests {
             },
             instantiation: 1,
         };
-        let lower_case = |name: &str, ptr_ty: TypeId, is_core: bool, bv: ByteViewPlan| -> String {
+        let lower_case = |name: &str,
+                          ptr_ty: TypeId,
+                          is_core: bool,
+                          semantic: CallSemantic,
+                          bv: ByteViewPlan|
+         -> String {
             let func = Func {
                 item: ItemId {
                     definition: DefinitionId {
@@ -951,7 +826,7 @@ mod tests {
                             },
                             args: vec![ValueId(0), ValueId(1), ValueId(2)],
                             track_caller: mires_object::jir::origin::CallerLocation::None,
-                            semantic: CallSemantic::Ordinary,
+                            semantic,
                         },
                     }],
                     term: RTerm::Return(None),
@@ -981,12 +856,18 @@ mod tests {
                 },
             );
             let js_name = JsName::new(name.to_owned());
-            let opts = crate::opts::Opts {
-                optimizer: crate::opts::OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::Opts::default()
-            };
+            let opts = crate::opts::Opts::default()
+                .with_optimized()
+                .with_profile(Some(Profile::ReleaseSpeed));
             let vtables = unsize::VtableIndex::new();
+            let _plans_1 = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: bv,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = LowerInput {
                 name: &js_name,
                 summary: &summary,
@@ -995,51 +876,66 @@ mod tests {
                 interns: &interns,
                 table: &interns.types,
                 opts: &opts,
-                items: &items,
-                drop_glue: host::EMPTY_DROP_GLUE,
-                vtables: &vtables,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: bv,
-                heap: None,
-                nested_clone: NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                track_panic_unwind: false,
+                origin_object: None,
+                plans: &_plans_1,
+                ascii: None,
             };
-            let carriers = crate::opt::observed_carriers(&func);
             let verified = func
-                .into_verified_carriers::<crate::jir::repr::AnyStage>(input.table, carriers)
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
                 .expect("valid test func");
             jsast::stmt_to_string(
-                &crate::lower::lower_func(&input, &verified)
+                &crate::lower::lower_func_probe(&input, &verified)
                     .expect("lower")
                     .decl,
             )
         };
 
         let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
+        let swap_sem = CallSemantic::Standard(StandardOperation::PtrSwapNonOverlapping);
         // 1. Authenticated `core::ptr::swap_nonoverlapping::<i32>` lowers inline with `!== 0` guard.
-        let js_i32 = lower_case("swap_i32", t_ptr_i32, true, clean_bv);
+        let js_i32 = lower_case("swap_i32", t_ptr_i32, true, swap_sem.clone(), clean_bv);
         assert!(
             js_i32.contains("while (") && js_i32.contains("!== 0") && !js_i32.contains(swap_link),
             "must inline typed swap loop: {js_i32}"
         );
         // 2. ZST `swap_nonoverlapping::<()>` is elided completely.
-        let js_zst = lower_case("swap_zst", t_ptr_unit, true, clean_bv);
+        let js_zst = lower_case("swap_zst", t_ptr_unit, true, swap_sem.clone(), clean_bv);
         assert!(
             !js_zst.contains("while (") && !js_zst.contains(swap_link),
             "ZST swap must be elided: {js_zst}"
         );
-        // 3. Fail-closed: non-core callee MUST NOT inline.
-        let js_non_core = lower_case("swap_user", t_ptr_i32, false, clean_bv);
+        // 3. Fail-closed: non-core callee or untagged Ordinary call MUST NOT inline.
+        let js_non_core = lower_case("swap_user", t_ptr_i32, false, swap_sem.clone(), clean_bv);
         assert!(js_non_core.contains(swap_link), "{js_non_core}");
+        let js_untagged = lower_case(
+            "swap_untagged",
+            t_ptr_i32,
+            true,
+            CallSemantic::Ordinary,
+            clean_bv,
+        );
+        assert!(js_untagged.contains(swap_link), "{js_untagged}");
         // 4. Fail-closed: `raw_byte_derefs = true` or `!elide_scale_scalar` MUST NOT inline.
-        let js_raw_bv = lower_case("swap_raw_bv", t_ptr_i32, true, ByteViewPlan::RawByteDerefs);
+        let js_raw_bv = lower_case(
+            "swap_raw_bv",
+            t_ptr_i32,
+            true,
+            swap_sem.clone(),
+            ByteViewPlan::RawByteDerefs,
+        );
         assert!(js_raw_bv.contains(swap_link), "{js_raw_bv}");
-        let js_no_elide = lower_case("swap_no_elide", t_ptr_i32, true, ByteViewPlan::DirectInline);
+        let js_no_elide = lower_case(
+            "swap_no_elide",
+            t_ptr_i32,
+            true,
+            swap_sem.clone(),
+            ByteViewPlan::DirectInline,
+        );
         assert!(js_no_elide.contains(swap_link), "{js_no_elide}");
         // 5. Fail-closed: array pointee `[u8; 4]` (window slot risk) MUST NOT inline.
-        let js_arr = lower_case("swap_arr", t_ptr_arr4, true, clean_bv);
+        let js_arr = lower_case("swap_arr", t_ptr_arr4, true, swap_sem, clean_bv);
         assert!(js_arr.contains(swap_link), "{js_arr}");
 
         // Execute the inline i32 swap in Node (both n=3 and n=0 dangling).
@@ -1130,21 +1026,23 @@ mod tests {
                     local_hash: 77,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Struct {
                     name: wrap_sym,
-                    fields: vec![FieldDescriptor {
+                    fields: IndexVec::from(vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: t_u16,
                         offset: 0,
-                    }],
+                    }]),
+                    meta: StructMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             2,
         );
         rev_desc.js.peeled = t_u16;
         rev_desc.js.transparent = Some(crate::jir::types::TransparentField {
-            field: 0,
+            field: FieldIdx(0),
             ty: t_u16,
         });
         interns.types.insert(rev_desc);
@@ -1161,7 +1059,7 @@ mod tests {
             (12, t_slice_u16, true),
         ] {
             let mut rd = mk_desc(id, TypeKind::Reference { pointee, mutable }, 8);
-            rd.js.pointer_form = Some(PointerForm::FatSlice);
+            rd.js.shape = JsShape::Pointer(PointerForm::FatSlice);
             interns.types.insert(rd);
         }
         let mut ord_desc = mk_desc(
@@ -1172,33 +1070,35 @@ mod tests {
                     local_hash: 88,
                 },
                 args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
                 kind: mires_object::jir::types::AdtKind::Enum {
-                    variants: vec![
+                    variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: less_sym,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: -1,
                         },
                         VariantDescriptor {
                             name: eq_sym,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
                             name: greater_sym,
-                            fields: Vec::new(),
+                            fields: IndexVec::new(),
                             logical_discr: 1,
                         },
-                    ],
+                    ]),
                     tag_layout: mires_object::jir::types::EnumTagLayout::None,
                     result_ok_variant: None,
                     tag_key: None,
+                    meta: EnumMeta::default(),
                 },
-                meta: mires_object::jir::types::AdtMeta::default(),
             },
             1,
         );
-        ord_desc.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Number {
+        ord_desc.js.shape = JsShape::Enum(mires_object::jir::types::WireEnumRepr::Number {
             width: mires_object::jir::types::IntWidth::W8,
             signed: true,
         });
@@ -1236,12 +1136,18 @@ mod tests {
                 },
             );
             let js_name = JsName::new(name.to_owned());
-            let opts = crate::opts::Opts {
-                optimizer: crate::opts::OptimizerConfig::on(),
-                profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::Opts::default()
-            };
+            let opts = crate::opts::Opts::default()
+                .with_optimized()
+                .with_profile(Some(Profile::ReleaseSpeed));
             let vtables = unsize::VtableIndex::new();
+            let _plans_2 = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: bv,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
             let input = LowerInput {
                 name: &js_name,
                 summary: &summary,
@@ -1250,26 +1156,18 @@ mod tests {
                 interns: &interns,
                 table: &interns.types,
                 opts: &opts,
-                items: &items,
-                drop_glue: host::EMPTY_DROP_GLUE,
-                vtables: &vtables,
-                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: bv,
-                heap: None,
-                nested_clone: NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
-                track_panic_unwind: false,
+                origin_object: None,
+                plans: &_plans_2,
+                ascii: None,
             };
             let verified = func
                 .clone()
-                .into_verified_carriers::<crate::jir::repr::AnyStage>(
-                    input.table,
-                    crate::opt::observed_carriers(func),
-                )
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
                 .expect("valid test func");
             jsast::stmt_to_string(
-                &crate::lower::lower_func(&input, &verified)
+                &crate::lower::lower_func_probe(&input, &verified)
                     .expect("lower")
                     .decl,
             )
@@ -1329,7 +1227,7 @@ mod tests {
                         },
                         args: vec![ValueId(0), ValueId(1), ValueId(2)],
                         track_caller: mires_object::jir::origin::CallerLocation::None,
-                        semantic: CallSemantic::Ordinary,
+                        semantic: CallSemantic::Standard(StandardOperation::SliceRevSwap),
                     },
                 }],
                 term: RTerm::Return(None),
@@ -1403,7 +1301,7 @@ mod tests {
                         },
                         args: vec![ValueId(0), ValueId(1)],
                         track_caller: mires_object::jir::origin::CallerLocation::None,
-                        semantic: CallSemantic::Ordinary,
+                        semantic: CallSemantic::Standard(StandardOperation::SliceCmp),
                     },
                 }],
                 term: RTerm::Return(Some(ValueId(2))),

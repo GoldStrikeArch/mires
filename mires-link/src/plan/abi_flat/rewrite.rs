@@ -16,9 +16,9 @@ use crate::opt::dynamic_witness::{
 
 use super::plan::AbiPlan;
 use super::shapes::{
-    default_const_tree, is_flattenable_scalar, mask_bits, mut_enum_shape, store_view_ty,
-    ClosureNode, FlatParamKind, FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape,
-    ParamAccess, ScalarRefAccess,
+    default_const_tree, is_flattenable_scalar, mut_enum_shape, store_view_ty, ClosureNode,
+    FlatParamKind, FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape, ParamAccess,
+    ScalarRefAccess,
 };
 
 struct MutEnumEntry {
@@ -734,8 +734,11 @@ impl MutEnumEmit<'_> {
                 result: Some(tag_val),
                 origin: self.origin,
                 kind: OpKind::Const(ConstTree::Scalar {
-                    bits: mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
-                    bytes: self.shape.discr_bytes,
+                    bits: self
+                        .shape
+                        .discr_width
+                        .truncate(variant.logical_discr as u128),
+                    width: self.shape.discr_width,
                 }),
             });
             let mut edge_args = Vec::with_capacity(1 + self.shape.payload_tys.len());
@@ -779,7 +782,9 @@ impl MutEnumEmit<'_> {
                 .enumerate()
                 .map(|(variant_index, variant)| {
                     SwitchCase::bare(
-                        mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
+                        self.shape
+                            .discr_width
+                            .truncate(variant.logical_discr as u128),
                         arms[variant_index],
                     )
                 })
@@ -801,7 +806,9 @@ impl MutEnumEmit<'_> {
                 .enumerate()
                 .map(|(variant_index, variant)| {
                     SwitchCase::bare(
-                        mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
+                        self.shape
+                            .discr_width
+                            .truncate(variant.logical_discr as u128),
                         arms[variant_index],
                     )
                 })
@@ -885,7 +892,7 @@ fn emit_mut_enum_rebuild_switch(
                 .enumerate()
                 .map(|(variant_index, variant)| {
                     SwitchCase::bare(
-                        mask_bits(variant.logical_discr as u128, shape.discr_bytes),
+                        shape.discr_width.truncate(variant.logical_discr as u128),
                         arms[variant_index],
                     )
                 })
@@ -907,7 +914,7 @@ fn emit_mut_enum_rebuild_switch(
                 .enumerate()
                 .map(|(variant_index, variant)| {
                     SwitchCase::bare(
-                        mask_bits(variant.logical_discr as u128, shape.discr_bytes),
+                        shape.discr_width.truncate(variant.logical_discr as u128),
                         arms[variant_index],
                     )
                 })
@@ -920,7 +927,7 @@ fn emit_mut_enum_rebuild_switch(
             .enumerate()
             .map(|(variant_index, variant)| {
                 SwitchCase::bare(
-                    mask_bits(variant.logical_discr as u128, shape.discr_bytes),
+                    shape.discr_width.truncate(variant.logical_discr as u128),
                     arms[variant_index],
                 )
             })

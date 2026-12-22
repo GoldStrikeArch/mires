@@ -9,8 +9,9 @@ use crate::item::LinkJir;
 use crate::jir::repr::FuncBuilder;
 use crate::jir::semantic::{AbiSignature, BinaryOp, Body, FnBody, Signature, UnaryOp};
 use crate::jir::types::{
-    AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm,
-    RepresentationCandidate, TypeDescriptor,
+    AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape,
+    LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+    TypeDescriptor,
 };
 use crate::jir::{CallerLocation, OriginId};
 use mires_jir_ssa::repr::{BlockTarget, RAssertMessage, RCallee, RTerm, SwitchCase};
@@ -60,17 +61,9 @@ fn make_desc(id: TypeId, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDe
         kind,
         layout,
         js: JsFacts {
-            int,
             is_indirect,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            shape: int.map_or(JsShape::Plain, JsShape::Int),
+            ..JsFacts::plain(id)
         },
     }
 }
@@ -104,9 +97,11 @@ fn make_arena_interns() -> Interns {
         TypeKind::Adt {
             def: NODE_DEF,
             args: Vec::new(),
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: node_k,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(prev_k),
                         ty: U32,
@@ -117,34 +112,37 @@ fn make_arena_interns() -> Interns {
                         ty: U32,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
     ));
 
-    let mut vec_node = make_desc(
+    let vec_node = make_desc(
         VEC_NODE,
         TypeKind::Adt {
             def: VEC_DEF,
             args: vec![NODE],
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: vec_k,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(len_k),
                     ty: U32,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    vec_node.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-    vec_node.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
     interns.types.insert(vec_node);
 
     let mut ref_mut_vec_node = make_desc(
@@ -156,7 +154,7 @@ fn make_arena_interns() -> Interns {
         4,
         false,
     );
-    ref_mut_vec_node.js.pointer_form = Some(PointerForm::Thin);
+    ref_mut_vec_node.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(ref_mut_vec_node);
 
     interns
@@ -171,7 +169,7 @@ fn make_arena_interns() -> Interns {
         8,
         false,
     );
-    ref_sl.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_sl.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_sl);
 
     let mut ref_mut_sl = make_desc(
@@ -183,7 +181,7 @@ fn make_arena_interns() -> Interns {
         8,
         false,
     );
-    ref_mut_sl.js.pointer_form = Some(PointerForm::FatSlice);
+    ref_mut_sl.js.shape = JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(ref_mut_sl);
 
     let mut ref_mut_u32 = make_desc(
@@ -195,7 +193,7 @@ fn make_arena_interns() -> Interns {
         4,
         false,
     );
-    ref_mut_u32.js.pointer_form = Some(PointerForm::Slot);
+    ref_mut_u32.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ref_mut_u32);
 
     let mut raw_node = make_desc(
@@ -207,29 +205,32 @@ fn make_arena_interns() -> Interns {
         4,
         false,
     );
-    raw_node.js.pointer_form = Some(PointerForm::Slot);
+    raw_node.js.shape = JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(raw_node);
 
-    let mut vec_u32 = make_desc(
+    let vec_u32 = make_desc(
         VEC_U32,
         TypeKind::Adt {
             def: VEC_DEF,
             args: vec![U32],
-            kind: mires_object::jir::types::AdtKind::Struct {
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
                 name: vec_k,
-                fields: vec![FieldDescriptor {
+                fields: IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(len_k),
                     ty: U32,
                     offset: 0,
-                }],
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    vec_u32.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
-    vec_u32.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
     interns.types.insert(vec_u32);
 
     let mut ref_mut_vec_u32 = make_desc(
@@ -241,7 +242,7 @@ fn make_arena_interns() -> Interns {
         4,
         false,
     );
-    ref_mut_vec_u32.js.pointer_form = Some(PointerForm::Thin);
+    ref_mut_vec_u32.js.shape = JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(ref_mut_vec_u32);
 
     interns
@@ -410,7 +411,7 @@ fn run_arena_scenario(mode: ArenaMutation) -> ProgramBoundsFacts {
         entry,
         OpKind::Const(ConstTree::Scalar {
             bits: u32::MAX as u128,
-            bytes: 4,
+            width: IntWidth::W32,
         }),
         U32,
         NO_ORIGIN,
@@ -453,7 +454,10 @@ fn run_arena_scenario(mode: ArenaMutation) -> ProgramBoundsFacts {
     );
     let zero = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         U32,
         NO_ORIGIN,
     );
@@ -685,7 +689,10 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
     let mb1 = b1.param(U32, NO_ORIGIN);
     let one1 = b1.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         U32,
         NO_ORIGIN,
     );
@@ -742,7 +749,10 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
     );
     let one_t = b2.op(
         b_true,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         U32,
         NO_ORIGIN,
     );
@@ -790,7 +800,10 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
     b3.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell3), NO_ORIGIN);
     let one3 = b3.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         U32,
         NO_ORIGIN,
     );
@@ -954,7 +967,7 @@ fn cond_bool_return_declines_when_true_branch_falls_into_false_return() {
             blk,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(val),
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             NO_ORIGIN,
@@ -1077,7 +1090,7 @@ fn pre_push_len_requires_push_dominance_and_post_assert_rejects_intervening_vec_
             blk,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(val),
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             NO_ORIGIN,
@@ -1394,7 +1407,7 @@ fn nested_counted_push_loop_does_not_prove_param_slice_eq_len() {
             blk,
             OpKind::Const(ConstTree::Scalar {
                 bits: u128::from(val),
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             NO_ORIGIN,

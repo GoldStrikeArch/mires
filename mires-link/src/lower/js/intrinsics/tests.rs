@@ -13,7 +13,7 @@ use mires_object::jir::types::{
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::heap::HeapPlan;
 use crate::lower::js::{host, unsize};
-use crate::lower::{LowerInput, NestedClone};
+use crate::lower::LowerInput;
 use crate::opts::{Opts, Profile};
 
 fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
@@ -28,17 +28,16 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         kind,
         layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
         js: JsFacts {
-            int,
             is_indirect: false,
             needs_clone: false,
             peeled: tid,
             transparent: None,
             crosses_transparent_union: false,
-            enum_repr: None,
-            unsized_tail: None,
             byte_element: false,
-            pointer_form: None,
-            fields: Vec::new(),
+            shape: match int {
+                Some(i) => mires_object::jir::types::JsShape::Int(i),
+                None => mires_object::jir::types::JsShape::Plain,
+            },
         },
     }
 }
@@ -53,13 +52,10 @@ fn abi_params(parameters: u16) -> AbiSignature {
 fn verify_and_lower(input: &crate::lower::LowerInput<'_>, func: &Func) -> String {
     let verified = func
         .clone()
-        .into_verified_carriers::<crate::jir::repr::AnyStage>(
-            input.table,
-            crate::opt::observed_carriers(func),
-        )
+        .into_verified::<crate::jir::repr::AnyStage>(input.table)
         .expect("valid test func");
     jsast::stmt_to_string(
-        &crate::lower::lower_func(input, &verified)
+        &crate::lower::lower_func_probe(input, &verified)
             .expect("lower")
             .decl,
     )
@@ -101,7 +97,7 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
         },
         4,
     );
-    pc.js.pointer_form = Some(PointerForm::Slot);
+    pc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(pc);
     let mut pm = mk_desc(
         5,
@@ -111,19 +107,10 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
         },
         4,
     );
-    pm.js.pointer_form = Some(PointerForm::Slot);
+    pm.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(pm);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_vec_enabled: true,
-        raw_alloc_reachable: false,
-        non_rc_raw_alloc_reachable: false,
-        any_boxed: false,
-        all_non_adt_boxed: false,
-        all_adts_boxed: false,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered().with_native_string(false);
 
     let lower = |func: &Func| -> String {
         let body = Body::Function(FnBody {
@@ -135,13 +122,20 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("copy_test"), None);
         let js_name = JsName::new("copy_test".to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_1 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -150,16 +144,11 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_1,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -257,7 +246,10 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
                 Op {
                     result: Some(ValueId(2)),
                     origin: OriginId(0),
-                    kind: OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 },
                 Op {
                     result: None,
@@ -281,8 +273,10 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
 
     // 3. Const count 0: complete no-op.
     let mut f_0 = f_16;
-    f_0.blocks[RBlockId(0)].plain_ops[0].kind =
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 });
+    f_0.blocks[RBlockId(0)].plain_ops[0].kind = OpKind::Const(ConstTree::Scalar {
+        bits: 0,
+        width: mires_object::jir::types::IntWidth::W32,
+    });
     let js_0 = lower(&f_0);
     assert!(!js_0.contains("copy_nonoverlapping"), "{js_0}");
     assert!(!js_0.contains("ArrayBuffer.isView"), "{js_0}");
@@ -324,7 +318,7 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
         },
         4,
     );
-    pc.js.pointer_form = Some(PointerForm::Slot);
+    pc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(pc);
     let mut pm = mk_desc(
         5,
@@ -334,19 +328,10 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
         },
         4,
     );
-    pm.js.pointer_form = Some(PointerForm::Slot);
+    pm.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(pm);
 
-    let heap = HeapPlan {
-        typed_heap_enabled: true,
-        native_vec_enabled: true,
-        raw_alloc_reachable: false,
-        non_rc_raw_alloc_reachable: false,
-        any_boxed: false,
-        all_non_adt_boxed: false,
-        all_adts_boxed: false,
-        ..HeapPlan::default()
-    };
+    let heap = HeapPlan::test_unregistered().with_native_string(false);
 
     let lower_with = |func: &Func, profile: Profile| -> String {
         let body = Body::Function(FnBody {
@@ -358,13 +343,20 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
         });
         let summary = ItemSummary::synthetic_available(JsName::from("copy_small"), None);
         let js_name = JsName::new("copy_small".to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(profile),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(profile));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_2 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -373,16 +365,11 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_2,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -424,7 +411,10 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
                 Op {
                     result: Some(ValueId(2)),
                     origin: OriginId(0),
-                    kind: OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: 2,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 },
                 Op {
                     result: None,
@@ -510,7 +500,7 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
         },
         8,
     );
-    u64_desc.js.int = Some(IntFacts {
+    u64_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W64,
     });
@@ -522,7 +512,7 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
         (9, u64_ty, false),
     ] {
         let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(d);
     }
 
@@ -536,13 +526,23 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_3 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: if raw_byte_derefs {
+                ByteViewPlan::RawByteDerefs
+            } else {
+                ByteViewPlan::ProxyFreeElideScalar
+            },
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -551,20 +551,11 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: if raw_byte_derefs {
-                ByteViewPlan::RawByteDerefs
-            } else {
-                ByteViewPlan::ProxyFreeElideScalar
-            },
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_3,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -612,7 +603,10 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
                 mk_op(None, OpKind::CellAlloc(CellId(0))),
                 mk_op(
                     Some(1),
-                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0,
+                        width: mires_object::jir::types::IntWidth::W16,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -640,7 +634,10 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
                 ),
                 mk_op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 2,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -725,7 +722,10 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
                 ),
                 mk_op(
                     Some(4),
-                    OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 5,
+                        width: mires_object::jir::types::IntWidth::W32,
+                    }),
                 ),
                 mk_op(
                     None,
@@ -804,7 +804,7 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
         },
         8,
     );
-    u64_desc.js.int = Some(IntFacts {
+    u64_desc.js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
         signed: false,
         width: mires_object::jir::types::IntWidth::W64,
     });
@@ -816,7 +816,7 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
         (7, u64_ty, true),
     ] {
         let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         interns.types.insert(d);
     }
 
@@ -830,13 +830,19 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_4 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -845,16 +851,11 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_4,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -1054,6 +1055,14 @@ fn lower_float_intrinsic_js(
     let opts = Opts::default();
     let items = host::ItemIndex::new();
     let vtables = unsize::VtableIndex::new();
+    let _plans_5 = crate::lower::WholeProgramPlans {
+        items: &items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        byte_views: ByteViewPlan::default(),
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
@@ -1062,16 +1071,11 @@ fn lower_float_intrinsic_js(
         interns,
         table: &interns.types,
         opts: &opts,
-        items: &items,
-        drop_glue: host::EMPTY_DROP_GLUE,
-        vtables: &vtables,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: ByteViewPlan::default(),
-        heap: None,
-        nested_clone: NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_5,
+        ascii: None,
     };
     verify_and_lower(&input, &func)
 }
@@ -1381,11 +1385,13 @@ fn assert_zero_and_uninit_valid_lower_without_declining() {
                 local_hash: 77,
             },
             args: vec![u32_ty],
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
+                fields: mires_object::index_vec::IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         4,
     );
@@ -1437,6 +1443,14 @@ fn assert_zero_and_uninit_valid_lower_without_declining() {
         let opts = Opts::default();
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_6 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -1445,16 +1459,11 @@ fn assert_zero_and_uninit_valid_lower_without_declining() {
             interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::default(),
-            heap: None,
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_6,
+            ascii: None,
         };
         verify_and_lower(&input, &func)
     };
@@ -1527,9 +1536,11 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
                 local_hash: 100,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: interns.intern_str("Pair"),
-                fields: vec![
+                fields: mires_object::index_vec::IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(f_a),
                         ty: u32_ty,
@@ -1540,9 +1551,9 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
                         ty: u32_ty,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         8,
     );
@@ -1558,7 +1569,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         },
         4,
     );
-    ref_pair_desc.js.pointer_form = Some(PointerForm::Thin);
+    ref_pair_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(ref_pair_desc);
 
     let mut ptr_pair_desc = mk_desc(
@@ -1569,7 +1580,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         },
         4,
     );
-    ptr_pair_desc.js.pointer_form = Some(PointerForm::Slot);
+    ptr_pair_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ptr_pair_desc);
 
     let mut sid_desc = mk_desc(
@@ -1580,15 +1591,17 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
                 local_hash: 101,
             },
             args: Vec::new(),
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: interns.intern_str("StateID"),
-                fields: vec![FieldDescriptor {
+                fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                     key: FieldKey::Name(f_0),
                     ty: u32_ty,
                     offset: 0,
-                }],
+                }]),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         4,
     );
@@ -1604,7 +1617,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         },
         4,
     );
-    ptr_sid_desc.js.pointer_form = Some(PointerForm::Slot);
+    ptr_sid_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ptr_sid_desc);
 
     let mut tup_desc = mk_desc(8, TypeKind::Tuple(vec![u32_ty, u32_ty]), 8);
@@ -1620,7 +1633,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         },
         4,
     );
-    ref_tup_desc.js.pointer_form = Some(PointerForm::Thin);
+    ref_tup_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(ref_tup_desc);
 
     let mut ptr_tup_desc = mk_desc(
@@ -1631,7 +1644,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         },
         4,
     );
-    ptr_tup_desc.js.pointer_form = Some(PointerForm::Slot);
+    ptr_tup_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
     interns.types.insert(ptr_tup_desc);
 
     let lower_fn = |name: &str, func: &Func, bv: ByteViewPlan| -> String {
@@ -1644,17 +1657,22 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
-        let heap = crate::analysis::heap::HeapPlan {
-            typed_heap_enabled: true,
-            non_rc_raw_alloc_reachable: false,
-            ..crate::analysis::heap::HeapPlan::default()
+        let heap = crate::analysis::heap::HeapPlan::default()
+            .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let _plans_7 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: bv,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
         };
         let input = LowerInput {
             name: &js_name,
@@ -1664,16 +1682,11 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: bv,
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_7,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -2055,7 +2068,7 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
 
     let mk_ptr = |id: u128, pointee: TypeId, mutable: bool| {
         let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         d
     };
     let mut u8_desc = mk_desc(
@@ -2094,18 +2107,13 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
         },
         8,
     );
-    rs_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    rs_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
     interns.types.insert(rs_desc);
 
-    let blk_heap = HeapPlan {
-        typed_heap_enabled: true,
-        raw_alloc_reachable: true,
-        non_rc_raw_alloc_reachable: true,
-        any_boxed: false,
-        all_non_adt_boxed: false,
-        all_adts_boxed: false,
-        ..HeapPlan::default()
-    };
+    let blk_heap = HeapPlan::default()
+        .with_typed_heap_mode(crate::analysis::heap::TypedHeapMode::Unregistered)
+        .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::General)
+        .with_no_boxes();
     let lower = |func: &Func| -> String {
         let body = Body::Function(FnBody {
             item: func.item,
@@ -2116,13 +2124,20 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("copy_blk"), None);
         let js_name = JsName::new("copy_blk".to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
+        let _plans_8 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &blk_heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -2131,16 +2146,11 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&blk_heap),
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_8,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -2247,9 +2257,7 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
 fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
     use mires_object::index_vec::IndexVec;
     use mires_object::jir::semantic::CastKind;
-    use mires_object::jir::types::{
-        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntWidth, VariantDescriptor,
-    };
+    use mires_object::jir::types::{FieldDescriptor, FieldKey, IntWidth, VariantDescriptor};
 
     let mut interns = Interns::new();
     let swap_name = interns.intern_str("typed_swap_nonoverlapping");
@@ -2265,7 +2273,7 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
 
     let mk_ptr = |id: u128, pointee: TypeId, mutable: bool| {
         let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
-        d.js.pointer_form = Some(PointerForm::Slot);
+        d.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Slot);
         d
     };
     interns.types.insert(mk_desc(
@@ -2292,38 +2300,43 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
                 local_hash: 810,
             },
             args: Vec::new(),
-            kind: AdtKind::Enum {
-                variants: vec![
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: mires_object::index_vec::IndexVec::from(vec![
                     VariantDescriptor {
                         name: v0_name,
                         logical_discr: 0,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f0_name),
                             ty: u32_ty,
                             offset: 4,
-                        }],
+                        }]),
                     },
                     VariantDescriptor {
                         name: v1_name,
                         logical_discr: 1,
-                        fields: vec![FieldDescriptor {
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
                             key: FieldKey::Name(f1_name),
                             ty: u32_ty,
                             offset: 4,
-                        }],
+                        }]),
                     },
-                ],
-                tag_key: None,
+                ]),
                 tag_layout: mires_object::jir::types::EnumTagLayout::None,
                 result_ok_variant: None,
+                tag_key: None,
+                meta: mires_object::jir::types::EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     enum_desc.js.is_indirect = true;
     enum_desc.js.needs_clone = true;
-    enum_desc.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    enum_desc.js.shape =
+        mires_object::jir::types::JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag {
+            fieldless: false,
+        });
     interns.types.insert(enum_desc);
     interns.types.set_specialized_enum_repr(
         enum_ty,
@@ -2337,7 +2350,7 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
         },
         4,
     );
-    re_desc.js.pointer_form = Some(PointerForm::Thin);
+    re_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(re_desc);
     interns.types.insert(mk_ptr(5, enum_ty, true));
 
@@ -2364,17 +2377,18 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
                 local_hash: 811,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: pair_name,
-                fields: pair_fields.clone(),
+                fields: mires_object::index_vec::IndexVec::from(pair_fields),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     pair_desc.js.is_indirect = true;
     pair_desc.js.needs_clone = true;
-    pair_desc.js.fields = pair_fields;
     interns.types.insert(pair_desc);
     interns.types.insert(mk_ptr(8, pair_ty, true));
 
@@ -2407,17 +2421,18 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
                 local_hash: 812,
             },
             args: Vec::new(),
-            kind: AdtKind::Struct {
+            abi: mires_object::jir::types::NominalAbi::Rust,
+            boundary: mires_object::jir::types::PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
                 name: holder_name,
-                fields: holder_fields.clone(),
+                fields: mires_object::index_vec::IndexVec::from(holder_fields),
+                meta: mires_object::jir::types::StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         20,
     );
     holder_desc.js.is_indirect = true;
     holder_desc.js.needs_clone = true;
-    holder_desc.js.fields = holder_fields;
     interns.types.insert(holder_desc);
     let mut rh_desc = mk_desc(
         10,
@@ -2427,7 +2442,7 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
         },
         4,
     );
-    rh_desc.js.pointer_form = Some(PointerForm::Thin);
+    rh_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
     interns.types.insert(rh_desc);
 
     let vdef = |ty: TypeId| ValueDef {
@@ -2451,14 +2466,21 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let heap = HeapPlan::default();
+        let _plans_9 = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
@@ -2467,16 +2489,11 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
             interns: &interns,
             table: &interns.types,
             opts: &opts,
-            items: &items,
-            drop_glue: host::EMPTY_DROP_GLUE,
-            vtables: &vtables,
-            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            byte_views: ByteViewPlan::ProxyFreeElideScalar,
-            heap: Some(&heap),
-            nested_clone: NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::Bytes,
-            track_panic_unwind: false,
+            origin_object: None,
+            plans: &_plans_9,
+            ascii: None,
         };
         verify_and_lower(&input, func)
     };
@@ -2699,10 +2716,16 @@ fn lower_integer_min_max_pair(
     });
     let js_name = JsName::new(format!("ssa_{op_label}_{label}"));
     let summary = ItemSummary::synthetic_available(js_name.clone(), None);
-    let opts = Opts {
-        optimizer: crate::opts::OptimizerConfig::on(),
-        profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
+    let opts = Opts::default()
+        .with_optimizer(crate::opts::OptimizerConfig::on())
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let _plans_10 = crate::lower::WholeProgramPlans {
+        items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
     };
     let input = LowerInput {
         name: &js_name,
@@ -2712,16 +2735,11 @@ fn lower_integer_min_max_pair(
         interns,
         table: &interns.types,
         opts: &opts,
-        items,
-        drop_glue: host::EMPTY_DROP_GLUE,
-        vtables,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: ByteViewPlan::ProxyFreeElideScalar,
-        heap: None,
-        nested_clone: NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_10,
+        ascii: None,
     };
     let ssa_js = verify_and_lower(&input, &func);
     assert!(
@@ -2787,10 +2805,7 @@ fn lower_integer_min_max_pair(
         ]),
     };
     let fd_name = JsName::new(format!("fd_{op_label}_{label}"));
-    let fd_opts = Opts {
-        fast_dev: true,
-        ..Opts::default()
-    };
+    let fd_opts = Opts::default().with_fast_dev(true);
     let fd_input = crate::lower::fast_dev::FastDevInput {
         name: &fd_name,
         body: &fn_body,
@@ -2800,7 +2815,7 @@ fn lower_integer_min_max_pair(
         items,
         drop_glue: host::EMPTY_DROP_GLUE,
         opts: &fd_opts,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table,
     };
@@ -2977,6 +2992,14 @@ fn abort_immediate_lowers_to_js_abort_in_ssa_and_fast_dev() {
     let opts = Opts::default();
     let items = host::ItemIndex::new();
     let vtables = unsize::VtableIndex::new();
+    let _plans_11 = crate::lower::WholeProgramPlans {
+        items: &items,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        track_panic_unwind: false,
+        ..crate::lower::WholeProgramPlans::default()
+    };
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
@@ -2985,16 +3008,11 @@ fn abort_immediate_lowers_to_js_abort_in_ssa_and_fast_dev() {
         interns: &interns,
         table: &interns.types,
         opts: &opts,
-        items: &items,
-        drop_glue: host::EMPTY_DROP_GLUE,
-        vtables: &vtables,
-        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        byte_views: ByteViewPlan::ProxyFreeElideScalar,
-        heap: None,
-        nested_clone: NestedClone::default(),
         str_repr: crate::lower::StrWireRepr::Bytes,
-        track_panic_unwind: false,
+        origin_object: None,
+        plans: &_plans_11,
+        ascii: None,
     };
     let js = verify_and_lower(&input, &func);
     assert!(
@@ -3033,10 +3051,7 @@ fn abort_immediate_lowers_to_js_abort_in_ssa_and_fast_dev() {
         }]),
     };
     let fd_name = JsName::new("crash_fd".to_owned());
-    let fd_opts = Opts {
-        fast_dev: true,
-        ..Opts::default()
-    };
+    let fd_opts = Opts::default().with_fast_dev(true);
     let link_table = BTreeMap::new();
     let fd_input = crate::lower::fast_dev::FastDevInput {
         name: &fd_name,
@@ -3047,7 +3062,7 @@ fn abort_immediate_lowers_to_js_abort_in_ssa_and_fast_dev() {
         items: &items,
         drop_glue: host::EMPTY_DROP_GLUE,
         opts: &fd_opts,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
         link_table: &link_table,
     };

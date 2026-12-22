@@ -21,8 +21,8 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
 
-use crate::analysis::type_escape::InternsKey;
 use crate::item::{JsName, LinkItem};
+use crate::ptr_key::InternsKey;
 
 /// Canonical `StableCrateId` (`DefinitionId::crate_id`) sets discovered for Rust's standard
 /// library crates (`core`, `alloc`, `std`).
@@ -65,7 +65,7 @@ impl StdCrateIndex {
     /// pass (scanning each unique shared [`Interns`] / [`TypeTable`] at most once).
     pub fn discover(table: &BTreeMap<JsName, LinkItem>) -> Self {
         let mut idx = Self::default();
-        let mut seen_interns: HashSet<InternsKey> = HashSet::new();
+        let mut seen_interns: HashSet<InternsKey<'_>> = HashSet::new();
 
         for item in table.values() {
             let Some(body_ref) = item.jir.body_ref() else {
@@ -253,7 +253,7 @@ fn harvest_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
             crate::jir::types::AdtKind::Struct { fields, .. }
             | crate::jir::types::AdtKind::Union { fields, .. } => Some(fields.as_slice()),
             crate::jir::types::AdtKind::Enum { variants, .. } if variants.len() == 1 => {
-                Some(variants[0].fields.as_slice())
+                Some(variants[crate::jir::types::VariantIdx(0)].fields.as_slice())
             }
             _ => None,
         };
@@ -398,7 +398,7 @@ mod tests {
                 offset: 0,
             })),
             ConstTree::Variant {
-                variant: 0,
+                variant: crate::jir::types::VariantIdx(0),
                 fields: vec![ConstTree::Dyn {
                     data: Box::new(ConstTree::StaticSlice {
                         target: StaticRef {
@@ -529,7 +529,10 @@ mod tests {
             }
             let z = b.op(
                 FuncBuilder::ENTRY,
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: crate::jir::types::IntWidth::W32,
+                }),
                 U32,
                 O,
             );

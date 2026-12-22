@@ -20,6 +20,7 @@ pub(crate) mod dead_static_once;
 pub mod devirtualize;
 pub(crate) mod drop_inline;
 pub mod dynamic_witness;
+pub(crate) mod graft;
 pub mod gvn;
 pub mod host_args;
 pub mod inline;
@@ -29,6 +30,7 @@ pub(crate) mod native_map_fold;
 pub mod partial_escape;
 pub mod pass_config;
 pub mod pipeline;
+pub(crate) mod post_dce;
 pub mod projection;
 pub mod prune_drops;
 pub mod prune_invoke;
@@ -45,6 +47,6 @@ pub mod witness;
 
 #[expect(unused_imports, reason = "re-exported for optimizer unit tests")]
 pub use pipeline::{
-    observed_carriers, optimize, optimize_for_inline_probe, optimize_for_probe,
+    optimize, optimize_for_inline_probe, optimize_for_probe,
     optimize_verified_with_facts_and_effects, optimize_with_facts, OptStats,
 };

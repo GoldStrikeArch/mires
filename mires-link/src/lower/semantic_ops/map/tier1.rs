@@ -30,7 +30,7 @@ use super::key_layout::{
 };
 use super::{
     emit_rt_call, receiver, receiver_access, HashAuxOp, HashIterFamily, MapLowerConfig, MapOp,
-    NativeCollectionKind, Tier1Layout,
+    NativeCollectionKind, Tier1KeyHelpers as _, Tier1Layout,
 };
 
 fn coerce_tier1_key(expr: Expr, layout: Tier1Layout) -> Expr {
@@ -96,21 +96,30 @@ fn tier1_key_owned(
         .ok_or(SemanticDecline::WrongReturnType)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "drop loop needs receiver, layout, value descriptor, drop glue, clear flag, and output sets"
-)]
-fn emit_tier1_drop_loop(
+struct Tier1DropLoop<'a> {
     recv: Expr,
     recv_is_ident: bool,
     start_idx: Expr,
     layout: Tier1Layout,
-    v_desc: &TypeDescriptor,
-    glue: &JsName,
+    v_desc: &'a TypeDescriptor,
+    glue: &'a JsName,
     clear_map: bool,
+}
+
+fn emit_tier1_drop_loop(
+    spec: Tier1DropLoop<'_>,
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Vec<Stmt> {
+    let Tier1DropLoop {
+        recv,
+        recv_is_ident,
+        start_idx,
+        layout,
+        v_desc,
+        glue,
+        clear_map,
+    } = spec;
     refs.insert(glue.clone());
     let mut stmts = Vec::new();
     let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
@@ -253,7 +262,11 @@ pub(super) fn emit_tier1_op(
                 return Err(SemanticDecline::UnknownElementLayout);
             };
             let clone_cfg = MapLowerConfig {
-                bstr: cx.native_string_enabled,
+                str_repr: if cx.native_string_enabled {
+                    crate::lower::StrWireRepr::Bytes
+                } else {
+                    cx.str_repr
+                },
                 preserve_key: false,
             };
             let val_kind = classify_clone_val(cx, v_desc, clone_cfg)
@@ -338,13 +351,15 @@ pub(super) fn emit_tier1_op(
                     .element_glue
                     .ok_or(SemanticDecline::ElementDropRequired)?;
                 Ok(emit_tier1_drop_loop(
-                    recv,
-                    recv_is_ident,
-                    jsast::num(0),
-                    layout,
-                    v_desc,
-                    glue,
-                    true,
+                    Tier1DropLoop {
+                        recv,
+                        recv_is_ident,
+                        start_idx: jsast::num(0),
+                        layout,
+                        v_desc,
+                        glue,
+                        clear_map: true,
+                    },
                     helpers,
                     refs,
                 ))
@@ -363,13 +378,15 @@ pub(super) fn emit_tier1_op(
                 .ok_or(SemanticDecline::ElementDropRequired)?;
             let (recv, recv_is_ident) = receiver_access(cx)?;
             Ok(emit_tier1_drop_loop(
-                recv,
-                recv_is_ident,
-                jsast::num(0),
-                layout,
-                v_desc,
-                glue,
-                false,
+                Tier1DropLoop {
+                    recv,
+                    recv_is_ident,
+                    start_idx: jsast::num(0),
+                    layout,
+                    v_desc,
+                    glue,
+                    clear_map: false,
+                },
                 helpers,
                 refs,
             ))
@@ -978,13 +995,15 @@ pub(super) fn emit_tier1_aux_op(
                     .element_glue
                     .ok_or(SemanticDecline::ElementDropRequired)?;
                 Ok(emit_tier1_drop_loop(
-                    jsast::member(e.clone(), "m"),
-                    false,
-                    jsast::member(e, "i"),
-                    layout,
-                    v_desc,
-                    glue,
-                    false,
+                    Tier1DropLoop {
+                        recv: jsast::member(e.clone(), "m"),
+                        recv_is_ident: false,
+                        start_idx: jsast::member(e, "i"),
+                        layout,
+                        v_desc,
+                        glue,
+                        clear_map: false,
+                    },
                     helpers,
                     refs,
                 ))

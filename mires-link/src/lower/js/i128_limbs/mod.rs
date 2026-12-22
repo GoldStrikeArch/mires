@@ -58,5 +58,5 @@ pub fn i128_limbs_enabled(opts: &Opts) -> bool {
     let cfg = crate::opt::pass_config::PassConfig::from_opts(opts);
     cfg.is_optimized()
         && cfg.group_enabled(crate::opt::pass_config::PassGroup::I64Pair)
-        && opts.profile != Some(Profile::ReleaseSize)
+        && opts.profile() != Some(Profile::ReleaseSize)
 }

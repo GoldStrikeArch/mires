@@ -20,8 +20,9 @@ use mires_runtime::rt_helper::ShimHelper;
 use crate::item::JsName;
 use crate::jir::types::TypeId;
 use crate::jsast::{self, Expr, Stmt};
-use crate::lower::js::ast_util::TypedArrayKind;
 use crate::ptr;
+
+pub(crate) use mires_jir_ssa::repr::{Tier1KeyKind, Tier1Layout, Tier1ValKind, TypedArrayKind};
 
 use super::{slot_type, LowerCx, SemanticDecline, SignatureSlot};
 
@@ -29,7 +30,7 @@ pub(super) use btree::{
     btree_map_clear, btree_map_contains_key, btree_map_get, btree_map_insert, btree_map_is_empty,
     btree_map_len, btree_map_new, btree_map_remove, legality_contains_key, legality_default,
     legality_get, legality_get_mut, legality_insert, legality_is_empty, legality_len, legality_new,
-    legality_remove, legality_unit, legality_with_config, lower_default, lower_with_opts,
+    legality_remove, legality_unit, legality_with_config, lower_default, lower_with_value_mode,
 };
 pub(crate) use classify::{
     classify_entry_meta, classify_tier1_layout, collection_kind_of, collection_value_ty,
@@ -47,11 +48,12 @@ pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple};
 pub(crate) use ssa::try_build_ssa_op;
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed
-/// `BTreeMap<K, V, Global>` family.
+/// `BTreeMap<K, V, Global>` / `HashMap` / `HashSet` family.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MapLowerConfig {
-    /// JS string comparison matches Rust ordering when each code unit is one UTF-8 byte.
-    pub bstr: bool,
+    /// Wire representation of `&str` / string keys (`StrWireRepr::Bytes` preserves UTF-8 byte
+    /// ordering for ordered `BTreeMap` string iteration; `FatSlice` and `HostUtf16` do not).
+    pub str_repr: crate::lower::StrWireRepr,
     /// Whether `OwnedString` keys are stored alongside values as `[v, orig_k]` so `iter`,
     /// `keys`, `into_iter`, and overwrite semantics preserve the original `String` object.
     pub preserve_key: bool,
@@ -148,89 +150,58 @@ pub(crate) enum HashAuxOp {
     IterDrop(HashIterFamily),
 }
 
-/// Backing TypedArray kind for keys of a Tier-1 flat open-addressed hash table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Tier1KeyKind {
-    /// `Uint32Array` (`u8`, `u16`, `u32`, `usize`, `char`, `bool`, packed integer tuple <= 32 bits).
-    U32,
-    /// `Int32Array` (`i8`, `i16`, `i32`, `isize`).
-    I32,
-    /// `Float64Array` (packed 2-tuple of integers with 33..=52 total bits, e.g. `(usize, u16)`).
-    F64,
-}
-
-impl Tier1KeyKind {
-    #[inline]
-    pub(crate) const fn code(self) -> u8 {
-        match self {
-            Self::U32 => 0,
-            Self::I32 => 1,
-            Self::F64 => 2,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn find_helper(self) -> ShimHelper {
-        match self {
-            Self::U32 => ShimHelper::T1FindU32,
-            Self::I32 => ShimHelper::T1FindI32,
-            Self::F64 => ShimHelper::T1FindF64,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn put_helper(self) -> ShimHelper {
-        match self {
-            Self::U32 => ShimHelper::T1PutU32,
-            Self::I32 => ShimHelper::T1PutI32,
-            Self::F64 => ShimHelper::T1PutF64,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn del_helper(self) -> ShimHelper {
-        match self {
-            Self::U32 => ShimHelper::T1DelU32,
-            Self::I32 => ShimHelper::T1DelI32,
-            Self::F64 => ShimHelper::T1DelF64,
-        }
+/// Returns the Tier-1 flat-table lookup runtime helper for `key`.
+#[inline]
+pub(crate) const fn tier1_find_helper(key: Tier1KeyKind) -> ShimHelper {
+    match key {
+        Tier1KeyKind::U32 => ShimHelper::T1FindU32,
+        Tier1KeyKind::I32 => ShimHelper::T1FindI32,
+        Tier1KeyKind::F64 => ShimHelper::T1FindF64,
     }
 }
 
-/// Backing value storage for a Tier-1 flat open-addressed hash table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Tier1ValKind {
-    /// No value column (`HashSet` or ZST value `()`).
-    None,
-    /// Monomorphic numeric TypedArray column (`Uint32Array`, `Int32Array`, `Float64Array`, ...).
-    Typed(TypedArrayKind),
-    /// Plain JS `Array` column (for `bool`, `String`, structs, enums, `Vec`, etc.).
-    JsArray,
-}
-
-impl Tier1ValKind {
-    #[inline]
-    pub(crate) const fn code(self) -> i8 {
-        match self {
-            Self::None => -1,
-            Self::Typed(ta) => ta.raw_tag() as i8,
-            Self::JsArray => 8,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn is_js_array(self) -> bool {
-        matches!(self, Self::JsArray)
+/// Returns the Tier-1 flat-table insert runtime helper for `key`.
+#[inline]
+pub(crate) const fn tier1_put_helper(key: Tier1KeyKind) -> ShimHelper {
+    match key {
+        Tier1KeyKind::U32 => ShimHelper::T1PutU32,
+        Tier1KeyKind::I32 => ShimHelper::T1PutI32,
+        Tier1KeyKind::F64 => ShimHelper::T1PutF64,
     }
 }
 
-/// Physical layout chosen for a Tier-1 flat TypedArray open-addressed hash table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Tier1Layout {
-    pub(crate) key: Tier1KeyKind,
-    pub(crate) val: Tier1ValKind,
-    /// True when Rust key type is `bool` (stored as 0/1 in `Uint32Array`).
-    pub(crate) key_is_bool: bool,
+/// Returns the Tier-1 flat-table delete runtime helper for `key`.
+#[inline]
+pub(crate) const fn tier1_del_helper(key: Tier1KeyKind) -> ShimHelper {
+    match key {
+        Tier1KeyKind::U32 => ShimHelper::T1DelU32,
+        Tier1KeyKind::I32 => ShimHelper::T1DelI32,
+        Tier1KeyKind::F64 => ShimHelper::T1DelF64,
+    }
+}
+
+/// Extension helpers mapping [`Tier1KeyKind`] to its `runtime/shim.js` probe/put/del helpers.
+pub(crate) trait Tier1KeyHelpers {
+    fn find_helper(self) -> ShimHelper;
+    fn put_helper(self) -> ShimHelper;
+    fn del_helper(self) -> ShimHelper;
+}
+
+impl Tier1KeyHelpers for Tier1KeyKind {
+    #[inline]
+    fn find_helper(self) -> ShimHelper {
+        tier1_find_helper(self)
+    }
+
+    #[inline]
+    fn put_helper(self) -> ShimHelper {
+        tier1_put_helper(self)
+    }
+
+    #[inline]
+    fn del_helper(self) -> ShimHelper {
+        tier1_del_helper(self)
+    }
 }
 
 /// Key-encoding strategy for Phase C scalarized non-escaping `HashMap::entry` calls.
@@ -254,6 +225,29 @@ pub(crate) enum EntryKeyEncoding {
     U8SliceRef,
 }
 
+/// Representation of a map value stored in a scalarized `StdHashMap::entry` slot.
+///
+/// Replaces `(val_is_indirect, val_is_zst, val_align)` so ZST values cannot simultaneously be
+/// marked indirect and alignment is carried only when needed for dangling ZST references.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EntryValLayout {
+    Zst { align: u64 },
+    Direct,
+    Indirect,
+}
+
+impl EntryValLayout {
+    #[inline]
+    pub(crate) const fn is_zst(self) -> bool {
+        matches!(self, Self::Zst { .. })
+    }
+
+    #[inline]
+    pub(crate) const fn is_indirect(self) -> bool {
+        matches!(self, Self::Indirect)
+    }
+}
+
 /// Static lowering metadata for a committed `StdHashMap::entry` item used by Phase C
 /// non-escaping `entry()` scalarization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,9 +256,7 @@ pub(crate) struct MapEntryMeta {
     pub occ_variant: u32,
     pub vac_variant: u32,
     pub key_is_indirect: bool,
-    pub val_is_indirect: bool,
-    pub val_is_zst: bool,
-    pub val_align: u64,
+    pub val_layout: EntryValLayout,
     pub preserve_key: bool,
     pub key_encoding: EntryKeyEncoding,
     pub tier1: Option<Tier1Layout>,
@@ -278,18 +270,94 @@ pub(crate) enum MapInlineOp {
     EntryAux { map_ty: TypeId, op: HashAuxOp },
 }
 
-/// Per-collection lowering policy selected by `plan::native_types`.
+/// Value boxing mode for a Tier-2 native JS `Map` (`new Map()`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MapRewriteOpts {
-    /// Store direct non-`undefined` values unboxed in JS `Map` instead of `[v]` slot arrays.
+pub enum JsMapValueMode {
+    /// Store direct values in `[v]` slot arrays so `&mut V`, `entry`, `undefined`-like values,
+    /// reference identity, and `preserve_key` remain sound.
+    #[default]
+    BoxedSlot,
+    /// Store direct non-`undefined` values unboxed in JS `Map` without `[v]` wrapper arrays.
     /// Caller must prove `get_mut`/`entry`/`iter_mut`/`values_mut` are unreachable and `get`
     /// reference identity is unobserved.
-    pub unboxed_values: bool,
-    /// When `Some`, lower to a Tier-1 flat TypedArray open-addressed hash table instead of JS `Map`/`Set`.
-    pub tier1: Option<Tier1Layout>,
-    /// When `true` on Tier-2 JS `Map`/`Set`, snapshot iterators (`Array.from`) so `Iter::clone` is O(1).
-    /// When `false`, use a zero-snapshot live JS iterator (`{ it: m.entries(), n: m.size }`).
-    pub iter_snapshot: bool,
+    UnboxedDirect,
+}
+
+impl JsMapValueMode {
+    #[inline]
+    pub const fn is_unboxed(self) -> bool {
+        matches!(self, Self::UnboxedDirect)
+    }
+}
+
+/// Iterator cursor strategy for a Tier-2 native JS `Map`/`Set`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JsMapIterMode {
+    /// Zero-snapshot live JS iterator (`{ it: m.entries(), n: m.size }`).
+    #[default]
+    Live,
+    /// Snapshot entries (`Array.from`) so `Iter::clone` is O(1).
+    Snapshot,
+}
+
+impl JsMapIterMode {
+    #[inline]
+    pub const fn is_snapshot(self) -> bool {
+        matches!(self, Self::Snapshot)
+    }
+}
+
+/// Physical backing storage chosen by `plan::native_types` for one committed native collection.
+///
+/// Encodes valid storage combinations exhaustively so impossible states (such as Tier-1 with
+/// unboxed JS-Map values or snapshot JS-Map iterators) are unrepresentable at compile time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MapStorage {
+    /// Tier-2 native JS `Map` / `Set`.
+    JsMap {
+        values: JsMapValueMode,
+        iter: JsMapIterMode,
+    },
+    /// Tier-1 flat TypedArray open-addressed hash table (`{ c, k, v, m, size, tomb, s }`).
+    Tier1(Tier1Layout),
+}
+
+impl Default for MapStorage {
+    fn default() -> Self {
+        Self::JsMap {
+            values: JsMapValueMode::BoxedSlot,
+            iter: JsMapIterMode::Live,
+        }
+    }
+}
+
+impl MapStorage {
+    #[inline]
+    pub(crate) const fn tier1_layout(self) -> Option<Tier1Layout> {
+        match self {
+            Self::Tier1(layout) => Some(layout),
+            Self::JsMap { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn js_map_value_mode(self) -> JsMapValueMode {
+        match self {
+            Self::JsMap { values, .. } => values,
+            Self::Tier1(_) => JsMapValueMode::BoxedSlot,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_unboxed_js_map(self) -> bool {
+        matches!(
+            self,
+            Self::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                ..
+            }
+        )
+    }
 }
 
 /// Replacement body produced for a native JS `Map` / `Set` method.

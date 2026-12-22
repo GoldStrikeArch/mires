@@ -9,8 +9,12 @@ use crate::jir::semantic::StandardOperation;
 use crate::jir::semantic::{
     AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature,
 };
-use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
+use crate::jir::types::{
+    HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+    PointerForm, StructCandidate, StructMeta, TypeDescriptor,
+};
 use crate::jir::{OriginId, StrId};
+use mires_object::index_vec::IndexVec;
 
 const U32: TypeId = TypeId(1);
 const U8: TypeId = TypeId(2);
@@ -21,23 +25,17 @@ const NO_ORIGIN: OriginId = OriginId(0);
 /// `u32`, `u8`, `[u8]` and `&[u8]`: enough for a bounds check over a slice.
 fn table() -> TypeTable {
     let mut table = TypeTable::new();
-    let js = |int: Option<IntFacts>, peeled: TypeId| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+    let js = |int: Option<IntFacts>, peeled: TypeId| {
+        let mut facts = JsFacts::plain(peeled);
+        if let Some(int) = int {
+            facts.shape = JsShape::Int(int);
+        }
+        facts
     };
     let unsigned = |bits: u32| {
         Some(IntFacts {
             signed: false,
-            width: mires_object::jir::types::IntWidth::from_bits(bits).unwrap(),
+            width: IntWidth::from_bits(bits).unwrap(),
         })
     };
     let sized = LayoutFacts::unknown(true);
@@ -46,7 +44,7 @@ fn table() -> TypeTable {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         },
         layout: sized,
         js: js(unsigned(32), U32),
@@ -56,7 +54,7 @@ fn table() -> TypeTable {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            width: mires_object::jir::types::IntWidth::W8,
+            width: IntWidth::W8,
         },
         layout: sized,
         js: js(unsigned(8), U8),
@@ -69,7 +67,7 @@ fn table() -> TypeTable {
         js: js(None, SLICE),
     });
     let mut slice_ref = js(None, REF_SLICE);
-    slice_ref.pointer_form = Some(PointerForm::FatSlice);
+    slice_ref.shape = JsShape::Pointer(PointerForm::FatSlice);
     table.insert(TypeDescriptor {
         id: REF_SLICE,
         name: None,
@@ -117,7 +115,7 @@ fn constant(b: &mut FuncBuilder, block: RBlockId, value: u128) -> ValueId {
         block,
         OpKind::Const(ConstTree::Scalar {
             bits: value,
-            bytes: 4,
+            width: IntWidth::W32,
         }),
         U32,
         NO_ORIGIN,
@@ -924,23 +922,14 @@ fn str_and_raw_table() -> (TypeTable, TypeId, TypeId, TypeId) {
     const REF_STR: TypeId = TypeId(7);
 
     let mut tbl = table();
-    let make = |id, kind, pointer_form| TypeDescriptor {
+    let make = |id, kind, pointer_form: Option<PointerForm>| TypeDescriptor {
         id,
         name: None,
         kind,
         layout: LayoutFacts::unknown(id != STR),
         js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form,
-            byte_element: false,
-            fields: Vec::new(),
+            shape: pointer_form.map_or(JsShape::Plain, JsShape::Pointer),
+            ..JsFacts::plain(id)
         },
     };
     tbl.insert(make(
@@ -1270,20 +1259,11 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
         },
         layout: LayoutFacts::unknown(true),
         js: JsFacts {
-            int: Some(IntFacts {
+            shape: JsShape::Int(IntFacts {
                 signed: false,
-                width: mires_object::jir::types::IntWidth::W32,
+                width: IntWidth::W32,
             }),
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: USIZE,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(USIZE)
         },
     });
     tbl.insert(TypeDescriptor {
@@ -1295,17 +1275,8 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
         },
         layout: LayoutFacts::unknown(true),
         js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: REF_MUT_U32,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Slot),
-            byte_element: false,
-            fields: Vec::new(),
+            shape: JsShape::Pointer(PointerForm::Slot),
+            ..JsFacts::plain(REF_MUT_U32)
         },
     });
 
@@ -1361,8 +1332,6 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
 
 #[test]
 fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
-    use crate::jir::types::{AllocatorIdentity, RepresentationCandidate};
-
     let mut tbl = table();
     const VEC_U8: TypeId = TypeId(30);
     const REF_VEC_U8: TypeId = TypeId(31);
@@ -1375,29 +1344,21 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
                 local_hash: 77,
             },
             args: vec![U8],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                ..Default::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..Default::default()
+                },
             },
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: VEC_U8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(VEC_U8)
         },
     });
     tbl.insert(TypeDescriptor {
@@ -1409,17 +1370,8 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
         },
         layout: LayoutFacts::unknown(true),
         js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: REF_VEC_U8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: Some(PointerForm::Thin),
-            byte_element: false,
-            fields: Vec::new(),
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(REF_VEC_U8)
         },
     });
 
@@ -1560,18 +1512,9 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         crate_id: 42,
         local_hash: 1,
     };
-    let mk_js = |peeled, pf| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: pf,
-        byte_element: false,
-        fields: Vec::new(),
+    let mk_js = |peeled, pf: Option<PointerForm>| JsFacts {
+        shape: pf.map_or(JsShape::Plain, JsShape::Pointer),
+        ..JsFacts::plain(peeled)
     };
     tbl.insert(TypeDescriptor {
         id: NODE_TY,
@@ -1579,9 +1522,11 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         kind: TypeKind::Adt {
             def: NODE_DEF,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: U32,
@@ -1592,9 +1537,9 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
                         ty: U32,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: mk_js(NODE_TY, None),
@@ -2008,18 +1953,9 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
     for desc in table().iter() {
         interns.intern_type(desc.clone());
     }
-    let mk_js = |peeled, pf| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: pf,
-        byte_element: false,
-        fields: Vec::new(),
+    let mk_js = |peeled, pf: Option<PointerForm>| JsFacts {
+        shape: pf.map_or(JsShape::Plain, JsShape::Pointer),
+        ..JsFacts::plain(peeled)
     };
     interns.intern_type(TypeDescriptor {
         id: BOOL_TY,
@@ -2046,17 +1982,16 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         kind: TypeKind::Adt {
             def: NODE_DEF,
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
-                fields: node_fields.clone(),
+                fields: IndexVec::from(node_fields),
+                meta: StructMeta::default(),
             },
-            meta: mires_object::jir::types::AdtMeta::default(),
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
-        js: JsFacts {
-            fields: node_fields,
-            ..mk_js(NODE_TY, None)
-        },
+        js: mk_js(NODE_TY, None),
     });
     interns.intern_type(TypeDescriptor {
         id: SLICE_NODE,
@@ -2420,17 +2355,8 @@ fn table_with_bool_and_signed() -> (Interns, TypeId, TypeId, TypeId) {
         interns.intern_type(desc.clone());
     }
     let mk_js = |int: Option<IntFacts>, id: TypeId| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(id)
     };
     interns.intern_type(TypeDescriptor {
         id: BOOL_TY,
@@ -2826,6 +2752,10 @@ fn interval_out_of_range_switch_folds_directly_to_default_with_witness() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit test builds signed interval comparison and wrap-boundary soundness fixtures"
+)]
 fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
     let (interns, bool_ty, i8_ty, i32_ty) = table_with_bool_and_signed();
     let tbl = &interns.types;
@@ -2856,7 +2786,7 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: 32767,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             i32_ty,
             NO_ORIGIN,
@@ -2874,7 +2804,10 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
         );
         let eight = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 8,
+                width: IntWidth::W32,
+            }),
             i32_ty,
             NO_ORIGIN,
         );
@@ -2891,7 +2824,10 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
         );
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             i32_ty,
             NO_ORIGIN,
         );
@@ -2935,7 +2871,7 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
             dead,
             OpKind::Const(ConstTree::Scalar {
                 bits: (-1i32) as u32 as u128,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             i32_ty,
             NO_ORIGIN,
@@ -2997,7 +2933,10 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
         let x = b.param(i8_ty, NO_ORIGIN);
         let one = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
             i8_ty,
             NO_ORIGIN,
         );
@@ -3027,7 +2966,7 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
             entry,
             OpKind::Const(ConstTree::Scalar {
                 bits: 0xff,
-                bytes: 1,
+                width: IntWidth::W8,
             }),
             i8_ty,
             NO_ORIGIN,
@@ -3045,7 +2984,10 @@ fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
         );
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             i8_ty,
             NO_ORIGIN,
         );
@@ -3266,8 +3208,6 @@ fn sibling_branch_narrowing_never_leaks_across_gvn_classes() {
 
 #[test]
 fn mutated_ssa_native_vec_never_folds_bounds_check_to_false() {
-    use crate::jir::types::{AllocatorIdentity, RepresentationCandidate};
-
     let mut tbl = table();
     const VEC_U8: TypeId = TypeId(70);
     tbl.insert(TypeDescriptor {
@@ -3279,29 +3219,21 @@ fn mutated_ssa_native_vec_never_folds_bounds_check_to_false() {
                 local_hash: 201,
             },
             args: vec![U8],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: mires_object::jir::StrId(0),
-                fields: Vec::new(),
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                ..Default::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..Default::default()
+                },
             },
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
-            int: None,
             is_indirect: true,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: VEC_U8,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
+            ..JsFacts::plain(VEC_U8)
         },
     });
     let mut b = builder();
@@ -3657,7 +3589,7 @@ fn range_folds_from_fn_scaled_slice_bounds_checks() {
 
 #[test]
 fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
-    use crate::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey};
+    use crate::jir::types::{AdtKind, FieldDescriptor, FieldKey};
 
     const ARR8: TypeId = TypeId(60);
     const REF_ARR8: TypeId = TypeId(61);
@@ -3665,18 +3597,9 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
     const MUT_U32: TypeId = TypeId(63);
 
     let mut tbl = table();
-    let mk_js = |peeled, pf, fields| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: pf,
-        byte_element: false,
-        fields,
+    let mk_js = |peeled, pf: Option<PointerForm>| JsFacts {
+        shape: pf.map_or(JsShape::Plain, JsShape::Pointer),
+        ..JsFacts::plain(peeled)
     };
     tbl.insert(TypeDescriptor {
         id: ARR8,
@@ -3686,7 +3609,7 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
             length: 8,
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
-        js: mk_js(ARR8, None, Vec::new()),
+        js: mk_js(ARR8, None),
     });
     tbl.insert(TypeDescriptor {
         id: REF_ARR8,
@@ -3696,7 +3619,7 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
             mutable: false,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-        js: mk_js(REF_ARR8, Some(PointerForm::Thin), Vec::new()),
+        js: mk_js(REF_ARR8, Some(PointerForm::Thin)),
     });
     let guard_fields = vec![
         FieldDescriptor {
@@ -3719,14 +3642,16 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
                 local_hash: 62,
             },
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: StrId(0),
-                fields: guard_fields.clone(),
+                fields: IndexVec::from(guard_fields),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
-        js: mk_js(GUARD_TY, None, guard_fields),
+        js: mk_js(GUARD_TY, None),
     });
     tbl.insert(TypeDescriptor {
         id: MUT_U32,
@@ -3736,7 +3661,7 @@ fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
             mutable: true,
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-        js: mk_js(MUT_U32, Some(PointerForm::Slot), Vec::new()),
+        js: mk_js(MUT_U32, Some(PointerForm::Slot)),
     });
 
     // Helper building the loop: `guard = Guard { slice: &[u8; 8], init: 0 }`, `loop_slice` is a
@@ -3966,17 +3891,8 @@ fn mutated_const_aggregate_array_never_folds_element_comparison() {
     const MUT_REF_ARR: TypeId = TypeId(73);
     const BOOL: TypeId = TypeId(74);
     let plain_js = |id: TypeId, pointer_form: Option<PointerForm>| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: pointer_form.map_or(JsShape::Plain, JsShape::Pointer),
+        ..JsFacts::plain(id)
     };
     tbl.insert(TypeDescriptor {
         id: ARR_U8,
@@ -4028,7 +3944,7 @@ fn mutated_const_aggregate_array_never_folds_element_comparison() {
             OpKind::Const(ConstTree::Aggregate(vec![
                 ConstTree::Scalar {
                     bits: 126,
-                    bytes: 1
+                    width: IntWidth::W8,
                 };
                 4
             ])),
@@ -4079,7 +3995,10 @@ fn mutated_const_aggregate_array_never_folds_element_comparison() {
         let elem = b.op(e, OpKind::Deref(elem_ref), U8, NO_ORIGIN);
         let zero = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             U8,
             NO_ORIGIN,
         );
@@ -4134,17 +4053,12 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
     const RAW_SLICE: TypeId = TypeId(43);
     let sized = LayoutFacts::unknown(true);
     let mk_js = |int: Option<IntFacts>, peeled: TypeId, pf: Option<PointerForm>| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: pf,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: match (int, pf) {
+            (Some(i), _) => JsShape::Int(i),
+            (None, Some(p)) => JsShape::Pointer(p),
+            (None, None) => JsShape::Plain,
+        },
+        ..JsFacts::plain(peeled)
     };
     tbl.insert(TypeDescriptor {
         id: BOOL,
@@ -4328,7 +4242,10 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         );
         let one = b.op(
             split_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -4367,7 +4284,10 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         b.terminate(panic_bb, RTerm::Unreachable);
         let zero = b.op(
             exit_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -4488,7 +4408,10 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         b.terminate(panic_bb, RTerm::Unreachable);
         let zero = b.op(
             exit_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -4576,7 +4499,10 @@ fn relational_facts_and_sub_refinement_fold_split_at_and_split_first_guards() {
         b.terminate(in_bb, RTerm::Return(Some(inner)));
         let f = b.op(
             exit_bb,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             BOOL,
             NO_ORIGIN,
         );
@@ -4607,19 +4533,7 @@ fn smi_intervals_bounds_unit_stepped_zero_eq_loop_and_rejects_step_two() {
         name: None,
         kind: TypeKind::Bool,
         layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: BOOL,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(BOOL),
     });
     let interns = Interns::new();
     let build = |step: u128| {
@@ -4656,7 +4570,10 @@ fn smi_intervals_bounds_unit_stepped_zero_eq_loop_and_rejects_step_two() {
         );
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -4693,7 +4610,7 @@ fn smi_intervals_bounds_unit_stepped_zero_eq_loop_and_rejects_step_two() {
             body,
             OpKind::Const(ConstTree::Scalar {
                 bits: step,
-                bytes: 4,
+                width: IntWidth::W32,
             }),
             U32,
             NO_ORIGIN,
@@ -4805,19 +4722,7 @@ fn static_lut_512_cap_bounds_259_element_array() {
     const REF_ARR_259_U8: TypeId = TypeId(121);
     const REF_U8: TypeId = TypeId(122);
     let sized = LayoutFacts::unknown(true);
-    let mk_js = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let mk_js = |peeled: TypeId| JsFacts::plain(peeled);
     tbl.insert(TypeDescriptor {
         id: ARR_259_U8,
         name: None,
@@ -4852,7 +4757,7 @@ fn static_lut_512_cap_bounds_259_element_array() {
     let items: Vec<ConstTree> = (0u128..259)
         .map(|i| ConstTree::Scalar {
             bits: i % 16,
-            bytes: 1,
+            width: IntWidth::W8,
         })
         .collect();
     let mut b = builder();
@@ -5046,19 +4951,7 @@ fn loop_16_to_64_and_downward_loop_and_max_update_preserve_lower_bounds() {
     const BOOL: TypeId = TypeId(130);
     const OVF_PAIR: TypeId = TypeId(131);
     let sized = LayoutFacts::unknown(true);
-    let mk_js = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let mk_js = |peeled: TypeId| JsFacts::plain(peeled);
     tbl.insert(TypeDescriptor {
         id: BOOL,
         name: None,
@@ -5325,32 +5218,23 @@ fn signed_to_unsigned_int_to_int_bridge_proves_smi_i31_and_rejects_negative() {
     const BOOL: TypeId = TypeId(141);
     let sized = LayoutFacts::unknown(true);
     let mut i32_js = JsFacts {
-        int: Some(IntFacts {
+        shape: JsShape::Int(IntFacts {
             signed: true,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         }),
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: I32,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        ..JsFacts::plain(I32)
     };
     tbl.insert(TypeDescriptor {
         id: I32,
         name: None,
         kind: TypeKind::Integer {
             signed: true,
-            width: mires_object::jir::types::IntWidth::W32,
+            width: IntWidth::W32,
         },
         layout: sized,
         js: i32_js.clone(),
     });
-    i32_js.int = None;
+    i32_js.shape = JsShape::Plain;
     i32_js.peeled = BOOL;
     tbl.insert(TypeDescriptor {
         id: BOOL,
@@ -5367,7 +5251,10 @@ fn signed_to_unsigned_int_to_int_bridge_proves_smi_i31_and_rejects_negative() {
     let s = b_pos.param(I32, NO_ORIGIN);
     let z_i32 = b_pos.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );
@@ -5432,7 +5319,6 @@ fn signed_to_unsigned_int_to_int_bridge_proves_smi_i31_and_rejects_negative() {
 #[test]
 fn post_push_vec_len_ge_1_and_vec_from_elem_with_drop() {
     use crate::jir::semantic::DropGlue;
-    use crate::jir::types::{AllocatorIdentity, RepresentationCandidate};
 
     let mut tbl = table();
     const VEC_U8: TypeId = TypeId(150);
@@ -5440,17 +5326,8 @@ fn post_push_vec_len_ge_1_and_vec_from_elem_with_drop() {
     const REF_VEC_U8: TypeId = TypeId(152);
     let sized = LayoutFacts::unknown(true);
     let mk_js = |peeled: TypeId, is_indirect: bool| JsFacts {
-        int: None,
         is_indirect,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        ..JsFacts::plain(peeled)
     };
     tbl.insert(TypeDescriptor {
         id: VEC_U8,
@@ -5461,14 +5338,15 @@ fn post_push_vec_len_ge_1_and_vec_from_elem_with_drop() {
                 local_hash: 150,
             },
             args: vec![U8],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: mires_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
-                fields: Vec::new(),
-            },
-            meta: mires_object::jir::types::AdtMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                ..Default::default()
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..Default::default()
+                },
             },
         },
         layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
@@ -5570,7 +5448,10 @@ fn post_push_vec_len_ge_1_and_vec_from_elem_with_drop() {
         let idx = b.param(U32, NO_ORIGIN);
         let z = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
             U8,
             NO_ORIGIN,
         );
@@ -5679,19 +5560,7 @@ fn single_predecessor_min_diamond_proves_chain_with_witness() {
         name: None,
         kind: TypeKind::Bool,
         layout: LayoutFacts::unknown(true),
-        js: JsFacts {
-            int: None,
-            is_indirect: false,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: BOOL,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js: JsFacts::plain(BOOL),
     });
 
     // Single predecessor `entry` branches on `a < len` and passes `(len, a)` directly to `merge(m)`.
@@ -5772,20 +5641,36 @@ fn single_predecessor_min_diamond_proves_chain_with_witness() {
 
 #[test]
 fn native_map_with_capacity_range_check_elision_and_witness() {
-    use crate::jir::repr::{NativeMapKind, NativeMapMeta, NativeMapOp};
+    use crate::jir::repr::{
+        NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage, Tier1KeyKind, Tier1Layout,
+        Tier1ValKind, TypedArrayKind,
+    };
 
     let tbl = table();
     let mk_meta = |kind: NativeMapKind| NativeMapMeta {
         map_ty: U32,
         key_ty: U32,
-        val_ty: Some(U32),
-        kind,
-        unboxed_values: true,
-        preserve_key: false,
-        tier1_key_code: 0,
-        tier1_val_code: 4,
-        tier1_key_is_bool: false,
-        is_btree_str: false,
+        storage: match kind {
+            NativeMapKind::JsMap => NativeMapStorage::JsMap {
+                val_ty: U32,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
+            NativeMapKind::JsSet => NativeMapStorage::JsSet,
+            NativeMapKind::Tier1Map => NativeMapStorage::Tier1Map {
+                val_ty: U32,
+                layout: Tier1Layout {
+                    key: Tier1KeyKind::U32,
+                    val: Tier1ValKind::Typed(TypedArrayKind::U32),
+                    key_is_bool: false,
+                },
+            },
+            NativeMapKind::Tier1Set => NativeMapStorage::Tier1Set {
+                key: Tier1KeyKind::U32,
+                key_is_bool: false,
+            },
+        },
         checks_hash_capacity: true,
     };
 
@@ -5895,17 +5780,8 @@ fn bitmask_and_const_add_bounds_fixed_arrays_with_witness() {
     const TUP_U32_BOOL: TypeId = TypeId(152);
     let sized = LayoutFacts::unknown(true);
     let mk_js = |int: Option<IntFacts>, peeled: TypeId| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: int.map_or(JsShape::Plain, JsShape::Int),
+        ..JsFacts::plain(peeled)
     };
     tbl.insert(TypeDescriptor {
         id: I32,
@@ -6012,7 +5888,10 @@ fn bitmask_and_const_add_bounds_fixed_arrays_with_witness() {
 
     let signed_m31 = b.op(
         e,
-        OpKind::Const(ConstTree::Scalar { bits: 31, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 31,
+            width: IntWidth::W32,
+        }),
         I32,
         NO_ORIGIN,
     );
@@ -6046,7 +5925,7 @@ fn bitmask_and_const_add_bounds_fixed_arrays_with_witness() {
         e,
         OpKind::Const(ConstTree::Scalar {
             bits: u32::MAX as u128,
-            bytes: 4,
+            width: IntWidth::W32,
         }),
         I32,
         NO_ORIGIN,
@@ -6095,19 +5974,7 @@ fn integer_min_sum_cancel_and_sub_base_elide_with_witness() {
     const BOOL: TypeId = TypeId(160);
     const TUP_U32_BOOL: TypeId = TypeId(161);
     let sized = LayoutFacts::unknown(true);
-    let mk_js = |peeled: TypeId| JsFacts {
-        int: None,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form: None,
-        byte_element: false,
-        fields: Vec::new(),
-    };
+    let mk_js = |peeled: TypeId| JsFacts::plain(peeled);
     tbl.insert(TypeDescriptor {
         id: BOOL,
         name: None,
@@ -6455,7 +6322,7 @@ fn one_sided_if_clamp_sum_cancel_elides_with_witness() {
 
 #[test]
 fn mutated_const_aggregate_struct_field_does_not_prove_smi_i31() {
-    use crate::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntWidth};
+    use crate::jir::types::{AdtKind, FieldDescriptor, FieldKey, IntWidth};
     use mires_object::jir::semantic::ConstTree;
 
     const U16: TypeId = TypeId(70);
@@ -6467,17 +6334,12 @@ fn mutated_const_aggregate_struct_field_does_not_prove_smi_i31() {
     let f_b = interns.strings.intern("b".to_owned());
     let mut tbl = table();
     let plain_js = |id: TypeId, int: Option<IntFacts>, pointer_form: Option<PointerForm>| JsFacts {
-        int,
-        is_indirect: false,
-        needs_clone: false,
-        crosses_transparent_union: false,
-        transparent: None,
-        peeled: id,
-        unsized_tail: None,
-        enum_repr: None,
-        pointer_form,
-        byte_element: false,
-        fields: Vec::new(),
+        shape: match (int, pointer_form) {
+            (Some(i), _) => JsShape::Int(i),
+            (None, Some(p)) => JsShape::Pointer(p),
+            (None, None) => JsShape::Plain,
+        },
+        ..JsFacts::plain(id)
     };
     tbl.insert(TypeDescriptor {
         id: U16,
@@ -6517,16 +6379,17 @@ fn mutated_const_aggregate_struct_field_does_not_prove_smi_i31() {
                 local_hash: 1002,
             },
             args: Vec::new(),
-            meta: AdtMeta::default(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: StrId(0),
-                fields: adler_fields.clone(),
+                fields: IndexVec::from(adler_fields),
+                meta: StructMeta::default(),
             },
         },
         layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(2).unwrap()),
         js: JsFacts {
             is_indirect: true,
-            fields: adler_fields,
             ..plain_js(ADLER_TY, None, None)
         },
     });
@@ -6548,8 +6411,14 @@ fn mutated_const_aggregate_struct_field_does_not_prove_smi_i31() {
         let s = b.op(
             entry,
             OpKind::Const(ConstTree::Aggregate(vec![
-                ConstTree::Scalar { bits: 1, bytes: 2 },
-                ConstTree::Scalar { bits: 0, bytes: 2 },
+                ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W16,
+                },
+                ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W16,
+                },
             ])),
             ADLER_TY,
             NO_ORIGIN,

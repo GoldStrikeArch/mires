@@ -653,13 +653,52 @@ impl FlowScratch {
     }
 }
 
+/// Authoritative spill-register matching policy when flat-ABI spill tracking is enabled.
+enum SpillMatcher {
+    /// Only names in this set are spill registers (`VerifyConfig::spills_exact == true`).
+    Exact(BTreeSet<String>),
+    /// Names in this set plus any default `$r1..$rN` identifier are spill registers.
+    ExactOrDefault(BTreeSet<String>),
+}
+
+impl SpillMatcher {
+    fn names(&self) -> &BTreeSet<String> {
+        match self {
+            Self::Exact(names) | Self::ExactOrDefault(names) => names,
+        }
+    }
+
+    fn record_name(&mut self, name: &str) {
+        let names = match self {
+            Self::Exact(names) | Self::ExactOrDefault(names) => names,
+        };
+        names.insert(name.to_owned());
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Exact(names) => names.contains(name),
+            Self::ExactOrDefault(names) => names.contains(name) || is_default_spill_name(name),
+        }
+    }
+}
+
+struct ScratchTrack<'a> {
+    spills: Option<SpillMatcher>,
+    track_i64: bool,
+    sentinel_err: Option<&'a str>,
+}
+
+impl ScratchTrack<'_> {
+    #[inline]
+    const fn enabled(&self) -> bool {
+        self.spills.is_some() || self.track_i64
+    }
+}
+
 struct AstVerifier<'a> {
     known_globals: BTreeSet<&'a str>,
-    spill_names: BTreeSet<String>,
-    spills_exact: bool,
-    sentinel_err: Option<&'a str>,
-    track_spills: bool,
-    track_i64: bool,
+    scratch: ScratchTrack<'a>,
     scopes: Vec<BTreeMap<String, BindingKind>>,
     controls: Vec<ControlFrame>,
     errors: Vec<AstVerifyError>,
@@ -669,20 +708,28 @@ struct AstVerifier<'a> {
 
 impl<'a> AstVerifier<'a> {
     fn new(cfg: &VerifyConfig<'a>, presence: ScratchPresence) -> Self {
-        let track_spills = presence.has_spill_ref;
+        let spills = if presence.has_spill_ref {
+            Some(if cfg.spills_exact {
+                SpillMatcher::Exact(presence.mentioned_cfg_spills)
+            } else {
+                SpillMatcher::ExactOrDefault(presence.mentioned_cfg_spills)
+            })
+        } else {
+            None
+        };
         let track_i64 = presence.has_i64_scratch;
-        let sentinel_err = if (track_spills || track_i64) && presence.has_sentinel_ident {
+        let sentinel_err = if (spills.is_some() || track_i64) && presence.has_sentinel_ident {
             cfg.sentinel_err
         } else {
             None
         };
         Self {
             known_globals: cfg.known_globals.clone(),
-            spill_names: presence.mentioned_cfg_spills,
-            spills_exact: cfg.spills_exact,
-            sentinel_err,
-            track_spills,
-            track_i64,
+            scratch: ScratchTrack {
+                spills,
+                track_i64,
+                sentinel_err,
+            },
             scopes: Vec::new(),
             controls: Vec::new(),
             errors: Vec::new(),
@@ -693,7 +740,7 @@ impl<'a> AstVerifier<'a> {
 
     #[inline]
     fn track_scratch(&self) -> bool {
-        self.track_spills || self.track_i64
+        self.scratch.enabled()
     }
 
     fn record_error(&mut self, err: AstVerifyError) {
@@ -739,7 +786,10 @@ impl<'a> AstVerifier<'a> {
         if self.is_lexically_bound(name) {
             return false;
         }
-        self.spill_names.contains(name) || (!self.spills_exact && is_default_spill_name(name))
+        self.scratch
+            .spills
+            .as_ref()
+            .is_some_and(|m| m.matches(name))
     }
 
     fn is_i64_scratch(&self, name: &str) -> Option<I64Scratch> {
@@ -822,7 +872,7 @@ impl<'a> AstVerifier<'a> {
                 if let Some(expr) = expr {
                     self.check_expr(expr, state);
                 }
-                if self.track_spills {
+                if self.scratch.spills.is_some() {
                     if let FlowScratch::Reachable(live) = state {
                         for (name, st) in &live.spills {
                             if *st == SpillState::ClobberedAfterSelfWrite {
@@ -1024,7 +1074,7 @@ impl<'a> AstVerifier<'a> {
         let saved_emit = self.emit_errors;
         let saved_call_id = self.next_call_id;
         let saved_errors_len = self.errors.len();
-        let saved_spill_names_len = self.spill_names.len();
+        let saved_spill_names_len = self.scratch.spills.as_ref().map_or(0, |s| s.names().len());
 
         // Tentative iteration 0 with `saved_emit`: if header state and known spill set are
         // unchanged across the backedges, the fixpoint converged immediately and we avoid
@@ -1049,7 +1099,8 @@ impl<'a> AstVerifier<'a> {
                 next_header = next_header.join(cs);
             }
         }
-        if next_header == pre_loop && self.spill_names.len() == saved_spill_names_len {
+        let cur_spill_names_len = self.scratch.spills.as_ref().map_or(0, |s| s.names().len());
+        if next_header == pre_loop && cur_spill_names_len == saved_spill_names_len {
             let mut exit_state = cond_exit.unwrap_or(FlowScratch::Unreachable);
             for bs in &frame.break_states {
                 exit_state = exit_state.join(bs);
@@ -1209,7 +1260,7 @@ impl<'a> AstVerifier<'a> {
         let FlowScratch::Reachable(live) = state else {
             return;
         };
-        if self.track_i64 {
+        if self.scratch.track_i64 {
             if let Some(scratch) = self.is_i64_scratch(name) {
                 match live.i64_state(scratch) {
                     I64State::Valid => {}
@@ -1230,7 +1281,7 @@ impl<'a> AstVerifier<'a> {
                 return;
             }
         }
-        if self.track_spills && self.is_spill_register(name) {
+        if self.is_spill_register(name) {
             let st = live
                 .spills
                 .get(name)
@@ -1278,14 +1329,16 @@ impl<'a> AstVerifier<'a> {
         let FlowScratch::Reachable(live) = state else {
             return;
         };
-        if self.track_i64 {
+        if self.scratch.track_i64 {
             if let Some(scratch) = self.is_i64_scratch(name) {
                 live.set_i64_valid(scratch);
                 return;
             }
         }
-        if self.track_spills && self.is_spill_register(name) {
-            self.spill_names.insert(name.to_owned());
+        if self.is_spill_register(name) {
+            if let Some(spills) = self.scratch.spills.as_mut() {
+                spills.record_name(name);
+            }
             if rhs_is_undefined {
                 live.spills.remove(name);
                 for proof in live.sentinel_proof.values_mut() {
@@ -1310,7 +1363,7 @@ impl<'a> AstVerifier<'a> {
     fn check_assign_target_subexprs(&mut self, target: &AssignTarget, state: &mut FlowScratch) {
         match target {
             AssignTarget::Ident(_) => {}
-            AssignTarget::Member(obj, _) => self.check_expr(obj, state),
+            AssignTarget::Member { object: obj, .. } => self.check_expr(obj, state),
             AssignTarget::Index(obj, idx) => {
                 self.check_expr(obj, state);
                 self.check_expr(idx, state);
@@ -1442,7 +1495,7 @@ impl<'a> AstVerifier<'a> {
             if let Expr::Ident(name) = callee {
                 if let Some(helper) = I64Helper::from_name(name) {
                     if !helper.is_pure() {
-                        if self.track_i64 {
+                        if self.scratch.track_i64 {
                             live.apply_i64_helper(helper);
                         }
                         return;
@@ -1452,10 +1505,10 @@ impl<'a> AstVerifier<'a> {
         }
         // Any other call may invoke compiled Rust code or helpers, clobbering all `i64_pair`
         // scratch globals and any self-written spill registers.
-        if self.track_i64 {
+        if self.scratch.track_i64 {
             live.clobber_i64_all();
         }
-        if self.track_spills {
+        if let Some(spills) = &self.scratch.spills {
             let spill_producer = if is_new || is_known_non_abi_call(callee) {
                 None
             } else {
@@ -1463,7 +1516,7 @@ impl<'a> AstVerifier<'a> {
                 self.next_call_id = self.next_call_id.wrapping_add(1).max(1);
                 Some(id)
             };
-            live.clobber_spills_for_call(&self.spill_names, spill_producer);
+            live.clobber_spills_for_call(spills.names(), spill_producer);
         }
     }
 
@@ -1473,7 +1526,7 @@ impl<'a> AstVerifier<'a> {
         proof: Option<SentinelSpillState>,
         state: &mut FlowScratch,
     ) {
-        if self.sentinel_err.is_none() {
+        if self.scratch.sentinel_err.is_none() {
             return;
         }
         let FlowScratch::Reachable(live) = state else {
@@ -1547,7 +1600,7 @@ impl<'a> AstVerifier<'a> {
         rhs: &Expr,
         state: &mut FlowScratch,
     ) -> Option<SentinelSpillState> {
-        if self.sentinel_err.is_none() {
+        if self.scratch.sentinel_err.is_none() {
             self.check_expr(rhs, state);
             return None;
         }
@@ -1583,7 +1636,7 @@ impl<'a> AstVerifier<'a> {
     }
 
     fn match_sentinel_cmp<'b>(&self, test: &'b Expr) -> Option<(&'b str, bool)> {
-        let sentinel = self.sentinel_err?;
+        let sentinel = self.scratch.sentinel_err?;
         if self.is_lexically_bound(sentinel) {
             return None;
         }

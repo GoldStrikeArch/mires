@@ -211,6 +211,7 @@ pub(crate) fn initialize_all<'a>(dcx: &Sink, placed: Vec<Placed<'a>>) -> Vec<Ini
 }
 
 /// Flattens initialized items into the borrowed slice of items to print.
+#[cfg(test)]
 pub(crate) fn print_order<'a>(initialized: &'a [InitializedItem<'_>]) -> Vec<&'a LinkItem> {
     let mut out = Vec::with_capacity(initialized.len());
     for step in initialized {

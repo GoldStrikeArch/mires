@@ -545,24 +545,39 @@ impl JsCx<'_> {
                     field(mires_jsast::ptr::OFF),
                     field(mires_jsast::ptr::LEN),
                 ) {
-                    let b = self.bind_atom(b, prelude);
-                    let o = self.bind_atom(o, prelude);
-                    let l = self.bind_atom(l, prelude);
+                    let b = self.bind_atom(prelude, b).into_expr();
+                    let o = self.bind_atom(prelude, o).into_expr();
+                    let l = self.bind_atom(prelude, l).into_expr();
                     return Ok((b, o, l));
                 }
             }
-            let held = self.bind_atom(expr, prelude);
-            let b = self.bind_atom(jsast::member(held.clone(), mires_jsast::ptr::BUF), prelude);
-            let o = self.bind_atom(jsast::member(held.clone(), mires_jsast::ptr::OFF), prelude);
-            let l = self.bind_atom(jsast::member(held, mires_jsast::ptr::LEN), prelude);
+            let held = self.bind_atom(prelude, expr);
+            let b = self
+                .bind_atom(
+                    prelude,
+                    jsast::member(held.to_expr(), mires_jsast::ptr::BUF),
+                )
+                .into_expr();
+            let o = self
+                .bind_atom(
+                    prelude,
+                    jsast::member(held.to_expr(), mires_jsast::ptr::OFF),
+                )
+                .into_expr();
+            let l = self
+                .bind_atom(
+                    prelude,
+                    jsast::member(held.into_expr(), mires_jsast::ptr::LEN),
+                )
+                .into_expr();
             return Ok((b, o, l));
         }
         let base_expr = self.byte_view_base_expr(bv, v)?;
-        let base = self.bind_atom(base_expr, prelude);
+        let base = self.bind_atom(prelude, base_expr).into_expr();
         let off_expr = self.byte_view_off_expr(v)?;
-        let off = self.bind_atom(off_expr, prelude);
+        let off = self.bind_atom(prelude, off_expr).into_expr();
         let len_expr = self.byte_view_len_expr(v)?;
-        let len = self.bind_atom(len_expr, prelude);
+        let len = self.bind_atom(prelude, len_expr).into_expr();
         Ok((base, off, len))
     }
 
@@ -598,7 +613,11 @@ impl JsCx<'_> {
                             ConstTree::Slice(items) | ConstTree::Aggregate(items) => {
                                 let mut out = Vec::with_capacity(items.len());
                                 for item in items {
-                                    let ConstTree::Scalar { bits, bytes: 1 } = item else {
+                                    let ConstTree::Scalar {
+                                        bits,
+                                        width: mires_object::jir::types::IntWidth::W8,
+                                    } = item
+                                    else {
                                         return None;
                                     };
                                     out.push(u8::try_from(*bits).ok()?);

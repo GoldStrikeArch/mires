@@ -1533,8 +1533,14 @@ pub(super) fn collect_mangle_tokens(source: &str) -> Vec<MangleTok> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PrevToken {
     Start,
-    RegexKeyword,
-    IdentOrNum,
+    Dot,
+    Ident {
+        regex_keyword: bool,
+        restricted_nl: bool,
+    },
+    Number {
+        ended_digit: bool,
+    },
     CloseDelim,
     CloseBrace,
     StringOrRe,
@@ -1548,14 +1554,25 @@ impl PrevToken {
     const fn may_end_stmt(self) -> bool {
         matches!(
             self,
-            Self::IdentOrNum
-                | Self::RegexKeyword
+            Self::Ident { .. }
+                | Self::Number { .. }
                 | Self::CloseDelim
                 | Self::CloseBrace
                 | Self::StringOrRe
                 | Self::IncDec
         )
     }
+
+    const fn ended_word(self) -> bool {
+        matches!(self, Self::Ident { .. } | Self::Number { .. })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PendingTrivia {
+    None,
+    Space,
+    Newline,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1569,12 +1586,7 @@ struct JsMinifier<'a> {
     source: &'a str,
     out: String,
     prev: PrevToken,
-    prev_restricted_nl: bool,
-    prev_ended_word: bool,
-    prev_ended_digit: bool,
-    prev_was_dot: bool,
-    pending_space: bool,
-    pending_newline: bool,
+    pending: PendingTrivia,
 }
 
 impl<'a> JsMinifier<'a> {
@@ -1583,12 +1595,7 @@ impl<'a> JsMinifier<'a> {
             source,
             out: String::with_capacity(source.len() / 2),
             prev: PrevToken::Start,
-            prev_restricted_nl: false,
-            prev_ended_word: false,
-            prev_ended_digit: false,
-            prev_was_dot: false,
-            pending_space: false,
-            pending_newline: false,
+            pending: PendingTrivia::None,
         }
     }
 
@@ -1601,41 +1608,48 @@ impl<'a> JsMinifier<'a> {
 
     fn emit_separator(&mut self, next_ch: u8, next: NextSep) {
         if self.out.is_empty() {
-            self.pending_space = false;
-            self.pending_newline = false;
+            self.pending = PendingTrivia::None;
             return;
         }
-        let keep_newline = self.pending_newline
-            && (self.prev_restricted_nl
-                || (self.prev.may_end_stmt()
-                    && !matches!(
-                        next_ch,
-                        b';' | b',' | b')' | b']' | b'}' | b'.' | b':' | b'?'
-                    )));
+        let keep_newline = self.pending == PendingTrivia::Newline
+            && (matches!(
+                self.prev,
+                PrevToken::Ident {
+                    restricted_nl: true,
+                    ..
+                }
+            ) || (self.prev.may_end_stmt()
+                && !matches!(
+                    next_ch,
+                    b';' | b',' | b')' | b']' | b'}' | b'.' | b':' | b'?'
+                )));
         if keep_newline {
             self.out.push('\n');
-        } else if self.pending_space || self.pending_newline {
-            let need_space = (self.prev_ended_word && next == NextSep::Word)
+        } else if self.pending != PendingTrivia::None {
+            let need_space = (self.prev.ended_word() && next == NextSep::Word)
                 || (self.prev == PrevToken::Plus && next_ch == b'+')
                 || (self.prev == PrevToken::Minus && next_ch == b'-')
                 || (self.prev == PrevToken::IncDec && matches!(next_ch, b'+' | b'-'))
                 || (self.prev == PrevToken::Slash && matches!(next_ch, b'/' | b'*'))
-                || (self.prev == PrevToken::RegexKeyword && next == NextSep::Regex)
-                || (self.prev_ended_digit && next_ch == b'.');
+                || (matches!(
+                    self.prev,
+                    PrevToken::Ident {
+                        regex_keyword: true,
+                        ..
+                    }
+                ) && next == NextSep::Regex)
+                || (self.prev == PrevToken::Number { ended_digit: true } && next_ch == b'.');
             if need_space {
                 self.out.push(' ');
             }
         }
-        self.pending_space = false;
-        self.pending_newline = false;
+        self.pending = PendingTrivia::None;
     }
 
-    fn reset_prev(&mut self, prev: PrevToken) {
-        self.prev = prev;
-        self.prev_restricted_nl = false;
-        self.prev_ended_word = false;
-        self.prev_ended_digit = false;
-        self.prev_was_dot = false;
+    fn note_space(&mut self) {
+        if self.pending == PendingTrivia::None {
+            self.pending = PendingTrivia::Space;
+        }
     }
 
     fn run(&mut self) {
@@ -1643,72 +1657,65 @@ impl<'a> JsMinifier<'a> {
             let text = tok.text(self.source);
             match tok.kind {
                 TokenKind::Newline => {
-                    self.pending_newline = true;
-                    self.pending_space = true;
+                    self.pending = PendingTrivia::Newline;
                 }
                 TokenKind::Whitespace | TokenKind::LineComment => {
-                    self.pending_space = true;
+                    self.note_space();
                 }
                 TokenKind::BlockComment => {
                     if jslex::contains_line_terminator(text) {
-                        self.pending_newline = true;
+                        self.pending = PendingTrivia::Newline;
+                    } else {
+                        self.note_space();
                     }
-                    self.pending_space = true;
                 }
                 TokenKind::String | TokenKind::TemplateNoSub => {
                     self.emit_separator(text.as_bytes()[0], NextSep::Other);
                     self.out.push_str(text);
-                    self.reset_prev(PrevToken::StringOrRe);
+                    self.prev = PrevToken::StringOrRe;
                 }
                 TokenKind::TemplateHead => {
                     self.emit_separator(b'`', NextSep::Other);
                     self.out.push_str(text);
-                    self.reset_prev(PrevToken::Start);
+                    self.prev = PrevToken::Start;
                 }
                 TokenKind::TemplateMiddle => {
-                    self.pending_space = false;
-                    self.pending_newline = false;
+                    self.pending = PendingTrivia::None;
                     self.out.push_str(text);
-                    self.reset_prev(PrevToken::Start);
+                    self.prev = PrevToken::Start;
                 }
                 TokenKind::TemplateTail => {
-                    self.pending_space = false;
-                    self.pending_newline = false;
+                    self.pending = PendingTrivia::None;
                     self.out.push_str(text);
-                    self.reset_prev(PrevToken::StringOrRe);
+                    self.prev = PrevToken::StringOrRe;
                 }
                 TokenKind::Regex => {
                     self.emit_separator(b'/', NextSep::Regex);
                     self.out.push_str(text);
-                    self.reset_prev(PrevToken::StringOrRe);
+                    self.prev = PrevToken::StringOrRe;
                 }
                 TokenKind::Number => {
                     self.emit_separator(text.as_bytes()[0], NextSep::Word);
                     self.out.push_str(text);
-                    self.prev = PrevToken::IdentOrNum;
-                    self.prev_restricted_nl = false;
-                    self.prev_ended_word = true;
-                    self.prev_ended_digit = text.as_bytes().last().is_some_and(u8::is_ascii_digit);
-                    self.prev_was_dot = false;
+                    self.prev = PrevToken::Number {
+                        ended_digit: text.as_bytes().last().is_some_and(u8::is_ascii_digit),
+                    };
                 }
                 TokenKind::Ident => {
                     self.emit_separator(text.as_bytes()[0], NextSep::Word);
                     self.out.push_str(text);
-                    self.prev_restricted_nl = !self.prev_was_dot
-                        && matches!(text, "return" | "throw" | "break" | "continue" | "yield");
-                    self.prev = if !self.prev_was_dot && jslex::is_regex_preceding_keyword(text) {
-                        PrevToken::RegexKeyword
-                    } else {
-                        PrevToken::IdentOrNum
+                    let after_dot = self.prev == PrevToken::Dot;
+                    self.prev = PrevToken::Ident {
+                        regex_keyword: !after_dot && jslex::is_regex_preceding_keyword(text),
+                        restricted_nl: !after_dot
+                            && matches!(text, "return" | "throw" | "break" | "continue" | "yield"),
                     };
-                    self.prev_ended_word = true;
-                    self.prev_ended_digit = false;
-                    self.prev_was_dot = false;
                 }
                 TokenKind::Punct => {
                     self.emit_separator(text.as_bytes()[0], NextSep::Other);
                     self.out.push_str(text);
-                    let next_prev = match text {
+                    self.prev = match text {
+                        "." | "?." => PrevToken::Dot,
                         "}" => PrevToken::CloseBrace,
                         ")" | "]" => PrevToken::CloseDelim,
                         "+" => PrevToken::Plus,
@@ -1717,8 +1724,6 @@ impl<'a> JsMinifier<'a> {
                         "/" => PrevToken::Slash,
                         _ => PrevToken::Start,
                     };
-                    self.reset_prev(next_prev);
-                    self.prev_was_dot = matches!(text, "." | "?.");
                 }
             }
         }

@@ -278,7 +278,7 @@ fn record_pointer(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         table
             .get(ty)
-            .and_then(|descriptor| descriptor.js.pointer_form),
+            .and_then(|descriptor| descriptor.js.pointer_form()),
         Some(
             PointerForm::Slot | PointerForm::FatSlice | PointerForm::FatDyn | PointerForm::FatTail
         )
@@ -439,7 +439,7 @@ mod tests {
     use super::*;
     use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, RTerm, SwitchCase};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature};
-    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+    use crate::jir::types::{FieldIdx, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor};
     use crate::jir::{CallerLocation, InlineHint, OriginId};
 
     const U32: TypeId = TypeId(1);
@@ -461,17 +461,9 @@ mod tests {
                 LayoutFacts::unknown(true)
             },
             js: JsFacts {
-                int: None,
                 is_indirect: !zst,
                 needs_clone,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
+                ..JsFacts::plain(id)
             },
         }
     }
@@ -487,7 +479,7 @@ mod tests {
             false,
             false,
         );
-        descriptor.js.pointer_form = Some(form);
+        descriptor.js.shape = JsShape::Pointer(form);
         descriptor
     }
 
@@ -569,7 +561,10 @@ mod tests {
         let exit = b.block();
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -657,7 +652,10 @@ mod tests {
         let entry = FuncBuilder::ENTRY;
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -693,7 +691,10 @@ mod tests {
         let entry = FuncBuilder::ENTRY;
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -716,7 +717,10 @@ mod tests {
         let exit = b.block();
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -764,7 +768,10 @@ mod tests {
         let exit = b.block();
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -813,7 +820,10 @@ mod tests {
         let mut world = interns();
         let transparent_ty = TypeId(7);
         let mut td = descriptor(transparent_ty, TypeKind::Tuple(vec![U32]), false, false);
-        td.js.transparent = Some(mires_object::jir::types::TransparentField { field: 0, ty: U32 });
+        td.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: FieldIdx(0),
+            ty: U32,
+        });
         world.types.insert(td);
 
         let mut b = builder();
@@ -825,7 +835,10 @@ mod tests {
 
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -885,7 +898,10 @@ mod tests {
         let entry = FuncBuilder::ENTRY;
         let zero = b.op(
             entry,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );
@@ -897,7 +913,10 @@ mod tests {
         let e2 = FuncBuilder::ENTRY;
         let z2 = b2.op(
             e2,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
             U32,
             NO_ORIGIN,
         );

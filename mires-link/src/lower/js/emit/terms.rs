@@ -24,7 +24,7 @@ impl Emitter<'_, '_> {
         &mut self,
         scrut: &Scrut<RScrut>,
     ) -> Res<Option<(I64PairExpr, ScrutRepr)>> {
-        if !self.cx.has_i64_values {
+        if !self.cx.has_i64_values() {
             return Ok(None);
         }
         let scrut_repr = match scrut {
@@ -137,7 +137,7 @@ impl Emitter<'_, '_> {
         &mut self,
         scrut: &Scrut<RScrut>,
     ) -> Res<Option<(I128LimbsExpr, ScrutRepr)>> {
-        if !self.cx.has_i128_limbs {
+        if !self.cx.has_i128_limbs() {
             return Ok(None);
         }
         let scrut_repr = match scrut {
@@ -660,7 +660,7 @@ impl Emitter<'_, '_> {
     /// A fused condition has no statement at its definition. Attribute the
     /// emitted test (or its saved temporary) to that expression's origin.
     pub(super) fn scrutinee_loc(&self, scrut: &Scrut<RScrut>) -> Option<Loc> {
-        if !self.cx.emit_locs {
+        if !self.cx.emit_locs() {
             return None;
         }
         let Scrut::Payload(scrut) = scrut else {
@@ -770,8 +770,8 @@ impl Emitter<'_, '_> {
                     let none_expr = value::niche_none_expr(self.cx.table, repr)?;
                     return Some((
                         enum_ty,
-                        none_variant,
-                        some_variant,
+                        none_variant.as_u32(),
+                        some_variant.as_u32(),
                         NicheTestKind::StrictEq(none_expr),
                     ));
                 }
@@ -779,8 +779,8 @@ impl Emitter<'_, '_> {
                     let ctor = value::err_box_ctor_expr(self.cx.table)?;
                     return Some((
                         enum_ty,
-                        err_variant,
-                        ok_variant,
+                        err_variant.as_u32(),
+                        ok_variant.as_u32(),
                         NicheTestKind::Instanceof(ctor),
                     ));
                 }
@@ -1280,7 +1280,7 @@ impl<'a> JsCx<'a> {
             }
             RTerm::Throw(None) => {
                 if let Some(name) = self.plan.invoke.as_ref().map(|inv| inv.exception.as_str()) {
-                    if self.track_panic_unwind {
+                    if self.plans.track_panic_unwind {
                         out.push(jsast::expr_stmt(shim_call(
                             ShimHelper::UnwindExit,
                             vec![jsast::id(name)],

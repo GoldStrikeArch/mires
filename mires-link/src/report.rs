@@ -73,16 +73,16 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     out.push_str("{\n  \"version\": 6,\n  \"optimizer\": ");
     json_string(&mut out, opts.optimizer_mode().as_str());
     out.push_str(",\n  \"javascript_target\": {\"syntax_ceiling\": ");
-    json_string(&mut out, opts.ecma_target.as_str());
+    json_string(&mut out, opts.ecma_target().as_str());
     out.push_str(", \"syntax_only\": true, \"strict_runtime_compatibility_claimed\": false, ");
     out.push_str("\"raw_javascript_policy\": \"validated-by-pinned-final-artifact-parser\", ");
     out.push_str("\"selected_post_es2018_capabilities\": [");
     let mut first_cap = true;
-    if opts.ecma_target.supports_bigint_literals() {
+    if opts.ecma_target().supports_bigint_literals() {
         json_string(&mut out, "bigint-literal");
         first_cap = false;
     }
-    if opts.ecma_target.supports_logical_assignment() {
+    if opts.ecma_target().supports_logical_assignment() {
         if !first_cap {
             out.push_str(", ");
         }
@@ -156,7 +156,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         out.push_str(&format!(
             ",\n      \"bytes\": {},\n      \"root\": {},\n      \"root_chain\": ",
             item_bytes.get(*name).copied().unwrap_or(item.js.len()),
-            item.linkage.is_root() || opts.roots.iter().any(|root| root == item.name.as_str())
+            item.linkage.is_root() || opts.roots().iter().any(|root| root == item.name.as_str())
         ));
         write_strings(&mut out, &root_chain(name, parents));
         out.push_str(",\n      \"selections\": ");
@@ -354,10 +354,7 @@ mod tests {
                 "[\"bigint-literal\", \"logical-assignment\"]",
             ),
         ] {
-            let opts = crate::opts::Opts {
-                ecma_target: target,
-                ..crate::opts::Opts::default()
-            };
+            let opts = crate::opts::Opts::default().with_ecma_target(target);
             let report_path = dir.join(format!("report_{}.json", target.as_str()));
             write(&ReportInput {
                 dcx: &dcx,

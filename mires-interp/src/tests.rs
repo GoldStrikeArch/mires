@@ -32,6 +32,8 @@ const ORDERING: TypeId = TypeId(16);
 const I64: TypeId = TypeId(17);
 
 fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
+    let mut js = JsFacts::plain(id);
+    js.is_indirect = size == 0;
     TypeDescriptor {
         id,
         name: None,
@@ -40,19 +42,7 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             size,
             NonZeroU64::new(size.clamp(1, 4)).expect("non-zero align"),
         ),
-        js: JsFacts {
-            int: None,
-            is_indirect: size == 0,
-            needs_clone: false,
-            crosses_transparent_union: false,
-            transparent: None,
-            peeled: id,
-            unsized_tail: None,
-            enum_repr: None,
-            pointer_form: None,
-            byte_element: false,
-            fields: Vec::new(),
-        },
+        js,
     }
 }
 
@@ -62,7 +52,7 @@ fn int(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
         TypeKind::Integer { signed, width },
         u64::from(width.bytes()),
     );
-    descriptor.js.int = Some(IntFacts { signed, width });
+    descriptor.js.shape = JsShape::Int(IntFacts { signed, width });
     descriptor.js.byte_element = width == IntWidth::W8;
     descriptor
 }
@@ -87,7 +77,7 @@ fn reference(id: TypeId, pointee: TypeId, form: PointerForm) -> TypeDescriptor {
         },
         4,
     );
-    descriptor.js.pointer_form = Some(form);
+    descriptor.js.shape = JsShape::Pointer(form);
     descriptor
 }
 
@@ -122,22 +112,24 @@ fn world() -> Interns {
         TypeKind::Adt {
             def: def(10),
             args: vec![I32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     variant(none, Vec::new(), 0),
                     variant(some, vec![(FieldKey::Name(field_0), I32)], 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     option.js.is_indirect = true;
     option.js.needs_clone = true;
-    option.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    option.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(option);
 
     let mut point_ty = descriptor(
@@ -145,9 +137,11 @@ fn world() -> Interns {
         TypeKind::Adt {
             def: def(11),
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name: point,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Name(x),
                         ty: I32,
@@ -158,26 +152,14 @@ fn world() -> Interns {
                         ty: I32,
                         offset: 4,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     point_ty.js.is_indirect = true;
     point_ty.js.needs_clone = true;
-    point_ty.js.fields = vec![
-        FieldDescriptor {
-            key: FieldKey::Name(x),
-            ty: I32,
-            offset: 0,
-        },
-        FieldDescriptor {
-            key: FieldKey::Name(y),
-            ty: I32,
-            offset: 4,
-        },
-    ];
     interns.intern_type(point_ty);
 
     let mut array = descriptor(
@@ -190,11 +172,11 @@ fn world() -> Interns {
     );
     array.js.is_indirect = true;
     array.js.needs_clone = true;
-    array.js.fields = vec![FieldDescriptor {
+    array.js.shape = JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
         key: FieldKey::Index(0),
         ty: I32,
         offset: 0,
-    }];
+    }]));
     interns.intern_type(array);
 
     let mut slice = descriptor(SLICE, TypeKind::Slice(I32), 0);
@@ -210,7 +192,7 @@ fn world() -> Interns {
     let mut overflow = descriptor(OVERFLOW, TypeKind::Tuple(vec![I32, BOOL]), 8);
     overflow.js.is_indirect = true;
     overflow.js.needs_clone = true;
-    overflow.js.fields = vec![
+    overflow.js.shape = JsShape::PositionalFields(IndexVec::from(vec![
         FieldDescriptor {
             key: FieldKey::Index(0),
             ty: I32,
@@ -221,7 +203,7 @@ fn world() -> Interns {
             ty: BOOL,
             offset: 4,
         },
-    ];
+    ]));
     interns.intern_type(overflow);
 
     let mut ordering = descriptor(
@@ -229,21 +211,23 @@ fn world() -> Interns {
         TypeKind::Adt {
             def: def(12),
             args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Enum {
-                variants: vec![
+                variants: IndexVec::from(vec![
                     variant(less, Vec::new(), -1),
                     variant(equal, Vec::new(), 0),
                     variant(greater, Vec::new(), 1),
-                ],
+                ]),
                 tag_layout: EnumTagLayout::None,
                 result_ok_variant: None,
                 tag_key: None,
+                meta: EnumMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         1,
     );
-    ordering.js.enum_repr = Some(WireEnumRepr::Number {
+    ordering.js.shape = JsShape::Enum(WireEnumRepr::Number {
         width: IntWidth::W8,
         signed: true,
     });
@@ -302,15 +286,15 @@ fn copy_place(place: Place) -> Operand {
     }
 }
 
-fn scalar_operand(bits: u128, bytes: u8, ty: TypeId) -> Operand {
+fn scalar_operand(bits: u128, width: IntWidth, ty: TypeId) -> Operand {
     Operand {
         ty,
-        kind: OperandKind::Constant(Constant::Scalar { bits, bytes }),
+        kind: OperandKind::Constant(Constant::Scalar { bits, width }),
     }
 }
 
 fn i32_const(value: i32) -> Operand {
-    scalar_operand(value as u32 as u128, 4, I32)
+    scalar_operand(value as u32 as u128, IntWidth::W32, I32)
 }
 
 fn assign(destination: Place, value: Rvalue) -> Statement {
@@ -376,7 +360,14 @@ fn arith_body() -> Body {
         local(5, LocalRole::Temporary, I32),
     ];
     let field = |base: u32, index: u32, ty: TypeId| {
-        place(base, vec![Projection::Field { field: index, ty }], ty)
+        place(
+            base,
+            vec![Projection::Field {
+                field: FieldIdx(index),
+                ty,
+            }],
+            ty,
+        )
     };
     let entry = block(
         vec![
@@ -605,8 +596,13 @@ fn enum_body() -> Body {
                 Rvalue::Use(copy_place(place(
                     1,
                     vec![
-                        Projection::Downcast { variant: 1 },
-                        Projection::Field { field: 0, ty: I32 },
+                        Projection::Downcast {
+                            variant: VariantIdx(1),
+                        },
+                        Projection::Field {
+                            field: FieldIdx(0),
+                            ty: I32,
+                        },
                     ],
                     I32,
                 ))),
@@ -680,7 +676,7 @@ fn struct_ref_body() -> Body {
                 Rvalue::Aggregate {
                     kind: AggregateKind::Adt {
                         definition: point_def,
-                        variant: 0,
+                        variant: VariantIdx(0),
                         active_field: None,
                     },
                     result: POINT,
@@ -697,7 +693,13 @@ fn struct_ref_body() -> Body {
             assign(
                 place(
                     2,
-                    vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                    vec![
+                        Projection::Deref,
+                        Projection::Field {
+                            field: FieldIdx(1),
+                            ty: I32,
+                        },
+                    ],
                     I32,
                 ),
                 Rvalue::Use(i32_const(5)),
@@ -706,8 +708,22 @@ fn struct_ref_body() -> Body {
                 place(0, Vec::new(), I32),
                 Rvalue::Binary {
                     op: BinaryOp::Add,
-                    left: copy_place(place(1, vec![Projection::Field { field: 0, ty: I32 }], I32)),
-                    right: copy_place(place(1, vec![Projection::Field { field: 1, ty: I32 }], I32)),
+                    left: copy_place(place(
+                        1,
+                        vec![Projection::Field {
+                            field: FieldIdx(0),
+                            ty: I32,
+                        }],
+                        I32,
+                    )),
+                    right: copy_place(place(
+                        1,
+                        vec![Projection::Field {
+                            field: FieldIdx(1),
+                            ty: I32,
+                        }],
+                        I32,
+                    )),
                 },
             ),
         ],
@@ -892,7 +908,7 @@ fn semantic_traces_calls_and_drops() {
                         crate_id: 1,
                         local_hash: 11,
                     },
-                    variant: 0,
+                    variant: VariantIdx(0),
                     active_field: None,
                 },
                 result: POINT,
@@ -1050,9 +1066,11 @@ fn memory_constants_reconstruct_transparent_wrappers() {
         TypeKind::Adt {
             def: item(18).definition,
             args: vec![OPTION],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
             kind: AdtKind::Struct {
                 name,
-                fields: vec![
+                fields: IndexVec::from(vec![
                     FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: UNIT,
@@ -1063,23 +1081,32 @@ fn memory_constants_reconstruct_transparent_wrappers() {
                         ty: OPTION,
                         offset: 0,
                     },
-                ],
+                ]),
+                meta: StructMeta::default(),
             },
-            meta: AdtMeta::default(),
         },
         8,
     );
     ty.js.transparent = Some(TransparentField {
-        field: 1,
+        field: FieldIdx(1),
         ty: OPTION,
     });
     ty.js.peeled = OPTION;
     interns.intern_type(ty);
     for (variant, fields) in [
         (0, vec![]),
-        (1, vec![ConstTree::Scalar { bits: 42, bytes: 4 }]),
+        (
+            1,
+            vec![ConstTree::Scalar {
+                bits: 42,
+                width: IntWidth::W32,
+            }],
+        ),
     ] {
-        let tree = ConstTree::Variant { variant, fields };
+        let tree = ConstTree::Variant {
+            variant: VariantIdx(variant),
+            fields,
+        };
         let expected = Value::Aggregate {
             ty: wrapper,
             variant: 0,
@@ -1104,7 +1131,7 @@ fn memory_constants_reconstruct_transparent_wrappers() {
     assert!(matches!(
         eval::const_tree(
             &ConstTree::Variant {
-                variant: 2,
+                variant: VariantIdx(2),
                 fields: vec![]
             },
             wrapper,
@@ -1228,7 +1255,10 @@ fn arith_func() -> Func {
     );
     let three = b.op(
         rest,
-        OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 3,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1281,7 +1311,7 @@ fn enum_func() -> Func {
         none,
         OpKind::Const(ConstTree::Scalar {
             bits: u32::MAX as u128,
-            bytes: 4,
+            width: IntWidth::W32,
         }),
         I32,
         ORIGIN,
@@ -1299,7 +1329,10 @@ fn cell_func() -> Func {
     b.effect(entry, OpKind::CellAlloc(x), ORIGIN);
     let one = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1317,7 +1350,10 @@ fn cell_func() -> Func {
     let current = b.op(entry, OpKind::Deref(r), I32, ORIGIN);
     let forty_one = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 41, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 41,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1345,13 +1381,19 @@ fn struct_ref_func() -> Func {
     let entry = FuncBuilder::ENTRY;
     let one = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
     let two = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 2,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1378,7 +1420,10 @@ fn struct_ref_func() -> Func {
     );
     let five = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 5,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1478,7 +1523,10 @@ fn repr_slice_view_and_moves() {
         .map(|n| {
             b.op(
                 entry,
-                OpKind::Const(ConstTree::Scalar { bits: n, bytes: 4 }),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: n,
+                    width: IntWidth::W32,
+                }),
                 I32,
                 ORIGIN,
             )
@@ -1606,7 +1654,10 @@ fn repr_loop_with_block_arguments() {
     let n = b.param(I32, ORIGIN);
     let zero = b.op(
         entry,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1652,7 +1703,10 @@ fn repr_loop_with_block_arguments() {
     );
     let one = b.op(
         body_,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -1795,7 +1849,10 @@ fn repr_verifier_rejects_broken_functions() {
             f.blocks[RBlockId(2)].plain_ops.push(Op {
                 result: Some(bad),
                 origin: ORIGIN,
-                kind: OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
             });
             f.blocks[RBlockId(2)].term = RTerm::Goto(BlockTarget::new(RBlockId(3), vec![bad]));
         },
@@ -1913,7 +1970,10 @@ fn repr_direct_callees_share_heap_budget_and_failures() {
     let pointer = b.param(REF_I32, ORIGIN);
     let value = b.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 42,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -2024,7 +2084,10 @@ fn repr_direct_calls_resume_loop_parameters_and_void_calls() {
     let arg = b.param(I32, ORIGIN);
     let one = b.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -2045,7 +2108,10 @@ fn repr_direct_calls_resume_loop_parameters_and_void_calls() {
     let limit = b.param(I32, ORIGIN);
     let zero = b.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -2120,7 +2186,10 @@ fn repr_allows_move_of_loop_redefined_value_and_block_param_across_backedge() {
     let limit = b.param(I32, ORIGIN);
     let zero = b.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -2207,7 +2276,7 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
     let unwind = b.block();
     let result = b.invoke_op(
         FuncBuilder::ENTRY,
-        ThrowingOpKind::Call {
+        mires_jir_ssa::repr::CallLikeThrowingOpKind::Call {
             callee: RCallee::Direct {
                 item: item(2),
                 link_name: name,
@@ -2264,7 +2333,10 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
     let c_arg = cb.param(I32, ORIGIN);
     let c_zero = cb.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         I32,
         ORIGIN,
     );
@@ -2337,7 +2409,7 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
         },
         16,
     );
-    u128_desc.js.int = Some(IntFacts {
+    u128_desc.js.shape = JsShape::Int(IntFacts {
         signed: false,
         width: IntWidth::W128,
     });
@@ -2467,7 +2539,7 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
         },
         4,
     );
-    u32_desc.js.int = Some(IntFacts {
+    u32_desc.js.shape = JsShape::Int(IntFacts {
         signed: false,
         width: IntWidth::W32,
     });
@@ -2583,7 +2655,10 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
     let x1 = b1.param(U32, ORIGIN);
     let t_true = b1.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W8,
+        }),
         BOOL,
         ORIGIN,
     );
@@ -2652,7 +2727,10 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
     let _x3 = b3.param(U32, ORIGIN);
     let z = b3.op(
         FuncBuilder::ENTRY,
-        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
         U32,
         ORIGIN,
     );

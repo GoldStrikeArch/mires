@@ -1,0 +1,1017 @@
+//! Per-function `_boxes` / WeakMap / ZST / field-slot scanner (`BoxFuncScanner`).
+
+use std::collections::{BTreeSet, HashMap};
+
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RCallee, Root, ValueId};
+use mires_object::jir::interns::{Interns, StrId};
+use mires_object::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
+};
+use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
+
+use crate::analysis::intrinsic::IntrinsicId;
+use crate::lower::js::value;
+use crate::plan::pod_flat::PodFlatPlan;
+
+use super::direct_copy::{
+    direct_ref_copy_one_casts_with_pod_flat, direct_ref_zst_erasure_casts, for_each_adt_field,
+    local_non_zst_ptr_origin, mark_adt_ptr_fields_for_transmute, mark_if_non_plain_struct,
+    mark_weakmap_adt, DirectRefZstErasure,
+};
+use super::field_refs::{
+    extract_field_ref_deps, field_ref_stays_safe, field_slot_containers_of, field_slot_key_of,
+    insert_field_slot_containers, is_align_mask_or_null_check, is_direct_slot_pointee,
+    mark_raw_view_containers, path_may_yield_field_slot, raw_field_ptr_only_in_place_swap,
+    raw_view_may_box, record_field_slot_containers, ref_val_may_be_field_slot,
+    zst_field_boxed_container, FnRefUses, PendingFieldSlotBorrow, SafeFieldRefParams,
+};
+use super::{peel_unsize_pointee, target_is_dynamic, zst_key_of, BoxScanAcc, BoxedSet};
+use crate::analysis::heap::ZstKey;
+
+/// Per-function immutable inputs for scanning `_boxes`, WeakMap, ZST, and field-slot tracking.
+#[derive(Clone, Copy)]
+pub(in crate::analysis::heap) struct BoxScanEnv<'a> {
+    pub(in crate::analysis::heap) func: &'a Func,
+    pub(in crate::analysis::heap) table: &'a TypeTable,
+    pub(in crate::analysis::heap) interns: &'a Interns,
+    pub(in crate::analysis::heap) is_drop_glue: bool,
+    pub(in crate::analysis::heap) tail_ptrs: Option<&'a HashMap<TypeId, TypeId>>,
+    pub(in crate::analysis::heap) pod_flat: Option<&'a PodFlatPlan>,
+}
+
+enum FieldRefSafetyMode<'a> {
+    Resolved(Option<&'a SafeFieldRefParams>),
+    CollectPending(&'a mut Vec<PendingFieldSlotBorrow>),
+}
+
+#[derive(Clone, Copy)]
+struct CastPtrOperands {
+    v: ValueId,
+    from_pt: TypeId,
+    from_is_ref: bool,
+    to_pt: Option<TypeId>,
+    to_is_ref: bool,
+}
+
+#[cfg(test)]
+pub(in crate::analysis::heap) fn scan_func_for_boxes(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    is_drop_glue: bool,
+    acc: &mut BoxScanAcc,
+) {
+    scan_func_for_boxes_with_tails(
+        BoxScanEnv {
+            func,
+            table,
+            interns,
+            is_drop_glue,
+            tail_ptrs: None,
+            pod_flat: None,
+        },
+        None,
+        acc,
+    );
+}
+
+pub(in crate::analysis::heap) fn scan_func_for_boxes_with_tails(
+    env: BoxScanEnv<'_>,
+    safe_field_ref_params: Option<&SafeFieldRefParams>,
+    acc: &mut BoxScanAcc,
+) {
+    BoxFuncScanner::new(
+        env,
+        FieldRefSafetyMode::Resolved(safe_field_ref_params),
+        acc,
+    )
+    .scan();
+}
+
+pub(in crate::analysis::heap) fn scan_func_for_boxes_partition(
+    env: BoxScanEnv<'_>,
+    acc: &mut BoxScanAcc,
+    pending_borrows: &mut Vec<PendingFieldSlotBorrow>,
+) {
+    BoxFuncScanner::new(
+        env,
+        FieldRefSafetyMode::CollectPending(pending_borrows),
+        acc,
+    )
+    .scan();
+}
+
+struct BoxFuncScanner<'a> {
+    env: BoxScanEnv<'a>,
+    direct_copy_casts: BTreeSet<ValueId>,
+    zst_erasure: DirectRefZstErasure,
+    ref_uses: Option<FnRefUses<'a>>,
+    val_defs: Vec<Option<&'a OpKind>>,
+    field_ref_mode: FieldRefSafetyMode<'a>,
+    acc: &'a mut BoxScanAcc,
+}
+
+impl<'a> BoxFuncScanner<'a> {
+    fn new(
+        env: BoxScanEnv<'a>,
+        field_ref_mode: FieldRefSafetyMode<'a>,
+        acc: &'a mut BoxScanAcc,
+    ) -> Self {
+        let direct_copy_casts =
+            direct_ref_copy_one_casts_with_pod_flat(env.func, env.table, env.interns, env.pod_flat);
+        let zst_erasure = direct_ref_zst_erasure_casts(env.func, env.table);
+        let mut val_defs: Vec<Option<&'a OpKind>> = vec![None; env.func.values.len()];
+        for block in &env.func.blocks {
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    if let Some(slot) = val_defs.get_mut(res.0 as usize) {
+                        *slot = Some(&op.kind);
+                    }
+                }
+            }
+        }
+        Self {
+            env,
+            direct_copy_casts,
+            zst_erasure,
+            ref_uses: None,
+            val_defs,
+            field_ref_mode,
+            acc,
+        }
+    }
+
+    fn is_dyn_ty(&self, ty: TypeId) -> bool {
+        matches!(
+            self.env
+                .table
+                .get(self.env.table.peeled(ty))
+                .map(|d| &d.kind),
+            Some(TypeKind::Dynamic { .. })
+        )
+    }
+
+    fn mark(&mut self, ty: TypeId) {
+        self.acc.boxed.record(self.env.table, self.env.pod_flat, ty);
+        mark_if_non_plain_struct(self.env.table, ty, &mut self.acc.needs_weakmap_box);
+    }
+
+    fn scan(&mut self) {
+        self.scan_tail_adts();
+        for block in &self.env.func.blocks {
+            for op in block.all_ops() {
+                self.scan_op(op);
+            }
+        }
+    }
+
+    /// Unsized-tail ADTs (e.g. `RcInner<[T]>`, custom slice-tail DST) only need `_boxes` when
+    /// `retype_rc` (`raw_alloc_reachable`) may exist in the program; otherwise only actual
+    /// `&UnsizedTail as *const UnsizedTail` (`tail_raw`) conversions mark them below.
+    fn scan_tail_adts(&mut self) {
+        let table = self.env.table;
+        let pod_flat = self.env.pod_flat;
+        if let Some(tail_map) = self.env.tail_ptrs {
+            if !tail_map.is_empty() {
+                for v in &self.env.func.values {
+                    if let Some(&pt) = tail_map.get(&v.ty) {
+                        self.acc.tail_adts.record(table, pod_flat, pt);
+                        mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                    }
+                }
+            }
+        } else {
+            for v in &self.env.func.values {
+                if let Some(pt) = value::pointee_of(table, v.ty) {
+                    if table.unsized_tail(pt).is_some() {
+                        self.acc.tail_adts.record(table, pod_flat, pt);
+                        mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_op(&mut self, op: &Op) {
+        match &op.kind {
+            OpKind::StoreThrough { ptr, .. } => self.scan_store_through(*ptr),
+            OpKind::Cast { kind, v, from, to } => self.scan_cast(op, kind, *v, *from, *to),
+            OpKind::Const(tree) => self.scan_const(op, tree),
+            OpKind::BorrowView { root, path, .. } => self.scan_borrow_view(op, root, path),
+            OpKind::RawView { root, path, .. } => self.scan_raw_view(op, root, path),
+            OpKind::SliceView { ptr, .. } => self.scan_slice_view(*ptr),
+            OpKind::Binary { op: bin_op, ty, .. } => self.scan_binary(*bin_op, *ty),
+            OpKind::Intrinsic { name, args, .. } => self.scan_intrinsic(op, *name, args),
+            OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            } => self.scan_call(callee, semantic, args),
+            // Pure value, cell, aggregate, deref, unary, drop, assert, host, spill, native-map,
+            // and vtable-eq ops do not emit `__rt.box(...)`, `__rt.unref(...)`, or raw pointer
+            // address/identity observation.
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::Deref(_)
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
+        }
+    }
+
+    fn scan_store_through(&mut self, ptr: ValueId) {
+        let table = self.env.table;
+        if let Some(ptr_ty) = self.env.func.ty(ptr) {
+            if value::is_raw(table, ptr_ty) {
+                if let Some(pt) = value::pointee_of(table, ptr_ty) {
+                    mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                }
+            }
+        }
+    }
+
+    fn scan_cast(&mut self, op: &Op, kind: &CastKind, v: ValueId, from: TypeId, to: TypeId) {
+        match kind {
+            CastKind::PointerCoercion => self.scan_pointer_coercion_cast(op, v, from, to),
+            CastKind::PtrToPtr | CastKind::PointerExposeProvenance | CastKind::Transmute => {
+                self.scan_ptr_or_transmute_cast(op, kind, v, from, to);
+            }
+            // Numeric, fn-ptr, lifetime-subtype, exposed-provenance-to-ptr, and trait
+            // supertrait upcasts never emit `__rt.box(...)` or `__rt.unref(...)`.
+            CastKind::PointerWithExposedProvenance
+            | CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat
+            | CastKind::FnPtrToPtr
+            | CastKind::Subtype
+            | CastKind::DynUpcast { .. } => {}
+        }
+    }
+
+    fn zst_erasure_target_key(&self, op: &Op, cast: CastPtrOperands) -> Option<ZstKey> {
+        let table = self.env.table;
+        let direct = if cast.from_is_ref
+            && !cast.to_is_ref
+            && table.unsized_tail(cast.from_pt).is_none()
+            && table.is_indirect(cast.from_pt)
+            && value::is_slot_pointee(table, cast.from_pt)
+        {
+            cast.to_pt
+                .filter(|tp| table.is_zst(*tp))
+                .map(|tp| zst_key_of(table, tp))
+        } else {
+            None
+        };
+        direct
+            .or_else(|| {
+                op.result
+                    .and_then(|r| self.zst_erasure.ref_casts.get(&r).copied())
+            })
+            .or_else(|| {
+                self.zst_erasure
+                    .erased_inputs
+                    .contains(&cast.v)
+                    .then(|| cast.to_pt.map(|tp| zst_key_of(table, tp)))
+                    .flatten()
+            })
+    }
+
+    fn record_ref_to_raw_box(&mut self, op: &Op, from_pt: TypeId) {
+        let table = self.env.table;
+        if (table.is_indirect(from_pt) && value::is_slot_pointee(table, from_pt))
+            || table.unsized_tail(from_pt).is_some()
+        {
+            if op
+                .result
+                .is_some_and(|r| self.direct_copy_casts.contains(&r))
+            {
+                self.acc
+                    .copy_one_boxed
+                    .record(table, self.env.pod_flat, from_pt);
+            } else {
+                self.mark(from_pt);
+            }
+        }
+    }
+
+    fn is_swap_only_same_pointee(&mut self, op: &Op, from_pt: TypeId, to_pt: TypeId) -> bool {
+        let table = self.env.table;
+        table.peeled(from_pt) == table.peeled(to_pt)
+            && op.result.is_some_and(|r| {
+                let uses = self
+                    .ref_uses
+                    .get_or_insert_with(|| FnRefUses::build(self.env.func));
+                raw_field_ptr_only_in_place_swap(uses, table, self.env.interns, r)
+            })
+    }
+
+    fn scan_pointer_coercion_cast(&mut self, op: &Op, v: ValueId, from: TypeId, to: TypeId) {
+        let table = self.env.table;
+        let to_is_dyn = target_is_dynamic(table, to);
+        if to_is_dyn {
+            // Unsizing `&T -> &dyn Trait` does not call `__rt.box` unless some reachable site
+            // invokes `__rt.unref` on a `dyn` fat pointer.
+            if let Some(src_pt) = peel_unsize_pointee(table, from) {
+                self.acc
+                    .dyn_unsized
+                    .record(table, self.env.pod_flat, src_pt);
+                if table.is_zst(src_pt) {
+                    self.acc.dyn_unsized_zsts.insert(zst_key_of(table, src_pt));
+                }
+            } else {
+                self.acc.dyn_unsized.all_adts_boxed = true;
+                self.acc.dyn_unsized.all_non_adt_boxed = true;
+                self.acc.dyn_unsized_zsts.mark_all();
+            }
+        }
+        let Some(from_pt) = value::pointee_of(table, from) else {
+            return;
+        };
+        let from_is_ref = !value::is_raw(table, from);
+        let to_pt = value::pointee_of(table, to);
+        let to_is_ref = to_pt.is_some() && !value::is_raw(table, to);
+        if self.is_dyn_ty(from_pt)
+            && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
+        {
+            self.acc.any_dyn_unref = true;
+        }
+        let cast = CastPtrOperands {
+            v,
+            from_pt,
+            from_is_ref,
+            to_pt,
+            to_is_ref,
+        };
+        if let Some(zkey) = self.zst_erasure_target_key(op, cast) {
+            self.acc.zst_erased_refs.entry(zkey).or_default().record(
+                table,
+                self.env.pod_flat,
+                from_pt,
+            );
+            return;
+        }
+        if from_is_ref && !to_is_ref {
+            self.record_ref_to_raw_box(op, from_pt);
+        }
+        if !to_is_dyn {
+            if let Some(tp) = to_pt {
+                if is_direct_slot_pointee(table, from_pt) {
+                    let fk = field_slot_key_of(table, from_pt);
+                    let swap_only = self.is_swap_only_same_pointee(op, from_pt, tp);
+                    if from_is_ref
+                        && !to_is_ref
+                        && !swap_only
+                        && ref_val_may_be_field_slot(self.env.func, table, &self.val_defs, v)
+                    {
+                        self.acc.ref_to_raw_slot_ptrs.insert(fk);
+                    }
+                    if table.is_zst(tp) {
+                        self.acc
+                            .slot_to_zst_edges
+                            .insert((fk, zst_key_of(table, tp)));
+                    } else if is_direct_slot_pointee(table, tp) {
+                        let tk = field_slot_key_of(table, tp);
+                        if fk != tk {
+                            self.acc.slot_ptr_edges.insert((fk, tk));
+                        }
+                    }
+                }
+                if table.peeled(from_pt) != table.peeled(tp) {
+                    mark_weakmap_adt(table, from_pt, &mut self.acc.needs_weakmap_box);
+                    mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
+                }
+            }
+        }
+        if from_is_ref && !to_is_ref && table.is_zst(from_pt) {
+            self.acc
+                .ref_to_raw_zst_ptrs
+                .insert(zst_key_of(table, from_pt));
+        }
+        if !from_is_ref && !to_is_dyn && table.is_zst(from_pt) {
+            let fz = zst_key_of(table, from_pt);
+            if let Some(tp) = to_pt.filter(|tp| table.is_zst(*tp)) {
+                let tz = zst_key_of(table, tp);
+                if fz != tz {
+                    self.acc.zst_ptr_edges.insert((fz, tz));
+                }
+            } else {
+                self.acc.observed_zst_ptrs.insert(fz);
+            }
+        }
+    }
+
+    fn scan_ptr_or_transmute_cast(
+        &mut self,
+        op: &Op,
+        kind: &CastKind,
+        v: ValueId,
+        from: TypeId,
+        to: TypeId,
+    ) {
+        let table = self.env.table;
+        let Some(from_pt) = value::pointee_of(table, from) else {
+            if *kind == CastKind::Transmute {
+                self.scan_transmute_non_ptr(from, to);
+            }
+            return;
+        };
+        let from_is_ref = !value::is_raw(table, from);
+        let to_pt = value::pointee_of(table, to);
+        let to_is_ref = to_pt.is_some() && !value::is_raw(table, to);
+        if self.is_dyn_ty(from_pt)
+            && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
+        {
+            self.acc.any_dyn_unref = true;
+        }
+        let cast = CastPtrOperands {
+            v,
+            from_pt,
+            from_is_ref,
+            to_pt,
+            to_is_ref,
+        };
+        if *kind != CastKind::PointerExposeProvenance {
+            if let Some(zkey) = self.zst_erasure_target_key(op, cast) {
+                self.acc.zst_erased_refs.entry(zkey).or_default().record(
+                    table,
+                    self.env.pod_flat,
+                    from_pt,
+                );
+                return;
+            }
+        }
+        if from_is_ref && !to_is_ref {
+            self.record_ref_to_raw_box(op, from_pt);
+        }
+        // Type-erased `*const ()` cast back to `*const T` calls `ref_to_raw(to, value)`;
+        // `*const ()` -> `&T` does not.
+        if table.is_zst(from_pt) && !to_is_ref {
+            if let Some(tp) = to_pt {
+                self.mark(tp);
+            }
+        }
+        // Type-erasing `*const/mut T` to `*const/mut ()` calls `raw_to_ref(from, value)`,
+        // unwrapping the slot to the bare JS object whose identity depends on `_boxes`.
+        if to_pt.is_some_and(|tp| table.is_zst(tp))
+            && table.is_indirect(from_pt)
+            && value::is_slot_pointee(table, from_pt)
+        {
+            self.mark(from_pt);
+        }
+        self.scan_ptr_cast_slot_and_zst_obs(op, kind, cast);
+    }
+
+    fn scan_ptr_cast_slot_and_zst_obs(&mut self, op: &Op, kind: &CastKind, cast: CastPtrOperands) {
+        let CastPtrOperands {
+            v,
+            from_pt,
+            from_is_ref,
+            to_pt,
+            to_is_ref,
+        } = cast;
+        let table = self.env.table;
+        let func = self.env.func;
+        if is_direct_slot_pointee(table, from_pt) {
+            let fk = field_slot_key_of(table, from_pt);
+            let swap_only = *kind == CastKind::PtrToPtr
+                && to_pt.is_some_and(|tp| self.is_swap_only_same_pointee(op, from_pt, tp));
+            if from_is_ref
+                && !to_is_ref
+                && !swap_only
+                && ref_val_may_be_field_slot(func, table, &self.val_defs, v)
+            {
+                self.acc.ref_to_raw_slot_ptrs.insert(fk);
+            }
+            if *kind == CastKind::PointerExposeProvenance {
+                if !op
+                    .result
+                    .is_some_and(|r| is_align_mask_or_null_check(func, r))
+                {
+                    self.acc.observed_slot_ptrs.insert(fk);
+                }
+            } else if let Some(tp) = to_pt {
+                if table.is_zst(tp) {
+                    self.acc
+                        .slot_to_zst_edges
+                        .insert((fk, zst_key_of(table, tp)));
+                } else if is_direct_slot_pointee(table, tp) {
+                    let tk = field_slot_key_of(table, tp);
+                    if fk != tk {
+                        self.acc.slot_ptr_edges.insert((fk, tk));
+                        if *kind == CastKind::Transmute && from_is_ref {
+                            self.acc.ref_to_raw_slot_ptrs.insert(fk);
+                        }
+                    }
+                } else if *kind == CastKind::Transmute {
+                    self.acc.observed_slot_ptrs.insert(fk);
+                }
+            } else if *kind == CastKind::Transmute {
+                self.acc.observed_slot_ptrs.insert(fk);
+            }
+        }
+        let same_non_zst_pt = to_pt
+            .is_some_and(|tp| table.peeled(from_pt) == table.peeled(tp) && !table.is_zst(from_pt));
+        if *kind == CastKind::PointerExposeProvenance || !same_non_zst_pt {
+            mark_weakmap_adt(table, from_pt, &mut self.acc.needs_weakmap_box);
+            if let Some(tp) = to_pt {
+                mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
+            }
+        }
+        if from_is_ref && !to_is_ref && table.is_zst(from_pt) {
+            let fz = zst_key_of(table, from_pt);
+            self.acc.ref_to_raw_zst_ptrs.insert(fz);
+            if (*kind == CastKind::PointerExposeProvenance
+                && !op
+                    .result
+                    .is_some_and(|r| is_align_mask_or_null_check(func, r)))
+                || (*kind == CastKind::Transmute && !to_pt.is_some_and(|tp| table.is_zst(tp)))
+            {
+                self.acc.observed_zst_ptrs.insert(fz);
+            }
+        }
+        if !from_is_ref && table.is_zst(from_pt) {
+            let fz = zst_key_of(table, from_pt);
+            if *kind != CastKind::PointerExposeProvenance
+                && to_pt.is_some_and(|tp| table.is_zst(tp))
+            {
+                if let Some(tp) = to_pt {
+                    let tz = zst_key_of(table, tp);
+                    if fz != tz {
+                        self.acc.zst_ptr_edges.insert((fz, tz));
+                    }
+                }
+            } else if let Some(orig_pt) = local_non_zst_ptr_origin(table, &self.val_defs, v) {
+                self.mark(orig_pt);
+                mark_weakmap_adt(table, orig_pt, &mut self.acc.needs_weakmap_box);
+            } else {
+                self.acc.observed_zst_ptrs.insert(fz);
+            }
+        }
+    }
+
+    fn scan_transmute_non_ptr(&mut self, from: TypeId, to: TypeId) {
+        let table = self.env.table;
+        // `niche_to_scalar` can unwrap `Option<&T>` and recurse into
+        // `transmute_scalar(&T, *const T / usize)`.
+        if let Some(TypeKind::Adt { kind, .. }) = table.get(table.peeled(from)).map(|d| &d.kind) {
+            for_each_adt_field(kind, |field| {
+                if !value::is_raw(table, field.ty) {
+                    if let Some(pt) = value::pointee_of(table, field.ty) {
+                        if self.is_dyn_ty(pt) {
+                            self.acc.any_dyn_unref = true;
+                        }
+                        self.mark(pt);
+                    }
+                }
+            });
+        }
+        mark_adt_ptr_fields_for_transmute(
+            table,
+            from,
+            &mut self.acc.needs_weakmap_box,
+            &mut self.acc.observed_zst_ptrs,
+        );
+        mark_adt_ptr_fields_for_transmute(
+            table,
+            to,
+            &mut self.acc.needs_weakmap_box,
+            &mut self.acc.observed_zst_ptrs,
+        );
+        if let Some(tp) = value::pointee_of(table, to) {
+            mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
+        }
+    }
+
+    fn scan_const(&mut self, op: &Op, tree: &ConstTree) {
+        if let ConstTree::Global {
+            target: GlobalReference::Static(_),
+            ..
+        } = tree
+        {
+            let table = self.env.table;
+            // `constant.rs` lowers a raw pointer to an indirect static (`*mut S`) via
+            // `__rt.box(S)`, so mark its pointee type as boxed.
+            if let Some(res_ty) = op.result.and_then(|r| self.env.func.ty(r)) {
+                if value::is_raw(table, res_ty) {
+                    if let Some(pt) = value::pointee_of(table, res_ty) {
+                        if table.is_indirect(pt) && value::is_slot_pointee(table, pt) {
+                            self.mark(pt);
+                            mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_borrow_view(&mut self, op: &Op, root: &Root, path: &[Proj]) {
+        if self.env.is_drop_glue {
+            return;
+        }
+        let table = self.env.table;
+        let func = self.env.func;
+        let pod_flat = self.env.pod_flat;
+        if let Some((zkey, parent_ty)) = zst_field_boxed_container(func, table, root, path) {
+            self.acc
+                .zst_field_containers
+                .entry(zkey)
+                .or_default()
+                .record(table, pod_flat, parent_ty);
+        }
+        let Some(res) = op.result else {
+            return;
+        };
+        let Some((fkey, containers)) = field_slot_containers_of(func, table, root, path) else {
+            return;
+        };
+        let uses = self.ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+        match &mut self.field_ref_mode {
+            FieldRefSafetyMode::Resolved(safe_field_ref_params) => {
+                if !field_ref_stays_safe(
+                    uses,
+                    table,
+                    self.env.interns,
+                    res,
+                    *safe_field_ref_params,
+                    false,
+                ) {
+                    insert_field_slot_containers(
+                        table,
+                        pod_flat,
+                        fkey,
+                        containers,
+                        &mut self.acc.field_slot_containers,
+                    );
+                }
+            }
+            FieldRefSafetyMode::CollectPending(pending) => {
+                match extract_field_ref_deps(uses, table, self.env.interns, res, false) {
+                    None => {
+                        insert_field_slot_containers(
+                            table,
+                            pod_flat,
+                            fkey,
+                            containers,
+                            &mut self.acc.field_slot_containers,
+                        );
+                    }
+                    Some(deps) if deps.is_empty() => {}
+                    Some(deps) => {
+                        let mut boxed_containers = BoxedSet::default();
+                        for c in containers {
+                            boxed_containers.record(table, pod_flat, c);
+                        }
+                        if !boxed_containers.is_empty() {
+                            pending.push(PendingFieldSlotBorrow {
+                                key: fkey,
+                                containers: boxed_containers,
+                                deps,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_raw_view(&mut self, op: &Op, root: &Root, path: &[Proj]) {
+        let table = self.env.table;
+        let func = self.env.func;
+        let pod_flat = self.env.pod_flat;
+        let raw_view_swap_only = op.result.is_some_and(|r| {
+            func.ty(r)
+                .and_then(|t| value::pointee_of(table, t))
+                .is_some_and(|pt| is_direct_slot_pointee(table, pt))
+                && raw_field_ptr_only_in_place_swap(
+                    self.ref_uses.get_or_insert_with(|| FnRefUses::build(func)),
+                    table,
+                    self.env.interns,
+                    r,
+                )
+        });
+        if !self.env.is_drop_glue {
+            if let Some((zkey, parent_ty)) = zst_field_boxed_container(func, table, root, path) {
+                self.acc
+                    .zst_field_containers
+                    .entry(zkey)
+                    .or_default()
+                    .record(table, pod_flat, parent_ty);
+                self.acc.ref_to_raw_zst_ptrs.insert(zkey);
+            }
+            if let Some(res_pt) = op
+                .result
+                .and_then(|r| func.ty(r))
+                .and_then(|t| value::pointee_of(table, t))
+            {
+                if table.is_zst(res_pt) {
+                    self.acc
+                        .ref_to_raw_zst_ptrs
+                        .insert(zst_key_of(table, res_pt));
+                } else if is_direct_slot_pointee(table, res_pt)
+                    && !raw_view_swap_only
+                    && path_may_yield_field_slot(func, table, root, path)
+                {
+                    self.acc
+                        .ref_to_raw_slot_ptrs
+                        .insert(field_slot_key_of(table, res_pt));
+                }
+            }
+        }
+        let root_ty = match root {
+            Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
+            Root::Value(v) => func.ty(*v),
+        };
+        if root_ty.is_some_and(|rt| {
+            self.is_dyn_ty(rt) || value::pointee_of(table, rt).is_some_and(|pt| self.is_dyn_ty(pt))
+        }) {
+            self.acc.any_dyn_unref = true;
+        }
+        if !self.env.is_drop_glue {
+            mark_raw_view_containers(
+                func,
+                table,
+                pod_flat,
+                root,
+                path,
+                &mut self.acc.raw_field_projected,
+            );
+            if !raw_view_swap_only {
+                if let Some(fkey) = record_field_slot_containers(
+                    func,
+                    table,
+                    pod_flat,
+                    root,
+                    path,
+                    &mut self.acc.field_slot_containers,
+                ) {
+                    self.acc.ref_to_raw_slot_ptrs.insert(fkey);
+                }
+            }
+        }
+        if let Some(res) = op.result {
+            if raw_view_may_box(func, table, root, path) {
+                if let Some(pt) = func.ty(res).and_then(|t| value::pointee_of(table, t)) {
+                    if self.is_dyn_ty(pt) {
+                        self.acc.any_dyn_unref = true;
+                    }
+                    if let Some(&zkey) = self.zst_erasure.ref_casts.get(&res) {
+                        self.acc
+                            .zst_erased_refs
+                            .entry(zkey)
+                            .or_default()
+                            .record(table, pod_flat, pt);
+                    } else if self.direct_copy_casts.contains(&res) {
+                        self.acc.copy_one_boxed.record(table, pod_flat, pt);
+                    } else {
+                        self.mark(pt);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_slice_view(&mut self, ptr: ValueId) {
+        let table = self.env.table;
+        // `ptr.rs` calls `ref_to_raw` when `ptr` is a reference to an indirect
+        // non-array/slice/str pointee.
+        if let Some(dt) = self.env.func.ty(ptr) {
+            if let Some(pt) = value::pointee_of(table, dt) {
+                mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                if matches!(value::kind(table, dt), Some(TypeKind::Reference { .. })) {
+                    self.mark(pt);
+                }
+            }
+        }
+    }
+
+    fn scan_binary(&mut self, bin_op: BinaryOp, ty: TypeId) {
+        if !matches!(
+            bin_op,
+            BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Offset
+        ) {
+            return;
+        }
+        let table = self.env.table;
+        if let Some(pt) = value::pointee_of(table, ty) {
+            mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+            if value::is_raw(table, ty) && table.is_zst(pt) {
+                self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+            } else if matches!(
+                bin_op,
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+            ) && is_direct_slot_pointee(table, pt)
+            {
+                self.acc
+                    .observed_slot_ptrs
+                    .insert(field_slot_key_of(table, pt));
+            }
+            if matches!(
+                table.get(table.peeled(ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. })
+            ) {
+                if self.is_dyn_ty(pt) {
+                    self.acc.any_dyn_unref = true;
+                }
+                self.mark(pt);
+            }
+        }
+    }
+
+    fn scan_intrinsic(&mut self, op: &Op, name: StrId, args: &[ValueId]) {
+        let table = self.env.table;
+        let func = self.env.func;
+        let id = IntrinsicId::from_interns(self.env.interns, name);
+        if id.is_transmute() || id == IntrinsicId::PtrGuaranteedCmp || id.is_ptr_offset_from() {
+            for &arg in args {
+                if let Some(dt) = func.ty(arg) {
+                    if let Some(pt) = value::pointee_of(table, dt) {
+                        if self.is_dyn_ty(pt) {
+                            self.acc.any_dyn_unref = true;
+                        }
+                        if !value::is_raw(table, dt) {
+                            self.mark(pt);
+                            if table.is_zst(pt) {
+                                let zk = zst_key_of(table, pt);
+                                self.acc.ref_to_raw_zst_ptrs.insert(zk);
+                                self.acc.observed_zst_ptrs.insert(zk);
+                            }
+                            if id.is_transmute() && is_direct_slot_pointee(table, pt) {
+                                let fk = field_slot_key_of(table, pt);
+                                self.acc.ref_to_raw_slot_ptrs.insert(fk);
+                                self.acc.observed_slot_ptrs.insert(fk);
+                            }
+                        }
+                        if id.is_ptr_offset_from() && is_direct_slot_pointee(table, pt) {
+                            self.acc
+                                .observed_slot_ptrs
+                                .insert(field_slot_key_of(table, pt));
+                        }
+                    }
+                }
+            }
+        }
+        let weakmap_benign = matches!(
+            id,
+            IntrinsicId::ReadViaCopy
+                | IntrinsicId::VolatileLoad
+                | IntrinsicId::PtrMetadata
+                | IntrinsicId::SizeOfVal
+                | IntrinsicId::AlignOfVal
+                | IntrinsicId::DiscriminantValue
+                | IntrinsicId::BlackBox
+                | IntrinsicId::ColdPath
+                | IntrinsicId::Prefetch
+                | IntrinsicId::RustcPeek
+                | IntrinsicId::Likely
+                | IntrinsicId::Unlikely
+                | IntrinsicId::Forget
+                | IntrinsicId::SelectUnpredictable
+                | IntrinsicId::IsValStaticallyKnown
+                | IntrinsicId::UbChecks
+                | IntrinsicId::ContractChecks
+                | IntrinsicId::Assume
+        );
+        if !weakmap_benign {
+            for &arg in args {
+                if let Some(dt) = func.ty(arg) {
+                    if let Some(pt) = value::pointee_of(table, dt) {
+                        mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                    } else if id.is_transmute() {
+                        mark_adt_ptr_fields_for_transmute(
+                            table,
+                            dt,
+                            &mut self.acc.needs_weakmap_box,
+                            &mut self.acc.observed_zst_ptrs,
+                        );
+                    }
+                }
+            }
+            if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                if let Some(pt) = value::pointee_of(table, res_ty) {
+                    mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                } else if id.is_transmute() {
+                    mark_adt_ptr_fields_for_transmute(
+                        table,
+                        res_ty,
+                        &mut self.acc.needs_weakmap_box,
+                        &mut self.acc.observed_zst_ptrs,
+                    );
+                }
+            }
+        }
+        let zst_benign = matches!(
+            id,
+            IntrinsicId::BlackBox
+                | IntrinsicId::ColdPath
+                | IntrinsicId::Prefetch
+                | IntrinsicId::RustcPeek
+                | IntrinsicId::Likely
+                | IntrinsicId::Unlikely
+                | IntrinsicId::Forget
+                | IntrinsicId::SelectUnpredictable
+                | IntrinsicId::IsValStaticallyKnown
+                | IntrinsicId::UbChecks
+                | IntrinsicId::ContractChecks
+                | IntrinsicId::Assume
+        );
+        if !zst_benign {
+            for &arg in args {
+                if let Some(dt) = func.ty(arg) {
+                    if value::is_raw(table, dt) {
+                        if let Some(pt) = value::pointee_of(table, dt) {
+                            if table.is_zst(pt) {
+                                self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_call(&mut self, callee: &RCallee, semantic: &CallSemantic, args: &[ValueId]) {
+        let table = self.env.table;
+        let func = self.env.func;
+        match callee {
+            RCallee::Virtual { .. } => {
+                // `call/mod.rs` emits `__rt.unref` only for owned by-value `dyn` receivers.
+                if args
+                    .first()
+                    .and_then(|a| func.ty(*a))
+                    .is_some_and(|ty| self.is_dyn_ty(ty))
+                {
+                    self.acc.any_dyn_unref = true;
+                }
+            }
+            RCallee::Runtime { member, .. } => {
+                if matches!(
+                    self.env.interns.str(*member),
+                    Some(
+                        "box"
+                            | "unref"
+                            | "tail_ref"
+                            | "tail_slice"
+                            | "addr"
+                            | "ptr_eq"
+                            | "ptr_cmp"
+                            | "offset_from"
+                    )
+                ) {
+                    self.acc.boxed.all_adts_boxed = true;
+                    self.acc.boxed.all_non_adt_boxed = true;
+                }
+                self.mark_raw_call_args(args);
+            }
+            RCallee::Foreign { .. } => self.mark_raw_call_args(args),
+            RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Nop => {}
+        }
+        if matches!(
+            semantic,
+            CallSemantic::Standard(StandardOperation::TypedDeallocRaw)
+        ) {
+            if let Some(dt) = args.first().and_then(|a| func.ty(*a)) {
+                if let Some(pt) = value::pointee_of(table, dt) {
+                    mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                }
+            }
+        }
+    }
+
+    fn mark_raw_call_args(&mut self, args: &[ValueId]) {
+        let table = self.env.table;
+        for &arg in args {
+            if let Some(dt) = self.env.func.ty(arg) {
+                if value::is_raw(table, dt) {
+                    if let Some(pt) = value::pointee_of(table, dt) {
+                        mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                        if table.is_zst(pt) {
+                            self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

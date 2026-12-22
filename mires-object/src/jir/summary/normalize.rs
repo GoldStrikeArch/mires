@@ -539,9 +539,9 @@ impl<'a> Normalizer<'a> {
             },
             Constant::Memory(tree) => Constant::Memory(self.const_tree(tree)),
             Constant::ZeroSized => Constant::ZeroSized,
-            Constant::Scalar { bits, bytes } => Constant::Scalar {
+            Constant::Scalar { bits, width } => Constant::Scalar {
                 bits: *bits,
-                bytes: *bytes,
+                width: *width,
             },
         }
     }
@@ -599,9 +599,9 @@ impl<'a> Normalizer<'a> {
                 length: *length,
             },
             ConstTree::Unit => ConstTree::Unit,
-            ConstTree::Scalar { bits, bytes } => ConstTree::Scalar {
+            ConstTree::Scalar { bits, width } => ConstTree::Scalar {
                 bits: *bits,
-                bytes: *bytes,
+                width: *width,
             },
             ConstTree::Address(address) => ConstTree::Address(*address),
             ConstTree::SliceAddress { address, length } => ConstTree::SliceAddress {

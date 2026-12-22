@@ -9,19 +9,19 @@ use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
-    Func, Op, OpKind, PreAbi, RAssertMessage, RBlock, RBlockId, RCallee, RTerm, ThrowingOpMut,
-    ValueId, VerifiedFunc,
+    CarrierPolicy, Func, Op, OpKind, PreAbi, RAssertMessage, RBlock, RBlockId, RCallee, RTerm,
+    ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
 };
-use crate::jir::types::{AdtKind, IntWidth, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, FieldIdx, IntWidth, TypeKind, TypeTable, VariantIdx};
 use crate::lower::js::host::ItemIndex;
 
 use super::super::cfg::{collapse_forwarders, Cfg};
 use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
-use super::super::{candidates, observed_carriers, partial_escape};
+use super::super::{candidates, partial_escape};
 use super::remap::{InternsView, MetaRef, WorkMeta};
 use super::{InlineDecline, Site};
 
@@ -210,7 +210,7 @@ pub(super) fn try_import_assert_panic_dep(
 ) -> bool {
     let lang_fn = crate::lower::js::emit::panic_function(msg);
     let (Some(provider_summary), Some(caller_summary)) =
-        (provider.summary, imported.summary.as_deref())
+        (provider.summary, imported.summary.as_mut())
     else {
         return false;
     };
@@ -229,12 +229,7 @@ pub(super) fn try_import_assert_panic_dep(
         (Some(existing), None) => existing == provider_dep,
         (None, None) => {
             let dep = provider_dep.clone();
-            let deps = &mut imported
-                .summary
-                .as_mut()
-                .expect("checked Some")
-                .to_mut()
-                .deps;
+            let deps = &mut caller_summary.to_mut().deps;
             if !deps.contains(&dep) {
                 deps.push(dep);
                 deps.sort();
@@ -278,12 +273,14 @@ pub(super) fn callee_may_unlock_payload_merge(callee: &Func) -> bool {
 
 pub(super) fn clean_candidate_scoped(
     mut candidate: Func,
-    table: &TypeTable,
+    interns: &Interns,
+    carriers: CarrierPolicy,
     sentinel_assert_origin: Option<OriginId>,
     scope: DceScope,
     fresh_cache: &mut FreshOwnedTypeCache,
     dce_workspace: &mut crate::opt::dce::DceWorkspace,
 ) -> Result<CleanResult, InlineDecline> {
+    let table = &interns.types;
     crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.promote_cell", || {
@@ -316,10 +313,9 @@ pub(super) fn clean_candidate_scoped(
             partial_escape::unbox_cells(&mut candidate, table)
         });
     }
-    let carriers = observed_carriers(&candidate);
     let verified = crate::profile::time("clean.verify", || {
         candidate
-            .into_verified_carriers::<PreAbi>(table, carriers)
+            .into_verified_carriers_with_interns::<PreAbi>(interns, carriers)
             .map_err(|_| InlineDecline::CleanupInvalid)
     })?;
     Ok(CleanResult { verified, dce })
@@ -328,14 +324,16 @@ pub(super) fn clean_candidate_scoped(
 #[cfg(test)]
 pub(super) fn clean_candidate(
     candidate: Func,
-    table: &TypeTable,
+    interns: &Interns,
+    carriers: CarrierPolicy,
     sentinel_assert_origin: Option<OriginId>,
 ) -> Result<VerifiedFunc<PreAbi>, InlineDecline> {
     let mut fresh_cache = FreshOwnedTypeCache::default();
     let mut dce_workspace = crate::opt::dce::DceWorkspace::default();
     clean_candidate_scoped(
         candidate,
-        table,
+        interns,
+        carriers,
         sentinel_assert_origin,
         DceScope::default(),
         &mut fresh_cache,
@@ -669,16 +667,16 @@ pub(super) fn location_param_fields(table: &TypeTable, ty: TypeId) -> Option<usi
     if fields.len() < 3 {
         return None;
     }
-    let file_pointee = table.pointee(fields[0].ty)?;
+    let file_pointee = table.pointee(fields[FieldIdx(0)].ty)?;
     if !matches!(table.get(table.peeled(file_pointee))?.kind, TypeKind::Str) {
         return None;
     }
-    for field in &fields[1..3] {
+    for field in &fields.as_slice()[1..3] {
         if table.int_info(field.ty) != Some((false, 32)) {
             return None;
         }
     }
-    for field in &fields[3..] {
+    for field in &fields.as_slice()[3..] {
         if !table.is_zst(field.ty) {
             return None;
         }
@@ -706,11 +704,11 @@ pub(super) fn bind_caller_location_param(
     fields.push(ConstTree::Str(fact.file));
     fields.push(ConstTree::Scalar {
         bits: u128::from(fact.line),
-        bytes: 4,
+        width: IntWidth::W32,
     });
     fields.push(ConstTree::Scalar {
         bits: u128::from(fact.col + 1),
-        bytes: 4,
+        width: IntWidth::W32,
     });
     fields.resize_with(field_count, || ConstTree::Unit);
     let tree = ConstTree::Reference(Box::new(ConstTree::Aggregate(fields)));
@@ -1118,61 +1116,6 @@ pub(super) fn is_impl_method_tail(rest: &str, suffix: &str) -> bool {
         && has_16_hex_hash_or_clone(hash)
 }
 
-pub(super) fn is_core_slice_reverse_link_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
-        return false;
-    };
-    if let Some(hash) = rest.strip_prefix("reverse$h") {
-        return has_16_hex_hash_or_clone(hash);
-    }
-    for sep in ["_reverse$h", "$reverse$h"] {
-        if let Some((digits, hash)) = rest.split_once(sep) {
-            if !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && has_16_hex_hash_or_clone(hash)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub(super) fn is_core_slice_align_to_link_name(name: &str) -> bool {
-    if let Some(rest) = name
-        .strip_prefix("core$slice$align_to$h")
-        .or_else(|| name.strip_prefix("core$slice$align_to_mut$h"))
-    {
-        return has_16_hex_hash_or_clone(rest);
-    }
-    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
-        return false;
-    };
-    for suffix in [
-        "align_to$h",
-        "align_to_mut$h",
-        "_align_to$h",
-        "$align_to$h",
-        "_align_to_mut$h",
-        "$align_to_mut$h",
-    ] {
-        if let Some(hash) = rest.strip_prefix(suffix) {
-            if has_16_hex_hash_or_clone(hash) {
-                return true;
-            }
-        }
-        if let Some((digits, hash)) = rest.split_once(suffix) {
-            if !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && has_16_hex_hash_or_clone(hash)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Returns `true` when `callee_func` performs a distinct-size multi-byte `PtrToPtr` cast between
 /// non-array pointees and its interns reference `core/src/slice/mod.rs` (e.g. a helper into which
 /// `rustc` MIR-inlined `core::slice::align_to`). Under `OriginPolicy::None`, inlining such a
@@ -1223,26 +1166,25 @@ pub(super) fn has_origin_sensitive_slice_align_cast(
     })
 }
 
-pub(super) fn is_core_slice_revswap_link_name(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix("core$slice$reverse$revswap$h") {
-        return has_16_hex_hash_or_clone(rest);
+/// Whether `standard` identifies a `core` slice/pointer operation directly lowered by
+/// `lower/js/call/slice_ops.rs` (`SliceReverse`, `SliceRevSwap`, `PtrSwapNonOverlapping`, or
+/// non-`u8` primitive `SliceCmp`/`SliceCmpU16`) that must stay intact as a call boundary.
+pub(super) fn is_protected_core_slice_standard_op(
+    callee_func: &Func,
+    table: &TypeTable,
+    standard: Option<crate::jir::semantic::StandardOperation>,
+) -> bool {
+    use crate::jir::semantic::StandardOperation as Std;
+    if callee_func.sig.abi.caller_location {
+        return false;
     }
-    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
-        return false;
-    };
-    is_impl_method_tail(rest, "reverse$revswap$h")
-}
-
-pub(super) fn is_core_ptr_swap_nonoverlapping_link_name(name: &str) -> bool {
-    name.strip_prefix("core$ptr$swap_nonoverlapping$h")
-        .is_some_and(has_16_hex_hash_or_clone)
-}
-
-pub(super) fn is_core_slice_cmp_link_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("core$slice$cmp$impl_") else {
-        return false;
-    };
-    is_impl_method_tail(rest, "cmp$h") || is_impl_method_tail(rest, "compare$h")
+    match standard {
+        Some(Std::SliceReverse | Std::SliceRevSwap | Std::PtrSwapNonOverlapping) => true,
+        Some(Std::SliceCmp | Std::SliceCmpU16) => {
+            is_protected_primitive_slice_cmp(callee_func, table)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn is_core_encode_utf8_const_link_name(name: &str) -> bool {
@@ -1309,7 +1251,7 @@ pub(super) fn is_protected_primitive_slice_cmp(callee_func: &Func, table: &TypeT
         && (!matches!(desc.kind, TypeKind::Integer { .. })
             || desc
                 .js
-                .int
+                .int()
                 .is_some_and(|i| i.repr() == crate::jir::types::IntRepr::Number))
 }
 
@@ -1344,7 +1286,10 @@ pub(super) fn is_const_char_arg(func: &Func, hint_block: RBlockId, mut v: ValueI
                 path,
                 ..
             } if path.is_empty() => v = *src,
-            OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }) => {
+            OpKind::Const(ConstTree::Scalar {
+                bits,
+                width: IntWidth::W32,
+            }) => {
                 return u32::try_from(*bits).ok().and_then(char::from_u32).is_some();
             }
             _ => return false,
@@ -1371,7 +1316,7 @@ fn single_non_zst_field(
 ) -> Option<(u32, TypeId)> {
     if variant.is_none() {
         if let Some(tf) = table.transparent_field(ty) {
-            return Some((tf.field, tf.ty));
+            return Some((tf.field.as_u32(), tf.ty));
         }
     }
     let peeled = table.peeled(ty);
@@ -1400,7 +1345,7 @@ fn single_non_zst_field(
             kind: AdtKind::Enum { variants, .. },
             ..
         } => {
-            let vi = variant? as usize;
+            let vi = VariantIdx(variant?);
             let v = variants.get(vi)?;
             let mut live = v
                 .fields
@@ -1508,7 +1453,7 @@ pub(super) fn traces_to_str_ptr_with_interns(
                 ..
             } => {
                 if let Some(tf) = table.transparent_field(*ty) {
-                    let Some(&src) = fields.get(tf.field as usize) else {
+                    let Some(&src) = fields.get(tf.field.as_usize()) else {
                         return false;
                     };
                     v = src;
@@ -1798,7 +1743,7 @@ fn src_traces_to_entry_param(
                     ..
                 } => {
                     if let Some(tf) = interns.ty(*ty).and_then(|d| d.js.transparent) {
-                        let Some(&fval) = fields.get(tf.field as usize) else {
+                        let Some(&fval) = fields.get(tf.field.as_usize()) else {
                             return false;
                         };
                         work.push(fval);

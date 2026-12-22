@@ -75,25 +75,74 @@ fn expr_is_dead_write_candidate(expr: &Expr) -> bool {
     }
 }
 
+/// Downward-propagated lexical/removal scope for [`FusedPresenceDeadScan`].
+///
+/// Inside a nested `function` or arrow closure, neither outer-function presence flags nor
+/// dead-write counting/removal apply, making `InClosure` with `count_writes`/`can_remove`
+/// unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanScope {
+    Outer {
+        count_writes: bool,
+        can_remove: bool,
+    },
+    InClosure,
+}
+
+impl ScanScope {
+    #[inline]
+    const fn in_closure(self) -> bool {
+        matches!(self, Self::InClosure)
+    }
+
+    #[inline]
+    const fn count_writes(self) -> bool {
+        matches!(
+            self,
+            Self::Outer {
+                count_writes: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    const fn can_remove(self) -> bool {
+        matches!(
+            self,
+            Self::Outer {
+                can_remove: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    const fn with_sub_block(self, count_writes: bool, can_remove: bool) -> Self {
+        match self {
+            Self::InClosure => Self::InClosure,
+            Self::Outer { .. } => Self::Outer {
+                count_writes,
+                can_remove,
+            },
+        }
+    }
+}
+
 struct FusedPresenceDeadScan<'a> {
     flags: FnOptPresence,
-    in_closure: bool,
+    scope: ScanScope,
     /// When `Some`, also collects dead-write `(mentions, simple_writes)` counts in the same walk.
     counts: Option<HashMap<&'a str, (u32, u32)>>,
     has_droppable: bool,
-    count_writes: bool,
-    can_remove: bool,
 }
 
 impl FusedPresenceDeadScan<'_> {
-    fn visit_sub_block(&mut self, stmts: &[Stmt], count_writes: bool, can_remove: bool) {
-        let prev_cw = self.count_writes;
-        let prev_cr = self.can_remove;
-        self.count_writes = count_writes;
-        self.can_remove = can_remove;
+    fn visit_sub_block(&mut self, stmts: &[Stmt], scope: ScanScope) {
+        let prev = self.scope;
+        self.scope = scope;
         self.visit_stmts(stmts);
-        self.count_writes = prev_cw;
-        self.can_remove = prev_cr;
+        self.scope = prev;
     }
 
     fn visit_expr_stmt_dead(&mut self, expr: &Expr) {
@@ -102,7 +151,7 @@ impl FusedPresenceDeadScan<'_> {
                 if let Some(counts) = self.counts.as_mut() {
                     if let Some(c) = counts.get_mut(n.as_str()) {
                         c.0 += 1;
-                        if self.count_writes {
+                        if self.scope.count_writes() {
                             c.1 += 1;
                         }
                     }
@@ -110,7 +159,7 @@ impl FusedPresenceDeadScan<'_> {
                 self.visit_expr(rhs);
             }
             Expr::Seq(items) => {
-                if self.can_remove && !self.has_droppable && items.len() <= 1 {
+                if self.scope.can_remove() && !self.has_droppable && items.len() <= 1 {
                     self.has_droppable = true;
                 }
                 for item in items {
@@ -118,7 +167,7 @@ impl FusedPresenceDeadScan<'_> {
                 }
             }
             other => {
-                if self.can_remove && !self.has_droppable {
+                if self.scope.can_remove() && !self.has_droppable {
                     if let Some(counts) = self.counts.as_ref() {
                         if misc::is_droppable_for_dce(other, counts) {
                             self.has_droppable = true;
@@ -135,7 +184,7 @@ impl Visit for FusedPresenceDeadScan<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::ExprStmt(e) => {
-                if !self.in_closure {
+                if !self.scope.in_closure() {
                     self.flags.set(FnOptPresence::EXPR_STMT);
                     if let Expr::Assign(AssignTarget::Ident(_), rhs) = e {
                         if slot_fold::is_potential_slot_def_rhs(rhs) {
@@ -156,68 +205,62 @@ impl Visit for FusedPresenceDeadScan<'_> {
             }
             Stmt::If(test, a, b) => {
                 self.visit_expr(test);
-                let (cw, cr) = (self.count_writes, self.can_remove);
-                self.visit_sub_block(a, cw, cr);
+                let scope = self.scope;
+                self.visit_sub_block(a, scope);
                 if let Some(b) = b {
-                    self.visit_sub_block(b, cw, cr);
+                    self.visit_sub_block(b, scope);
                 }
             }
             Stmt::Switch(disc, cs) => {
                 self.visit_expr(disc);
-                let (cw, cr) = (self.count_writes, self.can_remove);
+                let scope = self.scope;
                 for c in cs {
                     for t in c.tests() {
                         self.visit_expr(t);
                     }
-                    self.visit_sub_block(c.body(), cw, cr);
+                    self.visit_sub_block(c.body(), scope);
                 }
             }
             Stmt::Labeled(_, inner) => {
-                let cr = self.can_remove
+                let cr = self.scope.can_remove()
                     && matches!(
                         inner.as_ref(),
                         Stmt::Block(_) | Stmt::LoopForever(_) | Stmt::While(..)
                     );
-                let prev_cr = self.can_remove;
-                self.can_remove = cr;
+                let prev = self.scope;
+                self.scope = prev.with_sub_block(prev.count_writes(), cr);
                 self.visit_stmt(inner);
-                self.can_remove = prev_cr;
+                self.scope = prev;
             }
             Stmt::LoopForever(b) | Stmt::Block(b) => {
-                let (cw, cr) = (self.count_writes, self.can_remove);
-                self.visit_sub_block(b, cw, cr);
+                let scope = self.scope;
+                self.visit_sub_block(b, scope);
             }
             Stmt::While(test, b) => {
                 self.visit_expr(test);
-                let (cw, cr) = (self.count_writes, self.can_remove);
-                self.visit_sub_block(b, cw, cr);
+                let scope = self.scope;
+                self.visit_sub_block(b, scope);
             }
             Stmt::TryCatch { body, handler, .. } => {
-                let cr = self.can_remove;
-                self.visit_sub_block(body, false, cr);
-                self.visit_sub_block(handler, false, cr);
+                let next = self.scope.with_sub_block(false, self.scope.can_remove());
+                self.visit_sub_block(body, next);
+                self.visit_sub_block(handler, next);
             }
             Stmt::FunctionDecl { body, .. } => {
-                let prev_cl = self.in_closure;
-                self.in_closure = true;
-                self.visit_sub_block(body, false, false);
-                self.in_closure = prev_cl;
+                self.visit_sub_block(body, ScanScope::InClosure);
             }
             _ => {
-                if !self.in_closure {
+                if !self.scope.in_closure() {
                     if let Stmt::Let(_, Some(rhs)) = stmt {
                         if slot_fold::is_potential_slot_def_rhs(rhs) {
                             self.flags.set(FnOptPresence::SLOT_OBJ);
                         }
                     }
                 }
-                let prev_cw = self.count_writes;
-                let prev_cr = self.can_remove;
-                self.count_writes = false;
-                self.can_remove = false;
+                let prev = self.scope;
+                self.scope = prev.with_sub_block(false, false);
                 walk_stmt(self, stmt);
-                self.count_writes = prev_cw;
-                self.can_remove = prev_cr;
+                self.scope = prev;
             }
         }
     }
@@ -262,16 +305,10 @@ impl Visit for FusedPresenceDeadScan<'_> {
                 self.visit_expr(obj);
             }
             Expr::Arrow(_, _) => {
-                let prev_cl = self.in_closure;
-                let prev_cw = self.count_writes;
-                let prev_cr = self.can_remove;
-                self.in_closure = true;
-                self.count_writes = false;
-                self.can_remove = false;
+                let prev = self.scope;
+                self.scope = ScanScope::InClosure;
                 walk_expr(self, expr);
-                self.in_closure = prev_cl;
-                self.count_writes = prev_cw;
-                self.can_remove = prev_cr;
+                self.scope = prev;
             }
             _ => walk_expr(self, expr),
         }
@@ -322,18 +359,19 @@ fn scan_leading_decl_flags(body: &[Stmt]) -> FnOptPresence {
 fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
     let mut scanner = FusedPresenceDeadScan {
         flags: scan_leading_decl_flags(body),
-        in_closure: false,
+        scope: ScanScope::Outer {
+            count_writes: false,
+            can_remove: false,
+        },
         counts: None,
         has_droppable: false,
-        count_writes: false,
-        can_remove: false,
     };
     scanner.visit_stmts(body);
     scanner.flags
 }
 
 /// Configuration flags controlling which local post-lowering AST passes run in
-/// [`super::function::lower_with_ascii`].
+/// [`super::function::lower_final_verified`] and [`super::function::lower_probe_verified`].
 pub(super) struct LocalOptConfig {
     pub ast_dce: bool,
 }
@@ -358,11 +396,12 @@ pub(super) fn run_local_passes(
     });
     let mut scanner = FusedPresenceDeadScan {
         flags: scan_leading_decl_flags(body),
-        in_closure: false,
+        scope: ScanScope::Outer {
+            count_writes: true,
+            can_remove: true,
+        },
         counts: init_counts,
         has_droppable: false,
-        count_writes: true,
-        can_remove: true,
     };
     scanner.visit_stmts(body);
     let presence = scanner.flags;
@@ -490,11 +529,12 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
         misc::collect_borrowed_top_locals(params, body, &mut counts);
         let mut scanner = FusedPresenceDeadScan {
             flags: scan_leading_decl_flags(body),
-            in_closure: false,
+            scope: ScanScope::Outer {
+                count_writes: true,
+                can_remove: true,
+            },
             counts: Some(counts),
             has_droppable: false,
-            count_writes: true,
-            can_remove: true,
         };
         scanner.visit_stmts(body);
         let flags = scanner.flags;

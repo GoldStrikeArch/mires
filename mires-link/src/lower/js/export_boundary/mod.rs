@@ -209,10 +209,7 @@ pub(super) fn build_export_wrapper_in_pool_with_checks(
                         jsast::if_(
                             helpers::is_proto_of("TypeError", jsast::id("$e")),
                             vec![jsast::expr_stmt(jsast::assign(
-                                jsast::AssignTarget::Member(
-                                    Box::new(jsast::id("$e")),
-                                    "message".to_owned(),
-                                ),
+                                jsast::AssignTarget::member(jsast::id("$e"), "message"),
                                 jsast::binary(
                                     jsast::BinOp::Add,
                                     jsast::string(prefix),
@@ -586,7 +583,7 @@ fn unwrap_json_marshal_ref(
     }
     let pointee_desc = cx.table.get(pointee)?;
     let TypeKind::Adt {
-        kind: mires_object::jir::types::AdtKind::Struct { name, fields },
+        kind: mires_object::jir::types::AdtKind::Struct { name, fields, .. },
         ..
     } = &pointee_desc.kind
     else {
@@ -601,7 +598,7 @@ fn unwrap_json_marshal_ref(
     } else {
         param_expr
     };
-    let f0 = &fields[0];
+    let f0 = &fields[mires_object::jir::types::FieldIdx(0)];
     let inner_expr = if pointee_desc.js.transparent.is_some() {
         wrapper_expr
     } else {
@@ -619,7 +616,7 @@ fn unwrap_json_marshal_owned(
 ) -> Option<(TypeId, Option<String>)> {
     let desc = cx.table.get(ret_ty)?;
     let TypeKind::Adt {
-        kind: mires_object::jir::types::AdtKind::Struct { name, fields },
+        kind: mires_object::jir::types::AdtKind::Struct { name, fields, .. },
         ..
     } = &desc.kind
     else {
@@ -628,7 +625,7 @@ fn unwrap_json_marshal_owned(
     if cx.interns.str(*name) != Some("__MiresJsonOwned") || fields.len() != 1 {
         return None;
     }
-    let f0 = &fields[0];
+    let f0 = &fields[mires_object::jir::types::FieldIdx(0)];
     let wrap_key = if desc.js.transparent.is_some() || cx.table.is_zst(ret_ty) {
         None
     } else {

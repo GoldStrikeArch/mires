@@ -6,6 +6,7 @@ too-many-lines-threshold = 250
 # types or context structs instead of long positional lists.
 too-many-arguments-threshold = 7
 max-fn-params-bools = 3
+max-struct-bools = 3
 
 # Keep digests deterministic across Rust releases and platforms.
 disallowed-types = [
