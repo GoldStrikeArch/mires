@@ -2359,6 +2359,7 @@ if (render(f32Mod.mires_fmt_f32_parts, [-Math.fround(123.5), 4, 0, 0]) !== "-1.2
             ("_has_views", "_view_sym"),
             ("_has_exotic_blocks", "_view_sym"),
             ("_has_resolve_addr", "_need_live_addrs"),
+            ("_has_resolve_fn_addr", "_need_live_addrs"),
             ("_has_minted_addrs", "_addrHeap"),
             ("_has_byte_views", "_byte_view_of"),
             ("_has_prefix_views", "_prefix_of"),

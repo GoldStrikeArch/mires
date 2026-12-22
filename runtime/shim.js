@@ -1326,8 +1326,31 @@ globalThis.__rt.addr_diff = (a, b, es) => {
 // granule of the size asked is there no base to give, and that is a refusal that
 // says so rather than an address that wraps to null.
 globalThis.__rt._live_addrs = null;
+globalThis.__rt._fn_addrs = null;
 globalThis.__rt._need_live_addrs = false;
 let _has_resolve_addr = false;
+let _has_resolve_fn_addr = false;
+
+// resolve_fn_addr(addr): O(1) reverse lookup for minted JS function addresses only.
+// Used by indirect calls (`RCallee::Indirect`) so indirect function calls never retain
+// `resolve_addr`, `_live_addrs`, `_opaque_copy`, `_boxes`, or `WeakRef`/`FinalizationRegistry`
+// tracking on exposed data objects.
+globalThis.__rt.resolve_fn_addr = (() => {
+  _has_resolve_fn_addr = true;
+  return (addr) => {
+    if (typeof addr !== "number" || globalThis.__rt._fn_addrs === null || addr < 4096 || (addr >>> 0) !== addr) {
+      return addr;
+    }
+    const entry = globalThis.__rt._fn_addrs.get(addr);
+    if (entry === undefined) return addr;
+    const fn = entry.ref !== undefined ? entry.ref.deref() : entry.fn;
+    if (fn === undefined) {
+      globalThis.__rt._fn_addrs.delete(addr);
+      return addr;
+    }
+    return fn;
+  };
+})();
 
 // resolve_addr(addr, elemSize): lazy reverse lookup from a live minted synthetic address back to
 // its owning buffer slot. Stays O(1) when `_live_addrs === null` (zero cost when no addresses
@@ -1557,6 +1580,12 @@ globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
           globalThis.__rt._live_addrs.byBase.delete(base);
         }
       }
+      if (globalThis.__rt._fn_addrs !== null) {
+        const cur = globalThis.__rt._fn_addrs.get(base);
+        if (cur !== undefined && (cur.ref === undefined || cur.ref.deref() === undefined)) {
+          globalThis.__rt._fn_addrs.delete(base);
+        }
+      }
       globalThis.__rt._addrFree[k].push(base);
     } else {
       if (globalThis.__rt._live_addrs !== null) {
@@ -1662,7 +1691,8 @@ globalThis.__rt._addr_mint = (key, es, expose, existingBase) => {
       const needReclaim =
         span > 4096 ||
         globalThis.__rt._addrNext > 0x40000000 ||
-        (_has_resolve_addr && globalThis.__rt._need_live_addrs && (expose !== 0 || isFn));
+        (_has_resolve_addr && globalThis.__rt._need_live_addrs && (expose !== 0 || isFn)) ||
+        (_has_resolve_fn_addr && isFn);
       if (needReclaim && (span > 4096 || _addr_turn_regs < 262144)) {
         _addr_turn_regs += 1;
         globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
@@ -1682,6 +1712,15 @@ globalThis.__rt._addr_mint = (key, es, expose, existingBase) => {
           }
         }
       }
+    }
+  }
+  if (_has_resolve_fn_addr) {
+    if (isFn) {
+      if (globalThis.__rt._fn_addrs === null) globalThis.__rt._fn_addrs = new Map();
+      const fnEntry = typeof WeakRef === "function" ? { ref: new WeakRef(key) } : { fn: key };
+      globalThis.__rt._fn_addrs.set(base, fnEntry);
+    } else if (existingBase === undefined && globalThis.__rt._fn_addrs !== null) {
+      globalThis.__rt._fn_addrs.delete(base);
     }
   }
   if (_has_resolve_addr && globalThis.__rt._need_live_addrs) {
@@ -1999,6 +2038,12 @@ function _ptr_eq_slow(a, b) {
   }
   if (typeof b === "number" && globalThis.__rt._live_addrs !== null && b >= 4096) {
     b = globalThis.__rt.resolve_addr(b);
+  }
+  if (typeof a === "number" && globalThis.__rt._fn_addrs !== null && a >= 4096) {
+    a = globalThis.__rt.resolve_fn_addr(a);
+  }
+  if (typeof b === "number" && globalThis.__rt._fn_addrs !== null && b >= 4096) {
+    b = globalThis.__rt.resolve_fn_addr(b);
   }
   if (a === b) return true;
   const aNum = typeof a === "number";

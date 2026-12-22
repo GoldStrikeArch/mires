@@ -68,6 +68,8 @@ enum SpecializationGuard {
     Rc,
     Blocks,
     Boxes,
+    ResolveAddrIdentity,
+    ResolveFnAddrIdentity,
 }
 
 pub(super) struct ElidedSpecialization {
@@ -155,6 +157,24 @@ pub(super) const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
             paren_in_arrow: false,
         },
     },
+    ElidedSpecialization {
+        member: ShimHelper::ResolveAddr,
+        guard: SpecializationGuard::ResolveAddrIdentity,
+        replacement: ElidedMember::ExprFn {
+            params: "(a)",
+            expr: "a",
+            paren_in_arrow: false,
+        },
+    },
+    ElidedSpecialization {
+        member: ShimHelper::ResolveFnAddr,
+        guard: SpecializationGuard::ResolveFnAddrIdentity,
+        replacement: ElidedMember::ExprFn {
+            params: "(a)",
+            expr: "a",
+            paren_in_arrow: false,
+        },
+    },
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -167,6 +187,8 @@ impl ElisionGuards {
             SpecializationGuard::Rc => 1 << 1,
             SpecializationGuard::Blocks => 1 << 2,
             SpecializationGuard::Boxes => 1 << 3,
+            SpecializationGuard::ResolveAddrIdentity => 1 << 4,
+            SpecializationGuard::ResolveFnAddrIdentity => 1 << 5,
         }
     }
 
@@ -200,11 +222,20 @@ impl ElisionPlan {
         let box_sym_mode = options.box_sym_mode;
         let has = |helper: ShimHelper| needed.contains(helper.js_name());
         let has_direct = |helper: ShimHelper| direct.contains(helper.js_name());
+        let has_addr_mint = has(ShimHelper::AddrMint);
+        let live_addrs_kept = has_addr_mint && has_direct(ShimHelper::ResolveAddr);
         let elide_rc = !has(ShimHelper::RetypeRc);
-        let elide_tail_ref_boxes = !TAIL_REF_BOXES_READERS.iter().copied().any(has);
+        let elide_tail_ref_boxes = !TAIL_REF_BOXES_READERS.iter().copied().any(|reader| {
+            if reader == ShimHelper::ResolveAddr {
+                live_addrs_kept
+            } else {
+                has(reader)
+            }
+        });
 
         let mut elide_blocks = true;
         let mut elide_boxes = true;
+        let mut elide_w2 = true;
         let mut null_flags = BTreeSet::new();
         let mut null_replacements = BTreeSet::new();
 
@@ -212,8 +243,14 @@ impl ElisionPlan {
             let kept = match table.rule {
                 TableKeepRule::AnyPresent => table.kept_by.iter().copied().any(has),
                 TableKeepRule::DirectPresent => table.kept_by.iter().copied().any(has_direct),
+                TableKeepRule::AddrMintAndDirectPresent => {
+                    has_addr_mint && table.kept_by.iter().copied().any(has_direct)
+                }
                 TableKeepRule::BlocksAndAnyPresent => {
                     !elide_blocks && table.kept_by.iter().copied().any(has)
+                }
+                TableKeepRule::OpaqueTable => {
+                    has(ShimHelper::Scale) || has(ShimHelper::BvEnable) || live_addrs_kept
                 }
                 TableKeepRule::BoxesTable => {
                     table.kept_by.iter().copied().any(has)
@@ -232,6 +269,8 @@ impl ElisionPlan {
                 elide_blocks = elided;
             } else if table.table_member == ShimHelper::Boxes {
                 elide_boxes = elided;
+            } else if table.table_member == ShimHelper::W2State {
+                elide_w2 = elided;
             }
             if elided {
                 null_flags.insert(table.table_member);
@@ -290,6 +329,11 @@ impl ElisionPlan {
         guards.set(SpecializationGuard::TailRefBoxes, elide_tail_ref_boxes);
         guards.set(SpecializationGuard::Boxes, elide_boxes);
         guards.set(SpecializationGuard::Blocks, elide_blocks);
+        guards.set(
+            SpecializationGuard::ResolveAddrIdentity,
+            !has_addr_mint && elide_w2,
+        );
+        guards.set(SpecializationGuard::ResolveFnAddrIdentity, !has_addr_mint);
 
         Self {
             guards,

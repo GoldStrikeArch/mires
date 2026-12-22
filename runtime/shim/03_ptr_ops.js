@@ -168,6 +168,12 @@ function _ptr_eq_slow(a, b) {
   if (typeof b === "number" && globalThis.__rt._live_addrs !== null && b >= 4096) {
     b = globalThis.__rt.resolve_addr(b);
   }
+  if (typeof a === "number" && globalThis.__rt._fn_addrs !== null && a >= 4096) {
+    a = globalThis.__rt.resolve_fn_addr(a);
+  }
+  if (typeof b === "number" && globalThis.__rt._fn_addrs !== null && b >= 4096) {
+    b = globalThis.__rt.resolve_fn_addr(b);
+  }
   if (a === b) return true;
   const aNum = typeof a === "number";
   const bNum = typeof b === "number";

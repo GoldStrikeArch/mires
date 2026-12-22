@@ -757,7 +757,7 @@ fn fold_call(callee: &mut Expr, args: &mut [ArgOrElem]) -> Option<Expr> {
     if !matches!(recv.as_ref(), Expr::Ident(id) if id == "__rt") {
         return None;
     }
-    if m == ShimHelper::ResolveAddr.name() {
+    if m == ShimHelper::ResolveAddr.name() || m == ShimHelper::ResolveFnAddr.name() {
         match args {
             [ArgOrElem::Value(addr)] => {
                 if matches!(addr, Expr::Num(n) if (0.0..4096.0).contains(n)) {
@@ -3273,6 +3273,14 @@ mod tests {
         );
         assert!(fold_expr(&mut zero));
         assert_eq!(zero, Expr::Num(0.0));
+
+        let mut fn_dangling = rt_call(ShimHelper::ResolveFnAddr, vec![Expr::Num(8.0)]);
+        assert!(fold_expr(&mut fn_dangling));
+        assert_eq!(fn_dangling, Expr::Num(8.0));
+
+        let mut fn_live = rt_call(ShimHelper::ResolveFnAddr, vec![Expr::Num(4096.0)]);
+        assert!(!fold_expr(&mut fn_live));
+        assert!(jsast::expr_to_string(&fn_live).contains("resolve_fn_addr"));
 
         // 2. Boundary: `>= 4096` and side-effecting size MUST NOT fold.
         let mut live = rt_call(

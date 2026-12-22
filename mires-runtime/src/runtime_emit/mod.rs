@@ -491,8 +491,14 @@ enum TableKeepRule {
     AnyPresent,
     /// Kept iff at least one member in `kept_by` is directly referenced by user code (`direct`).
     DirectPresent,
+    /// Kept iff `_addr_mint` is reachable in `needed` AND at least one member in `kept_by` is
+    /// directly referenced by user code (`direct`).
+    AddrMintAndDirectPresent,
     /// Kept iff `_blocks` is live AND at least one member in `kept_by` is present in `needed`.
     BlocksAndAnyPresent,
+    /// Kept iff `scale` or `_bv_enable` is present in `needed`, OR `_live_addrs` is kept live
+    /// (`_addr_mint` reachable AND `resolve_addr` directly referenced).
+    OpaqueTable,
     /// Kept iff at least one member in `kept_by` is present, OR `tail_ref` is present with a live
     /// `_boxes` reader, OR `tail_slice` is present alongside `retype_rc`.
     BoxesTable,
@@ -643,7 +649,13 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
     ElidableTable {
         table_member: ShimHelper::LiveAddrs,
         kept_by: &[ShimHelper::ResolveAddr],
-        rule: TableKeepRule::DirectPresent,
+        rule: TableKeepRule::AddrMintAndDirectPresent,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: ShimHelper::FnAddrs,
+        kept_by: &[ShimHelper::ResolveFnAddr],
+        rule: TableKeepRule::AddrMintAndDirectPresent,
         replace_with_null: false,
     },
     ElidableTable {
@@ -766,7 +778,7 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
             ShimHelper::ResolveAddr,
             ShimHelper::BvEnable,
         ],
-        rule: TableKeepRule::AnyPresent,
+        rule: TableKeepRule::OpaqueTable,
         replace_with_null: true,
     },
     ElidableTable {

@@ -3375,3 +3375,171 @@ if (Object.getOwnPropertyDescriptor(obj, '__proto__').value !== 252) throw new E
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+#[test]
+fn resolve_fn_addr_and_addr_mint_identity_elision_preserve_soundness_in_node() {
+    let min_opts = RuntimeBundleOptions {
+        minify: true,
+        ..Default::default()
+    };
+
+    // 1. `resolve_fn_addr` WITHOUT `addr`: collapses to identity and prunes `_live_addrs`,
+    //    `_fn_addrs`, `resolve_addr`, `_op`, `_opaque_copy`, `_opaque_bytes`, and `_need_live_addrs`.
+    let fn_no_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "copy", "ptr_eq", "resolve_fn_addr"]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit fn_no_addr");
+    for dead in [
+        "_live_addrs",
+        "_fn_addrs",
+        "_need_live_addrs",
+        "resolve_addr",
+        "_op",
+        "_opaque_copy",
+        "_opaque_bytes",
+    ] {
+        assert!(
+            !fn_no_addr.names.iter().any(|n| n == dead),
+            "resolve_fn_addr without addr must prune `{dead}`: {:?}",
+            fn_no_addr.names
+        );
+    }
+
+    // 2. `resolve_fn_addr` WITH `addr` (Leptos / pulldown-cmark / ffi-core shape, NO `resolve_addr`):
+    //    keeps `_fn_addrs` + `resolve_fn_addr` while pruning `resolve_addr`, `_live_addrs`, `_op`,
+    //    `_opaque_copy`, and `_opaque_bytes` so exposed data objects incur zero reverse-table tracking.
+    let fn_with_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&[
+            "alloc",
+            "dealloc",
+            "addr",
+            "copy",
+            "ptr_eq",
+            "resolve_fn_addr",
+        ]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit fn_with_addr");
+    assert!(fn_with_addr.names.iter().any(|n| n == "_fn_addrs"));
+    assert!(fn_with_addr.names.iter().any(|n| n == "resolve_fn_addr"));
+    for dead in [
+        "_live_addrs",
+        "resolve_addr",
+        "_op",
+        "_opaque_copy",
+        "_opaque_bytes",
+    ] {
+        assert!(
+            !fn_with_addr.names.iter().any(|n| n == dead),
+            "resolve_fn_addr + addr without resolve_addr must prune `{dead}`: {:?}",
+            fn_with_addr.names
+        );
+    }
+
+    // 3. `resolve_addr` WITHOUT `addr` / `_w2`: collapses to identity and prunes `_live_addrs` and
+    //    `_op` / `_opaque_copy`.
+    let data_no_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "copy", "ptr_eq", "resolve_addr"]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit data_no_addr");
+    for dead in [
+        "_live_addrs",
+        "_need_live_addrs",
+        "_op",
+        "_opaque_copy",
+        "_opaque_bytes",
+    ] {
+        assert!(
+            !data_no_addr.names.iter().any(|n| n == dead),
+            "resolve_addr without addr/_w2 must prune `{dead}`: {:?}",
+            data_no_addr.names
+        );
+    }
+
+    // 4. Negative control: `resolve_addr` WITH `addr` keeps full base + interior data recovery.
+    let data_with_addr = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "addr", "resolve_addr"]),
+        RuntimeFormat::EsmModule,
+        min_opts,
+    )
+    .expect("emit data_with_addr");
+    assert!(data_with_addr.names.iter().any(|n| n == "_live_addrs"));
+    assert!(data_with_addr.names.iter().any(|n| n == "resolve_addr"));
+
+    let dir = temp_dir("resolve-fn-addr-elision");
+    fs::write(dir.join("fn_no_addr.mjs"), &fn_no_addr.source).expect("write fn_no_addr.mjs");
+    fs::write(dir.join("fn_with_addr.mjs"), &fn_with_addr.source).expect("write fn_with_addr.mjs");
+    fs::write(dir.join("data_no_addr.mjs"), &data_no_addr.source).expect("write data_no_addr.mjs");
+    fs::write(dir.join("data_with_addr.mjs"), &data_with_addr.source)
+        .expect("write data_with_addr.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        r#"
+import * as fnNoAddr from './fn_no_addr.mjs';
+import * as fnWithAddr from './fn_with_addr.mjs';
+import * as dataNoAddr from './data_no_addr.mjs';
+import * as dataWithAddr from './data_with_addr.mjs';
+
+function add2(a, b) { return a + b; }
+function mul2(a, b) { return a * b; }
+
+// 1. Identity specialization without addr minting.
+if (fnNoAddr.resolve_fn_addr(add2) !== add2) throw new Error('fnNoAddr fn identity failed');
+if (fnNoAddr.resolve_fn_addr(8192) !== 8192) throw new Error('fnNoAddr num identity failed');
+if (dataNoAddr.resolve_addr(8192, 1) !== 8192) throw new Error('dataNoAddr identity failed');
+
+// 2. Function-only reverse table resolves exposed + strict functions and skips data objects.
+const aAdd = fnWithAddr.addr(add2, 1, 1);
+const aMul = fnWithAddr.addr(mul2, 1, 0);
+if (fnWithAddr.resolve_fn_addr(aAdd) !== add2) throw new Error('resolve_fn_addr exposed failed');
+if (fnWithAddr.resolve_fn_addr(aMul) !== mul2) throw new Error('resolve_fn_addr strict failed');
+if (fnWithAddr.resolve_fn_addr(aAdd + 1) !== aAdd + 1) throw new Error('offset fn addr must not resolve');
+if (!fnWithAddr.ptr_eq(aAdd, add2) || !fnWithAddr.ptr_eq(mul2, aMul)) {
+  throw new Error('ptr_eq(fn_addr, fn) must stay true under resolve_fn_addr');
+}
+const obj = { $b: [{ x: 1 }], $o: 0 };
+const aObj = fnWithAddr.addr(obj, 4, 1);
+if (fnWithAddr.resolve_fn_addr(aObj) !== aObj) throw new Error('data addr must not resolve as fn');
+if (fnWithAddr._fn_addrs.size !== 2) {
+  throw new Error('exposed data object must not enter _fn_addrs: size=' + fnWithAddr._fn_addrs.size);
+}
+
+// 3. Full data recovery negative control: base + interior byte offset recover cleanly.
+const buf = dataWithAddr.alloc(16, 4);
+buf.$b[0] = 11;
+buf.$b[5] = 77;
+const baseAddr = dataWithAddr.addr(buf, 1, 1);
+const baseBack = dataWithAddr.resolve_addr(baseAddr, 1);
+const intBack = dataWithAddr.resolve_addr(baseAddr + 5, 1);
+if (baseBack.$b !== buf.$b || baseBack.$o !== 0 || baseBack.$b[0] !== 11) {
+  throw new Error('data base recovery failed');
+}
+if (intBack.$b !== buf.$b || intBack.$o !== 5 || intBack.$b[5] !== 77) {
+  throw new Error('data interior recovery failed');
+}
+dataWithAddr.dealloc(buf, 16, 4);
+"#,
+    )
+    .expect("write check.mjs");
+    let out = std::process::Command::new("node")
+        .arg(&check_path)
+        .output()
+        .expect("run node");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "node resolve_fn_addr/elision check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

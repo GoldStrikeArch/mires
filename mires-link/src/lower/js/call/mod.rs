@@ -244,8 +244,7 @@ impl JsCx<'_> {
                 let mut callee_expr = self.expr_of(*function)?;
                 if self.has_int_to_ptr() && !self.is_known_callable_fn_ptr(*function, &callee_expr)
                 {
-                    callee_expr =
-                        shim_call(ShimHelper::ResolveAddr, vec![callee_expr, jsast::num(1)]);
+                    callee_expr = shim_call(ShimHelper::ResolveFnAddr, vec![callee_expr]);
                 }
                 Ok(Lowered::value(jsast::call(callee_expr, arguments)))
             }
@@ -269,7 +268,10 @@ impl JsCx<'_> {
             return true;
         }
         if let Expr::Call(callee, _) = expr {
-            if super::ast_util::rt_shim_member(callee) == Some(ShimHelper::ResolveAddr) {
+            if matches!(
+                super::ast_util::rt_shim_member(callee),
+                Some(ShimHelper::ResolveAddr | ShimHelper::ResolveFnAddr)
+            ) {
                 return true;
             }
         }

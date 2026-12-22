@@ -2710,6 +2710,24 @@ struct InductionInfo {
     slot_init_root: Option<LocalSlotRoot>,
 }
 
+/// Checked acyclic entry DAG from `RBlockId(0)` converging into the loop header `hdr_bb`.
+///
+/// Privately constructible only by [`HostCodeUnitsCollectorAudit::verify_entry_region`], ensuring
+/// no cycles, no early returns/traps/invokes, mandatory dominance of `len_bb`/`vec_bb`, bounded
+/// capacity/reserve arguments, and entry-confined loop-counter initialization.
+struct VerifiedEntryRegion {
+    blocks: BTreeSet<RBlockId>,
+}
+
+/// One reverse-order field/variant projection step used when tracing bounded capacity expressions.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct CapFieldStep {
+    variant: Option<u32>,
+    field: u32,
+}
+
+type CapTraceKey = (ValueId, Vec<CapFieldStep>);
+
 /// Stateful fail-closed verifier for pure `fn(JsValue) -> Vec<u16, Global>` loops collecting
 /// `0..text.length` via `#[js(get = "length")]` and `#[js(method = "charCodeAt")]`.
 struct HostCodeUnitsCollectorAudit<'a> {
@@ -2718,6 +2736,7 @@ struct HostCodeUnitsCollectorAudit<'a> {
     interns: &'a Interns,
     p0: ValueId,
     def_site: Vec<Option<(RBlockId, usize)>>,
+    param_block: Vec<Option<RBlockId>>,
     param_incoming: BTreeMap<ValueId, Vec<(RBlockId, ValueId)>>,
     cell_stores: BTreeMap<CellId, Vec<ValueId>>,
     mut_borrowed_cells: BTreeSet<CellId>,
@@ -2750,10 +2769,14 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             return None;
         }
 
-        // Index defining sites for SSA values.
+        // Index defining sites for op-defined SSA values and owning blocks for block parameters.
         let mut def_site: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
+        let mut param_block: Vec<Option<RBlockId>> = vec![None; func.values.len()];
         for (bi, block) in func.blocks.iter().enumerate() {
             let blk = RBlockId(bi as u32);
+            for &param in &block.params {
+                param_block[param.0 as usize] = Some(blk);
+            }
             for (oi, op) in block.all_ops().enumerate() {
                 if let Some(res) = op.result {
                     def_site[res.0 as usize] = Some((blk, oi));
@@ -2801,6 +2824,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
             interns,
             p0,
             def_site,
+            param_block,
             param_incoming,
             cell_stores,
             mut_borrowed_cells,
@@ -3529,46 +3553,774 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
         })
     }
 
-    /// Verifies the four straight-line CFG chains (entry, header, body, exit) and proves they are
-    /// pairwise disjoint and cover EVERY block and terminator reachable from `RBlockId(0)`.
+    /// Verifies that `RBlockId(0)` reaches `ind.hdr_bb` via a finite acyclic entry DAG (allowing
+    /// pure size-hint diamonds such as `Range::size_hint()` feeding `Vec::with_capacity` /
+    /// `Vec::reserve`), with no early exits/traps/invokes, mandatory dominance of `len_bb` and
+    /// `vec_bb`, bounded pre-allocation counts, and entry-confined loop-counter initialization.
+    fn verify_entry_region(
+        &self,
+        sites: &ResolvedCollectSites,
+        ind: &InductionInfo,
+    ) -> Option<VerifiedEntryRegion> {
+        use mires_jir_ssa::repr::RTerm;
+
+        const MAX_ENTRY_BLOCKS: usize = 64;
+        if ind.hdr_bb == RBlockId(0) {
+            return None;
+        }
+
+        // 1. Collect all blocks reachable from `RBlockId(0)` without crossing `ind.hdr_bb`.
+        let mut blocks = BTreeSet::new();
+        let mut work = vec![RBlockId(0)];
+        let mut saw_hdr = false;
+        while let Some(bb) = work.pop() {
+            if !blocks.insert(bb) {
+                continue;
+            }
+            if blocks.len() > MAX_ENTRY_BLOCKS {
+                return None;
+            }
+            let block = self.func.blocks.get(bb)?;
+            let mut check_target =
+                |t: &mires_jir_ssa::repr::BlockTarget| -> bool {
+                    if t.block == ind.hdr_bb {
+                        saw_hdr = true;
+                        if let Some(idx_pos) = ind.back_edge_check_param {
+                            if !t.args.get(idx_pos).is_some_and(|&a| {
+                                self.value_traces_to(a, &|x| self.is_const_u(x, 0))
+                            }) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        work.push(t.block);
+                    }
+                    true
+                };
+            match &block.term {
+                RTerm::Goto(t) => {
+                    if !check_target(t) {
+                        return None;
+                    }
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    for case in cases {
+                        if !check_target(&case.target) {
+                            return None;
+                        }
+                    }
+                    if !check_target(default) {
+                        return None;
+                    }
+                }
+                RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) | RTerm::Invoke { .. } => {
+                    return None;
+                }
+            }
+        }
+        if !saw_hdr || !self.entry_region_is_acyclic(&blocks) {
+            return None;
+        }
+
+        // 2. `len_bb` and `vec_bb` must both lie inside the entry DAG and dominate `ind.hdr_bb`,
+        //    and loop-body sites / stores must be disjoint from the entry DAG.
+        if !blocks.contains(&sites.len_bb)
+            || !blocks.contains(&sites.vec_bb)
+            || blocks.contains(&sites.char_bb)
+            || blocks.contains(&sites.push_bb)
+            || self.local_stores.iter().any(|s| blocks.contains(&s.blk))
+            || !self.entry_block_dominates_hdr(&blocks, sites.len_bb, ind.hdr_bb)
+            || !self.entry_block_dominates_hdr(&blocks, sites.vec_bb, ind.hdr_bb)
+        {
+            return None;
+        }
+
+        // 3. Every `Vec::with_capacity` / `Vec::reserve*` in the entry DAG must target
+        //    `vec_init_val` (for reserve) with a count provably bounded so no capacity-overflow
+        //    panic can be bypassed by the fast path.
+        if !self.verify_entry_capacities(&blocks, sites) {
+            return None;
+        }
+
+        // 4. Case B: initial loop-counter slot/cell must be initialized strictly inside `blocks`
+        //    along every path to `ind.hdr_bb` (supporting both op-defined values and entry block
+        //    parameters whose incoming edges all stay within `blocks`).
+        if let Some(idx_root) = ind.slot_init_root {
+            if !self.verify_entry_slot_init(&blocks, idx_root, ind.hdr_bb) {
+                return None;
+            }
+        }
+
+        Some(VerifiedEntryRegion { blocks })
+    }
+
+    fn entry_region_is_acyclic(&self, blocks: &BTreeSet<RBlockId>) -> bool {
+        let mut indeg: BTreeMap<RBlockId, usize> = blocks.iter().map(|&bb| (bb, 0)).collect();
+        for &bb in blocks {
+            self.func.blocks[bb].term.for_each_target(|t| {
+                if let Some(d) = indeg.get_mut(&t.block) {
+                    *d += 1;
+                }
+            });
+        }
+        let mut ready: Vec<RBlockId> = indeg
+            .iter()
+            .filter_map(|(&bb, &d)| (d == 0).then_some(bb))
+            .collect();
+        let mut visited = 0usize;
+        while let Some(bb) = ready.pop() {
+            visited += 1;
+            self.func.blocks[bb].term.for_each_target(|t| {
+                if let Some(d) = indeg.get_mut(&t.block) {
+                    *d -= 1;
+                    if *d == 0 {
+                        ready.push(t.block);
+                    }
+                }
+            });
+        }
+        visited == blocks.len()
+    }
+
+    fn entry_block_dominates_hdr(
+        &self,
+        blocks: &BTreeSet<RBlockId>,
+        candidate: RBlockId,
+        hdr_bb: RBlockId,
+    ) -> bool {
+        if candidate == RBlockId(0) {
+            return true;
+        }
+        let mut seen = BTreeSet::new();
+        let mut work = vec![RBlockId(0)];
+        while let Some(bb) = work.pop() {
+            if bb == candidate || !seen.insert(bb) {
+                continue;
+            }
+            if bb == hdr_bb {
+                return false;
+            }
+            if !blocks.contains(&bb) {
+                continue;
+            }
+            self.func.blocks[bb].term.for_each_target(|t| {
+                work.push(t.block);
+            });
+        }
+        true
+    }
+
+    fn verify_entry_slot_init(
+        &self,
+        blocks: &BTreeSet<RBlockId>,
+        idx_root: LocalSlotRoot,
+        hdr_bb: RBlockId,
+    ) -> bool {
+        match idx_root {
+            LocalSlotRoot::Value(rv) => {
+                if let Some((def_bb, _)) = self.def_site[rv.0 as usize] {
+                    blocks.contains(&def_bb)
+                        && self.entry_block_dominates_hdr(blocks, def_bb, hdr_bb)
+                } else if let Some(param_bb) = self.param_block[rv.0 as usize] {
+                    blocks.contains(&param_bb)
+                        && self.entry_block_dominates_hdr(blocks, param_bb, hdr_bb)
+                        && self.param_incoming.get(&rv).is_some_and(|edges| {
+                            !edges.is_empty() && edges.iter().all(|&(src, _)| blocks.contains(&src))
+                        })
+                } else {
+                    false
+                }
+            }
+            LocalSlotRoot::Cell(c) => {
+                let mut store_blocks = BTreeSet::new();
+                for (bi, blk) in self.func.blocks.iter().enumerate() {
+                    let bb = RBlockId(bi as u32);
+                    let has_store = blk
+                        .all_ops()
+                        .any(|op| matches!(op.kind, OpKind::CellStore { cell, .. } if cell == c));
+                    if has_store {
+                        if !blocks.contains(&bb) {
+                            return false;
+                        }
+                        store_blocks.insert(bb);
+                    }
+                }
+                if store_blocks.is_empty() {
+                    return false;
+                }
+                // Every path from `RBlockId(0)` to `hdr_bb` must pass through a `CellStore` to `c`.
+                let mut seen = BTreeSet::new();
+                let mut work = vec![RBlockId(0)];
+                while let Some(bb) = work.pop() {
+                    if store_blocks.contains(&bb) || !seen.insert(bb) {
+                        continue;
+                    }
+                    if bb == hdr_bb {
+                        return false;
+                    }
+                    if !blocks.contains(&bb) {
+                        continue;
+                    }
+                    self.func.blocks[bb].term.for_each_target(|t| {
+                        work.push(t.block);
+                    });
+                }
+                true
+            }
+        }
+    }
+
+    fn verify_entry_capacities(
+        &self,
+        blocks: &BTreeSet<RBlockId>,
+        sites: &ResolvedCollectSites,
+    ) -> bool {
+        for &bb in blocks {
+            for op in self.func.blocks[bb].all_ops() {
+                let OpKind::Call {
+                    semantic: CallSemantic::Standard(std_op),
+                    args,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if *std_op == StandardOperation::NativeVecWithCapacity {
+                    let [cap] = args.as_slice() else {
+                        return false;
+                    };
+                    if !self.is_bounded_entry_capacity(*cap, blocks, sites) {
+                        return false;
+                    }
+                } else if matches!(
+                    std_op,
+                    StandardOperation::NativeVecReserve
+                        | StandardOperation::NativeVecReserveExact
+                        | StandardOperation::NativeVecTryReserve
+                        | StandardOperation::NativeVecTryReserveExact
+                ) {
+                    let Some(&vec_ref) = args.first() else {
+                        return false;
+                    };
+                    if !self.value_traces_to(vec_ref, &|x| x == sites.vec_init_val) {
+                        return false;
+                    }
+                    match args.as_slice() {
+                        [_, additional] => {
+                            if !self.is_bounded_entry_capacity(*additional, blocks, sites) {
+                                return false;
+                            }
+                        }
+                        [_, used, additional] => {
+                            if !self.is_entry_zero(*used, sites.vec_init_val)
+                                || !self.is_bounded_entry_capacity(*additional, blocks, sites)
+                            {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else if !matches!(
+                    std_op,
+                    StandardOperation::NativeVecNew
+                        | StandardOperation::NativeVecPush
+                        | StandardOperation::VecLen
+                        | StandardOperation::VecIsEmpty
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff `v` evaluates to `0` inside the entry DAG (before any loop-body
+    /// `StoreThrough` executes), including `VecLen` calls and inlined `.len` field loads on the
+    /// still-empty `vec_init_val`.
+    fn is_entry_zero(&self, v: ValueId, vec_init_val: ValueId) -> bool {
+        let vec_ty = self.table.peeled(self.func.values[vec_init_val].ty);
+        let mut visiting = BTreeSet::new();
+        self.traces_to(
+            v,
+            &[],
+            &|x| {
+                if self.is_const_u(x, 0) {
+                    return true;
+                }
+                self.def_site[x.0 as usize].is_some_and(|(b, o)| {
+                    match &self.func.blocks[b].all_ops().nth(o).unwrap().kind {
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                            args,
+                            ..
+                        } => args
+                            .first()
+                            .is_some_and(|&a| self.value_traces_to(a, &|y| y == vec_init_val)),
+                        OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        } => {
+                            crate::analysis::heap::is_vec_len_field(
+                                self.table,
+                                self.interns,
+                                vec_ty,
+                                *field,
+                            ) && self.value_traces_to(*base, &|y| y == vec_init_val)
+                        }
+                        OpKind::Deref(ptr) => self.resolve_local_slot(*ptr).is_some_and(
+                            |(root, path)| {
+                                matches!(root, LocalSlotRoot::Value(rv) if self.value_traces_to(rv, &|y| y == vec_init_val))
+                                    && matches!(path.as_slice(), [field] if crate::analysis::heap::is_vec_len_field(
+                                        self.table,
+                                        self.interns,
+                                        vec_ty,
+                                        *field,
+                                    ))
+                            },
+                        ),
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => false,
+                    }
+                })
+            },
+            false,
+            &mut visiting,
+            0,
+        )
+    }
+
+    /// Proves that a pre-allocation capacity/reserve count `v` inside the entry DAG is bounded by
+    /// `<= max(len_val, 1024)` (for instance `0`, `len_val`, `len_val - 0`, or an `Option`/`tuple`
+    /// size-hint projection from `Range::size_hint()`), preventing the fast path from bypassing an
+    /// out-of-range capacity overflow panic.
+    fn is_bounded_entry_capacity(
+        &self,
+        v: ValueId,
+        entry_blocks: &BTreeSet<RBlockId>,
+        sites: &ResolvedCollectSites,
+    ) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.traces_bounded_cap(v, &[], entry_blocks, sites, &mut visiting, 0)
+    }
+
+    fn traces_bounded_cap(
+        &self,
+        v: ValueId,
+        fields_rev: &[CapFieldStep],
+        entry_blocks: &BTreeSet<RBlockId>,
+        sites: &ResolvedCollectSites,
+        visiting: &mut BTreeSet<CapTraceKey>,
+        depth: u32,
+    ) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        if fields_rev.is_empty()
+            && (v == sites.len_val || self.is_entry_zero(v, sites.vec_init_val))
+        {
+            return true;
+        }
+        let key = (v, fields_rev.to_vec());
+        if !visiting.insert(key.clone()) {
+            return false;
+        }
+        let ok = match self.def_site.get(v.0 as usize).copied().flatten() {
+            None => {
+                self.traces_bounded_cap_param(v, fields_rev, entry_blocks, sites, visiting, depth)
+            }
+            Some((blk, oi)) => {
+                entry_blocks.contains(&blk)
+                    && self.traces_bounded_cap_op(
+                        self.func.blocks[blk].all_ops().nth(oi).unwrap(),
+                        fields_rev,
+                        entry_blocks,
+                        sites,
+                        visiting,
+                        depth,
+                    )
+            }
+        };
+        visiting.remove(&key);
+        ok
+    }
+
+    fn traces_bounded_cap_param(
+        &self,
+        v: ValueId,
+        fields_rev: &[CapFieldStep],
+        entry_blocks: &BTreeSet<RBlockId>,
+        sites: &ResolvedCollectSites,
+        visiting: &mut BTreeSet<CapTraceKey>,
+        depth: u32,
+    ) -> bool {
+        self.param_block[v.0 as usize].is_some_and(|pbb| {
+            entry_blocks.contains(&pbb)
+                && self.param_incoming.get(&v).is_some_and(|edges| {
+                    let mut matched_any = false;
+                    for &(src_bb, arg) in edges {
+                        if !entry_blocks.contains(&src_bb) {
+                            return false;
+                        }
+                        if arg == v {
+                            continue;
+                        }
+                        // When projecting a downcast variant (e.g. `Option::Some(cap)`), an
+                        // incoming arm constructing a *different* variant (`Option::None`) is
+                        // unreachable on the downcast branch.
+                        if let Some(CapFieldStep {
+                            variant: Some(want_var),
+                            ..
+                        }) = fields_rev.last()
+                        {
+                            if self.is_aggregate_of_other_variant(arg, *want_var) {
+                                continue;
+                            }
+                        }
+                        matched_any = true;
+                        if !self.traces_bounded_cap(
+                            arg,
+                            fields_rev,
+                            entry_blocks,
+                            sites,
+                            visiting,
+                            depth + 1,
+                        ) {
+                            return false;
+                        }
+                    }
+                    matched_any
+                })
+        })
+    }
+
+    fn traces_bounded_cap_cell(
+        &self,
+        cell: CellId,
+        fields_rev: &[CapFieldStep],
+        entry_blocks: &BTreeSet<RBlockId>,
+        sites: &ResolvedCollectSites,
+        visiting: &mut BTreeSet<CapTraceKey>,
+        depth: u32,
+    ) -> bool {
+        !self.mut_borrowed_cells.contains(&cell)
+            && self.cell_stores.get(&cell).is_some_and(|vals| {
+                !vals.is_empty()
+                    && vals.iter().all(|&sv| {
+                        self.traces_bounded_cap(
+                            sv,
+                            fields_rev,
+                            entry_blocks,
+                            sites,
+                            visiting,
+                            depth + 1,
+                        )
+                    })
+            })
+    }
+
+    fn traces_bounded_cap_op(
+        &self,
+        op: &mires_jir_ssa::repr::Op,
+        fields_rev: &[CapFieldStep],
+        entry_blocks: &BTreeSet<RBlockId>,
+        sites: &ResolvedCollectSites,
+        visiting: &mut BTreeSet<CapTraceKey>,
+        depth: u32,
+    ) -> bool {
+        const MAX_SAFE_CONST_CAP: u128 = 1024;
+        match &op.kind {
+            OpKind::Const(tree) => {
+                Self::const_tree_bounded_cap(tree, fields_rev, MAX_SAFE_CONST_CAP)
+            }
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Deref(s) => {
+                self.traces_bounded_cap(*s, fields_rev, entry_blocks, sites, visiting, depth + 1)
+            }
+            OpKind::Cast {
+                kind,
+                v: s,
+                from,
+                to,
+            } => match kind {
+                CastKind::Subtype => self.traces_bounded_cap(
+                    *s,
+                    fields_rev,
+                    entry_blocks,
+                    sites,
+                    visiting,
+                    depth + 1,
+                ),
+                CastKind::IntToInt => {
+                    let widening_unsigned = matches!(
+                        (
+                            self.table.int_info(self.table.peeled(*from)),
+                            self.table.int_info(self.table.peeled(*to)),
+                        ),
+                        (Some((false, fw)), Some((false, tw))) if tw >= fw
+                    );
+                    widening_unsigned
+                        && self.traces_bounded_cap(
+                            *s,
+                            fields_rev,
+                            entry_blocks,
+                            sites,
+                            visiting,
+                            depth + 1,
+                        )
+                }
+                CastKind::PointerExposeProvenance
+                | CastKind::PointerWithExposedProvenance
+                | CastKind::PointerCoercion
+                | CastKind::FloatToInt
+                | CastKind::FloatToFloat
+                | CastKind::IntToFloat
+                | CastKind::PtrToPtr
+                | CastKind::FnPtrToPtr
+                | CastKind::Transmute
+                | CastKind::DynUpcast { .. } => false,
+            },
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let mut next = fields_rev.to_vec();
+                next.push(CapFieldStep {
+                    variant: *variant,
+                    field: *field,
+                });
+                self.traces_bounded_cap(*base, &next, entry_blocks, sites, visiting, depth + 1)
+            }
+            OpKind::Aggregate {
+                variant,
+                active_field,
+                fields,
+                ..
+            } => {
+                if active_field.is_some() {
+                    return false;
+                }
+                let Some((step, rest)) = fields_rev.split_last() else {
+                    return false;
+                };
+                let var_ok = step.variant.map_or(*variant == 0, |w| w == *variant);
+                var_ok
+                    && fields.get(step.field as usize).is_some_and(|&fv| {
+                        self.traces_bounded_cap(fv, rest, entry_blocks, sites, visiting, depth + 1)
+                    })
+            }
+            OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ..
+            } => {
+                fields_rev.is_empty()
+                    && self.is_entry_zero(*r, sites.vec_init_val)
+                    && self.traces_bounded_cap(*l, &[], entry_blocks, sites, visiting, depth + 1)
+            }
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l,
+                r,
+                ..
+            } => {
+                fields_rev
+                    == [CapFieldStep {
+                        variant: None,
+                        field: 0,
+                    }]
+                    && self.is_entry_zero(*r, sites.vec_init_val)
+                    && self.traces_bounded_cap(*l, &[], entry_blocks, sites, visiting, depth + 1)
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                fields_rev.is_empty()
+                    && self.interns.str(*name) == Some("unchecked_sub")
+                    && args.len() == 2
+                    && self.is_entry_zero(args[1], sites.vec_init_val)
+                    && self.traces_bounded_cap(
+                        args[0],
+                        &[],
+                        entry_blocks,
+                        sites,
+                        visiting,
+                        depth + 1,
+                    )
+            }
+            OpKind::CellLoad(c) => {
+                self.traces_bounded_cap_cell(*c, fields_rev, entry_blocks, sites, visiting, depth)
+            }
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                let mut next = fields_rev.to_vec();
+                for step in path.iter().rev() {
+                    match step {
+                        Proj::Deref => {}
+                        Proj::Field { field, .. } => next.push(CapFieldStep {
+                            variant: None,
+                            field: *field,
+                        }),
+                        Proj::Downcast { .. }
+                        | Proj::Index(_)
+                        | Proj::ConstantIndex { .. }
+                        | Proj::Subslice { .. } => return false,
+                    }
+                }
+                match root {
+                    Root::Value(s) => {
+                        self.traces_bounded_cap(*s, &next, entry_blocks, sites, visiting, depth + 1)
+                    }
+                    Root::Cell(c) => self.traces_bounded_cap_cell(
+                        *c,
+                        &next,
+                        entry_blocks,
+                        sites,
+                        visiting,
+                        depth,
+                    ),
+                }
+            }
+            OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Call { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        }
+    }
+
+    fn const_tree_bounded_cap(
+        mut tree: &ConstTree,
+        fields_rev: &[CapFieldStep],
+        max_cap: u128,
+    ) -> bool {
+        for &step in fields_rev.iter().rev() {
+            match tree {
+                ConstTree::Aggregate(elems) if step.variant.is_none_or(|w| w == 0) => {
+                    let Some(next) = elems.get(step.field as usize) else {
+                        return false;
+                    };
+                    tree = next;
+                }
+                ConstTree::Variant { variant, fields }
+                    if step.variant.map_or(variant.0 == 0, |w| w == variant.0) =>
+                {
+                    let Some(next) = fields.get(step.field as usize) else {
+                        return false;
+                    };
+                    tree = next;
+                }
+                ConstTree::Unit
+                | ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Aggregate(_)
+                | ConstTree::Slice(_)
+                | ConstTree::Variant { .. }
+                | ConstTree::Reference(_)
+                | ConstTree::Address(_)
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::Dyn { .. }
+                | ConstTree::ConstSlot { .. }
+                | ConstTree::Global { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. } => return false,
+            }
+        }
+        matches!(tree, ConstTree::Scalar { bits, .. } if *bits <= max_cap)
+    }
+
+    fn is_aggregate_of_other_variant(&self, v: ValueId, expected_variant: u32) -> bool {
+        let v = self.peel_cm(v);
+        let Some((b, o)) = self.def_site[v.0 as usize] else {
+            return false;
+        };
+        match &self.func.blocks[b].all_ops().nth(o).unwrap().kind {
+            OpKind::Aggregate {
+                variant,
+                active_field: None,
+                ..
+            } => *variant != expected_variant,
+            OpKind::Const(ConstTree::Variant { variant, .. }) => variant.0 != expected_variant,
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        }
+    }
+
+    /// Verifies the four CFG regions (checked acyclic entry DAG, header chain, body chain, exit
+    /// chain) and proves they are pairwise disjoint and cover EVERY block and terminator reachable
+    /// from `RBlockId(0)`.
     fn verify_cfg_and_chains(&self, sites: &ResolvedCollectSites, ind: &InductionInfo) -> bool {
         use mires_jir_ssa::repr::RTerm;
 
         let _ = (sites.ch_val, sites.push_vec_ref, sites.push_elem);
 
-        // Entry block `RBlockId(0)` must reach `hdr_bb` via a single straight-line `Goto` chain
-        // containing both `len_bb` and `vec_bb` (and any loop-counter initialization) with no early
-        // branches or returns.
-        let Some(entry_chain) = self.follow_goto_chain(RBlockId(0), Some(ind.hdr_bb)) else {
+        let Some(entry_region) = self.verify_entry_region(sites, ind) else {
             return false;
         };
-        if !entry_chain.contains(&sites.len_bb) || !entry_chain.contains(&sites.vec_bb) {
-            return false;
-        }
-        if let Some(idx_pos) = ind.back_edge_check_param {
-            let entry_tail = *entry_chain.last().unwrap();
-            let RTerm::Goto(t) = &self.func.blocks[entry_tail].term else {
-                return false;
-            };
-            if t.block != ind.hdr_bb || !t.args.get(idx_pos).is_some_and(|&a| self.is_const_u(a, 0))
-            {
-                return false;
-            }
-        }
-        if let Some(idx_root) = ind.slot_init_root {
-            let init_in_entry = match idx_root {
-                LocalSlotRoot::Value(rv) => self.def_site[rv.0 as usize]
-                    .is_some_and(|(def_bb, _)| entry_chain.contains(&def_bb)),
-                LocalSlotRoot::Cell(c) => entry_chain.iter().any(|&bb| {
-                    self.func.blocks[bb]
-                        .all_ops()
-                        .any(|op| matches!(op.kind, OpKind::CellStore { cell, .. } if cell == c))
-                }),
-            };
-            if !init_in_entry {
-                return false;
-            }
-        }
 
         // Follow straight-line `Goto`s from `hdr_bb` to its `Switch` block.
         let Some(hdr_chain) = self.follow_goto_chain(ind.hdr_bb, None) else {
@@ -3706,7 +4458,8 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
         // Verify all four CFG regions are pairwise disjoint and account for EVERY block and
         // terminator reachable from `RBlockId(0)` (fail closed on any extra switch/invoke/throw/return).
         let mut allowed_blocks = BTreeSet::new();
-        for &bb in entry_chain
+        for &bb in entry_region
+            .blocks
             .iter()
             .chain(hdr_chain.iter())
             .chain(body_chain.iter())
@@ -3736,7 +4489,7 @@ impl<'a> HostCodeUnitsCollectorAudit<'a> {
                     worklist.push(t.block);
                 }
                 RTerm::Switch { cases, default, .. } => {
-                    if bb != switch_bb {
+                    if bb != switch_bb && !entry_region.blocks.contains(&bb) {
                         return false;
                     }
                     for case in cases {
@@ -4621,6 +5374,748 @@ mod tests {
         assert!(
             !is_host_string_code_units_collect(&func_early_ret, &interns.types, &interns),
             "early-return branch (`if len > 5 {{ return vec_init; }}`) before loop must fail closed"
+        );
+    }
+
+    struct EntryDagCollectorFixture {
+        interns: Interns,
+        u16_ty: TypeId,
+        usize_ty: TypeId,
+        bool_ty: TypeId,
+        js_val_ty: TypeId,
+        vec_u16_ty: TypeId,
+        mut_ref_vec: TypeId,
+        range_ty: TypeId,
+        mut_ref_usize: TypeId,
+        opt_usize_ty: TypeId,
+        len_desc: mires_object::jir::interns::BytesId,
+        cc_desc: mires_object::jir::interns::BytesId,
+        dummy_ref: mires_object::jir::semantic::DirectItemRef,
+    }
+
+    impl EntryDagCollectorFixture {
+        fn new() -> Self {
+            use crate::descriptor::{Descriptor, JsOp, MemberRoot, ReturnKind, PREFIX};
+            use mires_object::index_vec::IndexVec;
+            use mires_object::jir::semantic::DirectItemRef;
+            use mires_object::jir::types::{
+                EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator, PointerForm,
+                StructBoundaryKind, StructCandidate, StructMeta, VariantDescriptor,
+            };
+
+            let mut interns = Interns::new();
+            let (u16_ty, usize_ty, bool_ty, _slice_u16, _ref_slice_u16, _ptr_u16) =
+                make_u16_types(&mut interns);
+            let s_jsval = interns.intern_str("JsValue");
+            let s_vec = interns.intern_str("Vec");
+            let s_buf = interns.intern_str("buf");
+            let s_len = interns.intern_str("len");
+            let s_range = interns.intern_str("Range");
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let (js_val_ty, vec_u16_ty, mut_ref_vec, range_ty, mut_ref_usize, opt_usize_ty) = (
+                TypeId(30),
+                TypeId(31),
+                TypeId(32),
+                TypeId(33),
+                TypeId(34),
+                TypeId(35),
+            );
+
+            interns.types.insert(mk_desc(
+                js_val_ty,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_jsval,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::HostAny,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                4,
+                false,
+                None,
+            ));
+            interns.types.insert(mk_desc(
+                vec_u16_ty,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 2,
+                    },
+                    args: vec![u16_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_buf),
+                                ty: usize_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_len),
+                                ty: usize_ty,
+                                offset: 8,
+                            },
+                        ]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                12,
+                true,
+                None,
+            ));
+            interns.types.insert(mk_desc(
+                mut_ref_vec,
+                TypeKind::Reference {
+                    mutable: true,
+                    pointee: vec_u16_ty,
+                },
+                4,
+                false,
+                Some(PointerForm::Thin),
+            ));
+            interns.types.insert(mk_desc(
+                range_ty,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 3,
+                    },
+                    args: vec![usize_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_range,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: usize_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Index(1),
+                                ty: usize_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                8,
+                false,
+                None,
+            ));
+            interns.types.insert(mk_desc(
+                mut_ref_usize,
+                TypeKind::Reference {
+                    mutable: true,
+                    pointee: usize_ty,
+                },
+                4,
+                false,
+                Some(PointerForm::Thin),
+            ));
+            interns.types.insert(mk_desc(
+                opt_usize_ty,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 4,
+                        local_hash: 4,
+                    },
+                    args: vec![usize_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: usize_ty,
+                                    offset: 4,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                8,
+                false,
+                None,
+            ));
+
+            let len_encoded = Descriptor {
+                op: JsOp::Get {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                name: "length".to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let cc_encoded = Descriptor {
+                op: JsOp::Method {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                name: "charCodeAt".to_owned(),
+                slots: BTreeMap::new(),
+            }
+            .encode();
+            let len_desc =
+                interns.intern_bytes(len_encoded.strip_prefix(PREFIX).unwrap().as_bytes());
+            let cc_desc = interns.intern_bytes(cc_encoded.strip_prefix(PREFIX).unwrap().as_bytes());
+            let dummy_ref = DirectItemRef {
+                item: test_item(100),
+                link_name: interns.intern_str("dummy"),
+            };
+            Self {
+                interns,
+                u16_ty,
+                usize_ty,
+                bool_ty,
+                js_val_ty,
+                vec_u16_ty,
+                mut_ref_vec,
+                range_ty,
+                mut_ref_usize,
+                opt_usize_ty,
+                len_desc,
+                cc_desc,
+                dummy_ref,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum EntryDagCase {
+        Valid,
+        ValidInlinedVecLen,
+        UnboundedCap,
+        UnboundedReserve,
+        NonZeroArmStart,
+        EntryCycle,
+    }
+
+    fn emit_entry_dag_loop(
+        fx: &EntryDagCollectorFixture,
+        fb: &mut FuncBuilder,
+        (hdr, body, exit): (RBlockId, RBlockId, RBlockId),
+        p0: ValueId,
+        vec_v: ValueId,
+        range_param: ValueId,
+    ) {
+        use mires_jir_ssa::repr::{BlockTarget, RTerm, SwitchCase};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::HostPayload;
+
+        let o0 = OriginId(0);
+        let start_ptr = fb.op(
+            hdr,
+            OpKind::BorrowView {
+                root: Root::Value(range_param),
+                path: vec![Proj::Field {
+                    field: 0,
+                    ty: fx.usize_ty,
+                }],
+                mutable: true,
+            },
+            fx.mut_ref_usize,
+            o0,
+        );
+        let idx = fb.op(hdr, OpKind::Deref(start_ptr), fx.usize_ty, o0);
+        let end = fb.op(
+            hdr,
+            OpKind::Field {
+                base: range_param,
+                variant: None,
+                field: 1,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        let loop_cmp = fb.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: end,
+                ty: fx.usize_ty,
+            },
+            fx.bool_ty,
+            o0,
+        );
+        fb.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: loop_cmp,
+                scrut_ty: fx.bool_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(exit, Vec::new()),
+                }],
+                default: BlockTarget::new(body, Vec::new()),
+            },
+        );
+
+        let one = fb.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            fx.usize_ty,
+            o0,
+        );
+        let next_idx = fb.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: fx.usize_ty,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        fb.effect(
+            body,
+            OpKind::StoreThrough {
+                ptr: start_ptr,
+                v: next_idx,
+            },
+            o0,
+        );
+        let unit = fb.op(
+            body,
+            OpKind::Host {
+                payload: HostPayload::Extern(fx.cc_desc),
+                args: vec![p0, idx],
+            },
+            fx.u16_ty,
+            o0,
+        );
+        let vref_push = fb.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(vec_v),
+                path: Vec::new(),
+                mutable: true,
+            },
+            fx.mut_ref_vec,
+            o0,
+        );
+        fb.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fx.dummy_ref.item,
+                    link_name: fx.dummy_ref.link_name,
+                },
+                args: vec![vref_push, unit],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            o0,
+        );
+        fb.terminate(body, RTerm::Goto(BlockTarget::new(hdr, Vec::new())));
+        fb.terminate(exit, RTerm::Return(Some(vec_v)));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic two-diamond SSA fixture for size-hint entry-region collector tests"
+    )]
+    fn build_entry_dag_collector(fx: &EntryDagCollectorFixture, case: EntryDagCase) -> Func {
+        use mires_jir_ssa::repr::{BlockTarget, RTerm, SwitchCase};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::HostPayload;
+
+        let o0 = OriginId(0);
+        let mut fb = FuncBuilder::new(test_item(7), test_sig(vec![fx.js_val_ty], fx.vec_u16_ty));
+        let b0 = FuncBuilder::ENTRY;
+        let b_lt1 = fb.block();
+        let b_ge1 = fb.block();
+        let b_join1 = fb.block();
+        let b_lt2 = fb.block();
+        let b_ge2 = fb.block();
+        let b_join2 = fb.block();
+        let hdr = fb.block();
+        let body = fb.block();
+        let exit = fb.block();
+
+        let p0 = fb.param(fx.js_val_ty, o0);
+        let len_v = fb.op(
+            b0,
+            OpKind::Host {
+                payload: HostPayload::Extern(fx.len_desc),
+                args: vec![p0],
+            },
+            fx.usize_ty,
+            o0,
+        );
+        let zero = fb.op(
+            b0,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            fx.usize_ty,
+            o0,
+        );
+        let one_b0 = fb.op(
+            b0,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            fx.usize_ty,
+            o0,
+        );
+        let range_init = fb.op(
+            b0,
+            OpKind::Aggregate {
+                ty: fx.range_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![zero, len_v],
+            },
+            fx.range_ty,
+            o0,
+        );
+        let cmp1 = fb.op(
+            b0,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: zero,
+                r: len_v,
+                ty: fx.usize_ty,
+            },
+            fx.bool_ty,
+            o0,
+        );
+        fb.terminate(
+            b0,
+            RTerm::Switch {
+                scrut: cmp1,
+                scrut_ty: fx.bool_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(b_ge1, Vec::new()),
+                }],
+                default: BlockTarget::new(b_lt1, Vec::new()),
+            },
+        );
+
+        // Diamond 1: `Some(len - 0)` vs `Some(0)` -> `Vec::with_capacity(hint1)`.
+        let diff1 = fb.op(
+            b_lt1,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: len_v,
+                r: zero,
+                ty: fx.usize_ty,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        let some1 = fb.op(
+            b_lt1,
+            OpKind::Aggregate {
+                ty: fx.opt_usize_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![diff1],
+            },
+            fx.opt_usize_ty,
+            o0,
+        );
+        fb.terminate(
+            b_lt1,
+            RTerm::Goto(BlockTarget::new(b_join1, vec![some1, range_init])),
+        );
+
+        let alt_range = if matches!(case, EntryDagCase::NonZeroArmStart) {
+            fb.op(
+                b_ge1,
+                OpKind::Aggregate {
+                    ty: fx.range_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![one_b0, len_v],
+                },
+                fx.range_ty,
+                o0,
+            )
+        } else {
+            range_init
+        };
+        let some0 = fb.op(
+            b_ge1,
+            OpKind::Aggregate {
+                ty: fx.opt_usize_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![zero],
+            },
+            fx.opt_usize_ty,
+            o0,
+        );
+        fb.terminate(
+            b_ge1,
+            RTerm::Goto(BlockTarget::new(b_join1, vec![some0, alt_range])),
+        );
+
+        let hint1_opt = fb.block_param(b_join1, fx.opt_usize_ty, o0);
+        let range_param = fb.block_param(b_join1, fx.range_ty, o0);
+        let hint1 = fb.op(
+            b_join1,
+            OpKind::Field {
+                base: hint1_opt,
+                variant: Some(1),
+                field: 0,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        let cap_arg = if matches!(case, EntryDagCase::UnboundedCap) {
+            fb.op(
+                b_join1,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(u32::MAX),
+                    width: IntWidth::W32,
+                }),
+                fx.usize_ty,
+                o0,
+            )
+        } else {
+            hint1
+        };
+        let vec_v = fb.op(
+            b_join1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fx.dummy_ref.item,
+                    link_name: fx.dummy_ref.link_name,
+                },
+                args: vec![cap_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+            },
+            fx.vec_u16_ty,
+            o0,
+        );
+
+        // Diamond 2: second size-hint branch feeding `NativeVecReserve(&mut vec, vec_len, hint2)`.
+        let r_start = fb.op(
+            b_join1,
+            OpKind::Field {
+                base: range_param,
+                variant: None,
+                field: 0,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        let r_end = fb.op(
+            b_join1,
+            OpKind::Field {
+                base: range_param,
+                variant: None,
+                field: 1,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        let cmp2 = fb.op(
+            b_join1,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: r_start,
+                r: r_end,
+                ty: fx.usize_ty,
+            },
+            fx.bool_ty,
+            o0,
+        );
+        fb.terminate(
+            b_join1,
+            RTerm::Switch {
+                scrut: cmp2,
+                scrut_ty: fx.bool_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(b_ge2, Vec::new()),
+                }],
+                default: BlockTarget::new(b_lt2, Vec::new()),
+            },
+        );
+
+        let diff2 = fb.op(
+            b_lt2,
+            OpKind::Binary {
+                op: BinaryOp::SubUnchecked,
+                l: r_end,
+                r: r_start,
+                ty: fx.usize_ty,
+            },
+            fx.usize_ty,
+            o0,
+        );
+        fb.terminate(b_lt2, RTerm::Goto(BlockTarget::new(b_join2, vec![diff2])));
+        if matches!(case, EntryDagCase::EntryCycle) {
+            fb.terminate(b_ge2, RTerm::Goto(BlockTarget::new(b_ge2, Vec::new())));
+        } else {
+            fb.terminate(b_ge2, RTerm::Goto(BlockTarget::new(b_join2, vec![zero])));
+        }
+
+        let hint2 = fb.block_param(b_join2, fx.usize_ty, o0);
+        let reserve_add = if matches!(case, EntryDagCase::UnboundedReserve) {
+            fb.op(
+                b_join2,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(u32::MAX),
+                    width: IntWidth::W32,
+                }),
+                fx.usize_ty,
+                o0,
+            )
+        } else {
+            hint2
+        };
+        let vref_res = fb.op(
+            b_join2,
+            OpKind::BorrowView {
+                root: Root::Value(vec_v),
+                path: Vec::new(),
+                mutable: true,
+            },
+            fx.mut_ref_vec,
+            o0,
+        );
+        let cur_len = if matches!(case, EntryDagCase::ValidInlinedVecLen) {
+            let vec_deref = fb.op(b_join2, OpKind::Deref(vref_res), fx.vec_u16_ty, o0);
+            fb.op(
+                b_join2,
+                OpKind::Field {
+                    base: vec_deref,
+                    variant: None,
+                    field: 1,
+                },
+                fx.usize_ty,
+                o0,
+            )
+        } else {
+            fb.op(
+                b_join2,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: fx.dummy_ref.item,
+                        link_name: fx.dummy_ref.link_name,
+                    },
+                    args: vec![vref_res],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                },
+                fx.usize_ty,
+                o0,
+            )
+        };
+        fb.effect(
+            b_join2,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fx.dummy_ref.item,
+                    link_name: fx.dummy_ref.link_name,
+                },
+                args: vec![vref_res, cur_len, reserve_add],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecReserve),
+            },
+            o0,
+        );
+        fb.terminate(b_join2, RTerm::Goto(BlockTarget::new(hdr, Vec::new())));
+
+        emit_entry_dag_loop(fx, &mut fb, (hdr, body, exit), p0, vec_v, range_param);
+        fb.finish()
+    }
+
+    #[test]
+    fn host_string_code_units_collect_handles_entry_size_hint_diamonds_and_rejects_unsafe_entries()
+    {
+        let fx = EntryDagCollectorFixture::new();
+        assert!(
+            is_host_string_code_units_collect(
+                &build_entry_dag_collector(&fx, EntryDagCase::Valid),
+                &fx.interns.types,
+                &fx.interns,
+            ),
+            "size-hint diamonds + entry block-param Range slot must be recognized"
+        );
+        assert!(
+            is_host_string_code_units_collect(
+                &build_entry_dag_collector(&fx, EntryDagCase::ValidInlinedVecLen),
+                &fx.interns.types,
+                &fx.interns,
+            ),
+            "inlined Vec.len field read feeding NativeVecReserve must be recognized"
+        );
+        assert!(
+            !is_host_string_code_units_collect(
+                &build_entry_dag_collector(&fx, EntryDagCase::UnboundedCap),
+                &fx.interns.types,
+                &fx.interns,
+            ),
+            "unbounded Vec::with_capacity(u32::MAX) must fail closed"
+        );
+        assert!(
+            !is_host_string_code_units_collect(
+                &build_entry_dag_collector(&fx, EntryDagCase::UnboundedReserve),
+                &fx.interns.types,
+                &fx.interns,
+            ),
+            "unbounded Vec::reserve(u32::MAX) must fail closed"
+        );
+        assert!(
+            !is_host_string_code_units_collect(
+                &build_entry_dag_collector(&fx, EntryDagCase::NonZeroArmStart),
+                &fx.interns.types,
+                &fx.interns,
+            ),
+            "entry diamond arm initializing Range.start to 1 must fail closed"
+        );
+        assert!(
+            !is_host_string_code_units_collect(
+                &build_entry_dag_collector(&fx, EntryDagCase::EntryCycle),
+                &fx.interns.types,
+                &fx.interns,
+            ),
+            "entry-region cycle must fail closed"
         );
     }
 

@@ -854,8 +854,8 @@ fn emit_call_terminator(
         }
         Callee::Indirect { function, .. } => {
             let func = expr::emit_operand(em, op_indent, function)?;
-            let resolve_addr = em.rt(ShimHelper::ResolveAddr);
-            format!("({resolve_addr}({func}, 1))({})", args.join(", "))
+            let resolve_fn = em.rt(ShimHelper::ResolveFnAddr);
+            format!("({resolve_fn}({func}))({})", args.join(", "))
         }
         Callee::Runtime { member, .. } => {
             let member_name = interns.str(*member)?;

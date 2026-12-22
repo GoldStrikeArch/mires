@@ -14937,12 +14937,12 @@ fn same_width_ptr_to_ptr_scalar_ptr_bool_sign_and_fnptr_transmutes_execute_in_no
     let indirect_with_i2p = build_indirect_call(901, true, "call_indirect_i2p");
     let indirect_no_i2p = build_indirect_call(902, false, "call_indirect_clean");
     assert!(
-        indirect_with_i2p.contains("__rt.resolve_addr(f, 1)(x)"),
-        "expected resolve_addr guard when has_int_to_ptr=true:\n{indirect_with_i2p}"
+        indirect_with_i2p.contains("__rt.resolve_fn_addr(f)(x)"),
+        "expected resolve_fn_addr guard when has_int_to_ptr=true:\n{indirect_with_i2p}"
     );
     assert!(
-        !indirect_no_i2p.contains("resolve_addr"),
-        "must not emit resolve_addr on indirect call when has_int_to_ptr=false:\n{indirect_no_i2p}"
+        !indirect_no_i2p.contains("resolve_fn_addr") && !indirect_no_i2p.contains("resolve_addr"),
+        "must not emit resolve_fn_addr on indirect call when has_int_to_ptr=false:\n{indirect_no_i2p}"
     );
     js_defs.push_str(&indirect_with_i2p);
 

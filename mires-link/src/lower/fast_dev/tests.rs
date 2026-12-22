@@ -8136,8 +8136,8 @@ fn fast_dev_indirect_call_resolves_exposed_numeric_fn_addr_in_node() {
         panic!("expected fast_dev to emit indirect call directly");
     };
     assert!(
-        emitted.js.contains("__rt.resolve_addr("),
-        "fast_dev indirect call must wrap callee in __rt.resolve_addr:\n{}",
+        emitted.js.contains("__rt.resolve_fn_addr("),
+        "fast_dev indirect call must wrap callee in __rt.resolve_fn_addr:\n{}",
         emitted.js
     );
     assert!(
